@@ -25,6 +25,18 @@ pub enum CoreError {
     #[error("worktree `{path}` has uncommitted changes:\n{status}")]
     WorktreeDirty { path: String, status: String },
 
+    /// Refused to merge because the main repository checkout has uncommitted changes.
+    #[error("main repository `{path}` has uncommitted changes:\n{status}")]
+    MainWorktreeDirty { path: String, status: String },
+
+    /// Merging a worktree branch hit conflicts; the merge was aborted cleanly.
+    #[error("merge conflict merging `{branch}` into `{base_branch}`: {}", conflicts.join(", "))]
+    WorktreeMergeConflict {
+        base_branch: String,
+        branch: String,
+        conflicts: Vec<String>,
+    },
+
     /// An internal invariant was violated.
     #[error("agent error: {0}")]
     Agent(String),

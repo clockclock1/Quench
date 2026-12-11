@@ -203,6 +203,13 @@ impl Conversation {
         }
     }
 
+    /// Rebuilds a conversation from an existing message list.
+    ///
+    /// Used by context compaction to wrap a snapshot before summarizing it.
+    pub fn from_messages(messages: Vec<Message>) -> Self {
+        Self { messages }
+    }
+
     /// All messages, oldest first.
     pub fn messages(&self) -> &[Message] {
         &self.messages

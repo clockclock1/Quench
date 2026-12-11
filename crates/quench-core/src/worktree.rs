@@ -11,12 +11,27 @@ use quench_tools::ToolError;
 
 use crate::error::CoreError;
 
-pub use quench_tools::worktree::{WorktreeDiffSummary, WorktreeFileStat, WorktreeInfo};
+pub use quench_tools::worktree::{
+    MergeStrategy, WorktreeDiffSummary, WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions,
+    WorktreeMergeResult,
+};
 
 /// Maps a tool error into the matching [`CoreError`] variant.
 fn map_error(error: ToolError) -> CoreError {
     match error {
         ToolError::WorktreeDirty { path, status } => CoreError::WorktreeDirty { path, status },
+        ToolError::MainWorktreeDirty { path, status } => {
+            CoreError::MainWorktreeDirty { path, status }
+        }
+        ToolError::WorktreeMergeConflict {
+            base_branch,
+            branch,
+            conflicts,
+        } => CoreError::WorktreeMergeConflict {
+            base_branch,
+            branch,
+            conflicts,
+        },
         other => CoreError::Workspace(other),
     }
 }
@@ -86,4 +101,27 @@ pub fn remove_worktree(
 /// Validates a worktree short ID (also the validation rule for [`crate::session::SessionId`]).
 pub fn validate_short_id(short_id: &str) -> Result<(), CoreError> {
     Ok(quench_tools::worktree::validate_short_id(short_id)?)
+}
+
+/// Merges a Quench-managed worktree branch into the main checkout.
+pub fn merge_worktree_to_base(
+    repo_path: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    base_branch: &str,
+    options: &WorktreeMergeOptions,
+) -> Result<WorktreeMergeResult, CoreError> {
+    quench_tools::worktree::merge_worktree_to_base(
+        repo_path,
+        worktree_path,
+        branch,
+        base_branch,
+        options,
+    )
+    .map_err(map_error)
+}
+
+/// Returns the manual Git command a user can run to reproduce a merge.
+pub fn manual_merge_command(base_branch: &str, branch: &str, strategy: MergeStrategy) -> String {
+    quench_tools::worktree::manual_merge_command(base_branch, branch, strategy)
 }

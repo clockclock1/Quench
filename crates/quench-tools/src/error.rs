@@ -57,6 +57,18 @@ pub enum ToolError {
     #[error("worktree `{path}` has uncommitted changes:\n{status}")]
     WorktreeDirty { path: String, status: String },
 
+    /// Refused to merge a worktree into a main repository checkout that has uncommitted changes.
+    #[error("main repository `{path}` has uncommitted changes:\n{status}")]
+    MainWorktreeDirty { path: String, status: String },
+
+    /// Merging a worktree branch hit conflicts; the merge was aborted cleanly.
+    #[error("merge conflict merging `{branch}` into `{base_branch}`: {}", conflicts.join(", "))]
+    WorktreeMergeConflict {
+        base_branch: String,
+        branch: String,
+        conflicts: Vec<String>,
+    },
+
     /// A `git` subprocess exited with a non-zero status or could not be spawned.
     #[error("git command `{command}` failed: {stderr}")]
     GitCommandFailed { command: String, stderr: String },

@@ -65,6 +65,46 @@ pub struct WorktreeDiffSummary {
     pub total_deletions: usize,
 }
 
+/// How a worktree branch is folded back into its base branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeStrategy {
+    /// Combine every worktree commit into one commit on the base branch.
+    Squash,
+    /// Keep the worktree history and record an explicit merge commit.
+    MergeCommit,
+}
+
+/// Options controlling [`merge_worktree_to_base`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeMergeOptions {
+    /// Merge strategy applied on the base branch.
+    pub strategy: MergeStrategy,
+    /// Commit message used for the squash commit or the merge commit.
+    pub commit_message: String,
+    /// Commit pending worktree changes before merging instead of refusing.
+    pub auto_commit_worktree: bool,
+    /// Remove the worktree and delete its branch after a successful merge.
+    pub cleanup_after_merge: bool,
+}
+
+/// Outcome of a successful [`merge_worktree_to_base`] call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeMergeResult {
+    /// Branch the worktree was merged into.
+    pub base_branch: String,
+    /// Branch that was merged.
+    pub source_branch: String,
+    /// Strategy that was applied.
+    pub strategy: MergeStrategy,
+    /// Short hash of the commit the base branch now points at.
+    pub merge_commit: String,
+    /// Number of files that differ between `base_branch` and `source_branch`.
+    pub changed_files: usize,
+    /// `true` when the worktree and its branch were removed afterwards.
+    pub cleaned_up: bool,
+}
+
 /// Raw result of one `git` invocation.
 struct GitOutput {
     success: bool,
@@ -548,6 +588,169 @@ pub fn remove_worktree(
     Ok(())
 }
 
+/// Command a user can run by hand to reproduce a merge inside their checkout.
+pub fn manual_merge_command(base_branch: &str, branch: &str, strategy: MergeStrategy) -> String {
+    match strategy {
+        MergeStrategy::Squash => format!(
+            "git checkout {base_branch} && git merge --squash {branch} && git commit -m \"merge: {branch}\""
+        ),
+        MergeStrategy::MergeCommit => {
+            format!("git checkout {base_branch} && git merge --no-ff {branch}")
+        }
+    }
+}
+
+/// Lists files Git currently reports as conflicted, sorted by path.
+fn conflicted_files(root: &Path) -> Vec<String> {
+    match run_git(root, ["diff", "--name-only", "--diff-filter=U"]) {
+        Ok(output) => output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Err(error) => {
+            tracing::debug!(%error, "could not list conflicted files");
+            Vec::new()
+        }
+    }
+}
+
+/// Restores a previously clean checkout after a failed merge.
+///
+/// `git merge --squash` records no `MERGE_HEAD`, so `merge --abort` alone cannot undo it;
+/// `reset --hard` plus `clean -fd` restores the exact pre-merge state. The caller only reaches
+/// this point after verifying the checkout had no local modifications, so nothing of value is lost.
+fn restore_clean_checkout(root: &Path) {
+    let _ = run_git(root, ["merge", "--abort"]);
+    let _ = run_git(root, ["reset", "--hard", "HEAD"]);
+    if matches!(has_uncommitted_changes(root), Ok(Some(_))) {
+        let _ = run_git(root, ["clean", "-fd"]);
+    }
+}
+
+/// Merges a Quench worktree branch back into the base branch of the main checkout.
+///
+/// The merge refuses to run when the main checkout is dirty or sits on another branch, so a
+/// failure can never mix worktree changes into unrelated local edits. Conflicts abort the merge and
+/// restore the main checkout to its pre-merge state.
+pub fn merge_worktree_to_base(
+    repo_path: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    base_branch: &str,
+    options: &WorktreeMergeOptions,
+) -> Result<WorktreeMergeResult, ToolError> {
+    validate_removable_branch(branch)?;
+
+    let base_branch = base_branch.trim();
+    if base_branch.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "base branch must not be empty".to_string(),
+        ));
+    }
+    if base_branch.starts_with('-') {
+        return Err(ToolError::InvalidInput(format!(
+            "base branch `{base_branch}` must not start with `-`"
+        )));
+    }
+    let commit_message = options.commit_message.trim();
+    if commit_message.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "commit message must not be empty".to_string(),
+        ));
+    }
+
+    let root = repo_root(repo_path)?;
+
+    if let Some(status) = has_uncommitted_changes(&root)? {
+        return Err(ToolError::MainWorktreeDirty {
+            path: root.display().to_string(),
+            status,
+        });
+    }
+
+    let current = current_branch(&root)?;
+    if current != base_branch {
+        return Err(ToolError::GitCommandFailed {
+            command: format!("git -C {} rev-parse --abbrev-ref HEAD", root.display()),
+            stderr: format!(
+                "main checkout is on `{current}`, not on `{base_branch}`; switch to `{base_branch}` before merging"
+            ),
+        });
+    }
+
+    if let Some(status) = has_uncommitted_changes(worktree_path)? {
+        if !options.auto_commit_worktree {
+            return Err(ToolError::WorktreeDirty {
+                path: worktree_path.display().to_string(),
+                status,
+            });
+        }
+        run_git_checked(worktree_path, ["add", "-A"])?;
+        run_git_checked(worktree_path, ["commit", "-m", commit_message])?;
+    }
+
+    let diff_arg = format!("{base_branch}..{branch}");
+    let changed = run_git_checked(&root, ["diff", "--name-only", &diff_arg])?;
+    let changed_files = changed
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    if changed_files == 0 {
+        return Err(ToolError::Execution(
+            "no committed changes in worktree branch to merge".to_string(),
+        ));
+    }
+
+    let merge_failed = |root: &Path| {
+        let conflicts = conflicted_files(root);
+        restore_clean_checkout(root);
+        ToolError::WorktreeMergeConflict {
+            base_branch: base_branch.to_string(),
+            branch: branch.to_string(),
+            conflicts,
+        }
+    };
+
+    match options.strategy {
+        MergeStrategy::MergeCommit => {
+            let merge = run_git(&root, ["merge", "--no-ff", "-m", commit_message, branch])?;
+            if !merge.success {
+                return Err(merge_failed(&root));
+            }
+        }
+        MergeStrategy::Squash => {
+            let merge = run_git(&root, ["merge", "--squash", branch])?;
+            if !merge.success {
+                return Err(merge_failed(&root));
+            }
+            run_git_checked(&root, ["commit", "-m", commit_message])?;
+        }
+    }
+
+    let merge_commit = run_git_checked(&root, ["rev-parse", "--short", "HEAD"])?
+        .trim()
+        .to_string();
+
+    let cleaned_up = if options.cleanup_after_merge {
+        remove_worktree(&root, worktree_path, branch, true)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(WorktreeMergeResult {
+        base_branch: base_branch.to_string(),
+        source_branch: branch.to_string(),
+        strategy: options.strategy.clone(),
+        merge_commit,
+        changed_files,
+        cleaned_up,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,27 +799,19 @@ mod tests {
     }
 
     /// Creates a temporary repository with one commit and returns it.
+    ///
+    /// The identity is stored repo-local so `git commit` inside a linked worktree (which shares the
+    /// configuration) works without per-invocation `-c` overrides.
     fn init_repo() -> TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path();
         git_ok(path, ["init", "-q"]);
+        git_ok(path, ["config", "user.name", "Test"]);
+        git_ok(path, ["config", "user.email", "test@example.com"]);
+        git_ok(path, ["config", "commit.gpgsign", "false"]);
         std::fs::write(path.join("README.md"), "# quench test repo\n").expect("write README");
         git_ok(path, ["add", "README.md"]);
-        git_ok(
-            path,
-            [
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-q",
-                "-m",
-                "initial commit",
-            ],
-        );
+        git_ok(path, ["commit", "-q", "-m", "initial commit"]);
         dir
     }
 
@@ -748,7 +943,7 @@ mod tests {
 
         // The main checkout is untouched.
         assert_eq!(
-            std::fs::read_to_string(repo.path().join("README.md")).unwrap(),
+            read_text(&repo.path().join("README.md")),
             "# quench test repo\n"
         );
         assert!(!repo.path().join("NEW.md").exists());
@@ -821,5 +1016,214 @@ mod tests {
         assert_eq!(git_stdout(repo.path(), ["status", "--porcelain"]), "");
 
         remove_worktree(repo.path(), &info.path, &info.branch, false).expect("cleanup");
+    }
+    /// Commits everything currently pending in `dir` with `message`.
+    fn commit_all(dir: &Path, message: &str) {
+        git_ok(dir, ["add", "-A"]);
+        git_ok(dir, ["commit", "-q", "-m", message]);
+    }
+
+    /// Reads a text file with CRLF normalized to LF so assertions stay platform independent.
+    fn read_text(path: &Path) -> String {
+        std::fs::read_to_string(path)
+            .expect("read text file")
+            .replace("\r\n", "\n")
+    }
+
+    fn merge_options(strategy: MergeStrategy, message: &str) -> WorktreeMergeOptions {
+        WorktreeMergeOptions {
+            strategy,
+            commit_message: message.to_string(),
+            auto_commit_worktree: false,
+            cleanup_after_merge: false,
+        }
+    }
+
+    #[test]
+    fn merge_commit_lands_worktree_branch_on_base_and_cleans_up() {
+        let repo = init_repo();
+        let worktrees = tempfile::tempdir().expect("worktree parent");
+        let info =
+            create_worktree_in(repo.path(), worktrees.path(), "feat").expect("create worktree");
+
+        std::fs::write(info.path.join("FEATURE.md"), "feature work\n").expect("write feature");
+        commit_all(&info.path, "worktree change");
+
+        let options = WorktreeMergeOptions {
+            cleanup_after_merge: true,
+            ..merge_options(MergeStrategy::MergeCommit, "merge: feat")
+        };
+        let result = merge_worktree_to_base(
+            repo.path(),
+            &info.path,
+            &info.branch,
+            &info.base_branch,
+            &options,
+        )
+        .expect("merge commit");
+
+        assert_eq!(result.base_branch, info.base_branch);
+        assert_eq!(result.source_branch, "quench/feat");
+        assert_eq!(result.strategy, MergeStrategy::MergeCommit);
+        assert_eq!(result.changed_files, 1);
+        assert!(result.cleaned_up);
+        assert_eq!(
+            result.merge_commit,
+            git_stdout(repo.path(), ["rev-parse", "--short", "HEAD"])
+        );
+
+        // The commit landed on the base branch and the worktree content is in the checkout.
+        assert!(repo.path().join("FEATURE.md").is_file());
+        assert_eq!(
+            git_stdout(repo.path(), ["log", "-1", "--format=%s"]),
+            "merge: feat"
+        );
+        assert_eq!(git_stdout(repo.path(), ["status", "--porcelain"]), "");
+
+        // Cleanup removed both the worktree directory and its branch.
+        assert!(!info.path.exists());
+        assert!(!branch_exists(repo.path(), &info.branch));
+    }
+
+    #[test]
+    fn squash_merge_auto_commits_dirty_worktree_changes() {
+        let repo = init_repo();
+        let worktrees = tempfile::tempdir().expect("worktree parent");
+        let info =
+            create_worktree_in(repo.path(), worktrees.path(), "squash").expect("create worktree");
+
+        // Leave the change uncommitted; `auto_commit_worktree` must commit it for us.
+        std::fs::write(info.path.join("README.md"), "# changed in worktree\n").expect("write");
+        assert!(has_uncommitted_changes(&info.path).unwrap().is_some());
+
+        let options = WorktreeMergeOptions {
+            auto_commit_worktree: true,
+            ..merge_options(MergeStrategy::Squash, "squash: session")
+        };
+        let result = merge_worktree_to_base(
+            repo.path(),
+            &info.path,
+            &info.branch,
+            &info.base_branch,
+            &options,
+        )
+        .expect("squash merge");
+
+        assert_eq!(result.strategy, MergeStrategy::Squash);
+        assert_eq!(result.changed_files, 1);
+        assert!(!result.cleaned_up);
+        assert_eq!(
+            read_text(&repo.path().join("README.md")),
+            "# changed in worktree\n"
+        );
+        assert_eq!(
+            git_stdout(repo.path(), ["log", "-1", "--format=%s"]),
+            "squash: session"
+        );
+        assert_eq!(git_stdout(repo.path(), ["status", "--porcelain"]), "");
+        // The branch history was not replayed: one new commit on top of the initial one.
+        assert_eq!(
+            git_stdout(repo.path(), ["rev-list", "--count", "HEAD"]),
+            "2"
+        );
+    }
+
+    #[test]
+    fn main_worktree_dirty_rejects_merge() {
+        let repo = init_repo();
+        let worktrees = tempfile::tempdir().expect("worktree parent");
+        let info =
+            create_worktree_in(repo.path(), worktrees.path(), "dirty").expect("create worktree");
+        std::fs::write(info.path.join("README.md"), "# worktree\n").expect("write");
+        commit_all(&info.path, "worktree change");
+
+        // Now dirty the main checkout.
+        std::fs::write(repo.path().join("README.md"), "# local edit\n").expect("dirty main");
+
+        let options = merge_options(MergeStrategy::MergeCommit, "merge");
+        match merge_worktree_to_base(
+            repo.path(),
+            &info.path,
+            &info.branch,
+            &info.base_branch,
+            &options,
+        ) {
+            Err(ToolError::MainWorktreeDirty { path, status }) => {
+                assert!(!path.is_empty());
+                assert!(status.contains("README.md"));
+            }
+            other => panic!("expected MainWorktreeDirty, got {other:?}"),
+        }
+        assert_eq!(
+            read_text(&repo.path().join("README.md")),
+            "# local edit\n",
+            "the refused merge must not touch the checkout"
+        );
+        assert!(info.path.exists());
+    }
+
+    #[test]
+    fn merge_conflict_aborts_and_leaves_main_checkout_clean() {
+        for strategy in [MergeStrategy::MergeCommit, MergeStrategy::Squash] {
+            let repo = init_repo();
+            let worktrees = tempfile::tempdir().expect("worktree parent");
+            let info = create_worktree_in(repo.path(), worktrees.path(), "conflict")
+                .expect("create worktree");
+
+            std::fs::write(info.path.join("README.md"), "worktree line\n").expect("write");
+            commit_all(&info.path, "worktree change");
+            // Base and worktree touch the same line -> a merge conflict.
+            std::fs::write(repo.path().join("README.md"), "base line\n").expect("write base");
+            commit_all(repo.path(), "base change");
+
+            let options = merge_options(strategy.clone(), "merge: conflict");
+            match merge_worktree_to_base(
+                repo.path(),
+                &info.path,
+                &info.branch,
+                &info.base_branch,
+                &options,
+            ) {
+                Err(ToolError::WorktreeMergeConflict {
+                    base_branch,
+                    branch,
+                    conflicts,
+                }) => {
+                    assert_eq!(base_branch, info.base_branch, "{strategy:?}");
+                    assert_eq!(branch, info.branch, "{strategy:?}");
+                    assert!(
+                        conflicts.iter().any(|file| file == "README.md"),
+                        "{strategy:?}: conflicts must list README.md, got {conflicts:?}"
+                    );
+                }
+                other => panic!("expected WorktreeMergeConflict for {strategy:?}, got {other:?}"),
+            }
+
+            assert_eq!(
+                has_uncommitted_changes(repo.path()).unwrap(),
+                None,
+                "{strategy:?}: main checkout must be restored to a clean state"
+            );
+            assert_eq!(
+                read_text(&repo.path().join("README.md")),
+                "base line\n",
+                "{strategy:?}: base commit must survive the aborted merge"
+            );
+            let merge_head =
+                run_git(repo.path(), ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).expect("git");
+            assert!(!merge_head.success, "{strategy:?}: MERGE_HEAD must be gone");
+        }
+    }
+
+    #[test]
+    fn manual_merge_commands_cover_both_strategies() {
+        assert_eq!(
+            manual_merge_command("main", "quench/x", MergeStrategy::Squash),
+            "git checkout main && git merge --squash quench/x && git commit -m \"merge: quench/x\""
+        );
+        assert_eq!(
+            manual_merge_command("main", "quench/x", MergeStrategy::MergeCommit),
+            "git checkout main && git merge --no-ff quench/x"
+        );
     }
 }

@@ -17,6 +17,11 @@ pub const DEFAULT_API_BASE: &str = "https://api.openai.com/v1";
 pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
 /// Default hard cap on tool-calling iterations inside a single turn.
 pub const DEFAULT_MAX_STEPS: usize = 20;
+/// Default assumed context window of the active model, in tokens.
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u32 = 128_000;
+/// Default fraction of the context window that may be filled before auto-compaction runs.
+pub const DEFAULT_AUTO_COMPACT_RATIO: f32 = 0.80;
+
 /// Default system prompt used when the caller does not provide one.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are Quench, a careful terminal coding agent operating inside a sandboxed workspace.\n\
@@ -35,7 +40,9 @@ commands have been run successfully.\n\
 - When the work is genuinely complete, reply with a short summary of what changed and how it was verified.";
 
 /// Configuration of one [`crate::runtime::AgentRuntime`].
-#[derive(Debug, Clone)]
+///
+/// `Debug` redacts the API key so configurations can be logged safely.
+#[derive(Clone, PartialEq)]
 pub struct AgentConfig {
     /// Workspace root every tool call is sandboxed to.
     pub workspace: PathBuf,
@@ -47,8 +54,27 @@ pub struct AgentConfig {
     pub model: String,
     /// Maximum number of LLM round-trips (tool loops) inside one turn.
     pub max_steps: usize,
+    /// Assumed context window of the model, in tokens.
+    pub context_window_tokens: u32,
+    /// Fraction of [`Self::context_window_tokens`] that triggers auto-compaction.
+    pub auto_compact_ratio: f32,
     /// System prompt prepended to every conversation.
     pub system_prompt: String,
+}
+
+impl std::fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("workspace", &self.workspace)
+            .field("api_base", &self.api_base)
+            .field("api_key", &crate::settings::mask_api_key(&self.api_key))
+            .field("model", &self.model)
+            .field("max_steps", &self.max_steps)
+            .field("context_window_tokens", &self.context_window_tokens)
+            .field("auto_compact_ratio", &self.auto_compact_ratio)
+            .field("system_prompt", &self.system_prompt)
+            .finish()
+    }
 }
 
 impl AgentConfig {
@@ -60,6 +86,8 @@ impl AgentConfig {
             api_key: String::new(),
             model: DEFAULT_MODEL.to_string(),
             max_steps: DEFAULT_MAX_STEPS,
+            context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+            auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
         }
     }
@@ -115,6 +143,22 @@ impl AgentConfig {
     /// Builder helper: overrides the per-turn step budget.
     pub fn with_max_steps(mut self, max_steps: usize) -> Self {
         self.max_steps = max_steps.max(1);
+        self
+    }
+
+    /// Builder helper: overrides the context window budget, clamped to at least 1024 tokens.
+    pub fn with_context_window_tokens(mut self, tokens: u32) -> Self {
+        self.context_window_tokens = tokens.max(1024);
+        self
+    }
+
+    /// Builder helper: overrides the auto-compaction threshold, clamped to `0.1..=0.98`.
+    pub fn with_auto_compact_ratio(mut self, ratio: f32) -> Self {
+        self.auto_compact_ratio = if ratio.is_finite() {
+            ratio.clamp(0.1, 0.98)
+        } else {
+            DEFAULT_AUTO_COMPACT_RATIO
+        };
         self
     }
 

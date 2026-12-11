@@ -154,10 +154,34 @@ pub enum AgentEvent {
         /// Human readable message.
         message: String,
     },
+    /// The provider hit a transient failure and is backing off before retrying.
+    Retrying {
+        /// Turn that is being retried.
+        turn_id: TurnId,
+        /// One-based retry attempt that is about to be made.
+        attempt: u32,
+        /// Total number of retries the provider allows.
+        max_attempts: u32,
+        /// Backoff delay before the retry, in milliseconds.
+        delay_ms: u64,
+        /// Short reason string safe to display.
+        reason: String,
+    },
+    /// Older conversation messages were summarized to fit inside the context window.
+    ContextCompacted {
+        /// Turn that triggered the compaction, or `None` for a manual compaction.
+        turn_id: Option<TurnId>,
+        /// Number of messages before compaction.
+        before_messages: usize,
+        /// Number of messages after compaction.
+        after_messages: usize,
+        /// First characters of the generated summary.
+        summary_preview: String,
+    },
 }
 
 /// Commands the front-end sends into the runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UserCommand {
     /// Start a new turn with a user message.
     SendMessage {
@@ -173,6 +197,14 @@ pub enum UserCommand {
     },
     /// Cancel the running turn immediately.
     CancelCurrentTurn,
+    /// Manually compact older conversation history while preserving recent turns.
+    CompactConversation,
+    /// Hot-swap runtime configuration (model, endpoint, key, max steps, context budget)
+    /// for subsequent turns.
+    UpdateConfig {
+        /// New configuration to apply.
+        config: crate::config::AgentConfig,
+    },
     /// Stop the runtime loop.
     Shutdown,
 }

@@ -1,0 +1,819 @@
+//! Multi-provider settings store, API-key masking and provider connection checks.
+//!
+//! Settings live in a single `settings.json` file. API keys are persisted so a desktop
+//! app keeps working across restarts, but every `Debug` implementation masks them.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{AgentConfig, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_MAX_STEPS};
+use crate::error::{CoreError, LlmError};
+use crate::llm::chat_completions_url;
+use crate::llm::openai::is_local_endpoint;
+
+/// Masks an API key so it can appear in logs without revealing the secret.
+///
+/// An empty key becomes `"(empty)"`, keys of four characters or fewer become `"***"`,
+/// and longer keys keep at most their first three characters followed by `"***"`.
+pub fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return "(empty)".to_string();
+    }
+    if trimmed.chars().count() <= 4 {
+        return "***".to_string();
+    }
+    let prefix: String = trimmed.chars().take(3).collect();
+    format!("{prefix}***")
+}
+
+/// One configured LLM provider the user can activate.
+///
+/// `Debug` masks [`Self::api_key`]; `Serialize`/`Deserialize` keep the real key so the
+/// settings file can be reloaded on the next launch.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderProfile {
+    /// Stable identifier referenced by [`AppSettings::active_profile_id`].
+    pub id: String,
+    /// Human readable display name.
+    pub name: String,
+    /// OpenAI-compatible API base URL (for example `https://api.openai.com/v1`).
+    pub api_base: String,
+    /// Model identifier sent with each request.
+    pub model: String,
+    /// API key; empty is allowed for local endpoints such as Ollama.
+    pub api_key: String,
+    /// Maximum number of tool-calling round-trips inside one turn.
+    #[serde(default = "default_max_steps")]
+    pub max_steps: usize,
+    /// Assumed context window of the model, in tokens.
+    #[serde(default = "default_context_window_tokens")]
+    pub context_window_tokens: u32,
+    /// Fraction of the context window that triggers auto-compaction.
+    #[serde(default = "default_auto_compact_ratio")]
+    pub auto_compact_ratio: f32,
+}
+
+fn default_max_steps() -> usize {
+    DEFAULT_MAX_STEPS
+}
+
+fn default_context_window_tokens() -> u32 {
+    crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS
+}
+
+fn default_auto_compact_ratio() -> f32 {
+    DEFAULT_AUTO_COMPACT_RATIO
+}
+
+impl fmt::Debug for ProviderProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderProfile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("api_base", &self.api_base)
+            .field("model", &self.model)
+            .field("api_key", &mask_api_key(&self.api_key))
+            .field("max_steps", &self.max_steps)
+            .field("context_window_tokens", &self.context_window_tokens)
+            .field("auto_compact_ratio", &self.auto_compact_ratio)
+            .finish()
+    }
+}
+
+impl ProviderProfile {
+    /// Builds a runtime configuration for `workspace` from this profile.
+    pub fn to_agent_config(&self, workspace: impl Into<PathBuf>) -> AgentConfig {
+        AgentConfig::new(workspace)
+            .with_api_base(self.api_base.as_str())
+            .with_api_key(self.api_key.as_str())
+            .with_model(self.model.as_str())
+            .with_max_steps(self.max_steps)
+            .with_context_window_tokens(self.context_window_tokens)
+            .with_auto_compact_ratio(self.auto_compact_ratio)
+    }
+}
+
+/// Persisted user settings: provider profiles, the active profile and editor preference.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AppSettings {
+    /// Identifier of the profile used for new sessions, if the user picked one.
+    #[serde(default)]
+    pub active_profile_id: Option<String>,
+    /// All configured provider profiles.
+    #[serde(default)]
+    pub profiles: Vec<ProviderProfile>,
+    /// Optional external editor command used by the desktop shell.
+    #[serde(default)]
+    pub editor_command: Option<String>,
+}
+
+impl fmt::Debug for AppSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppSettings")
+            .field("active_profile_id", &self.active_profile_id)
+            .field("profiles", &self.profiles)
+            .field("editor_command", &self.editor_command)
+            .finish()
+    }
+}
+
+impl AppSettings {
+    /// Returns the active profile when [`Self::active_profile_id`] resolves to one.
+    pub fn active_profile(&self) -> Option<&ProviderProfile> {
+        let id = self.active_profile_id.as_deref()?;
+        self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    /// Returns `true` when the desktop shell should show the onboarding flow.
+    ///
+    /// That is the case when no profile is active, or when the active profile has no API
+    /// key while pointing at a remote endpoint.
+    pub fn needs_onboarding(&self) -> bool {
+        match self.active_profile() {
+            None => true,
+            Some(profile) => {
+                profile.api_key.trim().is_empty() && !is_local_endpoint(&profile.api_base)
+            }
+        }
+    }
+
+    /// Builds a default profile from `QUENCH_API_KEY`, `QUENCH_API_BASE` or `QUENCH_MODEL`
+    /// when at least one of those variables is set and non-empty.
+    pub fn seed_from_env() -> Option<Self> {
+        let names = [
+            crate::config::ENV_API_KEY,
+            crate::config::ENV_API_BASE,
+            crate::config::ENV_MODEL,
+        ];
+        let has_env = names.iter().any(|name| {
+            std::env::var(name)
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false)
+        });
+        if !has_env {
+            return None;
+        }
+        let config = AgentConfig::from_env();
+        let profile = ProviderProfile {
+            id: "default".to_string(),
+            name: "Default".to_string(),
+            api_base: config.api_base,
+            model: config.model,
+            api_key: config.api_key,
+            max_steps: config.max_steps,
+            context_window_tokens: config.context_window_tokens,
+            auto_compact_ratio: config.auto_compact_ratio,
+        };
+        Some(Self {
+            active_profile_id: Some(profile.id.clone()),
+            profiles: vec![profile],
+            editor_command: None,
+        })
+    }
+
+    /// Returns the built-in provider templates offered during onboarding.
+    pub fn preset_templates() -> Vec<ProviderProfile> {
+        vec![
+            ProviderProfile {
+                id: "openai".to_string(),
+                name: "OpenAI".to_string(),
+                api_base: "https://api.openai.com/v1".to_string(),
+                model: "gpt-4o-mini".to_string(),
+                api_key: String::new(),
+                max_steps: DEFAULT_MAX_STEPS,
+                context_window_tokens: 128_000,
+                auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
+            },
+            ProviderProfile {
+                id: "deepseek".to_string(),
+                name: "DeepSeek".to_string(),
+                api_base: "https://api.deepseek.com/v1".to_string(),
+                model: "deepseek-chat".to_string(),
+                api_key: String::new(),
+                max_steps: DEFAULT_MAX_STEPS,
+                context_window_tokens: 64_000,
+                auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
+            },
+            ProviderProfile {
+                id: "openrouter".to_string(),
+                name: "OpenRouter".to_string(),
+                api_base: "https://openrouter.ai/api/v1".to_string(),
+                model: "anthropic/claude-sonnet-4".to_string(),
+                api_key: String::new(),
+                max_steps: DEFAULT_MAX_STEPS,
+                context_window_tokens: 200_000,
+                auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
+            },
+            ProviderProfile {
+                id: "ollama".to_string(),
+                name: "Ollama (local)".to_string(),
+                api_base: "http://127.0.0.1:11434/v1".to_string(),
+                model: "qwen2.5-coder:14b".to_string(),
+                api_key: "ollama".to_string(),
+                max_steps: DEFAULT_MAX_STEPS,
+                context_window_tokens: 32_768,
+                auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
+            },
+        ]
+    }
+}
+
+/// Persistence backend for [`AppSettings`].
+pub trait SettingsStore: Send + Sync {
+    /// Loads the stored settings, or `None` when nothing has been saved yet.
+    fn load_settings(&self) -> Result<Option<AppSettings>, CoreError>;
+    /// Atomically replaces the stored settings.
+    fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError>;
+}
+
+/// File-backed [`SettingsStore`] writing `<root>/settings.json`.
+pub struct FileSettingsStore {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl FileSettingsStore {
+    /// Opens the store rooted at `root` (the file is `<root>/settings.json`).
+    pub fn open(root: impl Into<PathBuf>) -> Self {
+        Self {
+            path: root.into().join("settings.json"),
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// Opens the store in the platform configuration directory for Quench.
+    pub fn default_location() -> Result<Self, CoreError> {
+        let dirs = ProjectDirs::from("dev", "quench", "Quench").ok_or_else(|| {
+            CoreError::Config("could not resolve the platform configuration directory".to_string())
+        })?;
+        #[cfg(windows)]
+        let root = dirs.data_local_dir();
+        #[cfg(not(windows))]
+        let root = dirs.config_dir();
+        Ok(Self::open(root.to_path_buf()))
+    }
+
+    /// Returns the settings file path.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl SettingsStore for FileSettingsStore {
+    fn load_settings(&self) -> Result<Option<AppSettings>, CoreError> {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(CoreError::Config(format!(
+                    "failed to read settings from {}: {error}",
+                    self.path.display()
+                )));
+            }
+        };
+        let settings = serde_json::from_slice::<AppSettings>(&bytes).map_err(|error| {
+            CoreError::Config(format!(
+                "failed to parse settings in {}: {error}",
+                self.path.display()
+            ))
+        })?;
+        Ok(Some(settings))
+    }
+
+    fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                CoreError::Config(format!(
+                    "failed to create settings directory {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let mut json = serde_json::to_string_pretty(settings)
+            .map_err(|error| CoreError::Config(format!("failed to serialize settings: {error}")))?;
+        json.push('\n');
+
+        let tmp = self.path.with_extension("json.tmp");
+        {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp).map_err(|error| {
+                CoreError::Config(format!(
+                    "failed to write temporary settings {}: {error}",
+                    tmp.display()
+                ))
+            })?;
+            use std::io::Write;
+            file.write_all(json.as_bytes()).map_err(|error| {
+                CoreError::Config(format!(
+                    "failed to write temporary settings {}: {error}",
+                    tmp.display()
+                ))
+            })?;
+            file.sync_all().map_err(|error| {
+                CoreError::Config(format!(
+                    "failed to flush temporary settings {}: {error}",
+                    tmp.display()
+                ))
+            })?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(
+                |error| {
+                    CoreError::Config(format!(
+                        "failed to restrict permissions on {}: {error}",
+                        tmp.display()
+                    ))
+                },
+            )?;
+        }
+
+        #[cfg(windows)]
+        if self.path.exists() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        if let Err(error) = std::fs::rename(&tmp, &self.path) {
+            // Fall back to a direct write so a locked destination cannot lose the settings.
+            std::fs::write(&self.path, json.as_bytes()).map_err(|fallback| {
+                CoreError::Config(format!(
+                    "failed to replace settings {} ({error}; fallback: {fallback})",
+                    self.path.display()
+                ))
+            })?;
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of a successful [`test_provider_connection`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionTestResult {
+    /// Round-trip latency of the successful request, in milliseconds.
+    pub latency_ms: u64,
+    /// Human readable status message safe to show in the UI.
+    pub message: String,
+}
+
+/// Probes a provider endpoint to verify the base URL and credentials.
+///
+/// Tries `GET <api_base>/models` first and falls back to a one-token
+/// `POST <api_base>/chat/completions` when the gateway does not implement `/models`.
+/// The API key is never included in an error message.
+pub async fn test_provider_connection(
+    profile: &ProviderProfile,
+    cancel: CancellationToken,
+) -> Result<ConnectionTestResult, LlmError> {
+    let base = profile.api_base.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return Err(LlmError::Config("api base url is empty".to_string()));
+    }
+    if profile.api_key.trim().is_empty() && !is_local_endpoint(&base) {
+        return Err(LlmError::Config(
+            "api key is not set for a remote provider endpoint".to_string(),
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))?;
+
+    let models_url = format!("{base}/models");
+    let started = Instant::now();
+    let probe = async {
+        let mut request = client.get(&models_url);
+        if !profile.api_key.trim().is_empty() {
+            request = request.bearer_auth(profile.api_key.trim());
+        }
+        request.send().await
+    };
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+        result = probe => result.map_err(|error| LlmError::Api(format!("request to {models_url} failed: {error}")))?,
+    };
+    let status = response.status();
+    if status.is_success() {
+        return Ok(ConnectionTestResult {
+            latency_ms: started.elapsed().as_millis() as u64,
+            message: format!("Connected ({} ms)", started.elapsed().as_millis()),
+        });
+    }
+    if status.as_u16() != 404 && status.as_u16() != 405 {
+        return Err(LlmError::Api(format!(
+            "HTTP {} from {models_url}",
+            status.as_u16()
+        )));
+    }
+
+    let chat_url = chat_completions_url(&base);
+    let body = serde_json::json!({
+        "model": profile.model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "stream": false,
+    });
+    let started_fallback = Instant::now();
+    let fallback = async {
+        let mut request = client.post(&chat_url).json(&body);
+        if !profile.api_key.trim().is_empty() {
+            request = request.bearer_auth(profile.api_key.trim());
+        }
+        request.send().await
+    };
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+        result = fallback => result.map_err(|error| LlmError::Api(format!("request to {chat_url} failed: {error}")))?,
+    };
+    let status = response.status();
+    if status.is_success() {
+        let latency_ms = started_fallback.elapsed().as_millis() as u64;
+        return Ok(ConnectionTestResult {
+            latency_ms,
+            message: format!("Connected ({latency_ms} ms)"),
+        });
+    }
+    Err(LlmError::Api(format!(
+        "HTTP {} from {chat_url}",
+        status.as_u16()
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn profile_with_key(key: &str) -> ProviderProfile {
+        ProviderProfile {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            api_base: "https://api.example.com/v1".to_string(),
+            model: "test-model".to_string(),
+            api_key: key.to_string(),
+            max_steps: 5,
+            context_window_tokens: 8_192,
+            auto_compact_ratio: 0.5,
+        }
+    }
+
+    #[test]
+    fn mask_api_key_never_reveals_the_body() {
+        assert_eq!(mask_api_key(""), "(empty)");
+        assert_eq!(mask_api_key("   "), "(empty)");
+        assert_eq!(mask_api_key("abcd"), "***");
+        assert_eq!(mask_api_key("sk-123456"), "sk-***");
+        assert!(!mask_api_key("sk-secret-123456").contains("secret"));
+    }
+
+    #[test]
+    fn debug_redacts_api_key() {
+        let profile = profile_with_key("sk-secret-123456");
+        let profile_debug = format!("{profile:?}");
+        assert!(
+            !profile_debug.contains("sk-secret-123456"),
+            "{profile_debug}"
+        );
+        assert!(profile_debug.contains("sk-***"), "{profile_debug}");
+
+        let settings = AppSettings {
+            active_profile_id: Some(profile.id.clone()),
+            profiles: vec![profile.clone()],
+            editor_command: Some("code".to_string()),
+        };
+        let settings_debug = format!("{settings:?}");
+        assert!(
+            !settings_debug.contains("sk-secret-123456"),
+            "{settings_debug}"
+        );
+        assert!(settings_debug.contains("sk-***"), "{settings_debug}");
+
+        let config = profile.to_agent_config(".");
+        let config_debug = format!("{config:?}");
+        assert!(!config_debug.contains("sk-secret-123456"), "{config_debug}");
+        assert!(config_debug.contains("sk-***"), "{config_debug}");
+
+        let provider = crate::llm::OpenAiCompatibleProvider::new(
+            profile.api_base.as_str(),
+            profile.api_key.as_str(),
+        )
+        .expect("provider");
+        let provider_debug = format!("{provider:?}");
+        assert!(
+            !provider_debug.contains("sk-secret-123456"),
+            "{provider_debug}"
+        );
+        assert!(provider_debug.contains("sk-***"), "{provider_debug}");
+    }
+
+    #[test]
+    fn file_settings_store_roundtrips_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = FileSettingsStore::open(dir.path());
+        assert_eq!(store.load_settings().expect("empty load"), None);
+
+        let settings = AppSettings {
+            active_profile_id: Some("openai".to_string()),
+            profiles: AppSettings::preset_templates(),
+            editor_command: Some("code --wait".to_string()),
+        };
+        store.save_settings(&settings).expect("save");
+        assert!(store.path().exists());
+        assert!(!store.path().with_extension("json.tmp").exists());
+
+        let reused = FileSettingsStore::open(dir.path());
+        let loaded = reused
+            .load_settings()
+            .expect("load")
+            .expect("settings present");
+        assert_eq!(loaded, settings);
+        assert_eq!(
+            loaded.active_profile().map(|p| p.id.as_str()),
+            Some("openai")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.path())
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "settings must not be world readable");
+        }
+    }
+
+    #[test]
+    fn seed_from_env_and_onboarding_rules() {
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let names = [
+            crate::config::ENV_API_KEY,
+            crate::config::ENV_API_BASE,
+            crate::config::ENV_MODEL,
+        ];
+
+        let saved: Vec<Option<String>> =
+            names.iter().map(|name| std::env::var(name).ok()).collect();
+        for name in names {
+            unsafe { std::env::remove_var(name) };
+        }
+        assert!(AppSettings::seed_from_env().is_none());
+
+        unsafe {
+            std::env::set_var(crate::config::ENV_API_KEY, "sk-seeded");
+            std::env::set_var(crate::config::ENV_API_BASE, "http://127.0.0.1:11434/v1");
+            std::env::set_var(crate::config::ENV_MODEL, "seeded-model");
+        }
+        let seeded = AppSettings::seed_from_env().expect("seeded settings");
+        assert_eq!(seeded.active_profile_id.as_deref(), Some("default"));
+        let profile = seeded.active_profile().expect("active profile");
+        assert_eq!(profile.api_key, "sk-seeded");
+        assert_eq!(profile.model, "seeded-model");
+        assert_eq!(profile.api_base, "http://127.0.0.1:11434/v1");
+        assert!(!seeded.needs_onboarding(), "seeded profile has a key");
+
+        for (name, value) in names.iter().zip(saved) {
+            match value {
+                Some(value) => unsafe { std::env::set_var(name, value) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+
+        assert!(AppSettings::default().needs_onboarding());
+        let remote_without_key = AppSettings {
+            active_profile_id: Some("test".to_string()),
+            profiles: vec![profile_with_key("")],
+            editor_command: None,
+        };
+        assert!(remote_without_key.active_profile().is_some());
+        assert!(remote_without_key.needs_onboarding());
+
+        let mut local_without_key = remote_without_key.clone();
+        local_without_key.profiles[0].api_base = "http://localhost:8080/v1".to_string();
+        assert!(!local_without_key.needs_onboarding());
+    }
+
+    #[test]
+    fn preset_templates_are_valid() {
+        let presets = AppSettings::preset_templates();
+        assert_eq!(presets.len(), 4);
+        let mut ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), presets.len(), "profile ids must be unique");
+        for preset in &presets {
+            assert!(!preset.id.trim().is_empty());
+            assert!(!preset.name.trim().is_empty());
+            assert!(!preset.model.trim().is_empty());
+            assert!(preset.api_base.starts_with("http"), "{}", preset.api_base);
+            assert!(preset.context_window_tokens >= 1024);
+            assert!((0.1..=0.98).contains(&preset.auto_compact_ratio));
+            let config = preset.to_agent_config(".");
+            assert_eq!(
+                config.context_window_tokens.max(1024),
+                preset.context_window_tokens.max(1024)
+            );
+        }
+        let ollama = presets
+            .iter()
+            .find(|p| p.id == "ollama")
+            .expect("ollama preset");
+        assert!(is_local_endpoint(&ollama.api_base));
+        assert_eq!(ollama.context_window_tokens, 32_768);
+        assert_eq!(ollama.api_key, "ollama");
+    }
+
+    struct ScriptedServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(count) => {
+                    buffer.extend_from_slice(&chunk[..count]);
+                    if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buffer).to_string()
+    }
+
+    async fn write_response(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
+        let reason = match status {
+            200 => "OK",
+            401 => "Unauthorized",
+            404 => "Not Found",
+            _ => "Status",
+        };
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+    }
+
+    async fn scripted_server(script: Vec<(u16, &'static str)>) -> ScriptedServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let address = listener.local_addr().expect("local addr");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        tokio::spawn(async move {
+            for (status, body) in script {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let request = read_request(&mut stream).await;
+                captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(request);
+                write_response(&mut stream, status, body).await;
+            }
+        });
+        ScriptedServer {
+            base_url: format!("http://{address}/v1"),
+            requests,
+        }
+    }
+
+    /// Starts a server that accepts one connection and never answers, for cancellation tests.
+    async fn stalled_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled server");
+        let address = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(stream);
+            }
+        });
+        format!("http://{address}/v1")
+    }
+
+    #[tokio::test]
+    async fn connection_test_reports_success_for_2xx() {
+        let server = scripted_server(vec![(200, "{\"data\":[]}")]).await;
+        let mut profile = profile_with_key("sk-test-key");
+        profile.api_base = server.base_url.clone();
+        let result = test_provider_connection(&profile, CancellationToken::new())
+            .await
+            .expect("connection succeeds");
+        assert!(
+            result.message.starts_with("Connected"),
+            "{}",
+            result.message
+        );
+        assert!(!result.message.contains("sk-test-key"));
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /v1/models"), "{}", requests[0]);
+    }
+
+    #[tokio::test]
+    async fn connection_test_falls_back_to_chat_completions_on_404() {
+        let server = scripted_server(vec![(404, "{}"), (200, "{\"choices\":[]}")]).await;
+        let mut profile = profile_with_key("sk-test-key");
+        profile.api_base = server.base_url.clone();
+        let result = test_provider_connection(&profile, CancellationToken::new())
+            .await
+            .expect("fallback succeeds");
+        assert!(result.message.starts_with("Connected"));
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET /v1/models"), "{}", requests[0]);
+        assert!(
+            requests[1].starts_with("POST /v1/chat/completions"),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_test_fails_without_leaking_the_key_on_401() {
+        let server = scripted_server(vec![(401, "{\"error\":\"invalid\"}")]).await;
+        let mut profile = profile_with_key("sk-secret-123456");
+        profile.api_base = server.base_url.clone();
+        let error = test_provider_connection(&profile, CancellationToken::new())
+            .await
+            .expect_err("401 fails");
+        let rendered = format!("{error}");
+        assert!(rendered.contains("401"), "{rendered}");
+        assert!(!rendered.contains("sk-secret-123456"), "{rendered}");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "401 must not be retried");
+    }
+
+    #[tokio::test]
+    async fn connection_test_can_be_cancelled() {
+        let base_url = stalled_server().await;
+        let mut profile = profile_with_key("sk-test-key");
+        profile.api_base = base_url;
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            token.cancel();
+        });
+        let started = Instant::now();
+        let error = test_provider_connection(&profile, cancel)
+            .await
+            .expect_err("cancelled");
+        assert!(matches!(error, LlmError::Cancelled), "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn missing_api_key_is_rejected_for_remote_endpoints() {
+        let profile = ProviderProfile {
+            api_key: String::new(),
+            ..profile_with_key("")
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let error = runtime
+            .block_on(test_provider_connection(&profile, CancellationToken::new()))
+            .expect_err("missing key rejected");
+        assert!(matches!(error, LlmError::Config(_)), "{error:?}");
+    }
+}

@@ -17,6 +17,7 @@ use quench_tools::{
     WorkspaceRoot,
 };
 
+use crate::compaction::{DEFAULT_KEEP_RECENT_TURNS, compact_conversation, estimate_context_budget};
 use crate::config::AgentConfig;
 use crate::conversation::{Conversation, Message, ToolCall};
 use crate::error::CoreError;
@@ -127,6 +128,7 @@ struct TurnRunner {
     output_tx: mpsc::UnboundedSender<CommandOutputChunk>,
     base_len: usize,
     persistence: Option<SessionPersistence>,
+    last_usage: Arc<Mutex<Option<(u32, usize)>>>,
 }
 
 impl TurnRunner {
@@ -240,7 +242,12 @@ impl TurnRunner {
                 ));
             }
         };
-
+        // Compact before the first request of the turn, so a single oversized prompt never reaches
+        // the provider with a stale budget.
+        self.maybe_auto_compact().await;
+        if self.cancel.is_cancelled() {
+            return TurnOutcome::Cancelled;
+        }
         let mut empty_retries: usize = 0;
         for step in 0..self.config.max_steps {
             if self.cancel.is_cancelled() {
@@ -280,6 +287,8 @@ impl TurnRunner {
                         Some(LlmStreamEvent::ReasoningDelta(delta)) => reasoning.push_str(&delta),
                         Some(LlmStreamEvent::ToolCall(call)) => tool_calls.push(call),
                         Some(LlmStreamEvent::Usage { prompt_tokens, completion_tokens }) => {
+                            let len = self.conversation.lock().await.len();
+                            *self.last_usage.lock().await = Some((prompt_tokens, len));
                             emit(&self.events, AgentEvent::UsageUpdated {
                                 turn_id: self.turn_id,
                                 prompt_tokens,
@@ -294,6 +303,15 @@ impl TurnRunner {
                                     completion_tokens,
                                 },
                             );
+                        }
+                        Some(LlmStreamEvent::Retrying { attempt, max_attempts, delay_ms, reason }) => {
+                            emit(&self.events, AgentEvent::Retrying {
+                                turn_id: self.turn_id,
+                                attempt,
+                                max_attempts,
+                                delay_ms,
+                                reason,
+                            });
                         }
                         Some(LlmStreamEvent::Done) => break,
                     },
@@ -409,6 +427,69 @@ impl TurnRunner {
         }
 
         TurnOutcome::StepsExceeded
+    }
+
+    /// Compacts the transcript when the estimated context usage crosses the configured threshold.
+    async fn maybe_auto_compact(&mut self) {
+        let messages = { self.conversation.lock().await.snapshot() };
+        let last_usage = *self.last_usage.lock().await;
+        let budget =
+            estimate_context_budget(&messages, last_usage, self.config.context_window_tokens);
+        if budget.ratio < self.config.auto_compact_ratio {
+            return;
+        }
+        tracing::debug!(
+            turn_id = self.turn_id,
+            ratio = budget.ratio,
+            "context budget exceeded; compacting the conversation"
+        );
+        let compacted = compact_conversation(
+            &Conversation::from_messages(messages),
+            self.llm.as_ref(),
+            &self.config.model,
+            self.cancel.clone(),
+            DEFAULT_KEEP_RECENT_TURNS,
+        )
+        .await;
+        match compacted {
+            Ok(Some(outcome)) => {
+                let len = {
+                    let mut conversation = self.conversation.lock().await;
+                    *conversation = outcome.compacted_conversation.clone();
+                    conversation.len()
+                };
+                // The compacted transcript is the new rollback floor: cancelling later must not
+                // throw the summary away.
+                self.base_len = len;
+                *self.last_usage.lock().await = None;
+                persist(
+                    &self.persistence,
+                    SessionRecord::Compacted {
+                        timestamp_ms: timestamp_ms(),
+                        turn_id: Some(self.turn_id),
+                        summary: outcome.summary,
+                        kept_messages: outcome.kept_messages,
+                        before_messages: outcome.before_messages,
+                        after_messages: outcome.after_messages,
+                    },
+                );
+                emit(
+                    &self.events,
+                    AgentEvent::ContextCompacted {
+                        turn_id: Some(self.turn_id),
+                        before_messages: outcome.before_messages,
+                        after_messages: outcome.after_messages,
+                        summary_preview: outcome.summary_preview,
+                    },
+                );
+            }
+            Ok(None) => tracing::debug!(turn_id = self.turn_id, "nothing to compact yet"),
+            Err(error) => tracing::warn!(
+                turn_id = self.turn_id,
+                %error,
+                "automatic context compaction failed; continuing with the full transcript"
+            ),
+        }
     }
 
     async fn invoke_tool(&mut self, call: &ToolCall, workspace: &WorkspaceRoot) -> ToolOutcome {
@@ -557,6 +638,9 @@ pub struct AgentRuntime {
     config: AgentConfig,
     tools: Arc<ToolRegistry>,
     llm: Arc<dyn LlmProvider>,
+    /// Whether `llm` was injected by the caller (tests, custom providers) instead of being built
+    /// from `config`. An injected provider is never replaced by a configuration hot-swap.
+    custom_llm: bool,
     conversation: Arc<Mutex<Conversation>>,
     commands: mpsc::UnboundedReceiver<UserCommand>,
     events: mpsc::UnboundedSender<AgentEvent>,
@@ -564,6 +648,9 @@ pub struct AgentRuntime {
     pending_messages: VecDeque<String>,
     next_turn_id: TurnId,
     persistence: Option<SessionPersistence>,
+    /// Latest provider-reported `(prompt_tokens, conversation length)` pair, used by the context
+    /// budget estimator instead of re-tokenizing the whole transcript.
+    last_usage: Arc<Mutex<Option<(u32, usize)>>>,
 }
 
 enum Wake {
@@ -595,6 +682,30 @@ impl AgentRuntime {
         conversation: Conversation,
         persistence: Option<SessionPersistence>,
     ) -> Self {
+        Self::assemble(
+            config,
+            tools,
+            llm,
+            commands,
+            events,
+            conversation,
+            persistence,
+            true,
+        )
+    }
+
+    /// Assembles a runtime, recording whether the provider was injected or derived from `config`.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        config: AgentConfig,
+        tools: ToolRegistry,
+        llm: Arc<dyn LlmProvider>,
+        commands: mpsc::UnboundedReceiver<UserCommand>,
+        events: mpsc::UnboundedSender<AgentEvent>,
+        conversation: Conversation,
+        persistence: Option<SessionPersistence>,
+        custom_llm: bool,
+    ) -> Self {
         let next_turn_id = persistence
             .as_ref()
             .and_then(|p| p.store.load_records(&p.session_id).ok())
@@ -604,6 +715,7 @@ impl AgentRuntime {
             config,
             tools: Arc::new(tools),
             llm,
+            custom_llm,
             conversation: Arc::new(Mutex::new(conversation)),
             commands,
             events,
@@ -611,6 +723,7 @@ impl AgentRuntime {
             pending_messages: VecDeque::new(),
             next_turn_id,
             persistence,
+            last_usage: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -628,15 +741,19 @@ impl AgentRuntime {
         ),
         CoreError,
     > {
+        let conversation = Conversation::new(config.system_prompt.clone());
         let provider = Arc::new(crate::llm::OpenAiCompatibleProvider::from(&config));
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let runtime = Self::new(
+        let runtime = Self::assemble(
             config,
             quench_tools::builtin_registry(),
             provider,
             command_rx,
             event_tx,
+            conversation,
+            None,
+            false,
         );
         let task = tokio::spawn(runtime.run());
         Ok((command_tx, event_rx, task))
@@ -661,7 +778,7 @@ impl AgentRuntime {
         let provider = Arc::new(crate::llm::OpenAiCompatibleProvider::from(&config));
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let runtime = Self::new_with_session(
+        let runtime = Self::assemble(
             config,
             quench_tools::builtin_registry(),
             provider,
@@ -669,6 +786,7 @@ impl AgentRuntime {
             event_tx,
             conversation,
             persistence,
+            false,
         );
         let task = tokio::spawn(runtime.run());
         Ok((command_tx, event_rx, task))
@@ -797,8 +915,152 @@ impl AgentRuntime {
                     active.cancel.cancel();
                 }
             }
+            UserCommand::CompactConversation => self.compact_now().await,
+            UserCommand::UpdateConfig { config } => self.apply_config(config).await,
             UserCommand::Shutdown => self.cancel_active(),
         }
+    }
+
+    /// Applies a hot-swapped configuration for subsequent turns.
+    async fn apply_config(&mut self, config: AgentConfig) {
+        let workspace = config.workspace.clone();
+        let rebuild_provider = !self.custom_llm;
+        self.config = config;
+        if rebuild_provider {
+            self.llm = Arc::new(crate::llm::OpenAiCompatibleProvider::from(&self.config));
+        }
+        {
+            let mut conversation = self.conversation.lock().await;
+            conversation.set_system_prompt(self.config.system_prompt.clone());
+        }
+        tracing::debug!(
+            workspace = %workspace.display(),
+            model = %self.config.model,
+            "runtime configuration updated"
+        );
+    }
+
+    /// Compacts the conversation on user request while no turn is running.
+    async fn compact_now(&mut self) {
+        if self.active.is_some() {
+            emit(
+                &self.events,
+                AgentEvent::Error {
+                    turn_id: None,
+                    message: "cannot compact while a turn is running".to_string(),
+                },
+            );
+            return;
+        }
+        emit(
+            &self.events,
+            AgentEvent::StateChanged {
+                state: AgentState::Thinking,
+            },
+        );
+
+        let messages = { self.conversation.lock().await.snapshot() };
+        let cancel = CancellationToken::new();
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+        let conversation = Conversation::from_messages(messages);
+        let model = self.config.model.clone();
+        let llm = self.llm.clone();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            let outcome = compact_conversation(
+                &conversation,
+                llm.as_ref(),
+                &model,
+                task_cancel,
+                DEFAULT_KEEP_RECENT_TURNS,
+            )
+            .await;
+            let _ = done_tx.send(outcome);
+        });
+
+        let result = loop {
+            tokio::select! {
+                biased;
+                command = self.commands.recv() => match command {
+                    Some(UserCommand::CancelCurrentTurn) => {
+                        cancel.cancel();
+                    }
+                    Some(UserCommand::Shutdown) => {
+                        cancel.cancel();
+                        task.abort();
+                        self.cancel_active();
+                        return;
+                    }
+                    // Commands that arrive during a compaction are handled inline; the boxed call
+                    // breaks the async recursion between `compact_now` and `handle_command`.
+                    Some(other) => Box::pin(self.handle_command(other)).await,
+                    None => {
+                        cancel.cancel();
+                        task.abort();
+                        return;
+                    }
+                },
+                outcome = done_rx.recv() => break outcome,
+            }
+        };
+        let _ = task.await;
+
+        match result {
+            Some(Ok(Some(outcome))) => {
+                let len = {
+                    let mut conversation = self.conversation.lock().await;
+                    *conversation = outcome.compacted_conversation.clone();
+                    conversation.len()
+                };
+                *self.last_usage.lock().await = None;
+                persist(
+                    &self.persistence,
+                    SessionRecord::Compacted {
+                        timestamp_ms: timestamp_ms(),
+                        turn_id: None,
+                        summary: outcome.summary,
+                        kept_messages: outcome.kept_messages,
+                        before_messages: outcome.before_messages,
+                        after_messages: outcome.after_messages,
+                    },
+                );
+                emit(
+                    &self.events,
+                    AgentEvent::ContextCompacted {
+                        turn_id: None,
+                        before_messages: outcome.before_messages,
+                        after_messages: outcome.after_messages,
+                        summary_preview: outcome.summary_preview,
+                    },
+                );
+                tracing::debug!(len, "manual compaction finished");
+            }
+            Some(Ok(None)) => emit(
+                &self.events,
+                AgentEvent::Error {
+                    turn_id: None,
+                    message: "nothing to compact: the conversation has no older turns".to_string(),
+                },
+            ),
+            Some(Err(error)) if error.is_cancelled() => {
+                tracing::debug!("manual compaction cancelled");
+            }
+            Some(Err(error)) => emit(
+                &self.events,
+                AgentEvent::Error {
+                    turn_id: None,
+                    message: format!("compaction failed: {error}"),
+                },
+            ),
+            None => {}
+        }
+
+        emit(
+            &self.events,
+            AgentEvent::StateChanged {
+                state: AgentState::Idle,
+            },
+        );
     }
 
     async fn start_turn(&mut self, content: String) {
@@ -835,12 +1097,12 @@ impl AgentRuntime {
             output_tx,
             base_len,
             persistence: self.persistence.clone(),
+            last_usage: self.last_usage.clone(),
         };
         let task = tokio::spawn(async move {
             runner.run().await;
             let _ = done_tx.send(());
         });
-
         self.active = Some(ActiveTurn {
             turn_id,
             cancel,

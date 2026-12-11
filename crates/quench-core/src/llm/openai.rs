@@ -1,10 +1,11 @@
 //! OpenAI-compatible streaming client (works with OpenAI, DeepSeek, OpenRouter, ...).
 
-use std::collections::BTreeMap;
-
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -20,6 +21,26 @@ pub fn chat_completions_url(api_base: &str) -> String {
     } else {
         format!("{trimmed}/chat/completions")
     }
+}
+
+/// Returns `true` when `url` points at a loopback endpoint (Ollama, a local gateway, ...).
+pub fn is_local_endpoint(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let host = lower
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(lower.as_str());
+    let host = host.split(['/', '?', '#']).next().unwrap_or(host);
+    let host = host.rsplit_once('@').map(|(_, host)| host).unwrap_or(host);
+    let host = if let Some(stripped) = host.strip_prefix('[') {
+        stripped
+            .split_once(']')
+            .map(|(inner, _)| inner)
+            .unwrap_or(stripped)
+    } else {
+        host.rsplit_once(':').map(|(head, _)| head).unwrap_or(host)
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") || host.starts_with("127.")
 }
 
 /// Outcome of feeding one SSE line (or byte chunk) into [`OpenAiStreamParser`].
@@ -235,12 +256,52 @@ impl OpenAiStreamParser {
     }
 }
 
-/// Chat-completions client for any OpenAI-compatible endpoint.
+/// Retry schedule applied to transient request-setup failures.
+///
+/// Only failures before the SSE body starts streaming are retried, so a partially
+/// consumed completion is never replayed.
 #[derive(Debug, Clone)]
+pub struct RetryPolicy {
+    /// Maximum number of retries after the first attempt.
+    pub max_retries: u32,
+    /// Delay used for the first retry; doubled on every subsequent attempt.
+    pub base_delay: Duration,
+    /// Upper bound for computed exponential delays.
+    pub max_delay: Duration,
+    /// Upper bound for a server supplied `Retry-After` delay.
+    pub max_retry_after: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            base_delay: Duration::from_millis(500),
+            max_delay: Duration::from_secs(16),
+            max_retry_after: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Chat-completions client for any OpenAI-compatible endpoint.
+///
+/// `Debug` masks the API key so providers can be logged safely.
+#[derive(Clone)]
 pub struct OpenAiCompatibleProvider {
     client: reqwest::Client,
     chat_url: String,
     api_key: String,
+    retry: RetryPolicy,
+}
+
+impl fmt::Debug for OpenAiCompatibleProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiCompatibleProvider")
+            .field("chat_url", &self.chat_url)
+            .field("api_key", &crate::settings::mask_api_key(&self.api_key))
+            .field("retry", &self.retry)
+            .finish()
+    }
 }
 
 impl OpenAiCompatibleProvider {
@@ -258,12 +319,97 @@ impl OpenAiCompatibleProvider {
             client,
             chat_url: chat_completions_url(&api_base),
             api_key: api_key.into(),
+            retry: RetryPolicy::default(),
         })
+    }
+
+    /// Overrides the retry schedule used for transient request-setup failures.
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry = policy;
+        self
     }
 
     /// Resolved chat-completions endpoint.
     pub fn chat_url(&self) -> &str {
         &self.chat_url
+    }
+
+    /// Sends the streaming request, retrying transient request-setup failures.
+    ///
+    /// Only the request send and the response status are retried: once the SSE body
+    /// has started streaming, a failure is surfaced instead of replayed.
+    async fn send_with_retry(
+        &self,
+        body: &Value,
+        cancel: &CancellationToken,
+        sink: &mpsc::UnboundedSender<LlmStreamEvent>,
+    ) -> Result<reqwest::Response, LlmError> {
+        let mut attempt: u32 = 0;
+        loop {
+            let send = self
+                .client
+                .post(&self.chat_url)
+                .bearer_auth(&self.api_key)
+                .header("accept", "text/event-stream")
+                .json(body)
+                .send();
+
+            let exposure = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                result = send => result,
+            };
+
+            let (delay, reason) = match exposure {
+                Ok(response) => {
+                    let status = response.status();
+                    if status.is_success() {
+                        return Ok(response);
+                    }
+                    let retryable = is_retryable_status(status);
+                    if !retryable || attempt >= self.retry.max_retries {
+                        let text = response.text().await.unwrap_or_default();
+                        let snippet: String = text.chars().take(400).collect();
+                        return Err(LlmError::Api(format!(
+                            "HTTP {} from {}: {}",
+                            status.as_u16(),
+                            self.chat_url,
+                            snippet.trim()
+                        )));
+                    }
+                    let delay = parse_retry_after(response.headers(), self.retry.max_retry_after)
+                        .unwrap_or_else(|| backoff_delay(&self.retry, attempt));
+                    (delay, format!("HTTP {}", status.as_u16()))
+                }
+                Err(error) => {
+                    if !is_retryable_error(&error) || attempt >= self.retry.max_retries {
+                        return Err(LlmError::Http(error.to_string()));
+                    }
+                    (
+                        backoff_delay(&self.retry, attempt),
+                        format!("transport error: {error}"),
+                    )
+                }
+            };
+
+            let _ = sink.send(LlmStreamEvent::Retrying {
+                attempt: attempt + 1,
+                max_attempts: self.retry.max_retries,
+                delay_ms: delay.as_millis() as u64,
+                reason,
+            });
+            tracing::debug!(
+                attempt,
+                delay_ms = delay.as_millis(),
+                "retrying llm request"
+            );
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                _ = tokio::time::sleep(delay) => {}
+            }
+            attempt += 1;
+        }
     }
 }
 
@@ -273,6 +419,7 @@ impl From<&crate::config::AgentConfig> for OpenAiCompatibleProvider {
             client: reqwest::Client::new(),
             chat_url: chat_completions_url(&config.api_base),
             api_key: config.api_key.clone(),
+            retry: RetryPolicy::default(),
         })
     }
 }
@@ -338,6 +485,45 @@ fn forward(
     Ok(())
 }
 
+/// HTTP statuses worth retrying: transient server-side or throttling conditions.
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// Transport-level errors worth retrying (never an HTTP status error).
+fn is_retryable_error(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
+}
+
+/// Parses a `Retry-After` header expressed in whole seconds, clamped to `max`.
+fn parse_retry_after(headers: &reqwest::header::HeaderMap, max: Duration) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let seconds: u64 = raw.trim().parse().ok()?;
+    Some(Duration::from_secs(seconds).min(max))
+}
+
+/// Exponential backoff for `attempt` (0-based) with bounded deterministic jitter.
+fn backoff_delay(policy: &RetryPolicy, attempt: u32) -> Duration {
+    let factor = 1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX);
+    let base = policy
+        .base_delay
+        .saturating_mul(factor)
+        .min(policy.max_delay);
+    let millis = base.as_millis() as u64;
+    // +-20% jitter derived from the wall clock: no extra crate, bounded spread.
+    let spread = millis / 5;
+    let jitter = if spread == 0 {
+        0
+    } else {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_nanos() as u64 % (spread * 2 + 1))
+            .unwrap_or(0)
+    };
+    let adjusted = millis.saturating_sub(spread).saturating_add(jitter);
+    Duration::from_millis(adjusted).min(policy.max_delay)
+}
+
 #[async_trait]
 impl LlmProvider for OpenAiCompatibleProvider {
     async fn stream(
@@ -346,37 +532,13 @@ impl LlmProvider for OpenAiCompatibleProvider {
         cancel: CancellationToken,
         sink: mpsc::UnboundedSender<LlmStreamEvent>,
     ) -> Result<(), LlmError> {
-        if self.api_key.trim().is_empty() {
+        if self.api_key.trim().is_empty() && !is_local_endpoint(&self.chat_url) {
             return Err(LlmError::Config(
                 "QUENCH_API_KEY is not set; export it before starting Quench".into(),
             ));
         }
         let body = build_body(&request);
-        let send = self
-            .client
-            .post(&self.chat_url)
-            .bearer_auth(&self.api_key)
-            .header("accept", "text/event-stream")
-            .json(&body)
-            .send();
-
-        let response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-            result = send => result.map_err(|error| LlmError::Http(error.to_string()))?,
-        };
-
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            let snippet: String = text.chars().take(400).collect();
-            return Err(LlmError::Api(format!(
-                "HTTP {} from {}: {}",
-                status.as_u16(),
-                self.chat_url,
-                snippet.trim()
-            )));
-        }
+        let response = self.send_with_retry(&body, &cancel, &sink).await?;
 
         let mut stream = response.bytes_stream();
         let mut parser = OpenAiStreamParser::new();
@@ -410,6 +572,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
 mod tests {
     use super::*;
     use quench_tools::ToolSpec;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn spec(name: &str) -> ToolSpec {
         ToolSpec {
@@ -644,5 +809,164 @@ mod tests {
             serde_json::from_str::<Value>(&call.arguments).expect("arguments must be valid JSON"),
             json!({"path": "a.txt", "limit": 10})
         );
+    }
+
+    /// Minimal HTTP server replaying scripted responses, one per connection.
+    struct MockServer {
+        base_url: String,
+        hits: Arc<AtomicUsize>,
+    }
+
+    async fn spawn_server(responses: Vec<(u16, String, String)>) -> MockServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let address = listener.local_addr().expect("mock server address");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let index = counter.fetch_add(1, Ordering::SeqCst);
+                let Some((status, headers, body)) = responses.get(index).cloned() else {
+                    let _ = socket.shutdown().await;
+                    continue;
+                };
+                let mut buffer = vec![0u8; 8192];
+                let _ = socket.read(&mut buffer).await;
+                let head = format!(
+                    "HTTP/1.1 {status} Scripted\r\ncontent-length: {}\r\nconnection: close\r\n{headers}\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        MockServer {
+            base_url: format!("http://{address}/v1"),
+            hits,
+        }
+    }
+
+    fn collect(rx: &mut mpsc::UnboundedReceiver<LlmStreamEvent>) -> Vec<LlmStreamEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[test]
+    fn retries_transient_failures_and_then_streams() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let server = spawn_server(vec![
+                (429, "retry-after: 0\r\n".to_string(), "{}".to_string()),
+                (503, String::new(), "{}".to_string()),
+                (
+                    200,
+                    "content-type: text/event-stream\r\n".to_string(),
+                    sse.to_string(),
+                ),
+            ])
+            .await;
+            let provider = OpenAiCompatibleProvider::new(server.base_url.clone(), "sk-test")
+                .expect("provider");
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let request = LlmRequest::new("m", vec![Message::user("hi")], Vec::new());
+            provider
+                .stream(request, CancellationToken::new(), tx)
+                .await
+                .expect("stream must succeed after retries");
+
+            let events = collect(&mut rx);
+            let retries: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    LlmStreamEvent::Retrying {
+                        attempt,
+                        max_attempts,
+                        ..
+                    } => Some((*attempt, *max_attempts)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(retries, vec![(1, 3), (2, 3)]);
+            let text: String = events
+                .iter()
+                .filter_map(|event| match event {
+                    LlmStreamEvent::TextDelta(delta) => Some(delta.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text, "ok");
+            assert_eq!(server.hits.load(Ordering::SeqCst), 3);
+        });
+    }
+
+    #[test]
+    fn client_errors_are_not_retried() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let server = spawn_server(vec![
+                (401, String::new(), "{\"error\":\"nope\"}".to_string()),
+                (200, String::new(), "unused".to_string()),
+            ])
+            .await;
+            let provider = OpenAiCompatibleProvider::new(server.base_url.clone(), "sk-test")
+                .expect("provider");
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let request = LlmRequest::new("m", vec![Message::user("hi")], Vec::new());
+            let result = provider.stream(request, CancellationToken::new(), tx).await;
+            assert!(matches!(result, Err(LlmError::Api(_))), "got {result:?}");
+            assert_eq!(server.hits.load(Ordering::SeqCst), 1, "401 must not retry");
+        });
+    }
+
+    #[test]
+    fn retry_sleep_is_cancellable() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let server = spawn_server(vec![(
+                429,
+                "retry-after: 30\r\n".to_string(),
+                "{}".to_string(),
+            )])
+            .await;
+            let provider = OpenAiCompatibleProvider::new(server.base_url.clone(), "sk-test")
+                .expect("provider");
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+            let request = LlmRequest::new("m", vec![Message::user("hi")], Vec::new());
+            let task_cancel = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                task_cancel.cancel();
+            });
+            let started = std::time::Instant::now();
+            let result = provider.stream(request, cancel, tx).await;
+            assert!(matches!(result, Err(LlmError::Cancelled)), "got {result:?}");
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "cancellation must interrupt the backoff sleep"
+            );
+        });
     }
 }

@@ -11,7 +11,10 @@ use crate::error::LlmError;
 
 pub mod openai;
 
-pub use openai::{OpenAiCompatibleProvider, OpenAiStreamParser, ParsedEvent, chat_completions_url};
+pub use openai::{
+    OpenAiCompatibleProvider, OpenAiStreamParser, ParsedEvent, RetryPolicy, chat_completions_url,
+    is_local_endpoint,
+};
 
 /// One chat-completions request.
 #[derive(Debug, Clone)]
@@ -53,6 +56,17 @@ pub enum LlmStreamEvent {
         prompt_tokens: u32,
         /// Completion tokens.
         completion_tokens: u32,
+    },
+    /// Provider is waiting before retrying a transient request-setup failure.
+    Retrying {
+        /// One-based retry attempt that is about to be made.
+        attempt: u32,
+        /// Total number of retries allowed by the retry policy.
+        max_attempts: u32,
+        /// Backoff delay before the retry, in milliseconds.
+        delay_ms: u64,
+        /// Short reason string safe to display.
+        reason: String,
     },
     /// The stream finished normally.
     Done,

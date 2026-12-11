@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 struct ScriptedProvider {
     responses: Mutex<VecDeque<Vec<LlmStreamEvent>>>,
     requests: Mutex<Vec<Vec<String>>>,
+    models: Mutex<Vec<String>>,
     stall: Mutex<bool>,
 }
 
@@ -36,6 +37,7 @@ impl ScriptedProvider {
         Self {
             responses: Mutex::new(responses.into()),
             requests: Mutex::new(Vec::new()),
+            models: Mutex::new(Vec::new()),
             stall: Mutex::new(false),
         }
     }
@@ -47,6 +49,10 @@ impl ScriptedProvider {
 
     fn requests(&self) -> Vec<Vec<String>> {
         self.requests.lock().expect("lock").clone()
+    }
+
+    fn models(&self) -> Vec<String> {
+        self.models.lock().expect("lock").clone()
     }
 }
 
@@ -62,7 +68,10 @@ impl LlmProvider for ScriptedProvider {
             .lock()
             .expect("lock")
             .push(request.messages.iter().map(|m| m.content.clone()).collect());
-
+        self.models
+            .lock()
+            .expect("lock")
+            .push(request.model.clone());
         if *self.stall.lock().expect("lock") {
             cancel.cancelled().await;
             return Err(LlmError::Cancelled);
@@ -105,11 +114,31 @@ struct Harness {
 
 impl Harness {
     fn start(provider: Arc<ScriptedProvider>, max_steps: usize) -> Self {
+        Self::start_with(provider, |workspace| {
+            AgentConfig::new(workspace)
+                .with_api_key("sk-test")
+                .with_model("mock-model")
+                .with_max_steps(max_steps)
+        })
+    }
+
+    fn start_tuned(provider: Arc<ScriptedProvider>, window: u32, ratio: f32) -> Self {
+        Self::start_with(provider, |workspace| {
+            AgentConfig::new(workspace)
+                .with_api_key("sk-test")
+                .with_model("mock-model")
+                .with_max_steps(20)
+                .with_context_window_tokens(window)
+                .with_auto_compact_ratio(ratio)
+        })
+    }
+
+    fn start_with(
+        provider: Arc<ScriptedProvider>,
+        build: impl FnOnce(&std::path::Path) -> AgentConfig,
+    ) -> Self {
         let temp = TempDir::new().expect("temp dir");
-        let config = AgentConfig::new(temp.path())
-            .with_api_key("sk-test")
-            .with_model("mock-model")
-            .with_max_steps(max_steps);
+        let config = build(temp.path());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let runtime = AgentRuntime::new(
@@ -185,6 +214,14 @@ fn text_response(text: &str) -> Vec<LlmStreamEvent> {
             prompt_tokens: 11,
             completion_tokens: 7,
         },
+        LlmStreamEvent::Done,
+    ]
+}
+
+/// A response that reports no usage, so the runtime keeps estimating the budget from the text.
+fn unmeasured_text_response(text: &str) -> Vec<LlmStreamEvent> {
+    vec![
+        LlmStreamEvent::TextDelta(text.to_string()),
         LlmStreamEvent::Done,
     ]
 }
@@ -652,5 +689,252 @@ async fn retries_transient_empty_response_after_tool_call() {
     );
 
     harness.wait_for_state(AgentState::Idle).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn retrying_events_are_forwarded_to_the_agent_event_stream() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        LlmStreamEvent::Retrying {
+            attempt: 1,
+            max_attempts: 3,
+            delay_ms: 500,
+            reason: "HTTP 429".to_string(),
+        },
+        LlmStreamEvent::TextDelta("recovered".to_string()),
+        LlmStreamEvent::Done,
+    ]]));
+    let mut harness = Harness::start(provider, 20);
+
+    harness.send(UserCommand::SendMessage {
+        content: "say hello".to_string(),
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |event| {
+            matches!(event, AgentEvent::TurnCompleted { .. })
+        })
+        .await;
+
+    let retry = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::Retrying {
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+                ..
+            } => Some((*attempt, *max_attempts, *delay_ms, reason.clone())),
+            _ => None,
+        })
+        .expect("the retry notice must reach the UI");
+    assert_eq!(retry, (1, 3, 500, "HTTP 429".to_string()));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TurnCompleted { final_text, .. } if final_text == "recovered")),
+        "the turn must still complete after the retry"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn update_config_swaps_the_model_for_later_turns() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        text_response("first"),
+        text_response("second"),
+    ]));
+    let mut harness = Harness::start(provider.clone(), 20);
+
+    harness.send(UserCommand::SendMessage {
+        content: "one".to_string(),
+    });
+    harness
+        .until(Duration::from_secs(5), |event| {
+            matches!(event, AgentEvent::TurnCompleted { .. })
+        })
+        .await;
+    harness.wait_for_state(AgentState::Idle).await;
+
+    let config = AgentConfig::new(harness.temp.path())
+        .with_api_key("sk-updated")
+        .with_model("next-model")
+        .with_max_steps(20)
+        .with_context_window_tokens(32_768)
+        .with_auto_compact_ratio(0.5);
+    harness.send(UserCommand::UpdateConfig { config });
+
+    harness.send(UserCommand::SendMessage {
+        content: "two".to_string(),
+    });
+    harness
+        .until(Duration::from_secs(5), |event| {
+            matches!(event, AgentEvent::TurnCompleted { .. })
+        })
+        .await;
+
+    let models = provider.models();
+    assert_eq!(
+        models,
+        vec!["mock-model".to_string(), "next-model".to_string()],
+        "the hot-swapped config must drive the next request"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_compaction_summarizes_history_and_keeps_recent_turns() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        text_response("first answer"),
+        text_response("second answer"),
+        text_response("third answer"),
+        text_response("fourth answer"),
+        text_response("Files touched: none. Decisions: keep it small."),
+        text_response("fifth answer"),
+    ]));
+    let mut harness = Harness::start(provider.clone(), 20);
+
+    for prompt in ["first", "second", "third", "fourth"] {
+        harness.send(UserCommand::SendMessage {
+            content: prompt.to_string(),
+        });
+        harness
+            .until(Duration::from_secs(5), |event| {
+                matches!(event, AgentEvent::TurnCompleted { .. })
+            })
+            .await;
+        harness.wait_for_state(AgentState::Idle).await;
+    }
+
+    harness.send(UserCommand::CompactConversation);
+    let events = harness
+        .until(Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                AgentEvent::ContextCompacted { .. } | AgentEvent::Error { .. }
+            )
+        })
+        .await;
+    let compacted = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ContextCompacted {
+                turn_id,
+                before_messages,
+                after_messages,
+                summary_preview,
+            } => Some((
+                *turn_id,
+                *before_messages,
+                *after_messages,
+                summary_preview.clone(),
+            )),
+            AgentEvent::Error { message, .. } => panic!("compaction failed: {message}"),
+            _ => None,
+        })
+        .expect("manual compaction must report its outcome");
+    assert_eq!(compacted.0, None, "manual compaction has no turn id");
+    assert!(
+        compacted.2 < compacted.1,
+        "compaction must shrink the transcript: {compacted:?}"
+    );
+    assert!(!compacted.3.is_empty(), "the preview must not be empty");
+    harness.wait_for_state(AgentState::Idle).await;
+
+    harness.send(UserCommand::SendMessage {
+        content: "fifth".to_string(),
+    });
+    harness
+        .until(Duration::from_secs(5), |event| {
+            matches!(event, AgentEvent::TurnCompleted { .. })
+        })
+        .await;
+
+    let requests = provider.requests();
+    let last = requests.last().expect("the follow-up request");
+    assert!(
+        last.iter()
+            .any(|message| message.contains("[Conversation Summary]")),
+        "the summary must be injected into the transcript: {last:#?}"
+    );
+    assert!(
+        last.iter().any(|message| message.contains("keep it small")),
+        "the model-authored summary must survive: {last:#?}"
+    );
+    assert!(
+        !last.iter().any(|message| message == "first"),
+        "compacted turns must be dropped from the request: {last:#?}"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_compaction_runs_when_the_budget_is_exceeded() {
+    let filler = "x".repeat(4_000);
+    let responses = (0..8)
+        .map(|_| unmeasured_text_response(&filler))
+        .collect::<Vec<_>>();
+    let provider = Arc::new(ScriptedProvider::new(responses));
+    let mut harness = Harness::start_tuned(provider.clone(), 2_048, 0.10);
+
+    let mut seen = Vec::new();
+    for prompt in ["first", "second", "third", "fourth"] {
+        harness.send(UserCommand::SendMessage {
+            content: prompt.to_string(),
+        });
+        let mut events = harness
+            .until(Duration::from_secs(5), |event| {
+                matches!(
+                    event,
+                    AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+                )
+            })
+            .await;
+        seen.append(&mut events);
+        harness.wait_for_state(AgentState::Idle).await;
+    }
+
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Error { .. })),
+        "compaction must never fail a turn: {seen:#?}"
+    );
+    let compacted = seen
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ContextCompacted {
+                turn_id,
+                before_messages,
+                after_messages,
+                ..
+            } => Some((*turn_id, *before_messages, *after_messages)),
+            _ => None,
+        })
+        .expect("an oversized transcript must trigger automatic compaction");
+    assert!(
+        compacted.0.is_some(),
+        "automatic compaction must be tagged with its turn"
+    );
+    assert!(
+        compacted.2 <= compacted.1,
+        "compaction must never grow the transcript: {compacted:?}"
+    );
+    let requests = provider.requests();
+    let live_request = requests.last().expect("the live request");
+    assert!(
+        live_request
+            .iter()
+            .any(|message| message.contains("[Conversation Summary]")),
+        "the summary must be injected into a later request: {live_request:#?}"
+    );
+    assert!(
+        live_request.iter().any(|message| message == "fourth"),
+        "the live turn must survive compaction: {live_request:#?}"
+    );
+    assert!(
+        !live_request.iter().any(|message| message == "first"),
+        "the oldest turn must be dropped after compaction: {live_request:#?}"
+    );
     harness.shutdown().await;
 }

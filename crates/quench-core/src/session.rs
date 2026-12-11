@@ -307,6 +307,21 @@ pub enum SessionRecord {
         /// Completion tokens for this request.
         completion_tokens: u32,
     },
+    /// Older conversation messages were replaced with a structured summary checkpoint.
+    Compacted {
+        /// Wall clock time of the record.
+        timestamp_ms: u64,
+        /// Turn that triggered the compaction, when it was automatic.
+        turn_id: Option<TurnId>,
+        /// Summary of the dropped messages.
+        summary: String,
+        /// Messages kept verbatim after the summary.
+        kept_messages: Vec<Message>,
+        /// Number of messages before compaction.
+        before_messages: usize,
+        /// Number of messages after compaction.
+        after_messages: usize,
+    },
     /// A turn that the user cancelled.
     TurnCancelled {
         /// Wall clock time of the record.
@@ -336,7 +351,7 @@ impl SessionRecord {
             | Self::ToolCallFinished { turn_id, .. }
             | Self::UsageUpdated { turn_id, .. }
             | Self::TurnCancelled { turn_id, .. } => Some(*turn_id),
-            Self::Error { turn_id, .. } => *turn_id,
+            Self::Compacted { turn_id, .. } | Self::Error { turn_id, .. } => *turn_id,
         }
     }
 
@@ -349,6 +364,7 @@ impl SessionRecord {
             | Self::ApprovalResolved { timestamp_ms, .. }
             | Self::ToolCallFinished { timestamp_ms, .. }
             | Self::UsageUpdated { timestamp_ms, .. }
+            | Self::Compacted { timestamp_ms, .. }
             | Self::TurnCancelled { timestamp_ms, .. }
             | Self::Error { timestamp_ms, .. } => *timestamp_ms,
         }
@@ -363,7 +379,8 @@ pub fn rebuild_conversation(
     system_prompt: impl Into<String>,
     records: &[SessionRecord],
 ) -> Conversation {
-    let mut conversation = Conversation::new(system_prompt);
+    let system_prompt = system_prompt.into();
+    let mut conversation = Conversation::new(system_prompt.clone());
     let mut turn_base: HashMap<TurnId, usize> = HashMap::new();
     let mut calls_by_id: HashMap<String, ToolCall> = HashMap::new();
     let mut turn_completed: HashSet<TurnId> = HashSet::new();
@@ -422,6 +439,31 @@ pub fn rebuild_conversation(
                     if let Some(&base_len) = turn_base.get(turn_id) {
                         conversation.truncate_to(base_len);
                     }
+                }
+            }
+            SessionRecord::Compacted {
+                summary,
+                kept_messages,
+                ..
+            } => {
+                // A compaction checkpoint replaces everything recorded before it: rebuild from the
+                // original system prompt plus the summary and the verbatim kept messages.
+                conversation = Conversation::new(system_prompt.clone());
+                turn_base.clear();
+                turn_completed.clear();
+                calls_by_id.clear();
+                conversation.push(Message::user(format!(
+                    "[Conversation Summary]\n\n{summary}"
+                )));
+                conversation.push(Message::assistant(
+                    "Understood. Continuing from the compacted conversation summary.",
+                    Vec::new(),
+                ));
+                for message in kept_messages {
+                    for call in &message.tool_calls {
+                        calls_by_id.insert(call.id.clone(), call.clone());
+                    }
+                    conversation.push(message.clone());
                 }
             }
             SessionRecord::ToolCallRequested { .. }
@@ -913,5 +955,108 @@ mod tests {
         assert_eq!(messages[3].content, "hello");
         assert_eq!(messages[6].content, "ok");
         assert_eq!(conv.to_openai().len(), 7);
+    }
+
+    #[test]
+    fn rebuild_applies_a_compaction_checkpoint() {
+        let kept = vec![
+            Message::user("third question"),
+            Message::assistant("third answer", Vec::new()),
+        ];
+        let records = vec![
+            SessionRecord::UserMessage {
+                timestamp_ms: 1,
+                turn_id: 1,
+                content: "first question".into(),
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 2,
+                turn_id: 1,
+                content: "first answer".into(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            },
+            SessionRecord::UserMessage {
+                timestamp_ms: 3,
+                turn_id: 2,
+                content: "second question".into(),
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 4,
+                turn_id: 2,
+                content: "second answer".into(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            },
+            SessionRecord::Compacted {
+                timestamp_ms: 5,
+                turn_id: None,
+                summary: "the user asked two questions".into(),
+                kept_messages: kept.clone(),
+                before_messages: 5,
+                after_messages: 5,
+            },
+            SessionRecord::UserMessage {
+                timestamp_ms: 6,
+                turn_id: 3,
+                content: "fourth question".into(),
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 7,
+                turn_id: 3,
+                content: "fourth answer".into(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        let conv = rebuild_conversation("system", &records);
+        let messages = conv.messages();
+        assert_eq!(
+            messages.len(),
+            7,
+            "system + summary + ack + kept (2) + the turn after compaction"
+        );
+        assert_eq!(messages[0].role, crate::conversation::Role::System);
+        assert_eq!(messages[1].role, crate::conversation::Role::User);
+        assert!(messages[1].content.contains("[Conversation Summary]"));
+        assert!(messages[1].content.contains("the user asked two questions"));
+        assert_eq!(messages[2].role, crate::conversation::Role::Assistant);
+        assert_eq!(messages[3].content, kept[0].content);
+        assert_eq!(messages[4].content, kept[1].content);
+        assert_eq!(messages[5].content, "fourth question");
+        assert_eq!(messages[6].content, "fourth answer");
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.content != "first question"),
+            "messages dropped by compaction must not come back"
+        );
+        assert_eq!(conv.to_openai().len(), 7);
+    }
+
+    #[test]
+    fn milestone_three_session_files_without_compaction_still_load() {
+        let (dir, store) = temp_store();
+        let id = SessionId::new("legacy-session").unwrap();
+        let dir_path = dir.path().join(SESSIONS_DIR);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        // A transcript written by Milestone 3: no `compacted` records at all.
+        let legacy = concat!(
+            "{\"kind\":\"user_message\",\"timestamp_ms\":1,\"turn_id\":1,\"content\":\"hi\"}\n",
+            "{\"kind\":\"assistant_message\",\"timestamp_ms\":2,\"turn_id\":1,\"content\":\"hello\",\"reasoning_content\":null,\"tool_calls\":[]}\n",
+            "{\"kind\":\"usage_updated\",\"timestamp_ms\":3,\"turn_id\":1,\"prompt_tokens\":5,\"completion_tokens\":2}\n",
+        );
+        std::fs::write(dir_path.join("legacy-session.jsonl"), legacy).unwrap();
+
+        let records = store.load_records(&id).expect("legacy records must parse");
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].turn_id(), Some(1));
+        assert_eq!(records[2].timestamp_ms(), 3);
+        let conv = rebuild_conversation("system", &records);
+        let messages = conv.messages();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].content, "hi");
+        assert_eq!(messages[2].content, "hello");
     }
 }
