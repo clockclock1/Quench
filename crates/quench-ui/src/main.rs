@@ -1,4 +1,4 @@
-//! Binary entry point for the Quench desktop shell.
+//! Binary entry point for the Quench desktop workbench.
 
 use gpui_kit::AppContext as _;
 use quench_core::AgentConfig;
@@ -24,10 +24,11 @@ fn main() -> anyhow::Result<()> {
         .run(move |cx| {
             let app = &mut *cx;
             gpui_kit::init(app);
+            quench_ui::init(app);
             let window_config = config.clone();
             if let Err(error) =
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), app, move |_, cx| {
-                    cx.new(|cx| QuenchApp::new(window_config, cx))
+                gpui_kit::open_window(quench_ui::window_options(), app, move |window, cx| {
+                    cx.new(|cx| QuenchApp::new(window_config, window, cx))
                 })
             {
                 tracing::error!(%error, "failed to open quench-ui window");
