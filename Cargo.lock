@@ -5251,6 +5251,7 @@ dependencies = [
  "anyhow",
  "gpui-kit",
  "quench-core",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
