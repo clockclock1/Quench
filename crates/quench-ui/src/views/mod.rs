@@ -13,6 +13,7 @@
 
 pub mod approval;
 pub mod composer;
+pub mod sidebar;
 pub mod timeline;
 pub mod top_bar;
 

@@ -77,6 +77,7 @@ pub fn render(
     state: Entity<MessageScrollerState>,
     on_toggle: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_copy: impl Fn(String, &mut App) + 'static,
+    on_open: impl Fn(String, Option<u32>, &mut Window, &mut App) + 'static,
     theme: &Theme,
 ) -> impl IntoElement {
     if items.is_empty() {
@@ -86,6 +87,7 @@ pub fn render(
     let snapshot: Vec<TimelineItem> = items.to_vec();
     let toggle = std::rc::Rc::new(on_toggle);
     let copy = std::rc::Rc::new(on_copy);
+    let open = std::rc::Rc::new(on_open);
     let theme = theme.clone();
 
     div()
@@ -93,7 +95,7 @@ pub fn render(
         .min_h(px(0.0))
         .w_full()
         .child(
-            MessageScroller::new("timeline", state, move |index, window, cx| {
+            MessageScroller::new("timeline", state, move |index, _window, _cx| {
                 let Some(item) = snapshot.get(index) else {
                     return div().into_any_element();
                 };
@@ -102,13 +104,13 @@ pub fn render(
                     index,
                     toggle.clone(),
                     copy.clone(),
+                    open.clone(),
                     &theme,
-                    window,
-                    cx,
                 )
             })
             .scrollbar(true)
-            .jump_button(true),
+            .jump_button(true)
+            .with_jump_button_renderer(|button| button.label("回到底部")),
         )
         .into_any_element()
 }
@@ -134,6 +136,7 @@ fn empty_state(theme: &Theme) -> impl IntoElement {
 
 type ToggleFn = std::rc::Rc<dyn Fn(usize, &mut Window, &mut App)>;
 type CopyFn = std::rc::Rc<dyn Fn(String, &mut App)>;
+type OpenFn = std::rc::Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
 
 /// One row of the virtual list.
 fn render_item(
@@ -141,9 +144,8 @@ fn render_item(
     index: usize,
     toggle: ToggleFn,
     copy: CopyFn,
+    open: OpenFn,
     theme: &Theme,
-    _window: &mut Window,
-    _cx: &mut App,
 ) -> gpui_kit::AnyElement {
     match item.clone() {
         TimelineItem::UserMessage { id, text } => {
@@ -235,6 +237,8 @@ fn render_item(
         TimelineItem::ToolCallCard {
             call_id,
             tool_name,
+            file_path,
+            line,
             summary,
             arguments_pretty,
             status,
@@ -247,6 +251,9 @@ fn render_item(
         } => {
             let header = card_header_text(&tool_name, &summary, status, duration_ms);
             let accent = status_color(status);
+            // File tools carry the path they target, so the card can offer "Open in Editor".
+            let open_target = file_path.clone().map(|path| (path, line));
+            let card_id = call_id.clone();
             let mut card = div()
                 .flex()
                 .flex_col()
@@ -274,6 +281,15 @@ fn render_item(
                                 .aria_expanded(expanded)
                                 .on_click(move |_, window, cx| toggle(index, window, cx)),
                         )
+                        .children(open_target.map(|(path, line)| {
+                            let open = open.clone();
+                            let button_id = SharedString::from(format!("open-{card_id}"));
+                            Button::new(button_id)
+                                .label("Open in Editor")
+                                .small()
+                                .ghost()
+                                .on_click(move |_, window, cx| open(path.clone(), line, window, cx))
+                        }))
                         .child(div().flex_none().size(px(8.0)).rounded_full().bg(accent)),
                 );
 

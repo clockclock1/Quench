@@ -5,10 +5,10 @@
 //! [`crate::QuenchApp`] and reports clicks back through closures; it never touches the kernel.
 
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::theme::Theme;
-use gpui_kit::{App, Hsla, IntoElement, ParentElement, Styled, Window, div, px, rgb};
+use gpui_kit::{App, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, px, rgb};
 
 use crate::state::AppState;
 use quench_core::AgentState;
@@ -78,13 +78,18 @@ fn status_light(color: Hsla) -> impl IntoElement {
 }
 
 ///
-/// `workspace` is the full path, `usage` the live counters. `on_switch` asks the app to open the
-/// directory picker and restart the bridge; the app is the only place that talks to the kernel.
+/// `workspace` is the full path, `worktree_branch` the branch of the active session's isolated
+/// worktree (if any) and `usage` the live counters. `on_toggle_sidebar` flips the session list;
+/// `on_switch` asks the app to open the directory picker and start a session there. The app is
+/// the only place that talks to the kernel.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     workspace: &str,
+    worktree_branch: Option<&str>,
     model: &str,
     state: AgentState,
     usage: TokenUsage,
+    on_toggle_sidebar: impl Fn(&mut Window, &mut App) + 'static,
     on_switch: impl Fn(&mut Window, &mut App) + 'static,
     theme: &Theme,
 ) -> impl IntoElement {
@@ -112,6 +117,14 @@ pub fn render(
                 .flex_1()
                 .min_w(px(0.0))
                 .child(
+                    Button::new("toggle-sidebar")
+                        .label("☰")
+                        .small()
+                        .ghost()
+                        .tooltip("Show or hide the session list")
+                        .on_click(move |_, window, cx| on_toggle_sidebar(window, cx)),
+                )
+                .child(
                     Button::new("switch-workspace")
                         .label("切换工作区")
                         .small()
@@ -123,7 +136,12 @@ pub fn render(
                     Label::new(workspace.to_string())
                         .secondary(format!("workspace: {workspace}"))
                         .text_sm(),
-                ),
+                )
+                .children(worktree_branch.map(|branch| {
+                    Label::new(SharedString::from(format!("⎇ {branch}")))
+                        .text_sm()
+                        .text_color(muted)
+                })),
         )
         .child(
             div()

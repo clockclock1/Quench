@@ -26,10 +26,11 @@ pub enum ComposerIntent {
 
 /// Decides what an `Enter` press means.
 ///
-/// `secondary` (Shift+Enter) keeps the newline, a bare `Enter` sends; whitespace-only text is
-/// never sent.
-pub fn enter_intent(text: &str, secondary: bool) -> ComposerIntent {
-    if secondary {
+/// `secondary` (Shift+Enter) keeps the newline and `ime_composing` (a live IME composition,
+/// where Enter confirms the candidate) is swallowed; a bare `Enter` sends, and whitespace-only
+/// text is never sent.
+pub fn enter_intent(text: &str, secondary: bool, ime_composing: bool) -> ComposerIntent {
+    if ime_composing || secondary {
         return ComposerIntent::None;
     }
     let trimmed = text.trim();
@@ -61,8 +62,11 @@ pub fn subscribe(
         window,
         move |this: &mut crate::QuenchApp, state, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { secondary, shift } => {
+                let ime_composing = state.update(cx, |state, cx| {
+                    gpui_kit::EntityInputHandler::marked_text_range(state, window, cx).is_some()
+                });
                 let text = state.read(cx).value().to_string();
-                let intent = enter_intent(&text, *secondary || *shift);
+                let intent = enter_intent(&text, *secondary || *shift, ime_composing);
                 if matches!(intent, ComposerIntent::Send(_)) {
                     state.update(cx, |state, cx| {
                         state.set_value("", window, cx);
@@ -147,20 +151,32 @@ mod tests {
     #[test]
     fn plain_enter_sends_trimmed_text() {
         assert_eq!(
-            enter_intent("  hello world \n", false),
+            enter_intent("  hello world \n", false, false),
             ComposerIntent::Send("hello world".to_string())
         );
     }
 
     #[test]
     fn shift_enter_keeps_the_newline() {
-        assert_eq!(enter_intent("hello", true), ComposerIntent::None);
+        assert_eq!(enter_intent("hello", true, false), ComposerIntent::None);
     }
 
     #[test]
     fn blank_input_is_not_sent() {
-        assert_eq!(enter_intent("   \n\t ", false), ComposerIntent::None);
-        assert_eq!(enter_intent("", false), ComposerIntent::None);
+        assert_eq!(enter_intent("   \n\t ", false, false), ComposerIntent::None);
+        assert_eq!(enter_intent("", false, false), ComposerIntent::None);
+    }
+
+    #[test]
+    fn ime_composition_blocks_enter_send() {
+        // While an IME composition is active, Enter confirms the candidate instead of sending.
+        assert_eq!(enter_intent("ni hao", false, true), ComposerIntent::None);
+        assert_eq!(enter_intent("你好", false, true), ComposerIntent::None);
+        // Once the composition ends the same text sends normally.
+        assert_eq!(
+            enter_intent("你好", false, false),
+            ComposerIntent::Send("你好".to_string())
+        );
     }
 
     #[test]

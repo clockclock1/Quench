@@ -1,15 +1,17 @@
-//! The Quench workbench window: four regions over one GPUI-free [`AppState`].
+//! The Quench workbench window: a session sidebar next to a four-region conversation column.
 //!
-//! Layout, top to bottom:
-//! 1. `views::top_bar` — workspace path + switcher, model, runtime lamp, token usage;
-//! 2. `views::timeline` — a virtualised chat stream backed by `MessageScroller`;
-//! 3. `views::approval` — the human-in-the-loop dock, only while an approval is pending;
-//! 4. `views::composer` — the multiline input with Send / Stop.
+//! Layout:
+//! 1. `views::sidebar` — every session with its status light, create / rename / delete;
+//! 2. `views::top_bar` — sidebar toggle, workspace switch, worktree branch, model, runtime lamp;
+//! 3. `views::timeline` — a virtualised chat stream backed by `MessageScroller`;
+//! 4. `views::approval` — the human-in-the-loop dock, only while an approval is pending;
+//! 5. `views::composer` — the multiline input with an IME-safe Enter, Send / Stop.
 //!
 //! This module owns no agent logic and no filesystem access. Every intent is reduced by
-//! [`AppState`] into a [`UserCommand`] that leaves through [`TokioAgentBridge::send`], and every
-//! [`AgentEvent`] re-enters through [`AppState::apply_event`]. Swapping the workspace restarts
-//! the bridge on a fresh background thread.
+//! [`WorkbenchState`] into a [`BridgeCommand`] that leaves through [`TokioAgentBridge::send`],
+//! and every [`BridgeEvent`] re-enters through [`WorkbenchState::apply_bridge_event`]. Sessions
+//! stream concurrently: an event for a background session updates its sidebar badge and its own
+//! timeline without ever moving the visible one.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -23,10 +25,12 @@ use gpui_kit::{
     SharedString, Styled, Subscription, Task, WeakEntity, Window, WindowOptions, actions, div, px,
 };
 
-use crate::bridge::TokioAgentBridge;
-use crate::state::{AppState, NoticeLevel};
+use crate::bridge::{BridgeCommand, BridgeEvent, TokioAgentBridge};
+use crate::state::{NoticeLevel, WorkbenchEffect, WorkbenchState};
 use crate::views::composer::ComposerIntent;
-use quench_core::{AgentConfig, AgentEvent, UserCommand};
+use crate::views::sidebar::SidebarActions;
+use crate::views::top_bar::TokenUsage;
+use quench_core::{AgentConfig, AgentState, SessionId};
 
 actions!(quench_ui, [CancelTurn]);
 
@@ -39,6 +43,14 @@ pub const WINDOW_TITLE: &str = "Quench";
 
 /// How often the event pump polls the bridge receiver.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(16);
+
+/// A bridge call appended one row to the active timeline.
+const APPENDED: WorkbenchEffect = WorkbenchEffect {
+    repaint: true,
+    active_scroller_reset: false,
+    active_appended: true,
+    active_updated_last: false,
+};
 
 /// Installs the global key bindings used by the workbench (`Esc` cancels the running turn).
 pub fn init(cx: &mut App) {
@@ -60,22 +72,30 @@ pub fn window_options() -> WindowOptions {
     }
 }
 
+/// The call id of a tool card, used by the timeline toggle callback.
+fn card_call_id(item: &crate::state::TimelineItem) -> Option<String> {
+    match item {
+        crate::state::TimelineItem::ToolCallCard { call_id, .. } => Some(call_id.clone()),
+        _ => None,
+    }
+}
+
 /// The root view of the workbench.
 pub struct QuenchApp {
-    /// GPUI-free session state.
-    state: AppState,
-    /// Kernel configuration; the workspace field changes when the user switches workspace.
-    config: AgentConfig,
+    /// GPUI-free multi-session state.
+    workbench: WorkbenchState,
     /// Kernel bridge; `None` when the runtime is not running.
     bridge: Option<TokioAgentBridge>,
-    /// Kernel event stream drained by the pump task.
-    events: Option<tokio::sync::mpsc::UnboundedReceiver<AgentEvent>>,
+    /// Bridge event stream drained by the pump task.
+    events: Option<tokio::sync::mpsc::UnboundedReceiver<BridgeEvent>>,
     /// Virtual list powering the timeline.
     scroller: Entity<MessageScrollerState>,
     /// Multiline composer input.
     textarea: Entity<TextareaState>,
     /// Optional rejection reason.
     reason_input: Entity<InputState>,
+    /// Inline session-title editor.
+    rename_input: Entity<InputState>,
     /// Focus target for the root view (receives `Esc`).
     focus_handle: FocusHandle,
     /// Kept alive so the composer keeps forwarding `Enter` presses.
@@ -84,33 +104,37 @@ pub struct QuenchApp {
     pump: Option<Task<()>>,
     /// Number of timeline items the scroller currently knows about.
     rendered_items: usize,
-    /// Startup failure rendered in the timeline, if any.
+    /// Startup failure rendered above the timeline, if any.
     startup_error: Option<String>,
+    /// Whether the initial `SessionsLoaded` was already turned into an open session.
+    initial_sessions_loaded: bool,
 }
 
-/// The `call_id` of a tool card, used by the timeline toggle callback.
-fn card_call_id(item: &crate::state::TimelineItem) -> Option<String> {
-    match item {
-        crate::state::TimelineItem::ToolCallCard { call_id, .. } => Some(call_id.clone()),
-        _ => None,
-    }
-}
 impl QuenchApp {
-    /// Builds the workbench, starting the agent bridge for `config`.
+    /// Builds the workbench, starting the agent bridge for `config` and loading the sessions.
     pub fn new(config: AgentConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut state = AppState::new(config.workspace.clone(), config.model.clone());
+        let workbench = WorkbenchState::new(config.workspace.clone(), config.model.clone());
         let (bridge, events, startup_error) = match TokioAgentBridge::start(config.clone()) {
-            Ok((bridge, events)) => (Some(bridge), Some(events), None),
+            Ok((bridge, events)) => {
+                if let Err(error) = bridge.send(BridgeCommand::LoadSessions) {
+                    tracing::warn!(%error, "failed to request the session list");
+                }
+                (Some(bridge), Some(events), None)
+            }
             Err(error) => {
                 let message = format!("failed to start the agent runtime: {error}");
-                state.push_notice(NoticeLevel::Error, message.clone());
                 (None, None, Some(message))
             }
         };
 
-        let scroller = cx.new(|cx| MessageScrollerState::new(state.items.len(), cx));
-        let textarea = cx.new(|cx| TextareaState::new(window, cx));
+        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let textarea = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx);
+            state.set_submit_on_enter(true, cx);
+            state
+        });
         let reason_input = cx.new(|cx| InputState::new(window, cx));
+        let rename_input = cx.new(|cx| InputState::new(window, cx));
         let focus_handle = cx.focus_handle();
         let composer_subscription =
             crate::views::composer::subscribe(&textarea, window, cx, |this, intent, cx| {
@@ -118,20 +142,25 @@ impl QuenchApp {
             });
 
         let mut app = Self {
-            state,
-            config,
+            workbench,
             bridge,
             events,
             scroller,
             textarea,
             reason_input,
+            rename_input,
             focus_handle,
             _composer_subscription: composer_subscription,
             pump: None,
             rendered_items: 0,
             startup_error,
+            initial_sessions_loaded: false,
         };
-        app.rendered_items = app.state.items.len();
+        if let Some(message) = app.startup_error.clone()
+            && let Some(state) = app.workbench.active_state_mut()
+        {
+            state.push_notice(NoticeLevel::Error, message);
+        }
         app.spawn_pump(cx);
         app
     }
@@ -186,7 +215,7 @@ impl QuenchApp {
             return DrainOutcome::Open;
         }
         for event in batch {
-            self.apply_event(event, cx);
+            self.apply_bridge_event(event, cx);
         }
         if closed {
             DrainOutcome::Closed
@@ -199,108 +228,179 @@ impl QuenchApp {
     fn on_runtime_closed(&mut self, cx: &mut Context<Self>) {
         self.events = None;
         self.pump = None;
-        if self.startup_error.is_none() {
-            self.state
-                .push_notice(NoticeLevel::Warning, "agent runtime disconnected");
+        if self.startup_error.is_none()
+            && let Some(state) = self.workbench.active_state_mut()
+        {
+            state.push_notice(NoticeLevel::Warning, "agent runtime disconnected");
         }
-        self.sync_scroller(cx);
+        self.sync_scroller(APPENDED, cx);
         cx.notify();
     }
 
-    /// Reduces one kernel event into the view state.
-    pub fn apply_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
-        let effect = self.state.apply_event(event);
-        self.sync_scroller(cx);
-        if effect.is_visible() {
+    /// Reduces one bridge event into the workbench and keeps the scroller in step.
+    pub fn apply_bridge_event(&mut self, event: BridgeEvent, cx: &mut Context<Self>) {
+        let loaded = matches!(&event, BridgeEvent::SessionsLoaded { .. });
+        let created = matches!(&event, BridgeEvent::SessionCreated { .. });
+        let effect = self.workbench.apply_bridge_event(event);
+        if loaded {
+            self.open_initial_session(cx);
+        }
+        if created && let Some(session_id) = self.workbench.active_session_id.clone() {
+            self.dispatch(BridgeCommand::OpenSession { session_id }, cx);
+        }
+        self.sync_scroller(effect, cx);
+        if effect.repaint {
             cx.notify();
         }
     }
 
-    /// Keeps [`MessageScrollerState`] in step with [`AppState::items`].
-    fn sync_scroller(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.state.items.len();
-        if wanted == self.rendered_items {
+    /// Turns the first `SessionsLoaded` into an open session: the newest one, or a fresh one.
+    fn open_initial_session(&mut self, cx: &mut Context<Self>) {
+        if self.initial_sessions_loaded {
             return;
         }
-        let previous = self.rendered_items;
-        self.rendered_items = wanted;
-        self.scroller.update(cx, |scroller, cx| {
-            if wanted > previous && scroller.append(wanted - previous, cx) {
-                return;
+        self.initial_sessions_loaded = true;
+        match self.workbench.sessions.first().map(|meta| meta.id.clone()) {
+            Some(id) => {
+                if let Some(command) = self.workbench.select_session(&id) {
+                    self.dispatch(command, cx);
+                }
+                self.sync_scroller(WorkbenchEffect::RESET, cx);
             }
-            scroller.reset(wanted, cx);
-        });
+            None => {
+                let workspace = self.workbench.primary_workspace.clone();
+                self.create_session(workspace, false, cx);
+            }
+        }
     }
 
-    /// Sends a command to the kernel, surfacing bridge failures in the timeline.
-    fn send(&mut self, command: UserCommand, cx: &mut Context<Self>) {
+    /// Keeps [`MessageScrollerState`] in step with the active [`crate::state::AppState`].
+    ///
+    /// Streaming only remeasures the last row, so the virtual list keeps its smart sticky-bottom
+    /// behaviour instead of yanking a reader who scrolled up back to the tail.
+    fn sync_scroller(&mut self, effect: WorkbenchEffect, cx: &mut Context<Self>) {
+        let wanted = self
+            .workbench
+            .active_state()
+            .map(|state| state.items.len())
+            .unwrap_or(0);
+        if effect.active_scroller_reset {
+            self.rendered_items = wanted;
+            self.scroller
+                .update(cx, |scroller, cx| scroller.reset(wanted, cx));
+            return;
+        }
+        if wanted == self.rendered_items {
+            if effect.active_updated_last && wanted > 0 {
+                self.scroller.update(cx, |scroller, cx| {
+                    scroller.remeasure_items(wanted - 1..wanted, cx);
+                });
+            }
+            return;
+        }
+        if wanted > self.rendered_items && effect.active_appended {
+            let delta = wanted - self.rendered_items;
+            let appended = self
+                .scroller
+                .update(cx, |scroller, cx| scroller.append(delta, cx));
+            self.rendered_items = wanted;
+            if !appended {
+                self.scroller
+                    .update(cx, |scroller, cx| scroller.reset(wanted, cx));
+            }
+            return;
+        }
+        self.rendered_items = wanted;
+        self.scroller
+            .update(cx, |scroller, cx| scroller.reset(wanted, cx));
+    }
+
+    /// Sends one bridge command, surfacing bridge failures as a timeline notice.
+    fn dispatch(&mut self, command: BridgeCommand, _cx: &mut Context<Self>) {
         let Some(bridge) = self.bridge.as_ref() else {
-            self.state
-                .push_notice(NoticeLevel::Error, "agent runtime is not running");
-            self.sync_scroller(cx);
-            cx.notify();
+            if let Some(state) = self.workbench.active_state_mut() {
+                state.push_notice(NoticeLevel::Error, "agent runtime is not running");
+            }
             return;
         };
-        if let Err(error) = bridge.send(command) {
-            self.state.push_notice(NoticeLevel::Error, error);
-            self.sync_scroller(cx);
+        if let Err(error) = bridge.send(command)
+            && let Some(state) = self.workbench.active_state_mut()
+        {
+            state.push_notice(NoticeLevel::Error, error);
         }
+    }
+
+    /// Creates a session in `workspace`, optionally isolated on a git worktree.
+    fn create_session(&mut self, workspace: PathBuf, use_worktree: bool, cx: &mut Context<Self>) {
+        self.dispatch(
+            BridgeCommand::CreateSession {
+                workspace,
+                title: None,
+                use_worktree,
+            },
+            cx,
+        );
         cx.notify();
     }
 
     fn handle_composer_intent(&mut self, intent: ComposerIntent, cx: &mut Context<Self>) {
         match intent {
-            ComposerIntent::Send(text) => match self.state.submit_user_message(&text) {
-                Some(command) => {
-                    self.sync_scroller(cx);
-                    self.send(command, cx);
+            ComposerIntent::Send(text) => {
+                if let Some(command) = self.workbench.submit_user_message(&text) {
+                    self.dispatch(command, cx);
+                    self.sync_scroller(APPENDED, cx);
                 }
-                None => cx.notify(),
-            },
+                cx.notify();
+            }
             ComposerIntent::Stop => self.request_cancel(cx),
             ComposerIntent::None => {}
         }
-        // Keep the compose box focused so the next Enter press lands in it.
     }
 
-    /// Cancels the running turn, if any.
+    /// Cancels the running turn of the active session, if any.
     pub fn request_cancel(&mut self, cx: &mut Context<Self>) {
-        if let Some(command) = self.state.cancel_current_turn() {
-            self.send(command, cx);
+        if let Some(command) = self.workbench.cancel_current_turn() {
+            self.dispatch(command, cx);
+            self.sync_scroller(APPENDED, cx);
         }
-        self.restore_focus(cx);
         cx.notify();
     }
 
     /// The composer's primary button: Send while idle, Stop while a turn runs.
     fn primary_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.is_busy() {
+        let busy = self
+            .workbench
+            .active_state()
+            .is_some_and(|state| state.is_busy());
+        if busy {
             self.request_cancel(cx);
             return;
         }
         let text = self.textarea.read(cx).value().to_string();
-        if let ComposerIntent::Send(text) = crate::views::composer::enter_intent(&text, false) {
+        if let ComposerIntent::Send(text) =
+            crate::views::composer::enter_intent(&text, false, false)
+        {
             self.textarea.update(cx, |state, cx| {
                 state.set_value("", window, cx);
             });
-            if let Some(command) = self.state.submit_user_message(&text) {
-                self.sync_scroller(cx);
-                self.send(command, cx);
+            if let Some(command) = self.workbench.submit_user_message(&text) {
+                self.dispatch(command, cx);
+                self.sync_scroller(APPENDED, cx);
             }
         }
-        self.restore_focus(cx);
         cx.notify();
     }
 
-    /// Approves the pending request.
+    /// Approves the active session's pending request.
     fn approve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(command) = self.state.approve_pending() {
-            self.send(command, cx);
+        if let Some(command) = self.workbench.approve_pending() {
+            self.dispatch(command, cx);
+            self.sync_scroller(APPENDED, cx);
         }
         self.clear_reason_input(window, cx);
     }
 
-    /// Rejects the pending request, forwarding the typed reason when non-blank.
+    /// Rejects the active session's pending request, forwarding a typed reason when non-blank.
     fn reject(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let reason = self.reason_input.read(cx).value().to_string();
         let reason = if reason.trim().is_empty() {
@@ -308,8 +408,9 @@ impl QuenchApp {
         } else {
             Some(reason)
         };
-        if let Some(command) = self.state.reject_pending(reason) {
-            self.send(command, cx);
+        if let Some(command) = self.workbench.reject_pending(reason) {
+            self.dispatch(command, cx);
+            self.sync_scroller(APPENDED, cx);
         }
         self.clear_reason_input(window, cx);
     }
@@ -321,27 +422,111 @@ impl QuenchApp {
         cx.notify();
     }
 
-    /// Re-focuses the root view so `Esc` keeps reaching the `CancelTurn` binding.
-    fn restore_focus(&mut self, _cx: &mut Context<Self>) {}
+    /// Toggles the sidebar.
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.workbench.toggle_sidebar();
+        cx.notify();
+    }
+
+    /// Switches the visible session and resumes its runtime.
+    fn select_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        if let Some(command) = self.workbench.select_session(&session_id) {
+            self.dispatch(command, cx);
+        }
+        self.sync_scroller(WorkbenchEffect::RESET, cx);
+        cx.notify();
+    }
+
+    /// Opens the inline title editor for `session_id`.
+    fn start_rename(&mut self, session_id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self
+            .workbench
+            .session_meta(&session_id)
+            .map(|meta| meta.title.clone())
+            .unwrap_or_default();
+        self.workbench.renaming_session = Some(session_id);
+        self.rename_input.update(cx, |state, cx| {
+            state.set_value(title, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Commits the inline title editor.
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.workbench.renaming_session.clone() else {
+            return;
+        };
+        let title = self.rename_input.read(cx).value().to_string();
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            self.cancel_rename(window, cx);
+            return;
+        }
+        self.dispatch(BridgeCommand::RenameSession { session_id, title }, cx);
+        self.workbench.renaming_session = None;
+        self.rename_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Abandons the inline title editor.
+    fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.renaming_session = None;
+        self.rename_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Asks the bridge to delete `session_id`; a dirty worktree answers with a force prompt.
+    fn delete_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        self.dispatch(
+            BridgeCommand::DeleteSession {
+                session_id,
+                force_worktree: false,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Deletes a session and its dirty worktree after the user confirmed.
+    fn force_delete_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        self.workbench.dirty_delete_prompt = None;
+        self.dispatch(
+            BridgeCommand::DeleteSession {
+                session_id,
+                force_worktree: true,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Leaves the dirty worktree alone.
+    fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        self.workbench.dirty_delete_prompt = None;
+        cx.notify();
+    }
+
+    /// Asks the bridge to open a file in the configured editor.
+    fn open_in_editor(&mut self, raw_path: &str, line: Option<u32>, cx: &mut Context<Self>) {
+        let path = self.workbench.resolve_editor_path(raw_path);
+        self.dispatch(BridgeCommand::OpenInEditor { path, line }, cx);
+    }
 
     fn toggle_card(&mut self, call_id: &str, cx: &mut Context<Self>) {
-        if self.state.tool_card(call_id).is_some() {
-            self.state.toggle_tool_card(call_id);
+        if let Some(state) = self.workbench.active_state_mut()
+            && state.tool_card(call_id).is_some()
+        {
+            state.toggle_tool_card(call_id);
             cx.notify();
         }
     }
 
-    /// Opens the native directory picker; on success the bridge restarts on the new workspace.
+    /// Opens the native directory picker; on success a session starts in the chosen workspace.
     fn switch_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.is_busy() {
-            self.state.push_notice(
-                NoticeLevel::Warning,
-                "finish or cancel the running turn before switching workspace",
-            );
-            self.sync_scroller(cx);
-            cx.notify();
-            return;
-        }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -363,53 +548,84 @@ impl QuenchApp {
                 }
             };
             if let Some(path) = picked {
-                let _ = this.update_in(cx, |app, window, cx| {
-                    app.restart_bridge_on(path, window, cx);
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    app.on_workspace_picked(path, cx);
                 });
             }
         })
         .detach();
     }
 
-    /// Restarts the kernel on `workspace`, resetting timeline, usage and approval state.
-    fn restart_bridge_on(
-        &mut self,
-        workspace: PathBuf,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(bridge) = self.bridge.take() {
-            bridge.shutdown();
-        }
-        self.events = None;
-        self.pump = None;
-        self.config = AgentConfig::from_env_in(workspace.clone());
-        self.state.reset_for_workspace(workspace);
-        self.rendered_items = self.state.items.len();
-        self.startup_error = None;
-        self.scroller
-            .update(cx, |scroller, cx| scroller.reset(0, cx));
-
-        match TokioAgentBridge::start(self.config.clone()) {
-            Ok((bridge, events)) => {
-                self.bridge = Some(bridge);
-                self.events = Some(events);
-                self.spawn_pump(cx);
-            }
-            Err(error) => {
-                let message = format!("failed to start the agent runtime: {error}");
-                self.state.push_notice(NoticeLevel::Error, message.clone());
-                self.startup_error = Some(message);
-            }
-        }
-        self.sync_scroller(cx);
-        self.restore_focus(cx);
-        cx.notify();
+    /// Starts a session in the picked workspace and probes its git state.
+    fn on_workspace_picked(&mut self, workspace: PathBuf, cx: &mut Context<Self>) {
+        self.workbench.primary_workspace = workspace.clone();
+        self.workbench.worktree_available = false;
+        self.dispatch(
+            BridgeCommand::ProbeWorkspaceGit {
+                workspace: workspace.clone(),
+            },
+            cx,
+        );
+        self.create_session(workspace, false, cx);
     }
 
-    /// Read-only access to the view model.
-    pub fn state(&self) -> &AppState {
-        &self.state
+    /// Read-only access to the workbench view model.
+    pub fn workbench(&self) -> &WorkbenchState {
+        &self.workbench
+    }
+
+    /// Callbacks the sidebar reports intents through.
+    fn sidebar_actions(&self, weak: WeakEntity<Self>) -> SidebarActions {
+        fn with(
+            weak: WeakEntity<QuenchApp>,
+            run: impl Fn(&mut QuenchApp, SessionId, &mut Window, &mut Context<QuenchApp>) + 'static,
+        ) -> crate::views::sidebar::SessionCallback {
+            std::rc::Rc::new(move |value: SessionId, window: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |app, cx| run(app, value, window, cx));
+            })
+        }
+
+        fn plain(
+            weak: WeakEntity<QuenchApp>,
+            run: impl Fn(&mut QuenchApp, &mut Window, &mut Context<QuenchApp>) + 'static,
+        ) -> crate::views::sidebar::SidebarCallback {
+            std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |app, cx| run(app, window, cx));
+            })
+        }
+
+        SidebarActions {
+            create_normal: plain(weak.clone(), |app, _window, cx| {
+                let workspace = app.workbench.primary_workspace.clone();
+                app.create_session(workspace, false, cx);
+            }),
+            create_worktree: plain(weak.clone(), |app, _window, cx| {
+                let workspace = app.workbench.primary_workspace.clone();
+                app.create_session(workspace, true, cx);
+            }),
+            collapse: plain(weak.clone(), |app, _window, cx| app.toggle_sidebar(cx)),
+            select: with(weak.clone(), |app, id, _window, cx| {
+                app.select_session(id, cx);
+            }),
+            start_rename: with(weak.clone(), |app, id, window, cx| {
+                app.start_rename(id, window, cx);
+            }),
+            commit_rename: with(weak.clone(), |app, id, window, cx| {
+                if app.workbench.renaming_session.as_ref() == Some(&id) {
+                    app.commit_rename(window, cx);
+                }
+            }),
+            cancel_rename: plain(weak.clone(), |app, window, cx| {
+                app.cancel_rename(window, cx);
+            }),
+            delete: with(weak.clone(), |app, id, _window, cx| {
+                app.delete_session(id, cx);
+            }),
+            force_delete: with(weak.clone(), |app, id, _window, cx| {
+                app.force_delete_session(id, cx);
+            }),
+            cancel_delete: plain(weak, |app, _window, cx| app.cancel_delete(cx)),
+        }
     }
 }
 
@@ -426,30 +642,70 @@ impl Render for QuenchApp {
         let theme = cx.theme().clone();
         let weak = cx.weak_entity();
 
-        let switch_handle = weak.clone();
-        let usage = crate::views::top_bar::TokenUsage::from_state(&self.state);
-        let workspace_display = self.state.workspace.display().to_string();
+        let active_state = self.workbench.active_state();
+        let workspace_display = active_state
+            .map(|state| state.workspace.display().to_string())
+            .or_else(|| {
+                self.workbench
+                    .active_meta()
+                    .map(|meta| meta.workspace.display().to_string())
+            })
+            .unwrap_or_else(|| self.workbench.primary_workspace.display().to_string());
+        let model = active_state
+            .map(|state| state.model.clone())
+            .unwrap_or_else(|| self.workbench.default_model.clone());
+        let agent_state = active_state
+            .map(|state| state.agent_state)
+            .unwrap_or(AgentState::Idle);
+        let busy = active_state.is_some_and(|state| state.is_busy());
+        let usage = active_state
+            .map(TokenUsage::from_state)
+            .unwrap_or(TokenUsage {
+                prompt: 0,
+                completion: 0,
+            });
+        let branch = self
+            .workbench
+            .active_meta()
+            .and_then(|meta| meta.worktree_branch.clone());
+        let items = active_state
+            .map(|state| state.items.clone())
+            .unwrap_or_default();
+        let pending = active_state.and_then(|state| state.pending_approval.clone());
+        let sidebar_visible = !self.workbench.sidebar_collapsed;
+
+        let toggle_handle = weak.clone();
         let top_bar = crate::views::top_bar::render(
             &workspace_display,
-            &self.state.model,
-            self.state.agent_state,
+            branch.as_deref(),
+            &model,
+            agent_state,
             usage,
-            move |window: &mut Window, cx: &mut App| {
-                let _ = switch_handle.update(cx, |app, cx| {
-                    app.switch_workspace(window, cx);
-                });
+            move |_window: &mut Window, cx: &mut App| {
+                let _ = toggle_handle.update(cx, |app, cx| app.toggle_sidebar(cx));
+            },
+            {
+                let switch_handle = weak.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    let _ = switch_handle.update(cx, |app, cx| app.switch_workspace(window, cx));
+                }
             },
             &theme,
         );
 
-        let toggle_handle = weak.clone();
-        let items = self.state.items.clone();
+        let toggle_card_handle = weak.clone();
+        let open_timeline_handle = weak.clone();
         let timeline = crate::views::timeline::render(
             &items,
             self.scroller.clone(),
             move |index: usize, _window: &mut Window, cx: &mut App| {
-                let _ = toggle_handle.update(cx, |app, cx| {
-                    if let Some(call_id) = app.state.items.get(index).and_then(card_call_id) {
+                let _ = toggle_card_handle.update(cx, |app, cx| {
+                    let call_id = app
+                        .workbench
+                        .active_state()
+                        .and_then(|state| state.items.get(index))
+                        .and_then(card_call_id);
+                    if let Some(call_id) = call_id {
                         app.toggle_card(&call_id, cx);
                     }
                 });
@@ -457,48 +713,70 @@ impl Render for QuenchApp {
             move |text: String, cx: &mut App| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             },
+            move |path: String, line: Option<u32>, _window: &mut Window, cx: &mut App| {
+                let _ = open_timeline_handle.update(cx, |app, cx| {
+                    app.open_in_editor(&path, line, cx);
+                });
+            },
             &theme,
         );
 
         let primary_handle = weak.clone();
         let composer = crate::views::composer::render(
             self.textarea.clone(),
-            self.state.is_busy(),
+            busy,
             move |window: &mut Window, cx: &mut App| {
-                let _ = primary_handle.update(cx, |app, cx| {
-                    app.primary_action(window, cx);
-                });
+                let _ = primary_handle.update(cx, |app, cx| app.primary_action(window, cx));
             },
             &theme,
         );
 
-        let approval = self.state.pending_approval.as_ref().map(|request| {
+        let approval = pending.as_ref().map(|request| {
             let approve_handle = weak.clone();
             let reject_handle = weak.clone();
             let cancel_handle = weak.clone();
+            let open_handle = weak.clone();
             crate::views::approval::render(
                 request,
                 self.reason_input.clone(),
                 move |window: &mut Window, cx: &mut App| {
-                    let _ = approve_handle.update(cx, |app, cx| {
-                        app.approve(window, cx);
-                    });
+                    let _ = approve_handle.update(cx, |app, cx| app.approve(window, cx));
                 },
                 move |window: &mut Window, cx: &mut App| {
-                    let _ = reject_handle.update(cx, |app, cx| {
-                        app.reject(window, cx);
-                    });
+                    let _ = reject_handle.update(cx, |app, cx| app.reject(window, cx));
                 },
                 move |_window: &mut Window, cx: &mut App| {
-                    let _ = cancel_handle.update(cx, |app, cx| {
-                        app.request_cancel(cx);
-                    });
+                    let _ = cancel_handle.update(cx, |app, cx| app.request_cancel(cx));
+                },
+                move |path: String, line: Option<u32>, _window: &mut Window, cx: &mut App| {
+                    let _ = open_handle.update(cx, |app, cx| app.open_in_editor(&path, line, cx));
                 },
                 &theme,
             )
         });
 
+        let sidebar = sidebar_visible.then(|| {
+            let actions = self.sidebar_actions(weak.clone());
+            crate::views::sidebar::render(
+                &self.workbench,
+                self.rename_input.clone(),
+                actions,
+                &theme,
+            )
+        });
+
         let app_handle = cx.weak_entity();
+        let column = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .child(top_bar)
+            .child(div().flex_1().min_h(px(0.0)).w_full().child(timeline))
+            .children(approval)
+            .child(composer);
+
         div()
             .id("quench-root")
             .key_context("Quench")
@@ -509,13 +787,11 @@ impl Render for QuenchApp {
                 });
             })
             .flex()
-            .flex_col()
+            .flex_row()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(top_bar)
-            .child(div().flex_1().min_h(px(0.0)).w_full().child(timeline))
-            .children(approval)
-            .child(composer)
+            .children(sidebar)
+            .child(column)
     }
 }

@@ -102,6 +102,7 @@ pub fn render(
     on_approve: impl Fn(&mut Window, &mut App) + 'static,
     on_reject: impl Fn(&mut Window, &mut App) + 'static,
     on_cancel: impl Fn(&mut Window, &mut App) + 'static,
+    on_open_editor: impl Fn(String, Option<u32>, &mut Window, &mut App) + 'static,
     theme: &Theme,
 ) -> impl IntoElement {
     let theme = theme.clone();
@@ -110,6 +111,7 @@ pub fn render(
     let (tool_name, body) = match &request.kind {
         ApprovalKind::Diff { tool_name, preview } => {
             let lines = parse_unified_diff(&preview.unified_diff);
+            let display_path = preview.display_path.clone();
             let total = lines.len();
             let mut list = div()
                 .id("approval-diff")
@@ -147,7 +149,7 @@ pub fn render(
                             .items_center()
                             .gap_3()
                             .child(
-                                Label::new(preview.display_path.clone())
+                                Label::new(display_path.clone())
                                     .text_sm()
                                     .text_color(theme.foreground),
                             )
@@ -155,6 +157,15 @@ pub fn render(
                                 Label::new(diff_badge(&preview.unified_diff))
                                     .text_sm()
                                     .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                Button::new("open-diff-editor")
+                                    .label("Open in Editor")
+                                    .small()
+                                    .outline()
+                                    .on_click(move |_, window, cx| {
+                                        on_open_editor(display_path.clone(), None, window, cx)
+                                    }),
                             ),
                     )
                     .child(

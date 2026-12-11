@@ -1,10 +1,12 @@
-//! Quench desktop shell (Milestone 2): the four-region workbench over the agent kernel.
+//! Quench desktop shell: collapsible session sidebar next to the four-region workbench.
 //!
 //! Architectural contract (see `AGENTS.md`):
 //! - this crate is the only one allowed to depend on `gpui-kit`;
-//! - it talks to the kernel exclusively through [`quench_core::AgentHandle`] channels exposed by
-//!   [`bridge::TokioAgentBridge`] — no LLM calls, no file IO, no shell commands here;
-//! - the kernel runs on its own OS thread so the GPUI render thread is never blocked;
+//! - it talks to the kernel exclusively through [`BridgeCommand`] / [`BridgeEvent`] over
+//!   [`TokioAgentBridge`] — no LLM calls, no file IO, no shell commands and no direct
+//!   `quench-tools` dependency here;
+//! - every [`quench_core::AgentRuntime`], session persistence write and git worktree operation
+//!   lives on a background OS thread (`quench-tokio-runtime`) so GPUI never blocks;
 //! - every piece of view logic that can be unit-tested lives in [`state`], which is GPUI-free.
 
 pub mod app;
@@ -15,5 +17,8 @@ pub mod views;
 pub use app::{
     CancelTurn, QuenchApp, WINDOW_HEIGHT, WINDOW_TITLE, WINDOW_WIDTH, init, window_options,
 };
-pub use bridge::{RUNTIME_THREAD_NAME, TokioAgentBridge};
-pub use state::{AppState, ReduceEffect, TimelineItem, ToolCardStatus};
+pub use bridge::{BridgeCommand, BridgeEvent, RUNTIME_THREAD_NAME, TokioAgentBridge};
+pub use state::{
+    AppState, DirtyDeletePrompt, NoticeLevel, ReduceEffect, SidebarStatus, TimelineItem,
+    ToolCardStatus, WorkbenchEffect, WorkbenchState,
+};

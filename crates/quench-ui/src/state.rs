@@ -8,11 +8,19 @@
 //! The only side effect an intent method has is returning the [`UserCommand`] the caller must hand
 //! to [`crate::bridge::TokioAgentBridge::send`]; nothing here talks to the kernel or the disk.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use quench_core::{AgentEvent, AgentState, ApprovalDecision, ApprovalRequest, TurnId, UserCommand};
+use quench_core::session::DEFAULT_SESSION_TITLE;
+
+use quench_core::{
+    AgentEvent, AgentState, ApprovalDecision, ApprovalRequest, SessionId, SessionMeta,
+    SessionRecord, TurnId, UserCommand, WorktreeDiffSummary,
+};
 use serde_json::Value;
+
+use crate::bridge::{BridgeCommand, BridgeEvent};
 
 /// Character ceiling for one tool's streamed command output, so a chatty command cannot grow the
 /// session without bound. Applied to the retained text, the rest is dropped and reported.
@@ -72,6 +80,7 @@ pub enum NoticeLevel {
 }
 
 /// One row in the conversation timeline.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimelineItem {
     /// A message the user sent.
@@ -104,6 +113,10 @@ pub enum TimelineItem {
         tool_name: String,
         /// One-line, human readable argument summary.
         summary: String,
+        /// File the tool targets, when the arguments name one.
+        file_path: Option<String>,
+        /// 1-based line inside `file_path`, when the arguments name one.
+        line: Option<u32>,
         /// Pretty-printed JSON arguments.
         arguments_pretty: String,
         /// Current status.
@@ -300,7 +313,34 @@ pub fn diff_stats(diff: &str) -> (usize, usize) {
     (additions, deletions)
 }
 
-/// Extracts a short readable summary from a tool call's JSON arguments.
+/// Extracts `(path, line)` from the arguments of file-oriented tools.
+///
+/// Accepts both the `path` and `file_path` argument spellings and both the `start_line` and
+/// `line` line arguments; a line is only reported when it is 1-based. Returns `None` when the
+/// tool is not file-oriented or the arguments carry no usable path, so timeline cards can fall
+/// back to a plain text summary.
+pub fn extract_file_target(tool_name: &str, arguments: &Value) -> Option<(String, Option<u32>)> {
+    let supported = matches!(
+        tool_name,
+        "read_file" | "edit_file" | "write_file" | "grep_search"
+    );
+    if !supported {
+        return None;
+    }
+    let path = ["path", "file_path"]
+        .iter()
+        .find_map(|key| arguments.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|path| !path.is_empty())?;
+    let line = ["start_line", "line"]
+        .iter()
+        .find_map(|key| arguments.get(*key).and_then(Value::as_u64))
+        .and_then(|line| u32::try_from(line).ok())
+        .filter(|line| *line >= 1);
+    Some((path.to_string(), line))
+}
+
+/// Builds the short argument summary shown on a tool card.
 ///
 /// Prefers the fields that identify the target of the call (`path`, `command`, `pattern`, ...)
 /// and falls back to a compact JSON rendering of the whole object.
@@ -365,6 +405,12 @@ pub struct AppState {
     pub items: Vec<TimelineItem>,
     /// Approval the kernel is currently blocked on, if any.
     pub pending_approval: Option<ApprovalRequest>,
+    /// Branch of the isolated worktree backing this session, when it has one.
+    pub worktree_branch: Option<String>,
+    /// Last computed worktree diff summary, when one was requested.
+    pub worktree_diff: Option<WorktreeDiffSummary>,
+    /// Whether the last turn failed; shown as an error badge in the sidebar.
+    pub has_error: bool,
     next_id: ItemId,
 }
 
@@ -379,10 +425,150 @@ impl AppState {
             completion_tokens: 0,
             items: Vec::new(),
             pending_approval: None,
+            worktree_branch: None,
+            worktree_diff: None,
+            has_error: false,
             next_id: 1,
         }
     }
 
+    /// Rebuilds a session from its persisted metadata and transcript.
+    ///
+    /// The reducer state is replayed from the append-only record log, so a reopened session shows
+    /// the same turns, tool cards, notices and token counters it had when it was last closed.
+    pub fn from_meta_and_records(meta: &SessionMeta, records: &[SessionRecord]) -> Self {
+        let mut state = Self::new(meta.workspace.clone(), meta.model.clone());
+        state.worktree_branch = meta.worktree_branch.clone();
+        state.prompt_tokens = meta.prompt_tokens;
+        state.completion_tokens = meta.completion_tokens;
+        // Usage records are only replayed when the metadata carries no counters, so the two
+        // sources are never summed twice.
+        let replay_usage = meta.prompt_tokens == 0 && meta.completion_tokens == 0;
+
+        for record in records {
+            match record {
+                SessionRecord::UserMessage { content, .. } => {
+                    let id = state.alloc_id();
+                    state.items.push(TimelineItem::UserMessage {
+                        id,
+                        text: content.clone(),
+                    });
+                }
+                SessionRecord::AssistantMessage {
+                    turn_id, content, ..
+                } => {
+                    if content.trim().is_empty() {
+                        continue;
+                    }
+                    let id = state.alloc_id();
+                    state.items.push(TimelineItem::AssistantMessage {
+                        id,
+                        turn_id: *turn_id,
+                        text: content.clone(),
+                        streaming: false,
+                    });
+                }
+                SessionRecord::ToolCallRequested {
+                    turn_id,
+                    call_id,
+                    tool_name,
+                    arguments,
+                    ..
+                } => {
+                    let (file_path, line) = match extract_file_target(tool_name, arguments) {
+                        Some((path, line)) => (Some(path), line),
+                        None => (None, None),
+                    };
+                    let id = state.alloc_id();
+                    state.items.push(TimelineItem::ToolCallCard {
+                        id,
+                        turn_id: *turn_id,
+                        call_id: call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        summary: summarize_arguments(tool_name, arguments),
+                        file_path,
+                        line,
+                        arguments_pretty: pretty_arguments(arguments),
+                        status: ToolCardStatus::Running,
+                        expanded: false,
+                        duration_ms: None,
+                        output: String::new(),
+                        command_output: String::new(),
+                        command_output_truncated: false,
+                        started_at: None,
+                    });
+                }
+                SessionRecord::ApprovalResolved {
+                    call_id, decision, ..
+                } => {
+                    let status = match decision {
+                        ApprovalDecision::Approve => ToolCardStatus::Running,
+                        ApprovalDecision::Reject { .. } => ToolCardStatus::Rejected,
+                    };
+                    state.set_card_status(call_id, status);
+                }
+                SessionRecord::ToolCallFinished {
+                    call_id,
+                    output,
+                    is_error,
+                    ..
+                } => {
+                    let status = if *is_error {
+                        ToolCardStatus::Failed
+                    } else {
+                        ToolCardStatus::Succeeded
+                    };
+                    if let Some(index) = state.tool_card_index(call_id)
+                        && let TimelineItem::ToolCallCard {
+                            status: card_status,
+                            output: card_output,
+                            ..
+                        } = &mut state.items[index]
+                    {
+                        *card_status = status;
+                        card_output.clone_from(output);
+                    }
+                }
+                SessionRecord::UsageUpdated {
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
+                } => {
+                    if replay_usage {
+                        state.prompt_tokens += u64::from(*prompt_tokens);
+                        state.completion_tokens += u64::from(*completion_tokens);
+                    }
+                }
+                SessionRecord::TurnCancelled { turn_id, .. } => {
+                    for item in &mut state.items {
+                        if let TimelineItem::ToolCallCard {
+                            turn_id: card_turn,
+                            status,
+                            ..
+                        } = item
+                            && card_turn == turn_id
+                            && status.is_pending()
+                        {
+                            *status = ToolCardStatus::Cancelled;
+                        }
+                    }
+                    state.push_notice(NoticeLevel::Warning, format!("turn {turn_id}: cancelled"));
+                }
+                SessionRecord::Error {
+                    turn_id, message, ..
+                } => {
+                    state.has_error = true;
+                    let text = match turn_id {
+                        Some(turn_id) => format!("turn {turn_id}: {message}"),
+                        None => message.clone(),
+                    };
+                    state.push_notice(NoticeLevel::Error, text);
+                }
+            }
+        }
+
+        state
+    }
     /// Total tokens reported so far.
     pub fn total_tokens(&self) -> u64 {
         self.prompt_tokens + self.completion_tokens
@@ -427,6 +613,7 @@ impl AppState {
             id,
             text: text.to_string(),
         });
+        self.has_error = false;
         Some(UserCommand::SendMessage {
             content: text.to_string(),
         })
@@ -458,8 +645,12 @@ impl AppState {
         match event {
             AgentEvent::StateChanged { state } => {
                 let changed = self.agent_state != state;
+                let thinking = state == AgentState::Thinking;
                 self.agent_state = state;
-                if changed {
+                if thinking {
+                    self.has_error = false;
+                }
+                if changed || thinking {
                     ReduceEffect::REPAINT
                 } else {
                     ReduceEffect::NONE
@@ -500,6 +691,8 @@ impl AppState {
                 self.seal_streaming();
                 let summary = summarize_arguments(&tool_name, &arguments);
                 let arguments_pretty = pretty_arguments(&arguments);
+                let (file_path, line) = extract_file_target(&tool_name, &arguments)
+                    .map_or((None, None), |(path, line)| (Some(path), line));
                 let id = self.alloc_id();
                 self.push_item(TimelineItem::ToolCallCard {
                     id,
@@ -507,6 +700,8 @@ impl AppState {
                     call_id,
                     tool_name,
                     summary,
+                    file_path,
+                    line,
                     arguments_pretty,
                     status: ToolCardStatus::Running,
                     expanded: false,
@@ -671,6 +866,7 @@ impl AppState {
                 )
             }
             AgentEvent::Error { turn_id, message } => {
+                self.has_error = true;
                 let mut effect = ReduceEffect::NONE;
                 if self.seal_streaming() {
                     effect = ReduceEffect::UPDATED;
@@ -792,6 +988,425 @@ impl AppState {
     /// Snapshot of the timeline for the virtual list (row count).
     pub fn item_count(&self) -> usize {
         self.items.len()
+    }
+}
+
+/// Status light the sidebar shows next to one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarStatus {
+    /// Nothing is running and nothing is waiting.
+    Idle,
+    /// A turn is thinking, executing a tool or winding down.
+    Running,
+    /// The agent is blocked on a user approval.
+    AwaitingApproval,
+    /// The last turn failed and the session is idle again.
+    Error,
+}
+
+/// A delete request that has to be confirmed because the worktree is dirty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirtyDeletePrompt {
+    /// Session the user tried to delete.
+    pub session_id: SessionId,
+    /// Worktree the delete would remove.
+    pub worktree_path: PathBuf,
+    /// Short `git status` excerpt explaining why confirmation is needed.
+    pub status: String,
+}
+
+/// What the shell has to do after one workbench transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkbenchEffect {
+    /// Something visible changed.
+    pub repaint: bool,
+    /// The active session changed and the timeline list must be rebuilt.
+    pub active_scroller_reset: bool,
+    /// One row was appended to the active timeline.
+    pub active_appended: bool,
+    /// The last row of the active timeline changed (streamed text).
+    pub active_updated_last: bool,
+}
+
+impl WorkbenchEffect {
+    /// Nothing observable changed.
+    pub const NONE: Self = Self {
+        repaint: false,
+        active_scroller_reset: false,
+        active_appended: false,
+        active_updated_last: false,
+    };
+
+    /// A repaint is enough.
+    pub const REPAINT: Self = Self {
+        repaint: true,
+        active_scroller_reset: false,
+        active_appended: false,
+        active_updated_last: false,
+    };
+
+    /// The active timeline must be rebuilt from scratch.
+    pub const RESET: Self = Self {
+        repaint: true,
+        active_scroller_reset: true,
+        active_appended: false,
+        active_updated_last: false,
+    };
+}
+
+impl Default for WorkbenchEffect {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+/// Drops the timeline moves of a session that is not on screen.
+///
+/// A background session may append and stream freely; the shell only needs a repaint so the
+/// sidebar badge stays current, never a scroller reset or an append to the visible list.
+fn session_effect(active: bool, effect: ReduceEffect) -> WorkbenchEffect {
+    WorkbenchEffect {
+        repaint: effect.repaint,
+        active_scroller_reset: false,
+        active_appended: active && effect.appended,
+        active_updated_last: active && effect.updated_last,
+    }
+}
+
+/// Title derived from the first prompt of a session, mirroring the store's convention.
+fn derive_session_title(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if line.is_empty() {
+        return DEFAULT_SESSION_TITLE.to_string();
+    }
+    let mut title: String = line.chars().take(48).collect();
+    if line.chars().count() > 48 {
+        title.push('…');
+    }
+    title
+}
+
+/// Every session the workbench knows about plus the one shown in the main column.
+///
+/// The shell owns exactly one of these. It is GPUI-free, so the multi-session rules (background
+/// streams, sidebar badges, delete confirmation, editor path resolution) are unit tested headless.
+#[derive(Debug)]
+pub struct WorkbenchState {
+    /// Persisted metadata, newest first.
+    pub sessions: Vec<SessionMeta>,
+    /// Session whose timeline is displayed.
+    pub active_session_id: Option<SessionId>,
+    /// Hydrated view model per session.
+    pub states: HashMap<SessionId, AppState>,
+    /// Repository the shell started from.
+    pub primary_workspace: PathBuf,
+    /// Model new sessions start with.
+    pub default_model: String,
+    /// Whether the left sidebar is collapsed.
+    pub sidebar_collapsed: bool,
+    /// Whether the primary workspace is a git repository (enables "+ Worktree").
+    pub worktree_available: bool,
+    /// Session whose title is being edited inline.
+    pub renaming_session: Option<SessionId>,
+    /// Delete waiting for a forced confirmation.
+    pub dirty_delete_prompt: Option<DirtyDeletePrompt>,
+}
+
+impl WorkbenchState {
+    /// Creates an empty workbench bound to `primary_workspace`.
+    pub fn new(primary_workspace: impl Into<PathBuf>, default_model: impl Into<String>) -> Self {
+        Self {
+            sessions: Vec::new(),
+            active_session_id: None,
+            states: HashMap::new(),
+            primary_workspace: primary_workspace.into(),
+            default_model: default_model.into(),
+            sidebar_collapsed: false,
+            worktree_available: false,
+            renaming_session: None,
+            dirty_delete_prompt: None,
+        }
+    }
+
+    /// Metadata of one known session.
+    pub fn session_meta(&self, id: &SessionId) -> Option<&SessionMeta> {
+        self.sessions.iter().find(|meta| &meta.id == id)
+    }
+
+    /// Metadata of the session on screen.
+    pub fn active_meta(&self) -> Option<&SessionMeta> {
+        self.session_meta(self.active_session_id.as_ref()?)
+    }
+
+    /// View model of the session on screen, once it has been hydrated.
+    pub fn active_state(&self) -> Option<&AppState> {
+        self.states.get(self.active_session_id.as_ref()?)
+    }
+
+    /// Mutable view model of the session on screen.
+    pub fn active_state_mut(&mut self) -> Option<&mut AppState> {
+        let id = self.active_session_id.clone()?;
+        self.states.get_mut(&id)
+    }
+
+    /// Flips the sidebar.
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+    }
+
+    /// Sidebar badge of one session.
+    pub fn session_status(&self, id: &SessionId) -> SidebarStatus {
+        let Some(state) = self.states.get(id) else {
+            return SidebarStatus::Idle;
+        };
+        if state.agent_state == AgentState::AwaitingApproval || state.pending_approval.is_some() {
+            SidebarStatus::AwaitingApproval
+        } else if matches!(
+            state.agent_state,
+            AgentState::Thinking | AgentState::ExecutingTool | AgentState::Cancelling
+        ) {
+            SidebarStatus::Running
+        } else if state.has_error {
+            SidebarStatus::Error
+        } else {
+            SidebarStatus::Idle
+        }
+    }
+
+    /// Makes `id` the session on screen and asks the bridge to open (resume) it.
+    ///
+    /// Opening is idempotent on the bridge side and also restarts the runtime of a closed
+    /// session, so a freshly selected session can accept commands immediately.
+    pub fn select_session(&mut self, id: &SessionId) -> Option<BridgeCommand> {
+        self.session_meta(id)?;
+        self.active_session_id = Some(id.clone());
+        self.renaming_session = None;
+        self.dirty_delete_prompt = None;
+        Some(BridgeCommand::OpenSession {
+            session_id: id.clone(),
+        })
+    }
+
+    /// Reduces one bridge event, keeping background sessions out of the active timeline.
+    pub fn apply_bridge_event(&mut self, event: BridgeEvent) -> WorkbenchEffect {
+        match event {
+            BridgeEvent::SessionsLoaded { sessions } => {
+                self.sessions = sessions;
+                if let Some(active) = self.active_session_id.clone()
+                    && self.session_meta(&active).is_none()
+                {
+                    self.active_session_id = None;
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::SessionCreated { meta } => {
+                self.active_session_id = Some(meta.id.clone());
+                self.upsert_meta(meta);
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::SessionOpened { meta, records } => {
+                let state = AppState::from_meta_and_records(&meta, &records);
+                let activate = self
+                    .active_session_id
+                    .as_ref()
+                    .is_none_or(|active| active == &meta.id);
+                self.states.insert(meta.id.clone(), state);
+                self.upsert_meta(meta.clone());
+                if activate {
+                    self.active_session_id = Some(meta.id);
+                    WorkbenchEffect::RESET
+                } else {
+                    WorkbenchEffect::REPAINT
+                }
+            }
+            BridgeEvent::SessionUpdated { meta } => {
+                self.upsert_meta(meta);
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::SessionDeleted { session_id } => {
+                self.sessions.retain(|meta| meta.id != session_id);
+                self.states.remove(&session_id);
+                if self
+                    .dirty_delete_prompt
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.session_id == session_id)
+                {
+                    self.dirty_delete_prompt = None;
+                }
+                if self.renaming_session.as_ref() == Some(&session_id) {
+                    self.renaming_session = None;
+                }
+                if self.active_session_id.as_ref() == Some(&session_id) {
+                    self.active_session_id = self.sessions.first().map(|meta| meta.id.clone());
+                    return WorkbenchEffect::RESET;
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::DeleteNeedsForce {
+                session_id,
+                worktree_path,
+                status,
+            } => {
+                self.dirty_delete_prompt = Some(DirtyDeletePrompt {
+                    session_id,
+                    worktree_path,
+                    status,
+                });
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::WorkspaceGitStatus {
+                workspace,
+                is_git_repo,
+            } => {
+                let touches_active = self
+                    .active_state()
+                    .is_some_and(|state| state.workspace == workspace);
+                if workspace == self.primary_workspace || touches_active {
+                    self.worktree_available = is_git_repo;
+                    return WorkbenchEffect::REPAINT;
+                }
+                WorkbenchEffect::NONE
+            }
+            BridgeEvent::WorktreeDiffLoaded {
+                session_id,
+                summary,
+            } => {
+                if let Some(state) = self.states.get_mut(&session_id) {
+                    state.worktree_diff = Some(summary);
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::Agent { session_id, event } => {
+                self.ensure_state(&session_id);
+                let active = self.active_session_id.as_ref() == Some(&session_id);
+                let usage = matches!(&event, AgentEvent::UsageUpdated { .. });
+                let effect = match self.states.get_mut(&session_id) {
+                    Some(state) => state.apply_event(event),
+                    None => ReduceEffect::NONE,
+                };
+                if usage
+                    && let Some(state) = self.states.get(&session_id)
+                    && let Some(meta) = self.sessions.iter_mut().find(|meta| meta.id == session_id)
+                {
+                    meta.prompt_tokens = state.prompt_tokens;
+                    meta.completion_tokens = state.completion_tokens;
+                }
+                session_effect(active, effect)
+            }
+            BridgeEvent::Error {
+                session_id,
+                message,
+            } => {
+                let target = session_id.or_else(|| self.active_session_id.clone());
+                let active = target.is_some() && target == self.active_session_id;
+                if let Some(id) = target {
+                    self.ensure_state(&id);
+                    if let Some(state) = self.states.get_mut(&id) {
+                        state.has_error = true;
+                        let effect = state.push_notice(NoticeLevel::Error, message);
+                        return session_effect(active, effect);
+                    }
+                }
+                if let Some(state) = self.active_state_mut() {
+                    state.has_error = true;
+                    let effect = state.push_notice(NoticeLevel::Error, message);
+                    return session_effect(true, effect);
+                }
+                WorkbenchEffect::REPAINT
+            }
+        }
+    }
+
+    /// Records the prompt locally and returns the command for the active session.
+    pub fn submit_user_message(&mut self, text: &str) -> Option<BridgeCommand> {
+        let session_id = self.active_session_id.clone()?;
+        let command = self
+            .states
+            .get_mut(&session_id)?
+            .submit_user_message(text)?;
+        self.refresh_title(&session_id, text);
+        Some(BridgeCommand::SendAgentCommand {
+            session_id,
+            command,
+        })
+    }
+
+    /// Approves the approval the active session is blocked on.
+    pub fn approve_pending(&mut self) -> Option<BridgeCommand> {
+        self.command_for_active(AppState::approve_pending)
+    }
+
+    /// Rejects the approval the active session is blocked on.
+    pub fn reject_pending(&mut self, reason: Option<String>) -> Option<BridgeCommand> {
+        self.command_for_active(|state| state.reject_pending(reason))
+    }
+
+    /// Cancels the turn the active session is running.
+    pub fn cancel_current_turn(&mut self) -> Option<BridgeCommand> {
+        self.command_for_active(AppState::cancel_current_turn)
+    }
+
+    /// Resolves a tool-reported path against the active session's workspace.
+    pub fn resolve_editor_path(&self, raw_path: &str) -> PathBuf {
+        let path = Path::new(raw_path);
+        if path.is_absolute() {
+            return path.to_path_buf();
+        }
+        let base = self
+            .active_state()
+            .map(|state| state.workspace.clone())
+            .unwrap_or_else(|| self.primary_workspace.clone());
+        base.join(path)
+    }
+
+    fn command_for_active(
+        &mut self,
+        reduce: impl FnOnce(&mut AppState) -> Option<UserCommand>,
+    ) -> Option<BridgeCommand> {
+        let session_id = self.active_session_id.clone()?;
+        let command = reduce(self.states.get_mut(&session_id)?)?;
+        Some(BridgeCommand::SendAgentCommand {
+            session_id,
+            command,
+        })
+    }
+
+    /// Replaces a session's metadata, or inserts it as the newest entry.
+    fn upsert_meta(&mut self, meta: SessionMeta) {
+        match self
+            .sessions
+            .iter_mut()
+            .find(|existing| existing.id == meta.id)
+        {
+            Some(existing) => *existing = meta,
+            None => self.sessions.insert(0, meta),
+        }
+    }
+
+    /// Makes sure a view model exists for `id`, replaying its metadata when it does.
+    fn ensure_state(&mut self, id: &SessionId) {
+        if self.states.contains_key(id) {
+            return;
+        }
+        let state = match self.sessions.iter().find(|meta| &meta.id == id) {
+            Some(meta) => AppState::from_meta_and_records(meta, &[]),
+            None => AppState::new(self.primary_workspace.clone(), self.default_model.clone()),
+        };
+        self.states.insert(id.clone(), state);
+    }
+
+    /// Replaces the placeholder title with one derived from the first prompt.
+    fn refresh_title(&mut self, id: &SessionId, text: &str) {
+        let Some(meta) = self.sessions.iter_mut().find(|meta| &meta.id == id) else {
+            return;
+        };
+        if meta.title == DEFAULT_SESSION_TITLE {
+            meta.title = derive_session_title(text);
+        }
     }
 }
 
@@ -1488,6 +2103,465 @@ mod tests {
         assert_eq!(
             summarize_arguments("custom", &json!({"flag": true})),
             "{\"flag\":true}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod workbench_tests {
+    use super::*;
+    use quench_core::ApprovalKind;
+    use serde_json::json;
+
+    fn meta(id: &str, title: &str) -> SessionMeta {
+        SessionMeta::new(
+            SessionId::new(id).expect("valid session id"),
+            title,
+            PathBuf::from("C:/work"),
+            "deepseek-chat",
+        )
+    }
+
+    #[test]
+    fn extract_file_target_accepts_both_argument_spellings() {
+        assert_eq!(
+            extract_file_target("read_file", &json!({"path": "a.rs", "start_line": 5})),
+            Some(("a.rs".to_string(), Some(5)))
+        );
+        assert_eq!(
+            extract_file_target("edit_file", &json!({"file_path": "src/b.rs", "line": 7})),
+            Some(("src/b.rs".to_string(), Some(7)))
+        );
+        assert_eq!(
+            extract_file_target("write_file", &json!({"file_path": "c.rs"})),
+            Some(("c.rs".to_string(), None))
+        );
+        // 0 is not a 1-based line.
+        assert_eq!(
+            extract_file_target("write_file", &json!({"path": "c.rs", "start_line": 0})),
+            Some(("c.rs".to_string(), None))
+        );
+        // Non file tools and blank paths carry no target.
+        assert_eq!(
+            extract_file_target("run_command", &json!({"path": "c.rs"})),
+            None
+        );
+        assert_eq!(
+            extract_file_target("read_file", &json!({"file_path": "   "})),
+            None
+        );
+    }
+
+    #[test]
+    fn background_agent_events_update_the_sidebar_only() {
+        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
+        let alpha = meta("sess-alpha", "alpha");
+        let beta = meta("sess-beta", "beta");
+        let gamma = meta("sess-gamma", "gamma");
+        workbench.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![gamma.clone(), beta.clone(), alpha.clone()],
+        });
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: alpha.clone(),
+            records: Vec::new(),
+        });
+        assert_eq!(workbench.active_session_id.as_ref(), Some(&alpha.id));
+        assert!(workbench.submit_user_message("first prompt").is_some());
+        let active_rows = workbench.active_state().expect("active state").items.len();
+        assert_eq!(active_rows, 1);
+
+        // A background turn starts: repaint for the badge, but never a timeline move.
+        let effect = workbench.apply_bridge_event(BridgeEvent::Agent {
+            session_id: beta.id.clone(),
+            event: AgentEvent::StateChanged {
+                state: AgentState::Thinking,
+            },
+        });
+        assert!(effect.repaint);
+        assert!(!effect.active_scroller_reset);
+        assert!(!effect.active_appended);
+        assert!(!effect.active_updated_last);
+        assert_eq!(workbench.session_status(&beta.id), SidebarStatus::Running);
+        assert_eq!(workbench.session_status(&alpha.id), SidebarStatus::Idle);
+        assert_eq!(workbench.active_session_id.as_ref(), Some(&alpha.id));
+        assert_eq!(
+            workbench.active_state().expect("active state").items.len(),
+            active_rows
+        );
+
+        // A background approval request turns the badge amber.
+        workbench.apply_bridge_event(BridgeEvent::Agent {
+            session_id: beta.id.clone(),
+            event: AgentEvent::ApprovalPending {
+                request: ApprovalRequest {
+                    turn_id: 1,
+                    call_id: "call-1".to_string(),
+                    kind: ApprovalKind::ToolExecution {
+                        tool_name: "run_command".to_string(),
+                        summary: "cargo test".to_string(),
+                        arguments: json!({ "command": "cargo test" }),
+                    },
+                },
+            },
+        });
+        assert_eq!(
+            workbench.session_status(&beta.id),
+            SidebarStatus::AwaitingApproval
+        );
+        assert_eq!(workbench.active_session_id.as_ref(), Some(&alpha.id));
+
+        // A background error flags the session once it is idle again.
+        let effect = workbench.apply_bridge_event(BridgeEvent::Error {
+            session_id: Some(gamma.id.clone()),
+            message: "provider returned 500".to_string(),
+        });
+        assert!(effect.repaint);
+        assert!(!effect.active_appended);
+        assert_eq!(workbench.session_status(&gamma.id), SidebarStatus::Error);
+        assert!(workbench.states.get(&gamma.id).expect("state").has_error);
+        assert_eq!(workbench.active_session_id.as_ref(), Some(&alpha.id));
+        assert!(!workbench.states.get(&alpha.id).expect("state").has_error);
+    }
+
+    #[test]
+    fn usage_updates_mirror_into_the_session_metadata() {
+        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
+        let alpha = meta("sess-alpha", "alpha");
+        workbench.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![alpha.clone()],
+        });
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: alpha.clone(),
+            records: Vec::new(),
+        });
+        workbench.apply_bridge_event(BridgeEvent::Agent {
+            session_id: alpha.id.clone(),
+            event: AgentEvent::UsageUpdated {
+                turn_id: 1,
+                prompt_tokens: 11,
+                completion_tokens: 4,
+            },
+        });
+        let persisted = workbench.session_meta(&alpha.id).expect("metadata");
+        assert_eq!(persisted.prompt_tokens, 11);
+        assert_eq!(persisted.completion_tokens, 4);
+    }
+
+    #[test]
+    fn from_meta_and_records_restores_transcript_cards_notices_and_usage() {
+        let mut session = meta("sess-1", "persisted");
+        session.worktree_branch = Some("quench/abc".to_string());
+        session.prompt_tokens = 120;
+        session.completion_tokens = 45;
+
+        let records = vec![
+            SessionRecord::UserMessage {
+                timestamp_ms: 1,
+                turn_id: 1,
+                content: "fix the build".to_string(),
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 2,
+                turn_id: 1,
+                content: "On it.".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 3,
+                turn_id: 1,
+                content: String::new(),
+                reasoning_content: Some("thinking".to_string()),
+                tool_calls: Vec::new(),
+            },
+            SessionRecord::ToolCallRequested {
+                timestamp_ms: 4,
+                turn_id: 1,
+                call_id: "call-ok".to_string(),
+                tool_name: "read_file".to_string(),
+                arguments: json!({ "file_path": "src/lib.rs", "start_line": 12 }),
+            },
+            SessionRecord::ApprovalResolved {
+                timestamp_ms: 5,
+                turn_id: 1,
+                call_id: "call-ok".to_string(),
+                tool_name: "read_file".to_string(),
+                decision: ApprovalDecision::Approve,
+            },
+            SessionRecord::ToolCallFinished {
+                timestamp_ms: 6,
+                turn_id: 1,
+                call_id: "call-ok".to_string(),
+                tool_name: "read_file".to_string(),
+                output: "fn main() {}".to_string(),
+                is_error: false,
+            },
+            SessionRecord::ToolCallRequested {
+                timestamp_ms: 7,
+                turn_id: 1,
+                call_id: "call-failed".to_string(),
+                tool_name: "edit_file".to_string(),
+                arguments: json!({ "path": "src/main.rs", "line": 3 }),
+            },
+            SessionRecord::ToolCallFinished {
+                timestamp_ms: 8,
+                turn_id: 1,
+                call_id: "call-failed".to_string(),
+                tool_name: "edit_file".to_string(),
+                output: "anchor not found".to_string(),
+                is_error: true,
+            },
+            SessionRecord::ToolCallRequested {
+                timestamp_ms: 9,
+                turn_id: 2,
+                call_id: "call-rejected".to_string(),
+                tool_name: "write_file".to_string(),
+                arguments: json!({ "path": "README.md" }),
+            },
+            SessionRecord::ApprovalResolved {
+                timestamp_ms: 10,
+                turn_id: 2,
+                call_id: "call-rejected".to_string(),
+                tool_name: "write_file".to_string(),
+                decision: ApprovalDecision::Reject {
+                    reason: Some("not now".to_string()),
+                },
+            },
+            SessionRecord::ToolCallRequested {
+                timestamp_ms: 11,
+                turn_id: 3,
+                call_id: "call-cancelled".to_string(),
+                tool_name: "run_command".to_string(),
+                arguments: json!({ "command": "cargo test" }),
+            },
+            SessionRecord::TurnCancelled {
+                timestamp_ms: 12,
+                turn_id: 3,
+            },
+            SessionRecord::Error {
+                timestamp_ms: 13,
+                turn_id: Some(2),
+                message: "approval rejected".to_string(),
+            },
+            SessionRecord::UsageUpdated {
+                timestamp_ms: 14,
+                turn_id: 1,
+                prompt_tokens: 99,
+                completion_tokens: 1,
+            },
+        ];
+
+        let state = AppState::from_meta_and_records(&session, &records);
+        assert_eq!(state.workspace, PathBuf::from("C:/work"));
+        assert_eq!(state.model, "deepseek-chat");
+        assert_eq!(state.worktree_branch.as_deref(), Some("quench/abc"));
+        // Persisted counters win over replayed usage records: never double counted.
+        assert_eq!(state.prompt_tokens, 120);
+        assert_eq!(state.completion_tokens, 45);
+        assert!(state.has_error);
+        assert_eq!(state.items.len(), 8);
+
+        let cards: Vec<&TimelineItem> = state
+            .items
+            .iter()
+            .filter(|item| item.as_tool_card().is_some())
+            .collect();
+        assert_eq!(cards.len(), 4);
+
+        let ok = &cards[0];
+        assert!(matches!(
+            ok,
+            TimelineItem::ToolCallCard { file_path, line, status, output, .. }
+                if file_path.as_deref() == Some("src/lib.rs")
+                    && *line == Some(12)
+                    && *status == ToolCardStatus::Succeeded
+                    && output == "fn main() {}"
+        ));
+
+        let failed = &cards[1];
+        assert!(matches!(
+            failed,
+            TimelineItem::ToolCallCard { file_path, line, status, .. }
+                if file_path.as_deref() == Some("src/main.rs")
+                    && *line == Some(3)
+                    && *status == ToolCardStatus::Failed
+        ));
+
+        let rejected = &cards[2];
+        assert!(matches!(
+            rejected,
+            TimelineItem::ToolCallCard { status, line, .. }
+                if *status == ToolCardStatus::Rejected && line.is_none()
+        ));
+
+        let cancelled = &cards[3];
+        assert!(matches!(
+            cancelled,
+            TimelineItem::ToolCallCard { status, .. } if *status == ToolCardStatus::Cancelled
+        ));
+
+        let notices = state
+            .items
+            .iter()
+            .filter(|item| matches!(item, TimelineItem::SystemNotice { .. }))
+            .count();
+        assert_eq!(notices, 2);
+        let assistants: Vec<&TimelineItem> = state
+            .items
+            .iter()
+            .filter(|item| item.as_assistant().is_some())
+            .collect();
+        // The empty assistant message (reasoning only) is not rendered as a row.
+        assert_eq!(assistants.len(), 1);
+        assert_eq!(
+            assistants[0].as_assistant(),
+            Some((&1_u64, "On it.", false))
+        );
+    }
+
+    #[test]
+    fn sessions_loaded_created_opened_and_forced_delete_flow() {
+        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
+        let alpha = meta("sess-alpha", "alpha");
+        let beta = meta("sess-beta", "beta");
+        let effect = workbench.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![beta.clone(), alpha.clone()],
+        });
+        assert!(effect.repaint);
+        assert_eq!(workbench.sessions.len(), 2);
+        assert_eq!(workbench.active_session_id, None);
+
+        let command = workbench.select_session(&alpha.id).expect("open command");
+        assert!(matches!(command, BridgeCommand::OpenSession { .. }));
+        assert_eq!(workbench.active_session_id.as_ref(), Some(&alpha.id));
+        assert!(
+            workbench
+                .select_session(&SessionId::new("sess-missing").expect("id"))
+                .is_none()
+        );
+
+        let created = meta("sess-created", DEFAULT_SESSION_TITLE);
+        let effect = workbench.apply_bridge_event(BridgeEvent::SessionCreated {
+            meta: created.clone(),
+        });
+        assert!(effect.repaint);
+        assert_eq!(
+            workbench.sessions.first().map(|meta| meta.id.clone()),
+            Some(created.id.clone())
+        );
+        assert_eq!(workbench.active_session_id.as_ref(), Some(&created.id));
+        assert!(workbench.active_state().is_none());
+
+        let effect = workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: created.clone(),
+            records: Vec::new(),
+        });
+        assert!(effect.active_scroller_reset);
+        assert!(workbench.active_state().is_some());
+
+        let effect = workbench.apply_bridge_event(BridgeEvent::WorkspaceGitStatus {
+            workspace: PathBuf::from("C:/work"),
+            is_git_repo: true,
+        });
+        assert!(effect.repaint);
+        assert!(workbench.worktree_available);
+
+        let diff = WorktreeDiffSummary {
+            base_branch: "main".to_string(),
+            files: Vec::new(),
+            total_insertions: 3,
+            total_deletions: 1,
+        };
+        workbench.apply_bridge_event(BridgeEvent::WorktreeDiffLoaded {
+            session_id: created.id.clone(),
+            summary: diff,
+        });
+        let summary = workbench
+            .active_state()
+            .and_then(|state| state.worktree_diff.as_ref())
+            .expect("diff summary");
+        assert_eq!(summary.total_insertions, 3);
+
+        let effect = workbench.apply_bridge_event(BridgeEvent::DeleteNeedsForce {
+            session_id: created.id.clone(),
+            worktree_path: PathBuf::from("C:/work/.quench/worktrees/sess-created"),
+            status: "?? src/main.rs".to_string(),
+        });
+        assert!(effect.repaint);
+        let prompt = workbench.dirty_delete_prompt.as_ref().expect("prompt");
+        assert_eq!(prompt.session_id, created.id);
+        assert_eq!(prompt.status, "?? src/main.rs");
+
+        let effect = workbench.apply_bridge_event(BridgeEvent::SessionDeleted {
+            session_id: prompt.session_id.clone(),
+        });
+        assert!(effect.active_scroller_reset);
+        assert!(workbench.dirty_delete_prompt.is_none());
+        assert!(!workbench.states.contains_key(&created.id));
+        // The newest remaining session takes over.
+        assert_eq!(workbench.active_session_id.as_ref(), Some(&beta.id));
+    }
+
+    #[test]
+    fn select_session_and_sidebar_toggle_keep_the_active_timeline_clean() {
+        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
+        let alpha = meta("sess-alpha", "alpha");
+        let beta = meta("sess-beta", "beta");
+        workbench.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![beta.clone(), alpha.clone()],
+        });
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: alpha.clone(),
+            records: Vec::new(),
+        });
+        workbench.submit_user_message("alpha prompt");
+
+        assert!(!workbench.sidebar_collapsed);
+        workbench.toggle_sidebar();
+        assert!(workbench.sidebar_collapsed);
+        workbench.toggle_sidebar();
+        assert!(!workbench.sidebar_collapsed);
+
+        // Switching sessions is a clean change: the new session starts without rows.
+        workbench.select_session(&beta.id).expect("open command");
+        assert_eq!(workbench.active_session_id.as_ref(), Some(&beta.id));
+        assert!(workbench.active_state().is_none());
+
+        // Relative tool paths resolve against the active workspace.
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: beta.clone(),
+            records: Vec::new(),
+        });
+        assert_eq!(
+            workbench.resolve_editor_path("src/main.rs"),
+            PathBuf::from("C:/work/src/main.rs")
+        );
+        assert_eq!(
+            workbench.resolve_editor_path("D:/other/file.rs"),
+            PathBuf::from("D:/other/file.rs")
+        );
+        // Custom titles stay untouched, while the placeholder title adopts the first prompt.
+        assert_eq!(
+            workbench
+                .session_meta(&alpha.id)
+                .map(|meta| meta.title.as_str()),
+            Some("alpha")
+        );
+
+        let untitled = meta("sess-untitled", DEFAULT_SESSION_TITLE);
+        workbench.apply_bridge_event(BridgeEvent::SessionCreated {
+            meta: untitled.clone(),
+        });
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: untitled.clone(),
+            records: Vec::new(),
+        });
+        assert!(workbench.submit_user_message("hello untitled").is_some());
+        assert_eq!(
+            workbench
+                .session_meta(&untitled.id)
+                .map(|meta| meta.title.as_str()),
+            Some("hello untitled")
         );
     }
 }
