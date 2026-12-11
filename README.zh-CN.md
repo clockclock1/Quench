@@ -4,6 +4,7 @@
 
 **基于原生 Rust 构建的桌面编程 Agent —— 彻底解耦、路径沙箱、人工审批、会话持久化与 Git Worktree 并发隔离。**
 
+[![Release](https://img.shields.io/github/v/release/clockclock1/Quench?include_prereleases)](https://github.com/clockclock1/Quench/releases)
 [![CI](https://github.com/clockclock1/Quench/actions/workflows/ci.yml/badge.svg)](https://github.com/clockclock1/Quench/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-2024%20%7C%201.85%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
@@ -17,7 +18,7 @@
 
 ---
 
-Quench 是一个采用原生 Rust 打造的桌面编程 Agent，在架构上严格隔离内核状态机、沙箱工具集与前端界面。**Milestone 1–3** 已完整交付异步非阻塞内核与 JSONL 会话持久化、五类安全加固工具与 Git Worktree 任务隔离、交互式终端测试壳（`quench-cli`）、基于 **GPUI + `gpui-component`** 的多会话并发原生桌面工作台（`quench-ui`）、10 题自动评测套件（`quench-eval`）以及标签触发的双平台发布流水线。
+Quench 是一个采用原生 Rust 打造的桌面编程 Agent，在架构上严格隔离内核状态机、沙箱工具集与前端界面。**Milestone 1–4（`v0.1.0`）** 已完整交付异步非阻塞内核与 JSONL 会话持久化、应用内多 Provider 设置与 Key 脱敏、SSE 请求弹性重试与上下文自动/手动压缩、五类安全加固工具与 Git Worktree 并发隔离/安全合并、交互式终端测试壳（`quench-cli`）、基于 **GPUI + `gpui-component`** 的多会话并发原生桌面工作台（`quench-ui`）、10 题自动评测套件（`quench-eval`）以及标签触发的双平台发布流水线。
 
 ---
 
@@ -25,7 +26,9 @@ Quench 是一个采用原生 Rust 打造的桌面编程 Agent，在架构上严�
 
 - **零 GUI 彻底解耦**：`quench-core` 与 `quench-tools` 严禁引入任何 GUI 依赖，与前端（`quench-cli`、`quench-ui`）完全通过无损有序的异步通道通信，全量状态归约逻辑收口在无 GPUI 依赖的纯 Rust `WorkbenchState` / `AppState` 中可独立单测。
 - **原生 GPUI 多会话桌面工作台（`quench-ui`）**：支持可折叠左侧会话栏（`Running` / `AwaitingApproval` / `Idle` / `Error` 状态指示点、Worktree 分支徽章、内联重命名、删前防误丢确认）、基于 `MessageScroller` 的虚拟化对话流与可划选复制 Markdown、红绿高亮 Diff 审批区、**Open in Editor** 一键跳转（优先 `code -g`，回退系统默认编辑器）、流式智能吸底与「回到底部」按钮，以及中文输入法（IME）组合态 `Enter` 防误发保护。
-- **多会话并发运行与 Git Worktree 隔离**：`TokioAgentBridge` 在独立 `quench-tokio-runtime` OS 线程上同时托管多个会话的 `AgentRuntime`；前端切换会话时，后台正在思考或等待审批的任务持续运行互不中断。在 Git 仓库下可一键创建独立 `quench/<id>` 分支与旁路 worktree 工作区（含变更统计与脏工作区确认保护），非 Git 目录自动优雅降级。
+- **应用内多 Provider 设置与密钥脱敏（`quench-core::settings` + `quench-ui`）**：纯 Rust 原子写入 `settings.json`（Unix 下强制 `0o600` 权限），所有 `Debug` 与错误信息对密钥做 `mask_api_key` 脱敏；内置 **OpenAI、DeepSeek、OpenRouter、Ollama** 预设模板、原生掩码输入框与显隐切换、自定义外部编辑器命令、热切换立即生效与可取消「Test Connection」探活；桌面端首次无环境变量启动时自动进入引导面板。
+- **多会话并发、Git Worktree 隔离与安全合并回主分支**：`TokioAgentBridge` 在独立 `quench-tokio-runtime` OS 线程上同时托管多个 `AgentRuntime`，切换会话不中断后台任务。Git 仓库可一键创建 `quench/<id>` 隔离分支与旁路 worktree，并在桌面端查看文件差异、选择 **Squash** / **Merge Commit**、输入提交说明后安全合并回基线分支（强制检查主工作区洁净、冲突时立即执行 `git merge --abort` 回滚并返回冲突文件列表，支持复制手动 Git 合并命令兜底）。
+- **LLM 弹性重试与长对话上下文压缩**：`OpenAiCompatibleProvider` 在连接/响应头阶段对 `408`/`429`/`5xx` 与网络瞬断执行指数退避 + 随机抖动重试（优先尊重 `Retry-After`，支持点击 Stop / `Esc` 零延迟中断）并在输入框上方展示重试提示；`compaction` 实时估算上下文占用（顶栏 `ctx XX%`），支持超阈值自动压缩或手动点击 **Compact**，严禁切断 `assistant(tool_calls)` ↔ `tool` 配对并将 `SessionRecord::Compacted` 检查点增量写入 JSONL。
 - **纯 Rust JSONL 会话持久化（`FileSessionStore`）**：采用单会话 `.jsonl` 追加日志 + 原子写入的 `index.json`（零 SQLite C 编译依赖），增量记录消息、工具调用、审批结论、Token 用量与错误；重启后完整恢复历史会话列表、LLM `Conversation` 上下文与 UI 时间线。
 - **两阶段人工审批与全链路取消**：`edit_file` / `write_file` 遵循 `prepare` → `execute` 两阶段契约并做 `base_sha256` TOCTOU 防护；每轮 Turn 持有独立 `CancellationToken`，取消时立即中断 SSE 流、审批挂起并清理整棵子进程树（Windows `taskkill /T /F`，Unix `killpg`）。
 - **Windows 原生适配与思考模型兼容**：`edit_file` 匹配自动兼容 LF/CRLF 并保留原文件换行风格；`run_command` 在 Windows 显式走 UTF-8 PowerShell 并使用 `from_utf8_lossy` 解码；SSE 客户端兼容增量 `tool_calls`、`delta.reasoning_content` 与空响应自动重试。
@@ -58,9 +61,9 @@ flowchart LR
 | Crate | 定位 | 核心职责 |
 |---|---|---|
 | [`crates/quench-tools`](crates/quench-tools) | 沙箱、工具与 Worktree | `WorkspaceRoot` 路径沙箱、两阶段 `Tool` trait、`read_file`、`edit_file`、`write_file`、`grep_search`、`run_command`、`worktree` |
-| [`crates/quench-core`](crates/quench-core) | Agent 内核与持久化 | 非阻塞 `AgentRuntime`、`FileSessionStore`（JSONL）、`rebuild_conversation`、`worktree` 门面、`OpenAiCompatibleProvider` SSE |
-| [`crates/quench-cli`](crates/quench-cli) | 极简终端测试壳 | 流式输出、ANSI 彩色 Diff 展示、`[y/n]` 交互审批、`Ctrl+C` 即时取消 |
-| [`crates/quench-ui`](crates/quench-ui) | GPUI 原生桌面壳 | 多会话并发 `TokioAgentBridge`、纯 Rust `WorkbenchState`、可折叠 `sidebar`、`top_bar`、虚拟化 `timeline`、`approval`、IME 安全 `composer` |
+| [`crates/quench-core`](crates/quench-core) | Agent 内核与持久化 | 非阻塞 `AgentRuntime`、`FileSessionStore`（JSONL）、`FileSettingsStore`、`compaction`、`worktree` 门面、`OpenAiCompatibleProvider`（SSE + 弹性重试） |
+| [`crates/quench-cli`](crates/quench-cli) | 极简终端测试壳 | 流式输出、ANSI 彩色 Diff 展示、`[y/n]` 交互审批、`/compact`、`Ctrl+C` 即时取消 |
+| [`crates/quench-ui`](crates/quench-ui) | GPUI 原生桌面壳 | 多会话 `TokioAgentBridge`、纯 Rust `WorkbenchState`、`sidebar`、`top_bar`（ctx 指示器与设置入口）、`timeline`、`approval`、`composer`（重试条）、`settings` 与 `worktree_panel` |
 | [`crates/quench-eval`](crates/quench-eval) | 端到端评测运行器 | 独立 `tempdir` 隔离、自动审批、隐藏测试注入、0~100 打分、JSON & Markdown 报告 |
 
 依赖拓扑保持严格单向无环：
@@ -77,7 +80,14 @@ flowchart LR
 - **Git**（可选；仅 Git Worktree 隔离功能需要，非 Git 目录自动优雅禁用 Worktree 选项）
 - **Linux 构建桌面端额外系统库**：`pkg-config`、`libxkbcommon-dev`、`libxkbcommon-x11-dev`、`libxcb1-dev`、`libxcb-shape0-dev`、`libxcb-xfixes0-dev`、`libxcb-render0-dev`、`libfontconfig1-dev`、`libwayland-dev`、`libvulkan-dev`、`libasound2-dev`、`libssl-dev`、`libclang-dev`
 
-### 克隆并运行离线验证
+### 方式一：下载 `v0.1.0` 预编译二进制
+
+前往 [GitHub Releases](https://github.com/clockclock1/Quench/releases) 直接下载对应平台压缩包（同时包含 `quench` 终端壳与 `quench-ui` 桌面端）：
+
+- 解压 `quench-v0.1.0-windows-x86_64.zip` 或 `quench-v0.1.0-linux-x86_64.tar.gz`；
+- 直接启动 `quench-ui`：若未预先设置 `QUENCH_API_*` 环境变量，桌面端会自动弹出 **Settings** 首次引导面板，选择内置模板（OpenAI、DeepSeek、OpenRouter、Ollama）、填入 API Key 并点击 **Test Connection** 验证后即可使用。
+
+### 方式二：源码克隆与离线验证
 
 ```bash
 git clone https://github.com/clockclock1/Quench.git
@@ -127,8 +137,8 @@ cargo run -p quench-cli -- --workspace . --max-steps 20
 ```
 
 **交互说明：**
-- **桌面端（`quench-ui`）**：`Enter` 发送消息、`Shift+Enter` 换行（中文输入法组词选词按 `Enter` 绝不误发）；任务进行中可按 `Esc` 或点击 **Stop** 中止；Diff 审批区与工具卡片支持 **Open in Editor** 直接在外部编辑器打开；左侧会话栏支持新建普通/Worktree 会话、切换并发会话、重命名与删除确认。
-- **终端壳（`quench-cli`）**：输入需求按 `Enter` 开始，审批时输入 `y` 或 `n [原因]`，`Ctrl+C` 取消当前轮次，`/quit` 退出。
+- **桌面端（`quench-ui`）**：`Enter` 发送消息、`Shift+Enter` 换行（中文输入法组词选词按 `Enter` 绝不误发）；任务进行或重试退避期间按 `Esc` 或点击 **Stop** 即时取消；右上角 **⚙ Settings** 管理多 Provider 配置与外部编辑器命令；点击顶栏 `⎇ <branch>` 徽章可预览 Worktree 变更并安全合并回基线分支；点击 **Compact** 可手动压缩长对话上下文；Diff 审批区与工具卡片支持 **Open in Editor**。
+- **终端壳（`quench-cli`）**：输入需求按 `Enter` 开始，输入 `/compact` 手动压缩上下文，审批时输入 `y` 或 `n [原因]`，`Ctrl+C` 取消当前轮次，`/quit` 退出。
 
 ---
 
@@ -193,6 +203,9 @@ cargo build -p quench-ui
 - [x] **Milestone 1（已完成）** — Cargo Workspace 架构搭建、两阶段沙箱工具集、非阻塞 `AgentRuntime`、OpenAI 兼容 SSE 流式客户端（含思考模型 `reasoning_content` 与空响应重试）、`quench-cli` 及 10 题 `quench-eval` 评测套件。
 - [x] **Milestone 2（已完成）** — 基于 **GPUI + `gpui-component`** 在 `crates/quench-ui` 实现原生桌面 GUI（顶部工作栏、虚拟化可复制流式对话视图、可折叠工具卡片、红绿高亮 Diff 审批区、多行输入框与 `Esc`/Stop 即时取消）。
 - [x] **Milestone 3（已完成）** — 纯 Rust JSONL `FileSessionStore` 会话持久化与重启恢复、`git worktree` 任务隔离、多会话并发 `TokioAgentBridge`、可折叠会话侧边栏、外部编辑器联动、智能吸底滚动、IME 防误发保护与标签触发自动发布流水线。
+- [x] **Milestone 4（已完成 — `v0.1.0`）** — 应用内多 Provider 配置 `FileSettingsStore`（脱敏、热切换、预设模板、连接测试）、Worktree 安全合并回主分支（Squash/Merge Commit 与冲突自动 `git merge --abort`）、LLM 弹性重试（`Retry-After` + 可取消退避）、上下文预算与自动/手动压缩检查点，以及 `CHANGELOG.md`。
+
+完整版本变更说明请参阅 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

@@ -1,6 +1,6 @@
 # AGENTS.md — Quench 开发与架构红线
 
-Quench 是一个用原生 Rust 构建的桌面编程 Agent（已实现 Milestone 1–3：安全核心与沙箱工具集、GPUI 桌面端、JSONL 会话持久化与 Git Worktree 多任务并行）。
+Quench 是一个用原生 Rust 构建的桌面编程 Agent（`v0.1.0`，已实现 Milestone 1–4：安全核心与沙箱工具集、GPUI 桌面端、JSONL 会话持久化与 Git Worktree 多任务并行、应用内多 Provider 配置、Worktree 安全合并、LLM 弹性重试与上下文自动/手动压缩）。
 本文件是仓库内所有人类与 AI 贡献者必须遵守的契约。任何改动若与本文件冲突，以本文件为准；
 需要变更红线时，必须在新里程碑的 SPEC 中显式修订。
 
@@ -11,7 +11,7 @@ Cargo.toml                  # workspace 根，统一 [workspace.dependencies]
 AGENTS.md                   # 本文件
 .github/workflows/          # ci.yml（双平台校验）与 release.yml（v* 标签自动发布二进制）
 crates/quench-tools/        # 路径沙箱 + Tool trait + 内置工具 + git worktree 隔离（零 GUI、零 quench-core）
-crates/quench-core/         # Agent 状态机 + LLM 接入 + JSONL SessionStore + worktree facade（依赖 quench-tools，零 GUI）
+crates/quench-core/         # Agent 状态机 + LLM 接入(含弹性重试) + JSONL SessionStore + SettingsStore + compaction + worktree facade（依赖 quench-tools，零 GUI）
 crates/quench-cli/          # 终端测试壳（二进制，依赖 core + tools + anyhow）
 crates/quench-ui/           # 桌面壳（唯一允许依赖 gpui-kit；经 TokioAgentBridge 与 quench-core 通信）
 crates/quench-eval/         # 无头端到端评测运行器（二进制 + 库，依赖 core + tools）
@@ -50,6 +50,9 @@ quench-ui   ──► quench-core ──► quench-tools
   含 NUL 的路径。新建路径必须向上找到最近的已存在祖先并 canonicalize 校验。
 - `edit_file` / `write_file` 是两阶段协议：`prepare` 只生成 `DiffPreview` + `StagedWrite`，**绝不写盘**；
   `execute` 落盘前必须复核 `base_sha256`，发现外部篡改即拒绝（TOCTOU 防护）。
+- API Key 严禁以明文写入任何 `tracing` 日志或错误信息；`ProviderProfile`、`AgentConfig` 的 `Debug` 实现及连接错误均必须经过 `mask_api_key` 脱敏，`FileSettingsStore` 在 Unix 下强制设置 `0o600` 权限。
+- Git Worktree 合并（`merge_worktree_to_base`）仅允许合并 `quench/` 分支且必须在主工作区无未提交变更时执行；冲突时必须立刻执行 `git merge --abort` 恢复主工作区洁净状态。
+- 上下文压缩（`compaction`）严禁切断 `assistant(tool_calls)` 与对应 `tool` 结果之间的配对边界，并持久化 `SessionRecord::Compacted` 检查点。
 - 子进程必须 `kill_on_drop(true)`；超时或取消时终止整个进程树（Windows `taskkill /T /F`，
   Unix 进程组 `killpg`），并 `wait()` 回收，禁止留下僵尸/孤儿进程。
 
