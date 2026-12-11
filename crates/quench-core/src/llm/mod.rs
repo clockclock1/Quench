@@ -1,0 +1,69 @@
+//! LLM abstraction: request/response types and the provider trait.
+
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use quench_tools::ToolSpec;
+
+use crate::conversation::{Message, ToolCall};
+use crate::error::LlmError;
+
+pub mod openai;
+
+pub use openai::{OpenAiCompatibleProvider, OpenAiStreamParser, ParsedEvent, chat_completions_url};
+
+/// One chat-completions request.
+#[derive(Debug, Clone)]
+pub struct LlmRequest {
+    /// Model identifier.
+    pub model: String,
+    /// Full transcript including the system prompt.
+    pub messages: Vec<Message>,
+    /// Tools advertised to the model.
+    pub tools: Vec<ToolSpec>,
+}
+
+impl LlmRequest {
+    /// Builds a request.
+    pub fn new(model: impl Into<String>, messages: Vec<Message>, tools: Vec<ToolSpec>) -> Self {
+        Self {
+            model: model.into(),
+            messages,
+            tools,
+        }
+    }
+}
+
+/// Incremental event produced while a completion streams in.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LlmStreamEvent {
+    /// A chunk of assistant text.
+    TextDelta(String),
+    /// A fully assembled tool call.
+    ToolCall(ToolCall),
+    /// Token accounting reported at the end of the stream.
+    Usage {
+        /// Prompt tokens.
+        prompt_tokens: u32,
+        /// Completion tokens.
+        completion_tokens: u32,
+    },
+    /// The stream finished normally.
+    Done,
+}
+
+/// Streaming chat-completions backend.
+///
+/// Implementations push [`LlmStreamEvent`]s into `sink` and return only once the stream ended,
+/// failed, or was cancelled.
+#[async_trait]
+pub trait LlmProvider: Send + Sync {
+    /// Streams one completion.
+    async fn stream(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+        sink: mpsc::UnboundedSender<LlmStreamEvent>,
+    ) -> Result<(), LlmError>;
+}

@@ -1,0 +1,11 @@
+{
+  "id": "02_bugfix_semver_parse",
+  "title": "Repair SemVer parsing and precedence",
+  "category": "bugfix",
+  "weight": 10,
+  "verify": {
+    "command": "cargo test --quiet",
+    "timeout_secs": 120,
+    "checks": []
+  }
+}

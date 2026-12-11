@@ -1,0 +1,590 @@
+//! OpenAI-compatible streaming client (works with OpenAI, DeepSeek, OpenRouter, ...).
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::conversation::{Message, ToolCall};
+use crate::error::LlmError;
+use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent};
+
+/// Joins a base URL with the chat-completions path, tolerating a trailing slash or a full endpoint.
+pub fn chat_completions_url(api_base: &str) -> String {
+    let trimmed = api_base.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/chat/completions")
+    }
+}
+
+/// Outcome of feeding one SSE line (or byte chunk) into [`OpenAiStreamParser`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedEvent {
+    /// Assistant text delta.
+    Text(String),
+    /// Fully assembled tool call.
+    ToolCall(ToolCall),
+    /// Token accounting.
+    Usage {
+        /// Prompt tokens.
+        prompt_tokens: u32,
+        /// Completion tokens.
+        completion_tokens: u32,
+    },
+    /// The server reported an error object.
+    Error(String),
+    /// The `[DONE]` sentinel, or the end of an unterminated stream.
+    Done,
+}
+
+#[derive(Debug, Default)]
+struct ToolCallBuilder {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Incremental decoder for OpenAI `text/event-stream` chat completion responses.
+///
+/// Text deltas are emitted as soon as they arrive; `delta.tool_calls` fragments are accumulated per
+/// `index` and emitted as whole [`ToolCall`]s when the stream terminates.
+#[derive(Debug, Default)]
+pub struct OpenAiStreamParser {
+    pending: Vec<u8>,
+    tool_calls: BTreeMap<u64, ToolCallBuilder>,
+    done: bool,
+    failed: bool,
+}
+
+impl OpenAiStreamParser {
+    /// Creates an empty parser.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether a `[DONE]` sentinel (or an error) already terminated the stream.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Whether the server reported an error object.
+    pub fn has_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Feeds raw bytes, buffering incomplete lines.
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<ParsedEvent> {
+        let mut events = Vec::new();
+        if self.done {
+            return events;
+        }
+        self.pending.extend_from_slice(bytes);
+        while let Some(index) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let raw: Vec<u8> = self.pending.drain(..=index).collect();
+            let line = String::from_utf8_lossy(&raw).into_owned();
+            events.extend(self.push_line(&line));
+            if self.done {
+                break;
+            }
+        }
+        events
+    }
+
+    /// Feeds one SSE line (with or without the trailing newline).
+    pub fn push_line(&mut self, line: &str) -> Vec<ParsedEvent> {
+        let mut events = Vec::new();
+        if self.done {
+            return events;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() || line.starts_with(':') {
+            return events;
+        }
+        let Some(raw) = line.strip_prefix("data:") else {
+            return events;
+        };
+        let data = raw.trim();
+        if data.is_empty() {
+            return events;
+        }
+        if data == "[DONE]" {
+            events.extend(self.flush_tool_calls());
+            self.done = true;
+            events.push(ParsedEvent::Done);
+            return events;
+        }
+
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+            return events;
+        };
+
+        if let Some(error) = chunk.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string());
+            self.failed = true;
+            self.done = true;
+            events.push(ParsedEvent::Error(message));
+            return events;
+        }
+
+        if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
+            for choice in choices {
+                let Some(delta) = choice.get("delta") else {
+                    continue;
+                };
+                if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        events.push(ParsedEvent::Text(text.to_string()));
+                    }
+                }
+                if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        self.absorb_tool_call(call);
+                    }
+                }
+            }
+        }
+
+        if let Some(usage) = chunk.get("usage").filter(|value| !value.is_null()) {
+            let prompt_tokens = usage
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let completion_tokens = usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            events.push(ParsedEvent::Usage {
+                prompt_tokens,
+                completion_tokens,
+            });
+        }
+
+        events
+    }
+
+    /// Emits any tool calls still buffered plus a terminal [`ParsedEvent::Done`].
+    pub fn finish(&mut self) -> Vec<ParsedEvent> {
+        let mut events = Vec::new();
+        if !self.pending.is_empty() {
+            let raw = std::mem::take(&mut self.pending);
+            events.extend(self.push_line(&String::from_utf8_lossy(&raw)));
+        }
+        if self.done {
+            return events;
+        }
+        events.extend(self.flush_tool_calls());
+        self.done = true;
+        events.push(ParsedEvent::Done);
+        events
+    }
+
+    fn absorb_tool_call(&mut self, call: &Value) {
+        let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let entry = self.tool_calls.entry(index).or_default();
+        if let Some(id) = call.get("id").and_then(Value::as_str) {
+            if !id.is_empty() {
+                entry.id = id.to_string();
+            }
+        }
+        if let Some(function) = call.get("function") {
+            if let Some(name) = function.get("name").and_then(Value::as_str) {
+                if !name.is_empty() {
+                    entry.name = name.to_string();
+                }
+            }
+            if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                entry.arguments.push_str(arguments);
+            }
+        }
+    }
+
+    fn flush_tool_calls(&mut self) -> Vec<ParsedEvent> {
+        let buffered = std::mem::take(&mut self.tool_calls);
+        buffered
+            .into_iter()
+            .filter(|(_, builder)| !builder.name.is_empty())
+            .map(|(index, builder)| {
+                let id = if builder.id.is_empty() {
+                    format!("call_{index}")
+                } else {
+                    builder.id
+                };
+                ParsedEvent::ToolCall(ToolCall::new(id, builder.name, builder.arguments))
+            })
+            .collect()
+    }
+}
+
+/// Chat-completions client for any OpenAI-compatible endpoint.
+#[derive(Debug, Clone)]
+pub struct OpenAiCompatibleProvider {
+    client: reqwest::Client,
+    chat_url: String,
+    api_key: String,
+}
+
+impl OpenAiCompatibleProvider {
+    /// Builds a provider for `api_base` (e.g. `https://api.deepseek.com/v1`).
+    pub fn new(api_base: impl Into<String>, api_key: impl Into<String>) -> Result<Self, LlmError> {
+        let api_base = api_base.into();
+        if api_base.trim().is_empty() {
+            return Err(LlmError::Config("api base url is empty".into()));
+        }
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("quench/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))?;
+        Ok(Self {
+            client,
+            chat_url: chat_completions_url(&api_base),
+            api_key: api_key.into(),
+        })
+    }
+
+    /// Resolved chat-completions endpoint.
+    pub fn chat_url(&self) -> &str {
+        &self.chat_url
+    }
+}
+
+impl From<&crate::config::AgentConfig> for OpenAiCompatibleProvider {
+    fn from(config: &crate::config::AgentConfig) -> Self {
+        Self::new(config.api_base.clone(), config.api_key.clone()).unwrap_or_else(|_| Self {
+            client: reqwest::Client::new(),
+            chat_url: chat_completions_url(&config.api_base),
+            api_key: config.api_key.clone(),
+        })
+    }
+}
+
+/// Builds the JSON request body for a streaming chat completion.
+pub fn build_body(request: &LlmRequest) -> Value {
+    let messages: Vec<Value> = request.messages.iter().map(Message::to_openai).collect();
+    let mut body = json!({
+        "model": request.model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if !request.tools.is_empty() {
+        let tools: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|spec| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": spec.parameters_schema,
+                    },
+                })
+            })
+            .collect();
+        body["tools"] = Value::Array(tools);
+        body["tool_choice"] = json!("auto");
+    }
+    body
+}
+
+fn forward(
+    sink: &mpsc::UnboundedSender<LlmStreamEvent>,
+    event: ParsedEvent,
+) -> Result<(), LlmError> {
+    match event {
+        ParsedEvent::Text(text) => {
+            let _ = sink.send(LlmStreamEvent::TextDelta(text));
+        }
+        ParsedEvent::ToolCall(call) => {
+            let _ = sink.send(LlmStreamEvent::ToolCall(call));
+        }
+        ParsedEvent::Usage {
+            prompt_tokens,
+            completion_tokens,
+        } => {
+            let _ = sink.send(LlmStreamEvent::Usage {
+                prompt_tokens,
+                completion_tokens,
+            });
+        }
+        ParsedEvent::Done => {
+            let _ = sink.send(LlmStreamEvent::Done);
+        }
+        ParsedEvent::Error(message) => return Err(LlmError::Api(message)),
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl LlmProvider for OpenAiCompatibleProvider {
+    async fn stream(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+        sink: mpsc::UnboundedSender<LlmStreamEvent>,
+    ) -> Result<(), LlmError> {
+        if self.api_key.trim().is_empty() {
+            return Err(LlmError::Config(
+                "QUENCH_API_KEY is not set; export it before starting Quench".into(),
+            ));
+        }
+        let body = build_body(&request);
+        let send = self
+            .client
+            .post(&self.chat_url)
+            .bearer_auth(&self.api_key)
+            .header("accept", "text/event-stream")
+            .json(&body)
+            .send();
+
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+            result = send => result.map_err(|error| LlmError::Http(error.to_string()))?,
+        };
+
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            let snippet: String = text.chars().take(400).collect();
+            return Err(LlmError::Api(format!(
+                "HTTP {} from {}: {}",
+                status.as_u16(),
+                self.chat_url,
+                snippet.trim()
+            )));
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut parser = OpenAiStreamParser::new();
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                chunk = stream.next() => chunk,
+            };
+            match next {
+                None => break,
+                Some(Err(error)) => return Err(LlmError::Stream(error.to_string())),
+                Some(Ok(bytes)) => {
+                    for event in parser.push_bytes(&bytes) {
+                        forward(&sink, event)?;
+                    }
+                    if parser.is_done() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        for event in parser.finish() {
+            forward(&sink, event)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quench_tools::ToolSpec;
+
+    fn spec(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.to_string(),
+            description: "test tool".to_string(),
+            parameters_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }
+    }
+
+    #[test]
+    fn assembles_fragmented_tool_calls_and_usage() {
+        let mut parser = OpenAiStreamParser::new();
+        let first = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
+            "\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"pa\"}}]}}]}\n"
+        );
+        let second = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":",
+            "{\"arguments\":\"th\\\":\\\"a.txt\\\"}\"}}]}}]}\n",
+            "\n"
+        );
+        let third = "event: ping\n";
+
+        let mut events = parser.push_line(first);
+        assert!(
+            events.is_empty(),
+            "no tool call may be emitted before the stream ends"
+        );
+        events = parser.push_line(second);
+        assert!(events.is_empty());
+        assert!(parser.push_line(third).is_empty());
+
+        let usage = concat!(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],",
+            "\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7}}\n"
+        );
+        events = parser.push_line(usage);
+        assert_eq!(
+            events,
+            vec![ParsedEvent::Usage {
+                prompt_tokens: 12,
+                completion_tokens: 7,
+            }]
+        );
+
+        let done = parser.push_line("data: [DONE]\n");
+        assert_eq!(done.len(), 2, "one tool call then the done sentinel");
+        match &done[0] {
+            ParsedEvent::ToolCall(call) => {
+                assert_eq!(call.id, "call_1");
+                assert_eq!(call.name, "read_file");
+                assert_eq!(call.arguments, r#"{"path":"a.txt"}"#);
+            }
+            other => panic!("expected a tool call, got {other:?}"),
+        }
+        assert_eq!(done[1], ParsedEvent::Done);
+        assert!(parser.is_done());
+        assert!(
+            parser.push_line("data: [DONE]\n").is_empty(),
+            "done is terminal"
+        );
+        assert!(parser.finish().is_empty());
+    }
+
+    #[test]
+    fn assembles_two_parallel_tool_calls_in_index_order() {
+        let mut parser = OpenAiStreamParser::new();
+        parser.push_line(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"grep_search\",\"arguments\":\"{}\"}},{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\"}}]}}]}\n",
+        );
+        parser.push_line(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]}}]}\n",
+        );
+        let events = parser.push_line("data: [DONE]");
+        let calls: Vec<&ToolCall> = events
+            .iter()
+            .filter_map(|event| match event {
+                ParsedEvent::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments, "{}");
+        assert_eq!(calls[1].name, "grep_search");
+        assert_eq!(calls[1].id, "b");
+    }
+
+    #[test]
+    fn streams_text_and_usage_across_split_byte_chunks() {
+        let mut parser = OpenAiStreamParser::new();
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"héllo\"}}]}\n";
+        let (head, tail) = payload.split_at(20);
+        assert!(parser.push_bytes(head.as_bytes()).is_empty());
+        let mut events = parser.push_bytes(tail.as_bytes());
+        assert!(events.contains(&ParsedEvent::Text("héllo".to_string())));
+
+        let second = "data: {\"choices\":[{\"delta\":{\"content\":\" 世界\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n";
+        let bytes = second.as_bytes();
+        let split = second.find('世').expect("payload contains the character") + 1;
+        assert!(
+            parser.push_bytes(&bytes[..split]).is_empty(),
+            "a chunk ending inside a code point must not emit a lossy line"
+        );
+        events = parser.push_bytes(&bytes[split..]);
+        assert!(events.contains(&ParsedEvent::Text(" 世界".to_string())));
+        assert!(events.contains(&ParsedEvent::Usage {
+            prompt_tokens: 1,
+            completion_tokens: 2,
+        }));
+    }
+
+    #[test]
+    fn finish_emits_buffered_tool_calls_when_the_stream_has_no_done_sentinel() {
+        let mut parser = OpenAiStreamParser::new();
+        parser.push_line(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\":\\\"dir\\\"}\"}}]}}]}\n",
+        );
+        let events = parser.finish();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], ParsedEvent::ToolCall(call) if call.name == "run_command"));
+        assert_eq!(events[1], ParsedEvent::Done);
+    }
+
+    #[test]
+    fn error_objects_surface_as_parsed_errors() {
+        let mut parser = OpenAiStreamParser::new();
+        let events = parser.push_line("data: {\"error\":{\"message\":\"rate limited\"}}\n");
+        assert_eq!(events, vec![ParsedEvent::Error("rate limited".to_string())]);
+        assert!(parser.has_failed());
+        assert!(parser.is_done());
+    }
+
+    #[test]
+    fn malformed_lines_are_ignored() {
+        let mut parser = OpenAiStreamParser::new();
+        assert!(parser.push_line("data: not-json").is_empty());
+        assert!(parser.push_line(": keep-alive comment").is_empty());
+        assert!(parser.push_line("event: message").is_empty());
+        assert!(!parser.is_done());
+    }
+
+    #[test]
+    fn chat_url_joining_is_idempotent() {
+        assert_eq!(
+            chat_completions_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://api.deepseek.com/v1/"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://openrouter.ai/api/v1/chat/completions"),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn body_requests_streaming_with_usage_and_tools() {
+        let request = LlmRequest::new(
+            "deepseek-chat",
+            vec![Message::system("sys"), Message::user("hi")],
+            vec![spec("read_file")],
+        );
+        let body = build_body(&request);
+        assert_eq!(body["model"], json!("deepseek-chat"));
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["stream_options"]["include_usage"], json!(true));
+        assert_eq!(body["tools"][0]["type"], json!("function"));
+        assert_eq!(body["tools"][0]["function"]["name"], json!("read_file"));
+        assert_eq!(body["tool_choice"], json!("auto"));
+        assert_eq!(body["messages"][1]["role"], json!("user"));
+
+        let empty = build_body(&LlmRequest::new("m", vec![Message::user("hi")], Vec::new()));
+        assert!(empty.get("tools").is_none());
+    }
+
+    #[test]
+    fn provider_without_key_fails_before_the_request_is_sent() {
+        let provider =
+            OpenAiCompatibleProvider::new("https://example.invalid/v1", "").expect("client");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let request = LlmRequest::new("m", vec![Message::user("hi")], Vec::new());
+        let result = runtime.block_on(provider.stream(request, CancellationToken::new(), tx));
+        assert!(matches!(result, Err(LlmError::Config(_))));
+    }
+}

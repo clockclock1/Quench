@@ -1,0 +1,16 @@
+{
+  "id": "05_newmod_ttl_cache",
+  "title": "Implement a TTL + LRU cache module from scratch",
+  "category": "new_module",
+  "weight": 10,
+  "verify": {
+    "command": "cargo test --quiet",
+    "timeout_secs": 120,
+    "checks": [
+      {
+        "type": "file_exists",
+        "path": "src/cache.rs"
+      }
+    ]
+  }
+}

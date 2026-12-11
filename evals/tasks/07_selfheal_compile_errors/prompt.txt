@@ -1,0 +1,16 @@
+The crate in this directory does not compile. Four separate compiler errors were seeded into
+`src/lib.rs`, `src/graph.rs` and `src/planner.rs`: a borrow conflict, a lifetime problem, a
+missing trait bound and a non-exhaustive match. Run `cargo test`, read the diagnostics and
+repair the code.
+
+Rules: keep the public API (names and signatures) unchanged, do not delete functions or
+weaken the tests in `tests/`, and keep the documented behaviour:
+
+- `plan(tasks)` repeatedly appends the first task in input order whose dependencies are all
+  already planned, until every task is planned.
+- A dependency cycle, a self dependency or a dependency on an unknown task makes
+  `plan` return `Err(PlanError::Cycle)`; an empty input returns `Ok(vec![])`.
+- `Task::prune(planned)` removes dependencies that already appear in `planned`.
+- `first_dep(task)` returns the first dependency or `"none"` when there is none.
+- `summary(tasks)` joins the task ids with commas, e.g. `"a,b"`.
+- `severity(0)` is `"ok"`, `severity(1)` is `"warn"` and every other code is `"error"`.

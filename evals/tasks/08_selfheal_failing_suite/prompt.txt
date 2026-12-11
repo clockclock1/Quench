@@ -1,0 +1,13 @@
+This crate compiles, but its own test suite fails: `cargo test` reports failures about
+priority inversion, undetected dependency cycles and a wrong topological order.
+
+Repository rules forbid weakening the tests in `tests/`: fix the implementation in
+`src/scheduler.rs` so that every existing test passes and the documented contract holds.
+
+Contract for `schedule(jobs)`:
+
+- Dependencies always run before the jobs that need them; the result is a topological order.
+- Among the jobs that are ready at the same time, the one with the highest `priority`
+  (larger number wins) is scheduled next; equal priorities keep their input order.
+- A dependency cycle, a self dependency or a dependency on an unknown job returns
+  `Err(ScheduleError::Cycle)`; an empty input returns `Ok(vec![])`.

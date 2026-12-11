@@ -1,0 +1,31 @@
+This crate is empty. Create a TTL + LRU cache in a new module `src/cache.rs`, wire it into
+`src/lib.rs` with `pub mod cache;`, and add thorough unit tests. The clock is injected, so
+the cache is fully deterministic and needs no dependencies.
+
+Required public API:
+
+```rust
+pub struct TtlCache<K, V>;
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> TtlCache<K, V> {
+    pub fn new(capacity: usize) -> Self;
+    pub fn insert(&mut self, key: K, value: V, now_ms: u64, ttl_ms: u64);
+    pub fn get(&mut self, key: &K, now_ms: u64) -> Option<V>;
+    pub fn remove(&mut self, key: &K) -> Option<V>;
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+}
+```
+
+Semantics:
+- `capacity == 0` behaves like capacity `1`.
+- An entry inserted at `now_ms` with `ttl_ms` is live while `now_ms < inserted_at + ttl_ms`.
+  A `ttl_ms` of `0` therefore expires immediately. `get` must drop an expired entry (so
+  `len()` decreases) and return `None`.
+- `get` on a live entry refreshes its recency. `insert` of an existing key overwrites the
+  value and expiry and refreshes recency.
+- When the number of stored entries would exceed the capacity, evict the least recently
+  used entry (insertion order breaks ties).
+- `len()` counts currently stored entries.
+
+Use `cargo test` to verify your work, then `cargo test` again after any fix.

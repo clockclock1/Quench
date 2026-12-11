@@ -1,0 +1,61 @@
+//! Error type shared by every built-in tool.
+
+use thiserror::Error;
+
+/// Errors produced while validating, preparing or executing a tool.
+#[derive(Debug, Error)]
+pub enum ToolError {
+    /// The model supplied arguments that do not satisfy the tool schema.
+    #[error("invalid tool input: {0}")]
+    InvalidInput(String),
+
+    /// The requested path is outside the workspace root (or cannot be proven inside it).
+    #[error("path `{path}` is outside workspace root `{root}`")]
+    PathEscape { path: String, root: String },
+
+    /// An IO operation failed.
+    #[error("io error at `{path}`: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The on-disk file changed between `prepare` and `execute` (TOCTOU guard).
+    #[error(
+        "file `{path}` changed on disk since approval: expected sha256 {expected}, found {actual}"
+    )]
+    Conflict {
+        path: String,
+        expected: String,
+        actual: String,
+    },
+
+    /// `old_string` was not present in the target file.
+    #[error("no match found for old_string in `{path}`")]
+    NoMatch { path: String },
+
+    /// `old_string` matched more than once while `replace_all` is `false`.
+    #[error(
+        "old_string matches {count} locations in `{path}`; add more context or set replace_all = true"
+    )]
+    AmbiguousMatch { path: String, count: usize },
+
+    /// The operation was cancelled through the tool context cancellation token.
+    #[error("operation cancelled")]
+    Cancelled,
+
+    /// Any other execution failure.
+    #[error("tool execution failed: {0}")]
+    Execution(String),
+}
+
+impl ToolError {
+    /// Build an [`ToolError::Io`] with a displayable path.
+    pub fn io(path: impl AsRef<std::path::Path>, source: std::io::Error) -> Self {
+        Self::Io {
+            path: path.as_ref().display().to_string(),
+            source,
+        }
+    }
+}

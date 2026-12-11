@@ -1,0 +1,645 @@
+//! Non-blocking agent runtime.
+//!
+//! The runtime loop never awaits a turn inline: every turn runs in its own task with a dedicated
+//! [`CancellationToken`] and approval channel, so `UserCommand`s (including cancellation) are
+//! consumed continuously while the LLM streams, an approval is pending, or a tool is running.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use quench_tools::{
+    CommandOutputChunk, ToolContext, ToolError, ToolOutput, ToolPreparation, ToolRegistry,
+    WorkspaceRoot,
+};
+
+use crate::config::AgentConfig;
+use crate::conversation::{Conversation, Message, ToolCall};
+use crate::error::CoreError;
+use crate::event::{
+    AgentEvent, AgentState, ApprovalDecision, ApprovalKind, ApprovalRequest, TurnId, UserCommand,
+};
+use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent};
+
+fn emit(events: &mpsc::UnboundedSender<AgentEvent>, event: AgentEvent) {
+    if events.send(event).is_err() {
+        tracing::debug!("agent event receiver already dropped");
+    }
+}
+
+fn error_output(error: &ToolError) -> ToolOutput {
+    ToolOutput {
+        content: format!("error: {error}"),
+        is_error: true,
+        metadata: None,
+    }
+}
+
+fn rejection_message(tool_name: &str, reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        Some(reason) => format!(
+            "Error: the user rejected the `{tool_name}` call with reason: {reason}. \
+             Nothing was changed on disk. Do not repeat this exact call; adjust your plan or ask the user."
+        ),
+        None => format!(
+            "Error: the user rejected the `{tool_name}` call without giving a reason. \
+             Nothing was changed on disk. Do not repeat this exact call."
+        ),
+    }
+}
+
+/// Outcome of a single tool invocation inside a turn.
+enum ToolOutcome {
+    Output(ToolOutput),
+    Cancelled,
+}
+
+/// Terminal outcome of one turn.
+enum TurnOutcome {
+    Completed(String),
+    Cancelled,
+    Failed(String),
+    StepsExceeded,
+}
+
+struct TurnRunner {
+    turn_id: TurnId,
+    cancel: CancellationToken,
+    config: Arc<AgentConfig>,
+    tools: Arc<ToolRegistry>,
+    llm: Arc<dyn LlmProvider>,
+    conversation: Arc<Mutex<Conversation>>,
+    events: mpsc::UnboundedSender<AgentEvent>,
+    approvals: mpsc::UnboundedReceiver<(String, ApprovalDecision)>,
+    output_tx: mpsc::UnboundedSender<CommandOutputChunk>,
+    base_len: usize,
+}
+
+impl TurnRunner {
+    async fn run(mut self) {
+        let forward_events = self.events.clone();
+        let turn_id = self.turn_id;
+        let mut output_rx = {
+            // Re-create the receiver paired with `output_tx` through a small relay task.
+            let (tx, rx) = mpsc::unbounded_channel::<CommandOutputChunk>();
+            self.output_tx = tx;
+            rx
+        };
+        let forwarder = tokio::spawn(async move {
+            while let Some(chunk) = output_rx.recv().await {
+                emit(
+                    &forward_events,
+                    AgentEvent::CommandOutput {
+                        turn_id,
+                        call_id: chunk.call_id,
+                        stream: chunk.stream,
+                        chunk: chunk.text,
+                    },
+                );
+            }
+        });
+
+        let outcome = self.drive().await;
+        forwarder.abort();
+
+        match outcome {
+            TurnOutcome::Completed(final_text) => {
+                emit(
+                    &self.events,
+                    AgentEvent::TurnCompleted {
+                        turn_id: self.turn_id,
+                        final_text,
+                    },
+                );
+            }
+            TurnOutcome::Cancelled => {
+                self.conversation.lock().await.truncate_to(self.base_len);
+                emit(
+                    &self.events,
+                    AgentEvent::TurnCancelled {
+                        turn_id: self.turn_id,
+                    },
+                );
+            }
+            TurnOutcome::Failed(message) => {
+                self.conversation.lock().await.truncate_to(self.base_len);
+                emit(
+                    &self.events,
+                    AgentEvent::Error {
+                        turn_id: Some(self.turn_id),
+                        message,
+                    },
+                );
+            }
+            TurnOutcome::StepsExceeded => {
+                emit(
+                    &self.events,
+                    AgentEvent::Error {
+                        turn_id: Some(self.turn_id),
+                        message: format!(
+                            "maximum of {} steps reached without a final answer; turn aborted",
+                            self.config.max_steps
+                        ),
+                    },
+                );
+            }
+        }
+        emit(
+            &self.events,
+            AgentEvent::StateChanged {
+                state: AgentState::Idle,
+            },
+        );
+    }
+
+    async fn drive(&mut self) -> TurnOutcome {
+        let workspace = match WorkspaceRoot::new(&self.config.workspace) {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                return TurnOutcome::Failed(format!(
+                    "workspace `{}` is unusable: {error}",
+                    self.config.workspace.display()
+                ));
+            }
+        };
+
+        for _step in 0..self.config.max_steps {
+            if self.cancel.is_cancelled() {
+                return TurnOutcome::Cancelled;
+            }
+            emit(
+                &self.events,
+                AgentEvent::StateChanged {
+                    state: AgentState::Thinking,
+                },
+            );
+
+            let messages = { self.conversation.lock().await.snapshot() };
+            let request = LlmRequest::new(self.config.model.clone(), messages, self.tools.specs());
+            let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
+            let provider = self.llm.clone();
+            let llm_cancel = self.cancel.clone();
+            let llm_task =
+                tokio::spawn(async move { provider.stream(request, llm_cancel, llm_tx).await });
+
+            let mut text = String::new();
+            let mut tool_calls: Vec<ToolCall> = Vec::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => {
+                        llm_task.abort();
+                        return TurnOutcome::Cancelled;
+                    }
+                    event = llm_rx.recv() => match event {
+                        None => break,
+                        Some(LlmStreamEvent::TextDelta(delta)) => {
+                            text.push_str(&delta);
+                            emit(&self.events, AgentEvent::TextDelta { turn_id: self.turn_id, delta });
+                        }
+                        Some(LlmStreamEvent::ToolCall(call)) => tool_calls.push(call),
+                        Some(LlmStreamEvent::Usage { prompt_tokens, completion_tokens }) => {
+                            emit(&self.events, AgentEvent::UsageUpdated {
+                                turn_id: self.turn_id,
+                                prompt_tokens,
+                                completion_tokens,
+                            });
+                        }
+                        Some(LlmStreamEvent::Done) => break,
+                    },
+                }
+            }
+
+            let llm_result = match llm_task.await {
+                Ok(result) => result,
+                Err(error) => Err(crate::error::LlmError::Stream(format!(
+                    "llm task failed: {error}"
+                ))),
+            };
+            if let Err(error) = llm_result {
+                if error.is_cancelled() {
+                    return TurnOutcome::Cancelled;
+                }
+                return TurnOutcome::Failed(format!("llm request failed: {error}"));
+            }
+
+            self.conversation
+                .lock()
+                .await
+                .push(Message::assistant(text.clone(), tool_calls.clone()));
+
+            if tool_calls.is_empty() {
+                return TurnOutcome::Completed(text);
+            }
+
+            for call in tool_calls {
+                if self.cancel.is_cancelled() {
+                    return TurnOutcome::Cancelled;
+                }
+                emit(
+                    &self.events,
+                    AgentEvent::ToolCallRequested {
+                        turn_id: self.turn_id,
+                        call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        arguments: call.arguments_value(),
+                    },
+                );
+                let outcome = self.invoke_tool(&call, &workspace).await;
+                match outcome {
+                    ToolOutcome::Cancelled => return TurnOutcome::Cancelled,
+                    ToolOutcome::Output(output) => {
+                        emit(
+                            &self.events,
+                            AgentEvent::ToolCallFinished {
+                                turn_id: self.turn_id,
+                                call_id: call.id.clone(),
+                                tool_name: call.name.clone(),
+                                output: output.content.clone(),
+                                is_error: output.is_error,
+                            },
+                        );
+                        self.conversation
+                            .lock()
+                            .await
+                            .push(Message::tool(&call, output.content));
+                    }
+                }
+            }
+        }
+
+        TurnOutcome::StepsExceeded
+    }
+
+    async fn invoke_tool(&mut self, call: &ToolCall, workspace: &WorkspaceRoot) -> ToolOutcome {
+        let Some(tool) = self.tools.get(&call.name) else {
+            return ToolOutcome::Output(ToolOutput {
+                content: format!(
+                    "error: unknown tool `{}`; available tools: {}",
+                    call.name,
+                    self.tools.names().join(", ")
+                ),
+                is_error: true,
+                metadata: None,
+            });
+        };
+
+        let input = call.arguments_value();
+        let ctx = ToolContext {
+            call_id: call.id.clone(),
+            workspace: workspace.clone(),
+            cancel: self.cancel.clone(),
+            output_tx: Some(self.output_tx.clone()),
+        };
+
+        let prepared = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return ToolOutcome::Cancelled,
+            result = tool.prepare(&input, &ctx) => result,
+        };
+        let preparation = match prepared {
+            Ok(preparation) => preparation,
+            Err(ToolError::Cancelled) => return ToolOutcome::Cancelled,
+            Err(error) => return ToolOutcome::Output(error_output(&error)),
+        };
+
+        let approval = match &preparation {
+            ToolPreparation::Ready => None,
+            ToolPreparation::NeedsExecutionApproval { summary, .. } => {
+                Some(ApprovalKind::ToolExecution {
+                    tool_name: call.name.clone(),
+                    summary: summary.clone(),
+                    arguments: input.clone(),
+                })
+            }
+            ToolPreparation::NeedsDiffApproval { preview, .. } => Some(ApprovalKind::Diff {
+                tool_name: call.name.clone(),
+                preview: preview.clone(),
+            }),
+        };
+
+        if let Some(kind) = approval {
+            tracing::debug!(tool = %call.name, call_id = %call.id, "waiting for approval");
+            emit(
+                &self.events,
+                AgentEvent::ApprovalPending {
+                    request: ApprovalRequest {
+                        turn_id: self.turn_id,
+                        call_id: call.id.clone(),
+                        kind,
+                    },
+                },
+            );
+            emit(
+                &self.events,
+                AgentEvent::StateChanged {
+                    state: AgentState::AwaitingApproval,
+                },
+            );
+            match self.await_decision(&call.id).await {
+                Some(ApprovalDecision::Approve) => {}
+                Some(ApprovalDecision::Reject { reason }) => {
+                    return ToolOutcome::Output(ToolOutput {
+                        content: rejection_message(&call.name, reason.as_deref()),
+                        is_error: true,
+                        metadata: None,
+                    });
+                }
+                None => return ToolOutcome::Cancelled,
+            }
+        }
+
+        emit(
+            &self.events,
+            AgentEvent::StateChanged {
+                state: AgentState::ExecutingTool,
+            },
+        );
+        let executed = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return ToolOutcome::Cancelled,
+            result = tool.execute(input, preparation, &ctx) => result,
+        };
+        match executed {
+            Ok(output) => ToolOutcome::Output(output),
+            Err(ToolError::Cancelled) => ToolOutcome::Cancelled,
+            Err(error) => ToolOutcome::Output(error_output(&error)),
+        }
+    }
+
+    async fn await_decision(&mut self, call_id: &str) -> Option<ApprovalDecision> {
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return None,
+                item = self.approvals.recv() => item,
+            };
+            match next {
+                None => return None,
+                Some((id, decision)) => {
+                    if id == call_id {
+                        return Some(decision);
+                    }
+                    emit(
+                        &self.events,
+                        AgentEvent::Error {
+                            turn_id: Some(self.turn_id),
+                            message: format!("ignoring approval for unknown tool call `{id}`"),
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+struct ActiveTurn {
+    turn_id: TurnId,
+    cancel: CancellationToken,
+    approvals: mpsc::UnboundedSender<(String, ApprovalDecision)>,
+    done: mpsc::UnboundedReceiver<()>,
+    task: JoinHandle<()>,
+}
+
+/// The agent runtime: owns the conversation, consumes [`UserCommand`]s and emits [`AgentEvent`]s.
+pub struct AgentRuntime {
+    config: AgentConfig,
+    tools: Arc<ToolRegistry>,
+    llm: Arc<dyn LlmProvider>,
+    conversation: Arc<Mutex<Conversation>>,
+    commands: mpsc::UnboundedReceiver<UserCommand>,
+    events: mpsc::UnboundedSender<AgentEvent>,
+    active: Option<ActiveTurn>,
+    pending_messages: VecDeque<String>,
+    next_turn_id: TurnId,
+}
+
+enum Wake {
+    Command(UserCommand),
+    TurnDone,
+    Closed,
+}
+
+impl AgentRuntime {
+    /// Creates a runtime from its parts.
+    pub fn new(
+        config: AgentConfig,
+        tools: ToolRegistry,
+        llm: Arc<dyn LlmProvider>,
+        commands: mpsc::UnboundedReceiver<UserCommand>,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) -> Self {
+        let conversation = Arc::new(Mutex::new(Conversation::new(config.system_prompt.clone())));
+        Self {
+            config,
+            tools: Arc::new(tools),
+            llm,
+            conversation,
+            commands,
+            events,
+            active: None,
+            pending_messages: VecDeque::new(),
+            next_turn_id: 0,
+        }
+    }
+
+    /// Starts a runtime with the builtin tools and an OpenAI-compatible provider derived from `config`.
+    ///
+    /// Returns the command sender, the event receiver and the runtime task handle.
+    #[allow(clippy::type_complexity)]
+    pub fn spawn(
+        config: AgentConfig,
+    ) -> Result<
+        (
+            mpsc::UnboundedSender<UserCommand>,
+            mpsc::UnboundedReceiver<AgentEvent>,
+            JoinHandle<Result<(), CoreError>>,
+        ),
+        CoreError,
+    > {
+        let provider = Arc::new(crate::llm::OpenAiCompatibleProvider::from(&config));
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let runtime = Self::new(
+            config,
+            quench_tools::builtin_registry(),
+            provider,
+            command_rx,
+            event_tx,
+        );
+        let task = tokio::spawn(runtime.run());
+        Ok((command_tx, event_rx, task))
+    }
+
+    /// Shared conversation handle (for transcripts and tests).
+    pub fn conversation(&self) -> Arc<Mutex<Conversation>> {
+        self.conversation.clone()
+    }
+
+    /// Consumes commands until `Shutdown` or until the command channel closes.
+    pub async fn run(mut self) -> Result<(), CoreError> {
+        loop {
+            let wake = match self.active.as_mut() {
+                Some(active) => {
+                    tokio::select! {
+                        biased;
+                        command = self.commands.recv() => match command {
+                            Some(command) => Wake::Command(command),
+                            None => Wake::Closed,
+                        },
+                        _ = active.done.recv() => Wake::TurnDone,
+                    }
+                }
+                None => match self.commands.recv().await {
+                    Some(command) => Wake::Command(command),
+                    None => Wake::Closed,
+                },
+            };
+
+            match wake {
+                Wake::Command(UserCommand::Shutdown) => {
+                    self.cancel_active();
+                    break;
+                }
+                Wake::Command(command) => self.handle_command(command).await,
+                Wake::TurnDone => self.finish_turn().await,
+                Wake::Closed => {
+                    self.cancel_active();
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_command(&mut self, command: UserCommand) {
+        match command {
+            UserCommand::SendMessage { content } => {
+                if content.trim().is_empty() {
+                    emit(
+                        &self.events,
+                        AgentEvent::Error {
+                            turn_id: None,
+                            message: "ignoring empty message".to_string(),
+                        },
+                    );
+                    return;
+                }
+                if self.active.is_some() {
+                    tracing::debug!("queueing message behind the running turn");
+                    self.pending_messages.push_back(content);
+                } else {
+                    self.start_turn(content).await;
+                }
+            }
+            UserCommand::RespondApproval { call_id, decision } => match &self.active {
+                Some(active) => {
+                    if active.approvals.send((call_id.clone(), decision)).is_err() {
+                        emit(
+                            &self.events,
+                            AgentEvent::Error {
+                                turn_id: Some(active.turn_id),
+                                message: format!(
+                                    "approval for `{call_id}` could not be delivered: the turn already ended"
+                                ),
+                            },
+                        );
+                    }
+                }
+                None => emit(
+                    &self.events,
+                    AgentEvent::Error {
+                        turn_id: None,
+                        message: format!("no turn is waiting for approval `{call_id}`"),
+                    },
+                ),
+            },
+            UserCommand::CancelCurrentTurn => {
+                if let Some(active) = &self.active {
+                    tracing::debug!(turn_id = active.turn_id, "cancelling turn");
+                    emit(
+                        &self.events,
+                        AgentEvent::StateChanged {
+                            state: AgentState::Cancelling,
+                        },
+                    );
+                    active.cancel.cancel();
+                }
+            }
+            UserCommand::Shutdown => self.cancel_active(),
+        }
+    }
+
+    async fn start_turn(&mut self, content: String) {
+        self.next_turn_id += 1;
+        let turn_id = self.next_turn_id;
+        let base_len = {
+            let mut conversation = self.conversation.lock().await;
+            conversation.push(Message::user(content));
+            conversation.len()
+        };
+
+        let cancel = CancellationToken::new();
+        let (approval_tx, approval_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = mpsc::unbounded_channel();
+        let (output_tx, _) = mpsc::unbounded_channel();
+
+        let runner = TurnRunner {
+            turn_id,
+            cancel: cancel.clone(),
+            config: Arc::new(self.config.clone()),
+            tools: self.tools.clone(),
+            llm: self.llm.clone(),
+            conversation: self.conversation.clone(),
+            events: self.events.clone(),
+            approvals: approval_rx,
+            output_tx,
+            base_len,
+        };
+        let task = tokio::spawn(async move {
+            runner.run().await;
+            let _ = done_tx.send(());
+        });
+
+        self.active = Some(ActiveTurn {
+            turn_id,
+            cancel,
+            approvals: approval_tx,
+            done: done_rx,
+            task,
+        });
+    }
+
+    async fn finish_turn(&mut self) {
+        if let Some(active) = self.active.take() {
+            if let Err(error) = active.task.await {
+                emit(
+                    &self.events,
+                    AgentEvent::Error {
+                        turn_id: Some(active.turn_id),
+                        message: format!("turn task failed: {error}"),
+                    },
+                );
+                emit(
+                    &self.events,
+                    AgentEvent::StateChanged {
+                        state: AgentState::Idle,
+                    },
+                );
+            }
+        }
+        if let Some(next) = self.pending_messages.pop_front() {
+            self.start_turn(next).await;
+        }
+    }
+
+    fn cancel_active(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.cancel.cancel();
+            active.task.abort();
+        }
+    }
+}

@@ -1,0 +1,11 @@
+{
+  "id": "04_refactor_config_struct",
+  "title": "Rename the timeout field to milliseconds across the config stack",
+  "category": "refactor",
+  "weight": 10,
+  "verify": {
+    "command": "cargo test --quiet",
+    "timeout_secs": 120,
+    "checks": []
+  }
+}

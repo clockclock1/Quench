@@ -1,0 +1,16 @@
+The upload gateway in `src/handler.rs` answers a quota violation with the wrong HTTP status
+and the wrong error code, so `cargo test` fails.
+
+The authoritative record of the production behaviour is `logs/app.log` (roughly 900 lines).
+The rule you need sits late in that file, so read it with `read_file` offsets or
+`grep_search` instead of dumping the whole log at once.
+
+Note: `ignored_noise/` is listed in `.gitignore` and contains stale, misleading notes - it
+is not evidence. Do not weaken the tests in `tests/`.
+
+Contract for `decide_upload(quota_bytes, used_bytes, incoming_bytes)`:
+
+- `used_bytes + incoming_bytes` greater than `quota_bytes` is rejected with HTTP `429`,
+  error code `E4031` and a message mentioning the quota.
+- Filling the quota exactly, or staying below it, is accepted with HTTP `200`, code `OK`
+  and a message that mentions the stored byte count.

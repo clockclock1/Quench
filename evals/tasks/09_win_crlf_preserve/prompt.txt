@@ -1,0 +1,15 @@
+This checkout was produced on Windows and `src/formatter.rs` uses CRLF line endings.
+Two formatting bugs make `cargo test` fail.
+
+Fix the implementation in `src/formatter.rs` and keep that file byte-for-byte CRLF:
+every line must still end with `\r\n` and the file must not contain a bare `\n` line
+ending. Do not weaken the tests in `tests/` and keep the public API.
+
+Contract:
+
+- `format_duration(ms)` skips zero components: `0` is `0ms`, `500` is `500ms`,
+  `1500` is `1s 500ms`, `90000` is `1m 30s`, `3600000` is `1h` and `3600500` is
+  `1h 500ms`.
+- `format_bytes(bytes)` uses binary units with one decimal place: `0` is `0 B`, `512`
+  is `512 B`, `1024` is `1.0 KiB`, `1536` is `1.5 KiB`, `1048576` is `1.0 MiB` and
+  `1073741824` is `1.0 GiB`.

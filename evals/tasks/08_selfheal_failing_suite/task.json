@@ -1,0 +1,11 @@
+{
+  "id": "08_selfheal_failing_suite",
+  "title": "Repair a scheduler whose own test suite fails",
+  "category": "self_heal",
+  "weight": 10,
+  "verify": {
+    "command": "cargo test --quiet",
+    "timeout_secs": 240,
+    "checks": []
+  }
+}

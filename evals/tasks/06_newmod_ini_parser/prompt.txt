@@ -1,0 +1,36 @@
+This crate is empty. Implement an INI parser in a new module `src/ini.rs`, export it from
+`src/lib.rs` (`pub mod ini;`) and add unit tests.
+
+Required public API in `src/ini.rs`:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IniError {
+    InvalidLine { line: usize, text: String },
+}
+// IniError implements std::fmt::Display and std::error::Error.
+
+pub struct IniDoc;
+
+impl IniDoc {
+    pub fn get(&self, section: &str, key: &str) -> Option<&str>;
+    pub fn sections(&self) -> Vec<&str>;
+}
+
+pub fn parse_ini(input: &str) -> Result<IniDoc, IniError>;
+```
+
+Grammar:
+- Lines are trimmed. Blank lines and lines whose first non-space character is `;` or `#`
+  are ignored (comments are whole-line only).
+- `[name]` opens a section; the name is trimmed. A line that starts with `[` but does not
+  end with `]` is `IniError::InvalidLine { line, text }` where `line` is 1-based and `text`
+  is the trimmed line.
+- `key = value` is split on the first `=`; both sides are trimmed; values may contain `=`.
+  A non-comment line without `=` is also `InvalidLine`.
+- Keys that appear before any section belong to section `""`.
+- A repeated key inside the same section keeps the last value.
+- `sections()` returns section names in first-appearance order, including `""` if top-level
+  keys exist.
+
+Use `cargo test` to verify.

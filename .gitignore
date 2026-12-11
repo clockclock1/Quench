@@ -1,0 +1,4 @@
+target/
+/.swarm/
+/evals/results/
+SUPERVISOR_SINGLE_SESSION_PROMPT.md

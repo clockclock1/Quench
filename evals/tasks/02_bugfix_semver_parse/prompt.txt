@@ -1,0 +1,13 @@
+The `src/lib.rs` SemVer implementation has three defects. Fix them without weakening the
+existing tests.
+
+1. Leading zeros in numeric components must be rejected: `1.02.3` is invalid, `0.2.3` is valid.
+2. Precedence must follow SemVer 2.0.0: a release (`1.0.0`) outranks any pre-release of the
+   same core version (`1.0.0-alpha`), and pre-release identifiers are compared piecewise,
+   with numeric identifiers compared numerically (`alpha.2` < `alpha.10`) and numeric
+   identifiers ranking lower than alphanumeric ones.
+3. Build metadata must be ignored for equality and ordering: `1.0.0+a` equals `1.0.0+b`
+   and compares `Equal`.
+
+Keep `Version::parse` returning `Result<Version, SemverError>` and keep the public fields.
+Run `cargo test` afterwards.

@@ -1,0 +1,13 @@
+{
+  "id": "09_win_crlf_preserve",
+  "title": "Fix formatting bugs without breaking CRLF line endings",
+  "category": "edge_cases",
+  "weight": 10,
+  "verify": {
+    "command": "cargo test --quiet",
+    "timeout_secs": 240,
+    "checks": [
+      { "type": "crlf_only", "path": "src/formatter.rs" }
+    ]
+  }
+}

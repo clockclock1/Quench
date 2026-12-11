@@ -1,0 +1,23 @@
+//! `quench-tools` — workspace sandbox, the two-phase [`Tool`] trait and the built-in tool set.
+//!
+//! This crate must stay free of GUI dependencies and must never depend on `quench-core`
+//! (see `AGENTS.md`).
+
+pub mod builtin;
+pub mod error;
+pub mod registry;
+pub mod sandbox;
+pub mod tool;
+
+pub use error::ToolError;
+pub use registry::ToolRegistry;
+pub use sandbox::WorkspaceRoot;
+pub use tool::{
+    CommandOutputChunk, DiffPreview, OutputStream, StagedWrite, Tool, ToolContext, ToolOutput,
+    ToolPreparation, ToolSpec,
+};
+
+/// Convenience: a registry pre-populated with every built-in tool.
+pub fn builtin_registry() -> ToolRegistry {
+    ToolRegistry::with_builtin()
+}

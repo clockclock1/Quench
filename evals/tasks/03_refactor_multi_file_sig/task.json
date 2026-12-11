@@ -1,0 +1,11 @@
+{
+  "id": "03_refactor_multi_file_sig",
+  "title": "Thread a discount parameter through the pricing stack",
+  "category": "refactor",
+  "weight": 10,
+  "verify": {
+    "command": "cargo test --quiet",
+    "timeout_secs": 120,
+    "checks": []
+  }
+}

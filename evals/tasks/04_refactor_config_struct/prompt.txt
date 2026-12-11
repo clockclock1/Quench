@@ -1,0 +1,19 @@
+The configuration crate stores its timeout in whole seconds. Change the stack so that the
+canonical unit is milliseconds, touching `src/config.rs`, `src/loader.rs`,
+`src/validator.rs`, `src/service.rs` and every call site (including tests).
+
+Required semantics:
+- `Config` has exactly the fields `pub timeout_ms: u64` and `pub retries: u32`.
+  `Config::default()` is `timeout_ms: 30_000, retries: 3`.
+- `parse_config` still understands the legacy key `timeout_sec` (multiply by 1000) and now
+  also accepts `timeout_ms` directly. `retries` is unchanged. Unknown keys still produce
+  `ConfigError::UnknownKey`, malformed numbers `ConfigError::InvalidValue`, lines without
+  `=` `ConfigError::InvalidLine`.
+- `validate` requires `100 <= timeout_ms <= 300_000`, otherwise
+  `ConfigError::InvalidTimeout(timeout_ms)`; `retries > 10` is still
+  `ConfigError::TooManyRetries(retries)`.
+- `describe` returns `"timeout={timeout_ms}ms retries={retries}"`.
+- Keep the existing `ConfigError` variants and their payload types; `InvalidTimeout`
+  now carries the millisecond value.
+
+Do not weaken any assertion. Run `cargo test` at the end.

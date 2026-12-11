@@ -1,0 +1,16 @@
+{
+  "id": "06_newmod_ini_parser",
+  "title": "Implement a small INI parser from scratch",
+  "category": "new_module",
+  "weight": 10,
+  "verify": {
+    "command": "cargo test --quiet",
+    "timeout_secs": 120,
+    "checks": [
+      {
+        "type": "file_exists",
+        "path": "src/ini.rs"
+      }
+    ]
+  }
+}

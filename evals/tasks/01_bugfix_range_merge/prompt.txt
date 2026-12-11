@@ -1,0 +1,9 @@
+Fix the interval merging helper in `src/lib.rs`.
+
+`merge_intervals` must return a sorted list of merged intervals. Overlapping intervals
+and intervals that touch (for example `[1, 2]` and `[3, 4]`) must merge into one.
+Nested intervals must be absorbed. An empty input must yield an empty list.
+
+The current implementation has a bug: it never sorts the input, so the output is neither
+sorted nor fully merged. Repair the implementation without weakening the existing tests.
+Use `edit_file` on `src/lib.rs`, then run `cargo test` to confirm.

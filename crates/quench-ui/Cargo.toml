@@ -1,0 +1,9 @@
+[package]
+name = "quench-ui"
+description = "Quench desktop UI placeholder (Milestone 2: GPUI + gpui-component)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

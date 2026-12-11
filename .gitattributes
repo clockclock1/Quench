@@ -1,0 +1,2 @@
+# Preserve exact CRLF bytes for the Windows CRLF benchmark fixture on all platforms.
+evals/tasks/09_win_crlf_preserve/project/src/formatter.rs -text
