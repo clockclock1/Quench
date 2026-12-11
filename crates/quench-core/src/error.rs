@@ -17,6 +17,14 @@ pub enum CoreError {
     #[error("llm error: {0}")]
     Llm(#[from] LlmError),
 
+    /// Persistent session storage failed.
+    #[error("session store error: {0}")]
+    Session(String),
+
+    /// Worktree is dirty and requires explicit force removal.
+    #[error("worktree `{path}` has uncommitted changes:\n{status}")]
+    WorktreeDirty { path: String, status: String },
+
     /// An internal invariant was violated.
     #[error("agent error: {0}")]
     Agent(String),

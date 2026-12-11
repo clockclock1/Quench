@@ -8,6 +8,9 @@ pub mod error;
 pub mod registry;
 pub mod sandbox;
 pub mod tool;
+pub mod worktree;
+
+pub use worktree::{WorktreeDiffSummary, WorktreeFileStat, WorktreeInfo};
 
 pub use error::ToolError;
 pub use registry::ToolRegistry;

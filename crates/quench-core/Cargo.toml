@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+directories.workspace = true
 futures-util.workspace = true
 quench-tools.workspace = true
 reqwest.workspace = true

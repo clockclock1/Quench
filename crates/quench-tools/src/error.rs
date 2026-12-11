@@ -45,6 +45,22 @@ pub enum ToolError {
     #[error("operation cancelled")]
     Cancelled,
 
+    /// The target path is not inside a Git working tree.
+    #[error("path `{path}` is not inside a git repository")]
+    NotAGitRepo { path: String },
+
+    /// A worktree short ID or branch name failed validation.
+    #[error("invalid worktree identifier: {0}")]
+    InvalidWorktreeId(String),
+
+    /// Refused to remove a worktree with uncommitted changes without `force`.
+    #[error("worktree `{path}` has uncommitted changes:\n{status}")]
+    WorktreeDirty { path: String, status: String },
+
+    /// A `git` subprocess exited with a non-zero status or could not be spawned.
+    #[error("git command `{command}` failed: {stderr}")]
+    GitCommandFailed { command: String, stderr: String },
+
     /// Any other execution failure.
     #[error("tool execution failed: {0}")]
     Execution(String),

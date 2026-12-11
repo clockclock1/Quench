@@ -1,0 +1,89 @@
+//! Pure-core facade over [`quench_tools::worktree`].
+//!
+//! UI bridges and future shells must not depend on `quench-tools`, so the worktree helpers are
+//! re-exported here with [`CoreError`] as their error type. `ToolError::WorktreeDirty` is mapped to
+//! the dedicated [`CoreError::WorktreeDirty`] variant so callers can pattern-match a dirty worktree
+//! without seeing anything from the tools crate.
+
+use std::path::{Path, PathBuf};
+
+use quench_tools::ToolError;
+
+use crate::error::CoreError;
+
+pub use quench_tools::worktree::{WorktreeDiffSummary, WorktreeFileStat, WorktreeInfo};
+
+/// Maps a tool error into the matching [`CoreError`] variant.
+fn map_error(error: ToolError) -> CoreError {
+    match error {
+        ToolError::WorktreeDirty { path, status } => CoreError::WorktreeDirty { path, status },
+        other => CoreError::Workspace(other),
+    }
+}
+
+/// Returns `true` when `path` is inside a Git working tree.
+pub fn is_git_repo(path: &Path) -> bool {
+    quench_tools::worktree::is_git_repo(path)
+}
+
+/// Resolves the canonical root of the working tree containing `path`.
+pub fn repo_root(path: &Path) -> Result<PathBuf, CoreError> {
+    Ok(quench_tools::worktree::repo_root(path)?)
+}
+
+/// Returns the branch currently checked out at `repo_root`.
+pub fn current_branch(repo_root: &Path) -> Result<String, CoreError> {
+    Ok(quench_tools::worktree::current_branch(repo_root)?)
+}
+
+/// Creates an isolated worktree next to the repository root.
+pub fn create_worktree(repo_path: &Path, short_id: &str) -> Result<WorktreeInfo, CoreError> {
+    Ok(quench_tools::worktree::create_worktree(
+        repo_path, short_id,
+    )?)
+}
+
+/// Creates an isolated worktree inside an explicit parent directory.
+pub fn create_worktree_in(
+    repo_path: &Path,
+    parent: &Path,
+    short_id: &str,
+) -> Result<WorktreeInfo, CoreError> {
+    Ok(quench_tools::worktree::create_worktree_in(
+        repo_path, parent, short_id,
+    )?)
+}
+
+/// Summarises a worktree's changes against its base branch.
+pub fn worktree_diff_summary(
+    worktree_path: &Path,
+    base_branch: &str,
+) -> Result<WorktreeDiffSummary, CoreError> {
+    Ok(quench_tools::worktree::worktree_diff_summary(
+        worktree_path,
+        base_branch,
+    )?)
+}
+
+/// Returns the worktree's uncommitted changes, or `None` when it is clean or missing.
+pub fn has_uncommitted_changes(worktree_path: &Path) -> Result<Option<String>, CoreError> {
+    Ok(quench_tools::worktree::has_uncommitted_changes(
+        worktree_path,
+    )?)
+}
+
+/// Removes a Quench-managed worktree and its temporary branch.
+pub fn remove_worktree(
+    repo_path: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    force: bool,
+) -> Result<(), CoreError> {
+    quench_tools::worktree::remove_worktree(repo_path, worktree_path, branch, force)
+        .map_err(map_error)
+}
+
+/// Validates a worktree short ID (also the validation rule for [`crate::session::SessionId`]).
+pub fn validate_short_id(short_id: &str) -> Result<(), CoreError> {
+    Ok(quench_tools::worktree::validate_short_id(short_id)?)
+}

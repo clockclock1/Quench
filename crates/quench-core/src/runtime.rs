@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -23,9 +24,56 @@ use crate::event::{
     AgentEvent, AgentState, ApprovalDecision, ApprovalKind, ApprovalRequest, TurnId, UserCommand,
 };
 use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent};
+use crate::session::{SessionId, SessionRecord, SessionStore};
 
 /// Maximum number of consecutive empty assistant responses tolerated before a turn gives up.
 const MAX_EMPTY_RETRIES: usize = 2;
+
+/// Optional session persistence wiring for a runtime.
+///
+/// A runtime without persistence behaves exactly as before. With persistence, every turn record is
+/// appended to the store so a later process can rebuild the conversation and continue the session.
+#[derive(Clone)]
+pub struct SessionPersistence {
+    /// Session that receives the records.
+    pub session_id: SessionId,
+    /// Durable store the records are appended to.
+    pub store: Arc<dyn SessionStore>,
+}
+
+impl SessionPersistence {
+    /// Wires a session id to a store.
+    pub fn new(session_id: SessionId, store: Arc<dyn SessionStore>) -> Self {
+        Self { session_id, store }
+    }
+}
+
+/// Wall clock time in milliseconds since the Unix epoch, saturating at `u64::MAX`.
+fn timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Appends one record, logging (never aborting the turn) when the store rejects it.
+fn persist(persistence: &Option<SessionPersistence>, record: SessionRecord) {
+    let Some(persistence) = persistence else {
+        return;
+    };
+    match persistence
+        .store
+        .append_record(&persistence.session_id, &record)
+    {
+        Ok(()) => {}
+        Err(error) => tracing::warn!(
+            session = %persistence.session_id,
+            %error,
+            "could not persist the session record"
+        ),
+    }
+}
 fn emit(events: &mpsc::UnboundedSender<AgentEvent>, event: AgentEvent) {
     if events.send(event).is_err() {
         tracing::debug!("agent event receiver already dropped");
@@ -78,6 +126,7 @@ struct TurnRunner {
     approvals: mpsc::UnboundedReceiver<(String, ApprovalDecision)>,
     output_tx: mpsc::UnboundedSender<CommandOutputChunk>,
     base_len: usize,
+    persistence: Option<SessionPersistence>,
 }
 
 impl TurnRunner {
@@ -119,6 +168,13 @@ impl TurnRunner {
             }
             TurnOutcome::Cancelled => {
                 self.conversation.lock().await.truncate_to(self.base_len);
+                persist(
+                    &self.persistence,
+                    SessionRecord::TurnCancelled {
+                        timestamp_ms: timestamp_ms(),
+                        turn_id: self.turn_id,
+                    },
+                );
                 emit(
                     &self.events,
                     AgentEvent::TurnCancelled {
@@ -128,6 +184,14 @@ impl TurnRunner {
             }
             TurnOutcome::Failed(message) => {
                 self.conversation.lock().await.truncate_to(self.base_len);
+                persist(
+                    &self.persistence,
+                    SessionRecord::Error {
+                        timestamp_ms: timestamp_ms(),
+                        turn_id: Some(self.turn_id),
+                        message: message.clone(),
+                    },
+                );
                 emit(
                     &self.events,
                     AgentEvent::Error {
@@ -137,14 +201,23 @@ impl TurnRunner {
                 );
             }
             TurnOutcome::StepsExceeded => {
+                let message = format!(
+                    "maximum of {} steps reached without a final answer; turn aborted",
+                    self.config.max_steps
+                );
+                persist(
+                    &self.persistence,
+                    SessionRecord::Error {
+                        timestamp_ms: timestamp_ms(),
+                        turn_id: Some(self.turn_id),
+                        message: message.clone(),
+                    },
+                );
                 emit(
                     &self.events,
                     AgentEvent::Error {
                         turn_id: Some(self.turn_id),
-                        message: format!(
-                            "maximum of {} steps reached without a final answer; turn aborted",
-                            self.config.max_steps
-                        ),
+                        message,
                     },
                 );
             }
@@ -212,6 +285,15 @@ impl TurnRunner {
                                 prompt_tokens,
                                 completion_tokens,
                             });
+                            persist(
+                                &self.persistence,
+                                SessionRecord::UsageUpdated {
+                                    timestamp_ms: timestamp_ms(),
+                                    turn_id: self.turn_id,
+                                    prompt_tokens,
+                                    completion_tokens,
+                                },
+                            );
                         }
                         Some(LlmStreamEvent::Done) => break,
                     },
@@ -245,14 +327,25 @@ impl TurnRunner {
                 empty_retries = 0;
             }
 
+            let reasoning = (!reasoning.is_empty()).then_some(reasoning);
             self.conversation
                 .lock()
                 .await
                 .push(Message::assistant_with_reasoning(
                     text.clone(),
-                    (!reasoning.is_empty()).then_some(reasoning),
+                    reasoning.clone(),
                     tool_calls.clone(),
                 ));
+            persist(
+                &self.persistence,
+                SessionRecord::AssistantMessage {
+                    timestamp_ms: timestamp_ms(),
+                    turn_id: self.turn_id,
+                    content: text.clone(),
+                    reasoning_content: reasoning,
+                    tool_calls: tool_calls.clone(),
+                },
+            );
 
             if tool_calls.is_empty() {
                 return TurnOutcome::Completed(text);
@@ -271,6 +364,16 @@ impl TurnRunner {
                         arguments: call.arguments_value(),
                     },
                 );
+                persist(
+                    &self.persistence,
+                    SessionRecord::ToolCallRequested {
+                        timestamp_ms: timestamp_ms(),
+                        turn_id: self.turn_id,
+                        call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        arguments: call.arguments_value(),
+                    },
+                );
                 let outcome = self.invoke_tool(&call, &workspace).await;
                 match outcome {
                     ToolOutcome::Cancelled => return TurnOutcome::Cancelled,
@@ -278,6 +381,17 @@ impl TurnRunner {
                         emit(
                             &self.events,
                             AgentEvent::ToolCallFinished {
+                                turn_id: self.turn_id,
+                                call_id: call.id.clone(),
+                                tool_name: call.name.clone(),
+                                output: output.content.clone(),
+                                is_error: output.is_error,
+                            },
+                        );
+                        persist(
+                            &self.persistence,
+                            SessionRecord::ToolCallFinished {
+                                timestamp_ms: timestamp_ms(),
                                 turn_id: self.turn_id,
                                 call_id: call.id.clone(),
                                 tool_name: call.name.clone(),
@@ -363,13 +477,24 @@ impl TurnRunner {
                 },
             );
             match self.await_decision(&call.id).await {
-                Some(ApprovalDecision::Approve) => {}
-                Some(ApprovalDecision::Reject { reason }) => {
-                    return ToolOutcome::Output(ToolOutput {
-                        content: rejection_message(&call.name, reason.as_deref()),
-                        is_error: true,
-                        metadata: None,
-                    });
+                Some(decision) => {
+                    persist(
+                        &self.persistence,
+                        SessionRecord::ApprovalResolved {
+                            timestamp_ms: timestamp_ms(),
+                            turn_id: self.turn_id,
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            decision: decision.clone(),
+                        },
+                    );
+                    if let ApprovalDecision::Reject { reason } = decision {
+                        return ToolOutcome::Output(ToolOutput {
+                            content: rejection_message(&call.name, reason.as_deref()),
+                            is_error: true,
+                            metadata: None,
+                        });
+                    }
                 }
                 None => return ToolOutcome::Cancelled,
             }
@@ -438,6 +563,7 @@ pub struct AgentRuntime {
     active: Option<ActiveTurn>,
     pending_messages: VecDeque<String>,
     next_turn_id: TurnId,
+    persistence: Option<SessionPersistence>,
 }
 
 enum Wake {
@@ -447,7 +573,7 @@ enum Wake {
 }
 
 impl AgentRuntime {
-    /// Creates a runtime from its parts.
+    /// Creates a runtime from its parts with a fresh conversation and no session persistence.
     pub fn new(
         config: AgentConfig,
         tools: ToolRegistry,
@@ -455,17 +581,36 @@ impl AgentRuntime {
         commands: mpsc::UnboundedReceiver<UserCommand>,
         events: mpsc::UnboundedSender<AgentEvent>,
     ) -> Self {
-        let conversation = Arc::new(Mutex::new(Conversation::new(config.system_prompt.clone())));
+        let conversation = Conversation::new(config.system_prompt.clone());
+        Self::new_with_session(config, tools, llm, commands, events, conversation, None)
+    }
+
+    /// Creates a runtime resuming `conversation` and optionally persisting the session.
+    pub fn new_with_session(
+        config: AgentConfig,
+        tools: ToolRegistry,
+        llm: Arc<dyn LlmProvider>,
+        commands: mpsc::UnboundedReceiver<UserCommand>,
+        events: mpsc::UnboundedSender<AgentEvent>,
+        conversation: Conversation,
+        persistence: Option<SessionPersistence>,
+    ) -> Self {
+        let next_turn_id = persistence
+            .as_ref()
+            .and_then(|p| p.store.load_records(&p.session_id).ok())
+            .and_then(|records| records.iter().filter_map(SessionRecord::turn_id).max())
+            .unwrap_or(0);
         Self {
             config,
             tools: Arc::new(tools),
             llm,
-            conversation,
+            conversation: Arc::new(Mutex::new(conversation)),
             commands,
             events,
             active: None,
             pending_messages: VecDeque::new(),
-            next_turn_id: 0,
+            next_turn_id,
+            persistence,
         }
     }
 
@@ -497,12 +642,59 @@ impl AgentRuntime {
         Ok((command_tx, event_rx, task))
     }
 
+    /// Starts a runtime that resumes `conversation` and records the session when one is supplied.
+    ///
+    /// Returns the command sender, the event receiver and the runtime task handle.
+    #[allow(clippy::type_complexity)]
+    pub fn spawn_with_session(
+        config: AgentConfig,
+        conversation: Conversation,
+        persistence: Option<SessionPersistence>,
+    ) -> Result<
+        (
+            mpsc::UnboundedSender<UserCommand>,
+            mpsc::UnboundedReceiver<AgentEvent>,
+            JoinHandle<Result<(), CoreError>>,
+        ),
+        CoreError,
+    > {
+        let provider = Arc::new(crate::llm::OpenAiCompatibleProvider::from(&config));
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let runtime = Self::new_with_session(
+            config,
+            quench_tools::builtin_registry(),
+            provider,
+            command_rx,
+            event_tx,
+            conversation,
+            persistence,
+        );
+        let task = tokio::spawn(runtime.run());
+        Ok((command_tx, event_rx, task))
+    }
+
     /// Starts the runtime and wraps the resulting channels in an [`AgentHandle`].
     ///
     /// This is the only entry point desktop shells should use: it keeps the command sender, the
     /// event receiver and the join handle together so a UI can move the receiver to its own thread.
     pub fn spawn_handle(config: AgentConfig) -> Result<AgentHandle, CoreError> {
         let (cmd_tx, event_rx, runtime_task) = Self::spawn(config)?;
+        Ok(AgentHandle {
+            cmd_tx,
+            event_rx,
+            runtime_task,
+        })
+    }
+
+    /// Starts a runtime that resumes `conversation` and records the session when one is supplied.
+    pub fn spawn_handle_with_session(
+        config: AgentConfig,
+        conversation: Conversation,
+        persistence: Option<SessionPersistence>,
+    ) -> Result<AgentHandle, CoreError> {
+        let (cmd_tx, event_rx, runtime_task) =
+            Self::spawn_with_session(config, conversation, persistence)?;
         Ok(AgentHandle {
             cmd_tx,
             event_rx,
@@ -612,6 +804,14 @@ impl AgentRuntime {
     async fn start_turn(&mut self, content: String) {
         self.next_turn_id += 1;
         let turn_id = self.next_turn_id;
+        persist(
+            &self.persistence,
+            SessionRecord::UserMessage {
+                timestamp_ms: timestamp_ms(),
+                turn_id,
+                content: content.clone(),
+            },
+        );
         let base_len = {
             let mut conversation = self.conversation.lock().await;
             conversation.push(Message::user(content));
@@ -634,6 +834,7 @@ impl AgentRuntime {
             approvals: approval_rx,
             output_tx,
             base_len,
+            persistence: self.persistence.clone(),
         };
         let task = tokio::spawn(async move {
             runner.run().await;

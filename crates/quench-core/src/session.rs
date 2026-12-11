@@ -1,0 +1,917 @@
+//! Persistent session storage.
+//!
+//! A session owns an append-only JSONL transcript plus one metadata entry in the store index, so an
+//! interpreter can restart, rebuild the conversation from [`SessionRecord`]s and keep working with
+//! full context. Nothing here touches the network or the UI: [`FileSessionStore`] is plain filesystem
+//! IO guarded by a process-wide mutex, and [`rebuild_conversation`] is a pure replay function.
+//!
+//! Session IDs share the validation rule of worktree short IDs, so a valid [`SessionId`] can be used
+//! directly as the `short_id` of a Quench worktree branch.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::conversation::{Conversation, Message, ToolCall};
+use crate::error::CoreError;
+use crate::event::{ApprovalDecision, TurnId};
+use crate::worktree::WorktreeInfo;
+
+/// Longest accepted session ID (and therefore longest accepted worktree short ID prefix).
+const MAX_SESSION_ID_LEN: usize = 48;
+
+/// Title used until the first user message provides a better one.
+pub const DEFAULT_SESSION_TITLE: &str = "New Session";
+
+/// Title the desktop shell uses before a session gets its first user message.
+const NEW_SESSION_TITLES: [&str; 2] = ["New Session", "新会话"];
+
+/// Index file name inside the store root.
+const INDEX_FILE: &str = "index.json";
+
+/// Directory holding one `<id>.jsonl` transcript per session.
+const SESSIONS_DIR: &str = "sessions";
+
+/// Sequence used to guarantee uniqueness of generated IDs inside one process.
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds since the Unix epoch, saturating at `u64::MAX`.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn io_error(error: std::io::Error) -> CoreError {
+    CoreError::Session(error.to_string())
+}
+
+fn validate_session_id(id: &str) -> Result<(), CoreError> {
+    if id.is_empty()
+        || id.len() > MAX_SESSION_ID_LEN
+        || id.starts_with('-')
+        || id.starts_with('.')
+        || id.contains("..")
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(CoreError::Session(format!(
+            "invalid session id `{id}`: expected 1..={MAX_SESSION_ID_LEN} ASCII [a-zA-Z0-9_-], no leading `-`/`.` and no `..`"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `title` is still the generated placeholder.
+fn is_placeholder_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty() || NEW_SESSION_TITLES.contains(&trimmed)
+}
+
+/// Derives a compact human title from the first user message.
+fn derive_title(content: &str) -> String {
+    let first_line = content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let title: String = first_line.chars().take(60).collect();
+    if title.trim().is_empty() {
+        DEFAULT_SESSION_TITLE.to_string()
+    } else {
+        title.trim_end().to_string()
+    }
+}
+
+/// A validated session identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionId(pub String);
+
+impl SessionId {
+    /// Validates `id` and wraps it.
+    ///
+    /// The accepted alphabet is the worktree short-ID alphabet, so every [`SessionId`] is usable as a
+    /// worktree `short_id`.
+    pub fn new(id: impl Into<String>) -> Result<Self, CoreError> {
+        let id = id.into();
+        validate_session_id(&id)?;
+        Ok(Self(id))
+    }
+
+    /// Generates a compact, unique, validated identifier (`s-<millis base36>-<seq base36>`).
+    pub fn generate() -> Self {
+        let millis = now_ms();
+        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self(format!("s-{}{seq:x}", base36(millis)))
+    }
+
+    /// Borrows the raw identifier.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Formats `value` as lowercase base36 without padding.
+fn base36(mut value: u64) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut buffer = Vec::new();
+    loop {
+        buffer.push(DIGITS[(value % 36) as usize]);
+        value /= 36;
+        if value == 0 {
+            break;
+        }
+    }
+    buffer.reverse();
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for SessionId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SessionId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SessionId {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+/// Everything the shell needs to list and reopen a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    /// Stable identifier.
+    pub id: SessionId,
+    /// Human readable title.
+    pub title: String,
+    /// Workspace the agent currently operates on (the worktree when one is active).
+    pub workspace: PathBuf,
+    /// Main repository the session started from.
+    pub primary_workspace: PathBuf,
+    /// Quench branch when the session runs inside a worktree.
+    pub worktree_branch: Option<String>,
+    /// Worktree root when the session runs inside a worktree.
+    pub worktree_path: Option<PathBuf>,
+    /// Branch the worktree was created from.
+    pub worktree_base_branch: Option<String>,
+    /// Model identifier used for the session.
+    pub model: String,
+    /// Creation time in milliseconds since the Unix epoch.
+    pub created_at_ms: u64,
+    /// Last activity in milliseconds since the Unix epoch.
+    pub updated_at_ms: u64,
+    /// Accumulated prompt tokens.
+    pub prompt_tokens: u64,
+    /// Accumulated completion tokens.
+    pub completion_tokens: u64,
+}
+
+impl SessionMeta {
+    /// Builds fresh metadata with zeroed token counters.
+    pub fn new(
+        id: SessionId,
+        title: impl Into<String>,
+        workspace: impl Into<PathBuf>,
+        model: impl Into<String>,
+    ) -> Self {
+        let workspace = workspace.into();
+        let timestamp = now_ms();
+        Self {
+            id,
+            title: title.into(),
+            primary_workspace: workspace.clone(),
+            workspace,
+            worktree_branch: None,
+            worktree_path: None,
+            worktree_base_branch: None,
+            model: model.into(),
+            created_at_ms: timestamp,
+            updated_at_ms: timestamp,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        }
+    }
+
+    /// Points the session at an isolated worktree while keeping the main repository as primary.
+    pub fn with_worktree(&mut self, info: &WorktreeInfo) {
+        self.workspace = info.path.clone();
+        self.primary_workspace = info.repo_root.clone();
+        self.worktree_branch = Some(info.branch.clone());
+        self.worktree_path = Some(info.path.clone());
+        self.worktree_base_branch = Some(info.base_branch.clone());
+    }
+}
+
+/// One append-only entry of a session transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionRecord {
+    /// A user message that started a turn.
+    UserMessage {
+        /// Wall clock time of the record.
+        timestamp_ms: u64,
+        /// Turn the message belongs to.
+        turn_id: TurnId,
+        /// Raw user text.
+        content: String,
+    },
+    /// A complete assistant message (text and/or tool calls).
+    AssistantMessage {
+        /// Wall clock time of the record.
+        timestamp_ms: u64,
+        /// Turn the message belongs to.
+        turn_id: TurnId,
+        /// Assistant text.
+        content: String,
+        /// Provider reasoning text, when the provider exposes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
+        /// Tool calls requested by the assistant.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_calls: Vec<ToolCall>,
+    },
+    /// A tool call that was dispatched to the registry.
+    ToolCallRequested {
+        /// Wall clock time of the record.
+        timestamp_ms: u64,
+        /// Turn the call belongs to.
+        turn_id: TurnId,
+        /// Provider-supplied call id.
+        call_id: String,
+        /// Tool name.
+        tool_name: String,
+        /// Raw tool arguments.
+        arguments: Value,
+    },
+    /// The user's verdict on an approval request.
+    ApprovalResolved {
+        /// Wall clock time of the record.
+        timestamp_ms: u64,
+        /// Turn the approval belongs to.
+        turn_id: TurnId,
+        /// Provider-supplied call id.
+        call_id: String,
+        /// Tool name.
+        tool_name: String,
+        /// What the user decided.
+        decision: ApprovalDecision,
+    },
+    /// A tool result that was fed back to the model.
+    ToolCallFinished {
+        /// Wall clock time of the record.
+        timestamp_ms: u64,
+        /// Turn the call belongs to.
+        turn_id: TurnId,
+        /// Provider-supplied call id.
+        call_id: String,
+        /// Tool name.
+        tool_name: String,
+        /// Tool output text.
+        output: String,
+        /// Whether the output represents a tool error.
+        is_error: bool,
+    },
+    /// Token usage reported by the provider.
+    UsageUpdated {
+        /// Wall clock time of the record.
+        timestamp_ms: u64,
+        /// Turn the usage belongs to.
+        turn_id: TurnId,
+        /// Prompt tokens for this request.
+        prompt_tokens: u32,
+        /// Completion tokens for this request.
+        completion_tokens: u32,
+    },
+    /// A turn that the user cancelled.
+    TurnCancelled {
+        /// Wall clock time of the record.
+        timestamp_ms: u64,
+        /// Cancelled turn.
+        turn_id: TurnId,
+    },
+    /// A turn that failed (provider error, tool loop exceeded, ...).
+    Error {
+        /// Wall clock time of the record.
+        timestamp_ms: u64,
+        /// Failed turn, when the failure belongs to one.
+        turn_id: Option<TurnId>,
+        /// Human readable failure reason.
+        message: String,
+    },
+}
+
+impl SessionRecord {
+    /// Turn identifier carried by this record, if any.
+    pub fn turn_id(&self) -> Option<TurnId> {
+        match self {
+            Self::UserMessage { turn_id, .. }
+            | Self::AssistantMessage { turn_id, .. }
+            | Self::ToolCallRequested { turn_id, .. }
+            | Self::ApprovalResolved { turn_id, .. }
+            | Self::ToolCallFinished { turn_id, .. }
+            | Self::UsageUpdated { turn_id, .. }
+            | Self::TurnCancelled { turn_id, .. } => Some(*turn_id),
+            Self::Error { turn_id, .. } => *turn_id,
+        }
+    }
+
+    /// Wall clock timestamp of the record.
+    pub fn timestamp_ms(&self) -> u64 {
+        match self {
+            Self::UserMessage { timestamp_ms, .. }
+            | Self::AssistantMessage { timestamp_ms, .. }
+            | Self::ToolCallRequested { timestamp_ms, .. }
+            | Self::ApprovalResolved { timestamp_ms, .. }
+            | Self::ToolCallFinished { timestamp_ms, .. }
+            | Self::UsageUpdated { timestamp_ms, .. }
+            | Self::TurnCancelled { timestamp_ms, .. }
+            | Self::Error { timestamp_ms, .. } => *timestamp_ms,
+        }
+    }
+}
+
+/// Replays `records` into a conversation that is valid for the next provider request.
+///
+/// Cancelled or failed turns are rolled back to the user message that started them, so the
+/// transcript never leaves a dangling `user` message followed by unmatched `tool_calls`.
+pub fn rebuild_conversation(
+    system_prompt: impl Into<String>,
+    records: &[SessionRecord],
+) -> Conversation {
+    let mut conversation = Conversation::new(system_prompt);
+    let mut turn_base: HashMap<TurnId, usize> = HashMap::new();
+    let mut calls_by_id: HashMap<String, ToolCall> = HashMap::new();
+    let mut turn_completed: HashSet<TurnId> = HashSet::new();
+
+    for record in records {
+        match record {
+            SessionRecord::UserMessage {
+                turn_id, content, ..
+            } => {
+                turn_completed.remove(turn_id);
+                turn_base.insert(*turn_id, conversation.len());
+                conversation.push(Message::user(content.clone()));
+            }
+            SessionRecord::AssistantMessage {
+                turn_id,
+                content,
+                reasoning_content,
+                tool_calls,
+                ..
+            } => {
+                for call in tool_calls {
+                    calls_by_id.insert(call.id.clone(), call.clone());
+                }
+                if tool_calls.is_empty() {
+                    turn_completed.insert(*turn_id);
+                }
+                conversation.push(Message::assistant_with_reasoning(
+                    content.clone(),
+                    reasoning_content.clone(),
+                    tool_calls.clone(),
+                ));
+            }
+            SessionRecord::ToolCallFinished {
+                call_id,
+                tool_name,
+                output,
+                ..
+            } => {
+                let call = calls_by_id
+                    .get(call_id)
+                    .cloned()
+                    .unwrap_or_else(|| ToolCall::new(call_id.clone(), tool_name.clone(), "{}"));
+                conversation.push(Message::tool(&call, output.clone()));
+            }
+            SessionRecord::TurnCancelled { turn_id, .. } => {
+                if let Some(&base_len) = turn_base.get(turn_id) {
+                    conversation.truncate_to(base_len);
+                }
+                turn_completed.remove(turn_id);
+            }
+            SessionRecord::Error {
+                turn_id: Some(turn_id),
+                ..
+            } => {
+                if !turn_completed.contains(turn_id) {
+                    if let Some(&base_len) = turn_base.get(turn_id) {
+                        conversation.truncate_to(base_len);
+                    }
+                }
+            }
+            SessionRecord::ToolCallRequested { .. }
+            | SessionRecord::ApprovalResolved { .. }
+            | SessionRecord::UsageUpdated { .. }
+            | SessionRecord::Error { turn_id: None, .. } => {}
+        }
+    }
+
+    conversation
+}
+
+/// Durable storage for session metadata and transcripts.
+pub trait SessionStore: Send + Sync {
+    /// Lists sessions, most recently updated first.
+    fn list_sessions(&self) -> Result<Vec<SessionMeta>, CoreError>;
+
+    /// Loads one session's metadata.
+    fn load_meta(&self, id: &SessionId) -> Result<Option<SessionMeta>, CoreError>;
+
+    /// Inserts or replaces one session's metadata.
+    fn save_meta(&self, meta: &SessionMeta) -> Result<(), CoreError>;
+
+    /// Appends one transcript record and refreshes the matching metadata entry.
+    fn append_record(&self, id: &SessionId, record: &SessionRecord) -> Result<(), CoreError>;
+
+    /// Loads a session's transcript in append order.
+    fn load_records(&self, id: &SessionId) -> Result<Vec<SessionRecord>, CoreError>;
+
+    /// Renames a session and returns the refreshed metadata.
+    fn rename_session(&self, id: &SessionId, title: &str) -> Result<SessionMeta, CoreError>;
+
+    /// Deletes a session's metadata and transcript.
+    fn delete_session(&self, id: &SessionId) -> Result<(), CoreError>;
+}
+
+/// Filesystem-backed store: `<root>/index.json` plus `<root>/sessions/<id>.jsonl`.
+#[derive(Debug)]
+pub struct FileSessionStore {
+    root: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl FileSessionStore {
+    /// Opens (and creates when needed) a store rooted at `root`.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, CoreError> {
+        let root = root.into();
+        fs::create_dir_all(root.join(SESSIONS_DIR)).map_err(io_error)?;
+        Ok(Self {
+            root,
+            lock: Mutex::new(()),
+        })
+    }
+
+    /// Opens the platform default location (`dev.quench.Quench` local data directory).
+    pub fn default_location() -> Result<Self, CoreError> {
+        let dirs = directories::ProjectDirs::from("dev", "quench", "Quench").ok_or_else(|| {
+            CoreError::Session(
+                "could not determine a local data directory for session storage".to_string(),
+            )
+        })?;
+        Self::open(dirs.data_local_dir())
+    }
+
+    /// Store root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Path of one session's transcript.
+    fn records_path(&self, id: &SessionId) -> PathBuf {
+        self.root
+            .join(SESSIONS_DIR)
+            .join(format!("{}.jsonl", id.as_str()))
+    }
+
+    fn guard(&self) -> Result<MutexGuard<'_, ()>, CoreError> {
+        self.lock
+            .lock()
+            .map_err(|_| CoreError::Session("session store lock was poisoned".to_string()))
+    }
+
+    fn read_index(&self) -> Result<Vec<SessionMeta>, CoreError> {
+        let path = self.root.join(INDEX_FILE);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&path).map_err(io_error)?;
+        if raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_str(&raw).map_err(|error| {
+            CoreError::Session(format!("could not parse `{}`: {error}", path.display()))
+        })
+    }
+
+    fn write_index(&self, sessions: &[SessionMeta]) -> Result<(), CoreError> {
+        let path = self.root.join(INDEX_FILE);
+        let temp = self.root.join(format!("{INDEX_FILE}.tmp"));
+        let data = serde_json::to_vec_pretty(sessions).map_err(|error| {
+            CoreError::Session(format!("could not serialize session index: {error}"))
+        })?;
+        fs::write(&temp, &data).map_err(io_error)?;
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                fs::remove_file(&path).map_err(io_error)?;
+            }
+        }
+        fs::rename(&temp, &path)
+            .or_else(|_| fs::write(&path, &data))
+            .map_err(io_error)
+    }
+
+    fn read_records(&self, id: &SessionId) -> Result<Vec<SessionRecord>, CoreError> {
+        let path = self.records_path(id);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&path).map_err(io_error)?;
+        let mut records = Vec::new();
+        for (index, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record = serde_json::from_str::<SessionRecord>(line).map_err(|error| {
+                CoreError::Session(format!(
+                    "could not parse `{}` line {}: {error}",
+                    path.display(),
+                    index + 1
+                ))
+            })?;
+            records.push(record);
+        }
+        Ok(records)
+    }
+}
+
+impl SessionStore for FileSessionStore {
+    fn list_sessions(&self) -> Result<Vec<SessionMeta>, CoreError> {
+        let _guard = self.guard()?;
+        let mut sessions = self.read_index()?;
+        sessions.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+        Ok(sessions)
+    }
+
+    fn load_meta(&self, id: &SessionId) -> Result<Option<SessionMeta>, CoreError> {
+        validate_session_id(id.as_str())?;
+        let _guard = self.guard()?;
+        Ok(self.read_index()?.into_iter().find(|meta| meta.id == *id))
+    }
+
+    fn save_meta(&self, meta: &SessionMeta) -> Result<(), CoreError> {
+        validate_session_id(meta.id.as_str())?;
+        let _guard = self.guard()?;
+        let mut sessions = self.read_index()?;
+        match sessions.iter_mut().find(|entry| entry.id == meta.id) {
+            Some(entry) => *entry = meta.clone(),
+            None => sessions.push(meta.clone()),
+        }
+        self.write_index(&sessions)
+    }
+
+    fn append_record(&self, id: &SessionId, record: &SessionRecord) -> Result<(), CoreError> {
+        validate_session_id(id.as_str())?;
+        let _guard = self.guard()?;
+        let line = serde_json::to_string(record).map_err(|error| {
+            CoreError::Session(format!("could not serialize session record: {error}"))
+        })?;
+        let path = self.records_path(id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(io_error)?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(io_error)?;
+        writeln!(file, "{line}").map_err(io_error)?;
+        file.flush().map_err(io_error)?;
+
+        let mut sessions = self.read_index()?;
+        if let Some(meta) = sessions.iter_mut().find(|meta| meta.id == *id) {
+            let timestamp = record.timestamp_ms();
+            if timestamp > meta.updated_at_ms {
+                meta.updated_at_ms = timestamp;
+            }
+            if let SessionRecord::UsageUpdated {
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } = record
+            {
+                meta.prompt_tokens += u64::from(*prompt_tokens);
+                meta.completion_tokens += u64::from(*completion_tokens);
+            }
+            if let SessionRecord::UserMessage { content, .. } = record {
+                if is_placeholder_title(&meta.title) {
+                    meta.title = derive_title(content);
+                }
+            }
+            self.write_index(&sessions)?;
+        }
+        Ok(())
+    }
+
+    fn load_records(&self, id: &SessionId) -> Result<Vec<SessionRecord>, CoreError> {
+        validate_session_id(id.as_str())?;
+        let _guard = self.guard()?;
+        self.read_records(id)
+    }
+
+    fn rename_session(&self, id: &SessionId, title: &str) -> Result<SessionMeta, CoreError> {
+        validate_session_id(id.as_str())?;
+        let _guard = self.guard()?;
+        let mut sessions = self.read_index()?;
+        let meta = sessions
+            .iter_mut()
+            .find(|meta| meta.id == *id)
+            .ok_or_else(|| CoreError::Session(format!("unknown session `{id}`")))?;
+        let trimmed = title.trim();
+        meta.title = if trimmed.is_empty() {
+            DEFAULT_SESSION_TITLE.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        meta.updated_at_ms = meta.updated_at_ms.max(now_ms());
+        let updated = meta.clone();
+        self.write_index(&sessions)?;
+        Ok(updated)
+    }
+
+    fn delete_session(&self, id: &SessionId) -> Result<(), CoreError> {
+        validate_session_id(id.as_str())?;
+        let _guard = self.guard()?;
+        let mut sessions = self.read_index()?;
+        sessions.retain(|meta| meta.id != *id);
+        self.write_index(&sessions)?;
+        let path = self.records_path(id);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store() -> (tempfile::TempDir, FileSessionStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSessionStore::open(dir.path()).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn session_ids_are_validated_and_generated_ids_stay_valid() {
+        assert!(SessionId::new("session-a_1").is_ok());
+        for bad in [
+            "",
+            "../bad",
+            "a/b",
+            "-flag",
+            ".hidden",
+            "a b",
+            &"x".repeat(49),
+        ] {
+            match SessionId::new(bad) {
+                Err(CoreError::Session(message)) => assert!(message.contains("invalid session id")),
+                other => panic!("expected a session error for `{bad}`, got {other:?}"),
+            }
+        }
+
+        let generated = SessionId::generate();
+        validate_session_id(generated.as_str()).unwrap();
+        super::super::worktree::validate_short_id(generated.as_str()).unwrap();
+        assert!(generated.as_str().len() <= MAX_SESSION_ID_LEN);
+        assert_ne!(generated, SessionId::generate());
+    }
+
+    #[test]
+    fn store_persists_metadata_transcript_and_tokens_across_reopen() {
+        let (dir, store) = temp_store();
+        let id = SessionId::new("session-one").unwrap();
+        let mut meta = SessionMeta::new(
+            id.clone(),
+            DEFAULT_SESSION_TITLE,
+            PathBuf::from("C:/work/example"),
+            "mock-model",
+        );
+        meta.title = DEFAULT_SESSION_TITLE.to_string();
+        assert_eq!(meta.primary_workspace, meta.workspace);
+        store.save_meta(&meta).unwrap();
+
+        store
+            .append_record(
+                &id,
+                &SessionRecord::UserMessage {
+                    timestamp_ms: 10,
+                    turn_id: 1,
+                    content: "Fix the failing build\nand keep it small".to_string(),
+                },
+            )
+            .unwrap();
+        store
+            .append_record(
+                &id,
+                &SessionRecord::UsageUpdated {
+                    timestamp_ms: 11,
+                    turn_id: 1,
+                    prompt_tokens: 10,
+                    completion_tokens: 4,
+                },
+            )
+            .unwrap();
+        store
+            .append_record(
+                &id,
+                &SessionRecord::UsageUpdated {
+                    timestamp_ms: 12,
+                    turn_id: 1,
+                    prompt_tokens: 7,
+                    completion_tokens: 3,
+                },
+            )
+            .unwrap();
+        store
+            .append_record(
+                &id,
+                &SessionRecord::AssistantMessage {
+                    timestamp_ms: 13,
+                    turn_id: 1,
+                    content: "done".to_string(),
+                    reasoning_content: Some("thought".to_string()),
+                    tool_calls: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        let reopened = FileSessionStore::open(dir.path()).unwrap();
+        let sessions = reopened.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        let loaded = &sessions[0];
+        assert_eq!(loaded.id, id);
+        assert_eq!(loaded.title, "Fix the failing build");
+        assert_eq!(loaded.prompt_tokens, 17);
+        assert_eq!(loaded.completion_tokens, 7);
+        assert!(loaded.updated_at_ms >= 13);
+        assert_eq!(reopened.load_meta(&id).unwrap().unwrap(), loaded.clone());
+
+        let records = reopened.load_records(&id).unwrap();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0].timestamp_ms(), 10);
+        assert_eq!(
+            records[3],
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 13,
+                turn_id: 1,
+                content: "done".to_string(),
+                reasoning_content: Some("thought".to_string()),
+                tool_calls: Vec::new(),
+            }
+        );
+
+        let renamed = reopened.rename_session(&id, "Renamed session").unwrap();
+        assert_eq!(renamed.title, "Renamed session");
+        assert!(reopened.load_meta(&id).unwrap().unwrap().updated_at_ms >= 13);
+
+        reopened.delete_session(&id).unwrap();
+        assert!(reopened.list_sessions().unwrap().is_empty());
+        assert!(reopened.load_records(&id).unwrap().is_empty());
+        assert!(
+            !reopened
+                .root()
+                .join(SESSIONS_DIR)
+                .join("session-one.jsonl")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn store_rejects_invalid_ids() {
+        let (_dir, store) = temp_store();
+        let bad = SessionId("../bad".to_string());
+        let error = store.load_records(&bad).unwrap_err();
+        assert!(
+            matches!(error, CoreError::Session(_)),
+            "unexpected {error:?}"
+        );
+        assert!(store.delete_session(&bad).is_err());
+        assert!(store.rename_session(&bad, "x").is_err());
+        assert!(
+            store
+                .append_record(
+                    &bad,
+                    &SessionRecord::TurnCancelled {
+                        timestamp_ms: 1,
+                        turn_id: 1
+                    }
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rebuild_replays_turns_and_rolls_back_aborted_ones() {
+        let call = ToolCall::new("call-1", "read_file", r#"{"path":"a.txt"}"#);
+        let records = vec![
+            SessionRecord::UserMessage {
+                timestamp_ms: 1,
+                turn_id: 1,
+                content: "look".into(),
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 2,
+                turn_id: 1,
+                content: String::new(),
+                reasoning_content: Some("thinking".into()),
+                tool_calls: vec![call.clone()],
+            },
+            SessionRecord::ToolCallFinished {
+                timestamp_ms: 3,
+                turn_id: 1,
+                call_id: "call-1".into(),
+                tool_name: "read_file".into(),
+                output: "hello".into(),
+                is_error: false,
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 4,
+                turn_id: 1,
+                content: "read it".into(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            },
+            SessionRecord::UserMessage {
+                timestamp_ms: 5,
+                turn_id: 2,
+                content: "second".into(),
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 6,
+                turn_id: 2,
+                content: "ok".into(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            },
+            SessionRecord::UserMessage {
+                timestamp_ms: 7,
+                turn_id: 3,
+                content: "aborted".into(),
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 8,
+                turn_id: 3,
+                content: String::new(),
+                reasoning_content: None,
+                tool_calls: vec![ToolCall::new("call-2", "grep_search", "{}")],
+            },
+            SessionRecord::TurnCancelled {
+                timestamp_ms: 9,
+                turn_id: 3,
+            },
+            SessionRecord::UserMessage {
+                timestamp_ms: 10,
+                turn_id: 4,
+                content: "failed".into(),
+            },
+            SessionRecord::Error {
+                timestamp_ms: 11,
+                turn_id: Some(4),
+                message: "boom".into(),
+            },
+        ];
+
+        let conv = rebuild_conversation("system", &records);
+        let messages = conv.messages();
+        assert_eq!(messages.len(), 7, "system + turn1 (4) + turn2 (2)");
+        assert_eq!(messages[1].role, crate::conversation::Role::User);
+        assert_eq!(messages[2].tool_calls[0].id, "call-1");
+        assert_eq!(messages[2].reasoning_content.as_deref(), Some("thinking"));
+        assert_eq!(messages[3].role, crate::conversation::Role::Tool);
+        assert_eq!(messages[3].content, "hello");
+        assert_eq!(messages[6].content, "ok");
+        assert_eq!(conv.to_openai().len(), 7);
+    }
+}
