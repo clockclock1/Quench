@@ -8,20 +8,23 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use quench_core::session::DEFAULT_SESSION_TITLE;
+use quench_core::settings::{SettingsStore, test_provider_connection};
 use quench_core::{
-    AgentConfig, AgentEvent, AgentRuntime, CoreError, FileSessionStore, SessionId, SessionMeta,
-    SessionPersistence, SessionRecord, SessionStore, UserCommand, WorktreeDiffSummary,
-    rebuild_conversation, worktree,
+    AgentConfig, AgentEvent, AgentRuntime, AppSettings, CoreError, FileSessionStore,
+    FileSettingsStore, ProviderProfile, SessionId, SessionMeta, SessionPersistence, SessionRecord,
+    SessionStore, UserCommand, WorktreeDiffSummary, WorktreeMergeOptions, WorktreeMergeResult,
+    mask_api_key, rebuild_conversation, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle as TaskHandle;
+use tokio_util::sync::CancellationToken;
 
 /// Name of the OS thread that owns the Tokio runtime and every agent session.
 pub const RUNTIME_THREAD_NAME: &str = "quench-tokio-runtime";
@@ -76,6 +79,29 @@ pub enum BridgeCommand {
     },
     /// Compute the worktree diff summary of one session.
     QueryWorktreeDiff {
+        /// Target session.
+        session_id: SessionId,
+    },
+    /// Load persisted settings, seeding a default profile from the environment once.
+    LoadSettings,
+    /// Persist settings and hot-switch every running session.
+    SaveSettings {
+        /// Settings chosen in the settings panel.
+        settings: AppSettings,
+    },
+    /// Probe one provider profile without blocking the UI.
+    TestConnection {
+        /// Profile to probe.
+        profile: ProviderProfile,
+    },
+    MergeWorktree {
+        /// Session whose worktree is merged.
+        session_id: SessionId,
+        /// Merge strategy, commit message and cleanup flags.
+        options: WorktreeMergeOptions,
+    },
+    /// Ask one session runtime to compact its conversation.
+    CompactSession {
         /// Target session.
         session_id: SessionId,
     },
@@ -143,6 +169,56 @@ pub enum BridgeEvent {
         /// Computed summary.
         summary: WorktreeDiffSummary,
     },
+    /// Result of [`BridgeCommand::LoadSettings`].
+    SettingsLoaded {
+        /// Persisted (or environment seeded) settings.
+        settings: AppSettings,
+        /// `true` when the shell should show the onboarding flow.
+        needs_onboarding: bool,
+    },
+    /// Settings were persisted by [`BridgeCommand::SaveSettings`].
+    SettingsSaved {
+        /// Settings that are now stored and applied.
+        settings: AppSettings,
+    },
+    /// Result of [`BridgeCommand::TestConnection`].
+    ConnectionTestFinished {
+        /// Profile that was probed.
+        profile_id: String,
+        /// `true` when the provider answered.
+        ok: bool,
+        /// Human readable status message.
+        message: String,
+        /// Round-trip latency in milliseconds; `0` on failure.
+        latency_ms: u64,
+    },
+    /// A worktree was merged back into its base branch.
+    WorktreeMerged {
+        /// Session whose worktree was merged.
+        session_id: SessionId,
+        /// Outcome reported by the merge.
+        result: WorktreeMergeResult,
+    },
+    /// The main worktree has uncommitted changes, so the merge did not start.
+    WorktreeMergeMainDirty {
+        /// Session whose worktree was about to be merged.
+        session_id: SessionId,
+        /// Main worktree path.
+        path: PathBuf,
+        /// Short `git status` output.
+        status: String,
+    },
+    /// The merge aborted because of conflicting files.
+    WorktreeMergeConflict {
+        /// Session whose worktree was about to be merged.
+        session_id: SessionId,
+        /// Branch the merge targeted.
+        base_branch: String,
+        /// Branch that was merged.
+        branch: String,
+        /// Conflicted files reported by git.
+        conflicts: Vec<String>,
+    },
     /// An [`AgentEvent`] of one session.
     Agent {
         /// Session that produced the event.
@@ -176,20 +252,23 @@ pub struct TokioAgentBridge {
 }
 
 impl TokioAgentBridge {
-    /// Starts a bridge that keeps its sessions in the platform default location.
+    /// Starts a bridge that keeps its sessions and settings in the platform default locations.
     ///
     /// # Errors
     ///
-    /// Returns an error when the session store or the runtime thread cannot be created.
+    /// Returns an error when the session store, the settings store or the runtime thread
+    /// cannot be created.
     pub fn start(
         base_config: AgentConfig,
     ) -> anyhow::Result<(Self, UnboundedReceiver<BridgeEvent>)> {
         let store = FileSessionStore::default_location()
             .map_err(|error| anyhow::anyhow!("failed to open the session store: {error}"))?;
-        Self::start_with_store(base_config, Arc::new(store))
+        let settings_store = FileSettingsStore::default_location()
+            .map_err(|error| anyhow::anyhow!("failed to open the settings store: {error}"))?;
+        Self::start_with_stores(base_config, Arc::new(store), Arc::new(settings_store))
     }
 
-    /// Starts a bridge with an explicit [`SessionStore`] (used by tests).
+    /// Starts a bridge with an explicit [`SessionStore`] and in-memory settings (used by tests).
     ///
     /// # Errors
     ///
@@ -197,6 +276,19 @@ impl TokioAgentBridge {
     pub fn start_with_store(
         base_config: AgentConfig,
         store: Arc<dyn SessionStore>,
+    ) -> anyhow::Result<(Self, UnboundedReceiver<BridgeEvent>)> {
+        Self::start_with_stores(base_config, store, Arc::new(MemorySettingsStore::default()))
+    }
+
+    /// Starts a bridge with explicit session and settings stores.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime thread cannot be created.
+    pub fn start_with_stores(
+        base_config: AgentConfig,
+        store: Arc<dyn SessionStore>,
+        settings_store: Arc<dyn SettingsStore>,
     ) -> anyhow::Result<(Self, UnboundedReceiver<BridgeEvent>)> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -206,7 +298,15 @@ impl TokioAgentBridge {
         let thread = thread::Builder::new()
             .name(RUNTIME_THREAD_NAME.to_string())
             .spawn(move || {
-                run_background_thread(base_config, store, cmd_rx, event_tx, startup_tx, stop_rx)
+                run_background_thread(
+                    base_config,
+                    store,
+                    settings_store,
+                    cmd_rx,
+                    event_tx,
+                    startup_tx,
+                    stop_rx,
+                )
             })
             .map_err(|error| anyhow::anyhow!("failed to spawn `{RUNTIME_THREAD_NAME}`: {error}"))?;
 
@@ -269,6 +369,28 @@ impl Drop for TokioAgentBridge {
     }
 }
 
+/// In-memory [`SettingsStore`] used by tests and by [`TokioAgentBridge::start_with_store`].
+#[derive(Debug, Default)]
+struct MemorySettingsStore {
+    settings: Mutex<Option<AppSettings>>,
+}
+
+impl SettingsStore for MemorySettingsStore {
+    fn load_settings(&self) -> Result<Option<AppSettings>, CoreError> {
+        let guard = self.settings.lock().map_err(|_| {
+            CoreError::Config("the in-memory settings store is poisoned".to_string())
+        })?;
+        Ok(guard.clone())
+    }
+
+    fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
+        let mut guard = self.settings.lock().map_err(|_| {
+            CoreError::Config("the in-memory settings store is poisoned".to_string())
+        })?;
+        *guard = Some(settings.clone());
+        Ok(())
+    }
+}
 /// One-shot startup handshake between the runtime thread and [`TokioAgentBridge::start`].
 enum Startup {
     Ready,
@@ -278,6 +400,7 @@ enum Startup {
 fn run_background_thread(
     base_config: AgentConfig,
     store: Arc<dyn SessionStore>,
+    settings_store: Arc<dyn SettingsStore>,
     mut cmd_rx: UnboundedReceiver<BridgeCommand>,
     event_tx: UnboundedSender<BridgeEvent>,
     startup_tx: mpsc::Sender<Startup>,
@@ -303,6 +426,8 @@ fn run_background_thread(
         let mut worker = Worker {
             base: base_config,
             store,
+            settings_store,
+            editor_command: None,
             events: event_tx.clone(),
             sessions: HashMap::new(),
         };
@@ -333,6 +458,7 @@ fn run_background_thread(
 
 /// One live agent session owned by the worker.
 struct RunningSession {
+    workspace: PathBuf,
     cmd_tx: UnboundedSender<UserCommand>,
     runtime_task: TaskHandle<Result<(), CoreError>>,
     relay: TaskHandle<()>,
@@ -355,10 +481,12 @@ impl RunningSession {
     }
 }
 
-/// State of the background worker: base config plus every live session.
+/// State of the background worker: base config, stores plus every live session.
 struct Worker {
     base: AgentConfig,
     store: Arc<dyn SessionStore>,
+    settings_store: Arc<dyn SettingsStore>,
+    editor_command: Option<String>,
     events: UnboundedSender<BridgeEvent>,
     sessions: HashMap<SessionId, RunningSession>,
 }
@@ -402,6 +530,17 @@ impl Worker {
                 self.query_worktree_diff(session_id).await;
             }
             BridgeCommand::OpenInEditor { path, line } => self.open_in_editor(path, line).await,
+            BridgeCommand::LoadSettings => self.load_settings().await,
+            BridgeCommand::SaveSettings { settings } => self.save_settings(settings).await,
+            BridgeCommand::TestConnection { profile } => self.test_connection(profile),
+            BridgeCommand::MergeWorktree {
+                session_id,
+                options,
+            } => self.merge_worktree(session_id, options).await,
+            BridgeCommand::CompactSession { session_id } => {
+                self.send_agent_command(session_id, UserCommand::CompactConversation)
+                    .await;
+            }
             BridgeCommand::Shutdown => return ControlFlow::Stop,
         }
         ControlFlow::Continue
@@ -645,8 +784,11 @@ impl Worker {
     }
 
     async fn open_in_editor(&mut self, path: PathBuf, line: Option<u32>) {
+        let command = self.editor_command.clone();
         let target = path.clone();
-        match tokio::task::spawn_blocking(move || spawn_editor(&target, line)).await {
+        match tokio::task::spawn_blocking(move || spawn_editor(&target, line, command.as_deref()))
+            .await
+        {
             Ok(Ok(())) => tracing::debug!(path = %path.display(), "opened the file in the editor"),
             Ok(Err(message)) => self.report(None, message),
             Err(error) => self.report(None, format!("editor task failed: {error}")),
@@ -672,6 +814,7 @@ impl Worker {
         self.sessions.insert(
             meta.id.clone(),
             RunningSession {
+                workspace: meta.workspace.clone(),
                 cmd_tx,
                 runtime_task,
                 relay,
@@ -719,6 +862,195 @@ impl Worker {
         })
     }
 
+    /// Loads the persisted settings, seeding a default profile from the environment once.
+    async fn load_settings(&mut self) {
+        let store = self.settings_store.clone();
+        let settings = match settings_call(store, |store| store.load_settings()).await {
+            Ok(Some(settings)) => settings,
+            Ok(None) => self.seed_settings().await,
+            Err(error) => {
+                self.report(None, error.to_string());
+                AppSettings::default()
+            }
+        };
+        let needs_onboarding = self.apply_settings_to_base(&settings);
+        self.emit(BridgeEvent::SettingsLoaded {
+            settings,
+            needs_onboarding,
+        });
+    }
+
+    /// Persists an environment seeded default profile when nothing was stored yet.
+    async fn seed_settings(&mut self) -> AppSettings {
+        let Some(seeded) = AppSettings::seed_from_env() else {
+            return AppSettings::default();
+        };
+        let store = self.settings_store.clone();
+        let to_save = seeded.clone();
+        if let Err(error) = settings_call(store, move |store| store.save_settings(&to_save)).await {
+            self.report(None, error.to_string());
+        }
+        seeded
+    }
+
+    /// Applies `settings` to the base config and reports whether onboarding is required.
+    fn apply_settings_to_base(&mut self, settings: &AppSettings) -> bool {
+        self.editor_command = settings
+            .editor_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .map(str::to_string);
+        if let Some(profile) = settings.active_profile() {
+            let base = std::mem::replace(&mut self.base, AgentConfig::new(PathBuf::new()));
+            self.base = base
+                .with_api_base(profile.api_base.as_str())
+                .with_api_key(profile.api_key.as_str())
+                .with_model(profile.model.as_str())
+                .with_max_steps(profile.max_steps)
+                .with_context_window_tokens(profile.context_window_tokens)
+                .with_auto_compact_ratio(profile.auto_compact_ratio);
+        }
+        settings.needs_onboarding()
+    }
+
+    /// Persists `settings` and hot-switches every running session onto the new profile.
+    async fn save_settings(&mut self, settings: AppSettings) {
+        let store = self.settings_store.clone();
+        let to_save = settings.clone();
+        match settings_call(store, move |store| store.save_settings(&to_save)).await {
+            Ok(()) => {
+                self.apply_settings_to_base(&settings);
+                let sessions: Vec<(SessionId, PathBuf)> = self
+                    .sessions
+                    .iter()
+                    .map(|(id, session)| (id.clone(), session.workspace.clone()))
+                    .collect();
+                for (session_id, workspace) in sessions {
+                    let mut config = self.base.clone();
+                    config.workspace = workspace;
+                    self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
+                        .await;
+                }
+                self.emit(BridgeEvent::SettingsSaved { settings });
+            }
+            Err(error) => self.report(None, error.to_string()),
+        }
+    }
+
+    /// Probes one provider profile without blocking the worker loop.
+    fn test_connection(&self, profile: ProviderProfile) {
+        let events = self.events.clone();
+        let profile_id = profile.id.clone();
+        let api_key = profile.api_key.clone();
+        tokio::spawn(async move {
+            let outcome = test_provider_connection(&profile, CancellationToken::new()).await;
+            let event = match outcome {
+                Ok(result) => BridgeEvent::ConnectionTestFinished {
+                    profile_id,
+                    ok: true,
+                    message: result.message,
+                    latency_ms: result.latency_ms,
+                },
+                Err(error) => BridgeEvent::ConnectionTestFinished {
+                    profile_id,
+                    ok: false,
+                    message: redact_api_key(&error.to_string(), &api_key),
+                    latency_ms: 0,
+                },
+            };
+            if events.send(event).is_err() {
+                tracing::debug!("bridge event stream is closed");
+            }
+        });
+    }
+
+    /// Merges one session worktree back into its base branch.
+    async fn merge_worktree(&mut self, session_id: SessionId, options: WorktreeMergeOptions) {
+        let store = self.store.clone();
+        let id = session_id.clone();
+        let meta = match store_call(store, move |store| store.load_meta(&id)).await {
+            Ok(Some(meta)) => meta,
+            Ok(None) => {
+                self.report(Some(session_id), "session metadata is missing");
+                return;
+            }
+            Err(error) => {
+                self.report(Some(session_id), error.to_string());
+                return;
+            }
+        };
+        let (Some(worktree_path), Some(branch), Some(base_branch)) = (
+            meta.worktree_path.clone(),
+            meta.worktree_branch.clone(),
+            meta.worktree_base_branch.clone(),
+        ) else {
+            self.report(
+                Some(session_id),
+                "this session is not isolated in a worktree",
+            );
+            return;
+        };
+
+        let repo = meta.primary_workspace.clone();
+        let path = worktree_path.clone();
+        let branch_for_merge = branch.clone();
+        let base_for_merge = base_branch.clone();
+        let outcome = worktree_call(move || {
+            worktree::merge_worktree_to_base(
+                &repo,
+                &path,
+                &branch_for_merge,
+                &base_for_merge,
+                &options,
+            )
+        })
+        .await;
+
+        match outcome {
+            Ok(result) => {
+                if result.cleaned_up {
+                    if let Some(session) = self.sessions.remove(&session_id) {
+                        session.stop().await;
+                    }
+                    let mut updated = meta;
+                    updated.worktree_branch = None;
+                    updated.worktree_path = None;
+                    updated.worktree_base_branch = None;
+                    updated.workspace = updated.primary_workspace.clone();
+                    let store = self.store.clone();
+                    let to_save = updated.clone();
+                    if let Err(error) =
+                        store_call(store, move |store| store.save_meta(&to_save)).await
+                    {
+                        self.report(Some(session_id.clone()), error.to_string());
+                    }
+                    self.emit(BridgeEvent::SessionUpdated { meta: updated });
+                }
+                self.emit(BridgeEvent::WorktreeMerged { session_id, result });
+            }
+            Err(CoreError::MainWorktreeDirty { path, status }) => {
+                self.emit(BridgeEvent::WorktreeMergeMainDirty {
+                    session_id,
+                    path: PathBuf::from(path),
+                    status,
+                });
+            }
+            Err(CoreError::WorktreeMergeConflict {
+                base_branch,
+                branch,
+                conflicts,
+            }) => {
+                self.emit(BridgeEvent::WorktreeMergeConflict {
+                    session_id,
+                    base_branch,
+                    branch,
+                    conflicts,
+                });
+            }
+            Err(error) => self.report(Some(session_id), error.to_string()),
+        }
+    }
     async fn shutdown_all(&mut self) {
         let sessions: Vec<RunningSession> =
             self.sessions.drain().map(|(_, session)| session).collect();
@@ -738,6 +1070,27 @@ where
         Ok(result) => result,
         Err(error) => Err(CoreError::Session(format!("blocking task failed: {error}"))),
     }
+}
+
+/// Runs one settings store operation on the blocking pool.
+async fn settings_call<T, F>(store: Arc<dyn SettingsStore>, operation: F) -> Result<T, CoreError>
+where
+    F: FnOnce(&dyn SettingsStore) -> Result<T, CoreError> + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || operation(store.as_ref())).await {
+        Ok(result) => result,
+        Err(error) => Err(CoreError::Config(format!("blocking task failed: {error}"))),
+    }
+}
+
+/// Removes any plaintext occurrence of `api_key` from a provider message.
+fn redact_api_key(message: &str, api_key: &str) -> String {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return message.to_string();
+    }
+    message.replace(trimmed, &mask_api_key(trimmed))
 }
 
 /// Runs one git worktree operation on the blocking pool.
@@ -760,10 +1113,48 @@ fn editor_target(path: &Path, line: Option<u32>) -> String {
     }
 }
 
+/// Splits a configured editor command into a program plus arguments.
+///
+/// `{path}` and `{line}` placeholders are substituted when present; otherwise the
+/// `path[:line]` target is appended as the final argument. Tokens are separated by
+/// whitespace, so an executable living under a path with spaces needs a placeholder.
+fn custom_editor_invocation(
+    command: &str,
+    path: &Path,
+    line: Option<u32>,
+) -> Option<(String, Vec<String>)> {
+    let mut parts = command.split_whitespace();
+    let program = parts.next()?.to_string();
+    let tokens: Vec<String> = parts.map(str::to_string).collect();
+    let path_text = path.display().to_string();
+    let line_text = line.map(|line| line.to_string()).unwrap_or_default();
+    if tokens
+        .iter()
+        .any(|token| token.contains("{path}") || token.contains("{line}"))
+    {
+        let args = tokens
+            .into_iter()
+            .map(|token| {
+                token
+                    .replace("{path}", &path_text)
+                    .replace("{line}", &line_text)
+            })
+            .collect();
+        Some((program, args))
+    } else {
+        let mut args = tokens;
+        args.push(editor_target(path, line));
+        Some((program, args))
+    }
+}
+
 /// Spawns the user's editor without waiting for it; stdin/stdout/stderr are detached.
-fn spawn_editor(path: &Path, line: Option<u32>) -> Result<(), String> {
+///
+/// A configured `editor_command` is tried first and the platform defaults are used as a
+/// fallback when it cannot be launched.
+fn spawn_editor(path: &Path, line: Option<u32>, custom: Option<&str>) -> Result<(), String> {
     let mut last_error = String::new();
-    for (program, args) in editor_candidates(path, line) {
+    for (program, args) in editor_candidates(path, line, custom) {
         let mut command = Command::new(&program);
         command
             .args(&args)
@@ -781,8 +1172,24 @@ fn spawn_editor(path: &Path, line: Option<u32>) -> Result<(), String> {
     ))
 }
 
+/// Returns every editor launch to attempt, the configured command first.
+fn editor_candidates(
+    path: &Path,
+    line: Option<u32>,
+    custom: Option<&str>,
+) -> Vec<(String, Vec<String>)> {
+    let mut candidates = Vec::new();
+    if let Some(command) = custom
+        && let Some(invocation) = custom_editor_invocation(command, path, line)
+    {
+        candidates.push(invocation);
+    }
+    candidates.extend(default_editor_candidates(path, line));
+    candidates
+}
+
 #[cfg(windows)]
-fn editor_candidates(path: &Path, line: Option<u32>) -> Vec<(String, Vec<String>)> {
+fn default_editor_candidates(path: &Path, line: Option<u32>) -> Vec<(String, Vec<String>)> {
     let target = editor_target(path, line);
     vec![
         ("code".to_string(), vec!["-g".to_string(), target.clone()]),
@@ -803,7 +1210,7 @@ fn editor_candidates(path: &Path, line: Option<u32>) -> Vec<(String, Vec<String>
 }
 
 #[cfg(not(windows))]
-fn editor_candidates(path: &Path, line: Option<u32>) -> Vec<(String, Vec<String>)> {
+fn default_editor_candidates(path: &Path, line: Option<u32>) -> Vec<(String, Vec<String>)> {
     let target = editor_target(path, line);
     vec![
         ("code".to_string(), vec!["-g".to_string(), target]),
@@ -1090,5 +1497,191 @@ mod tests {
         let path = Path::new("src/lib.rs");
         assert_eq!(editor_target(path, Some(42)), "src/lib.rs:42");
         assert_eq!(editor_target(path, None), "src/lib.rs");
+    }
+
+    #[test]
+    fn custom_editor_invocation_substitutes_placeholders_and_appends_target() {
+        let path = Path::new("src/main.rs");
+        assert_eq!(
+            custom_editor_invocation("hx {path}:{line}", path, Some(18)),
+            Some(("hx".to_string(), vec!["src/main.rs:18".to_string()]))
+        );
+        assert_eq!(
+            custom_editor_invocation("nvim", path, Some(7)),
+            Some(("nvim".to_string(), vec!["src/main.rs:7".to_string()]))
+        );
+    }
+
+    #[test]
+    fn settings_load_save_and_hot_switch_preserve_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let session_store = Arc::new(FileSessionStore::open(dir.path()).expect("session store"));
+        let settings_store = Arc::new(FileSettingsStore::open(dir.path()));
+        let (bridge, mut events) = TokioAgentBridge::start_with_stores(
+            test_config(&workspace),
+            session_store,
+            settings_store.clone(),
+        )
+        .expect("bridge");
+
+        bridge.send(BridgeCommand::LoadSettings).expect("load");
+        match wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::SettingsLoaded { .. })
+        }) {
+            BridgeEvent::SettingsLoaded {
+                settings,
+                needs_onboarding,
+            } => {
+                assert!(needs_onboarding || settings.active_profile().is_some());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        bridge
+            .send(BridgeCommand::CreateSession {
+                workspace: workspace.clone(),
+                title: Some("hot".to_string()),
+                use_worktree: false,
+            })
+            .expect("create");
+        let created = expect_created(&mut events);
+        wait_for(
+            &mut events,
+            |event| matches!(event, BridgeEvent::SessionOpened { meta, .. } if meta.id == created.id),
+        );
+
+        let updated = AppSettings {
+            active_profile_id: Some("local".to_string()),
+            profiles: vec![ProviderProfile {
+                id: "local".to_string(),
+                name: "Local".to_string(),
+                api_base: "http://127.0.0.1:11434/v1".to_string(),
+                model: "qwen2.5-coder:14b".to_string(),
+                api_key: "ollama".to_string(),
+                max_steps: 12,
+                context_window_tokens: 32_768,
+                auto_compact_ratio: 0.75,
+            }],
+            editor_command: Some("hx {path}:{line}".to_string()),
+        };
+        bridge
+            .send(BridgeCommand::SaveSettings {
+                settings: updated.clone(),
+            })
+            .expect("save settings");
+        match wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::SettingsSaved { .. })
+        }) {
+            BridgeEvent::SettingsSaved { settings } => assert_eq!(settings, updated),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let persisted = settings_store
+            .load_settings()
+            .expect("read settings")
+            .expect("saved");
+        assert_eq!(
+            persisted.editor_command.as_deref(),
+            Some("hx {path}:{line}")
+        );
+        assert_eq!(
+            persisted.active_profile().map(|p| p.model.as_str()),
+            Some("qwen2.5-coder:14b")
+        );
+
+        bridge.send(BridgeCommand::Shutdown).expect("shutdown");
+    }
+
+    #[test]
+    fn merge_worktree_through_bridge_handles_dirty_conflict_and_success() {
+        if !git_available() {
+            eprintln!("skipping worktree merge bridge test: git is not available");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "core.autocrlf", "false"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Quench Test"]);
+        fs::write(repo.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").expect("seed");
+        git(&repo, &["add", "."]);
+        git(
+            &repo,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "seed"],
+        );
+
+        let session_store = Arc::new(FileSessionStore::open(dir.path()).expect("session store"));
+        let settings_store = Arc::new(FileSettingsStore::open(dir.path()));
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_stores(test_config(&repo), session_store, settings_store)
+                .expect("bridge");
+
+        bridge
+            .send(BridgeCommand::CreateSession {
+                workspace: repo.clone(),
+                title: Some("wt-merge".to_string()),
+                use_worktree: true,
+            })
+            .expect("create");
+        let meta = expect_created(&mut events);
+        let worktree_path = meta.worktree_path.clone().expect("worktree_path");
+
+        // 1. Dirty main worktree rejects merge cleanly.
+        fs::write(worktree_path.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").expect("wt edit");
+        fs::write(repo.join("dirty.txt"), "dirty\n").expect("dirty main");
+        bridge
+            .send(BridgeCommand::MergeWorktree {
+                session_id: meta.id.clone(),
+                options: WorktreeMergeOptions {
+                    strategy: quench_core::MergeStrategy::Squash,
+                    commit_message: "feat: v2".to_string(),
+                    auto_commit_worktree: true,
+                    cleanup_after_merge: false,
+                },
+            })
+            .expect("merge dirty main");
+        match wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::WorktreeMergeMainDirty { .. })
+        }) {
+            BridgeEvent::WorktreeMergeMainDirty { session_id, .. } => {
+                assert_eq!(session_id, meta.id);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        fs::remove_file(repo.join("dirty.txt")).expect("clean dirty file");
+
+        // 2. Clean merge succeeds and removes worktree when requested.
+        bridge
+            .send(BridgeCommand::MergeWorktree {
+                session_id: meta.id.clone(),
+                options: WorktreeMergeOptions {
+                    strategy: quench_core::MergeStrategy::Squash,
+                    commit_message: "feat: v2".to_string(),
+                    auto_commit_worktree: true,
+                    cleanup_after_merge: true,
+                },
+            })
+            .expect("merge clean");
+        match wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::WorktreeMerged { .. })
+        }) {
+            BridgeEvent::WorktreeMerged { session_id, result } => {
+                assert_eq!(session_id, meta.id);
+                assert!(result.cleaned_up);
+                assert!(result.changed_files >= 1);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(!worktree_path.exists());
+        assert_eq!(
+            fs::read_to_string(repo.join("lib.rs")).expect("merged file"),
+            "pub fn v() -> u32 { 2 }\n"
+        );
+
+        bridge.send(BridgeCommand::Shutdown).expect("shutdown");
     }
 }

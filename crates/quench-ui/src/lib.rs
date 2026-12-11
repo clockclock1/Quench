@@ -19,6 +19,7 @@ pub use app::{
 };
 pub use bridge::{BridgeCommand, BridgeEvent, RUNTIME_THREAD_NAME, TokioAgentBridge};
 pub use state::{
-    AppState, DirtyDeletePrompt, NoticeLevel, ReduceEffect, SidebarStatus, TimelineItem,
-    ToolCardStatus, WorkbenchEffect, WorkbenchState,
+    AppState, ConnectionTestState, DirtyDeletePrompt, NoticeLevel, ReduceEffect, RetryNotice,
+    SidebarStatus, TimelineItem, ToolCardStatus, WorkbenchEffect, WorkbenchState,
+    WorktreeMergeFeedback,
 };

@@ -257,8 +257,20 @@ async fn main() -> Result<()> {
                         println!("\n{YELLOW}cancelled{RESET}");
                         flush_stdout();
                     }
+                    AgentEvent::Retrying { attempt, max_attempts, delay_ms, reason, .. } => {
+                        println!(
+                            "{DIM}retrying ({attempt}/{max_attempts}) in {delay_ms} ms: {reason}{RESET}"
+                        );
+                        flush_stdout();
+                    }
                     AgentEvent::Error { message, .. } => {
                         println!("\n{RED}error{RESET} {message}");
+                        flush_stdout();
+                    }
+                    AgentEvent::ContextCompacted { before_messages, after_messages, .. } => {
+                        println!(
+                            "{DIM}compacted history: {before_messages} -> {after_messages} messages{RESET}"
+                        );
                         flush_stdout();
                     }
                     AgentEvent::StateChanged { state } => {
@@ -291,6 +303,17 @@ async fn main() -> Result<()> {
                         }
                         if content == "/quit" || content == "/exit" {
                             break;
+                        }
+                        if content == "/compact" {
+                            if command_tx
+                                .send(UserCommand::CompactConversation)
+                                .is_err()
+                            {
+                                break;
+                            }
+                            println!("{DIM}compacting conversation history...{RESET}");
+                            mode = Mode::Busy;
+                            continue;
                         }
                         if command_tx.send(UserCommand::SendMessage { content: content.to_string() }).is_err() {
                             break;

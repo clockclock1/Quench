@@ -1,7 +1,8 @@
 //! Region 1 — the top work bar.
 //!
-//! Shows the workspace the kernel is bound to (with the switch button), the model, the runtime
-//! state light and the live token usage. It renders a plain snapshot handed in by
+//! Shows the workspace the kernel is bound to (with the switch button), the active worktree
+//! branch (clickable — it opens the merge panel), the model, the runtime state light, the live
+//! context gauge and the Compact / Settings actions. It renders a plain snapshot handed in by
 //! [`crate::QuenchApp`] and reports clicks back through closures; it never touches the kernel.
 
 use gpui_kit::component::Sizable as _;
@@ -79,9 +80,11 @@ fn status_light(color: Hsla) -> impl IntoElement {
 
 ///
 /// `workspace` is the full path, `worktree_branch` the branch of the active session's isolated
-/// worktree (if any) and `usage` the live counters. `on_toggle_sidebar` flips the session list;
-/// `on_switch` asks the app to open the directory picker and start a session there. The app is
-/// the only place that talks to the kernel.
+/// worktree (if any) and `usage` the live counters. `context_pill` is the preformatted context
+/// gauge (`ctx 42% · 53.8k/128k`). `on_toggle_sidebar` flips the session list, `on_switch` asks
+/// the app to open the directory picker, `on_open_worktree` opens the merge panel for the active
+/// worktree, `on_compact` asks the runtime to compact the conversation and `on_open_settings`
+/// opens the settings panel. The app is the only place that talks to the kernel.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     workspace: &str,
@@ -89,8 +92,12 @@ pub fn render(
     model: &str,
     state: AgentState,
     usage: TokenUsage,
+    context_pill: &str,
     on_toggle_sidebar: impl Fn(&mut Window, &mut App) + 'static,
     on_switch: impl Fn(&mut Window, &mut App) + 'static,
+    on_open_worktree: impl Fn(&mut Window, &mut App) + 'static,
+    on_compact: impl Fn(&mut Window, &mut App) + 'static,
+    on_open_settings: impl Fn(&mut Window, &mut App) + 'static,
     theme: &Theme,
 ) -> impl IntoElement {
     let muted = theme.muted_foreground;
@@ -138,9 +145,12 @@ pub fn render(
                         .text_sm(),
                 )
                 .children(worktree_branch.map(|branch| {
-                    Label::new(SharedString::from(format!("⎇ {branch}")))
-                        .text_sm()
-                        .text_color(muted)
+                    Button::new("open-worktree-panel")
+                        .label(SharedString::from(format!("⎇ {branch}")))
+                        .small()
+                        .ghost()
+                        .tooltip("Review and merge this worktree")
+                        .on_click(move |_, window, cx| on_open_worktree(window, cx))
                 })),
         )
         .child(
@@ -160,8 +170,53 @@ pub fn render(
                 )
                 .child(div().h(px(14.0)).w(px(1.0)).bg(border))
                 .child(Label::new(model.to_string()).text_sm())
-                .child(Label::new(usage.summary()).text_sm().text_color(muted)),
+                .child(
+                    Label::new(SharedString::from(context_pill.to_string()))
+                        .text_sm()
+                        .text_color(muted)
+                        .secondary(usage.summary()),
+                )
+                .child(
+                    Button::new("compact-conversation")
+                        .label("Compact")
+                        .small()
+                        .ghost()
+                        .tooltip("Compact the conversation context")
+                        .on_click(move |_, window, cx| on_compact(window, cx)),
+                )
+                .child(
+                    Button::new("open-settings")
+                        .label("⚙ Settings")
+                        .small()
+                        .ghost()
+                        .on_click(move |_, window, cx| on_open_settings(window, cx)),
+                ),
         )
+}
+
+/// Formats the context gauge shown in the bar, e.g. `ctx 42% · 53.8k/128k`.
+pub fn context_pill(ratio: f32, used_tokens: u64, window_tokens: u32) -> String {
+    let percent = (ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+    format!(
+        "ctx {percent}% · {}/{}",
+        short_tokens(used_tokens),
+        short_tokens(u64::from(window_tokens))
+    )
+}
+
+/// Shortens a token count to at most five characters (`53.8k`, `128k`, `900`).
+fn short_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    let thousands = tokens as f64 / 1_000.0;
+    if thousands < 100.0 {
+        let text = format!("{thousands:.1}");
+        let text = text.trim_end_matches(".0").to_string();
+        format!("{text}k")
+    } else {
+        format!("{:.0}k", thousands)
+    }
 }
 
 #[cfg(test)]
@@ -211,5 +266,16 @@ mod tests {
         let usage = TokenUsage::from_state(&state);
         assert_eq!(usage.prompt, 7);
         assert_eq!(usage.completion, 9);
+    }
+
+    #[test]
+    fn context_pill_reports_percent_and_short_token_counts() {
+        assert_eq!(context_pill(0.0, 0, 128_000), "ctx 0% · 0/128k");
+        assert_eq!(context_pill(0.42, 53_800, 128_000), "ctx 42% · 53.8k/128k");
+        assert_eq!(context_pill(0.999, 900, 128_000), "ctx 100% · 900/128k");
+        assert_eq!(
+            context_pill(1.7, 4_200_000, 128_000),
+            "ctx 100% · 4200k/128k"
+        );
     }
 }

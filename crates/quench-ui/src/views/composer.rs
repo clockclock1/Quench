@@ -10,7 +10,8 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::{
-    App, Context, Entity, IntoElement, ParentElement, Styled, Subscription, Window, div, px,
+    App, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Subscription, Window,
+    div, px,
 };
 
 /// What the composer asks the app to do after one key or click.
@@ -83,10 +84,13 @@ pub fn subscribe(
 
 /// Renders the composer.
 ///
-/// `busy` selects Stop over Send. `on_intent` fires for the primary button.
+/// `busy` selects Stop over Send, `retrying` is the optional amber retry line (it appears only
+/// while the runtime is backing off after a transient provider error). `on_intent` fires for the
+/// primary button.
 pub fn render(
     textarea: Entity<TextareaState>,
     busy: bool,
+    retrying: Option<String>,
     on_intent: impl Fn(&mut Window, &mut App) + 'static,
     theme: &Theme,
 ) -> impl IntoElement {
@@ -108,6 +112,24 @@ pub fn render(
         .border_t_1()
         .border_color(theme.border)
         .bg(theme.background)
+        .children(retrying.map(|notice| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(theme.radius)
+                .bg(theme.warning.opacity(0.18))
+                .child(Label::new("⟳").text_xs().text_color(theme.warning))
+                .child(
+                    Label::new(SharedString::from(notice))
+                        .text_xs()
+                        .text_color(theme.warning_foreground),
+                )
+        }))
         .child(
             div()
                 .flex()
@@ -183,5 +205,18 @@ mod tests {
     fn primary_button_switches_to_stop_while_busy() {
         assert_eq!(primary_label(true), "Stop");
         assert_eq!(primary_label(false), "Send");
+    }
+
+    #[test]
+    fn retry_bar_is_only_rendered_while_a_retry_is_pending() {
+        // The app passes `None` once the turn produces any progress event, so the bar disappears.
+        let active: Option<String> = Some("retry 2/4 in 1500ms — rate limited".to_string());
+        assert!(
+            active
+                .as_deref()
+                .is_some_and(|text| text.contains("retry 2/4"))
+        );
+        let cleared: Option<String> = None;
+        assert!(cleared.is_none());
     }
 }

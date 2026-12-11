@@ -367,6 +367,53 @@ fn render_item(
 
             row(theme, index, card).into_any_element()
         }
+        TimelineItem::ContextCompacted {
+            id,
+            before_messages,
+            after_messages,
+            summary_preview,
+            expanded,
+        } => {
+            let label = if expanded { "▾" } else { "▸" };
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p(px(8.0))
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    Button::new(SharedString::from(format!("compact-toggle-{id}")))
+                        .label(SharedString::from(format!(
+                            "{label} context compacted · {before_messages} → {after_messages} messages"
+                        )))
+                        .small()
+                        .ghost()
+                        .aria_expanded(expanded)
+                        .on_click(move |_, window, cx| toggle(index, window, cx)),
+                );
+            if expanded && !summary_preview.trim().is_empty() {
+                card = card.child(
+                    TextView::markdown(
+                        ElementId::Name(format!("compact-summary-{id}").into()),
+                        summary_preview.clone(),
+                    )
+                    .selectable(true),
+                );
+            }
+            row(
+                theme,
+                index,
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .items_center()
+                    .child(div().w_full().max_w(px(560.0)).child(card)),
+            )
+            .into_any_element()
+        }
     }
 }
 

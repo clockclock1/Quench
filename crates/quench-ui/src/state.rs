@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 use quench_core::session::DEFAULT_SESSION_TITLE;
 
 use quench_core::{
-    AgentEvent, AgentState, ApprovalDecision, ApprovalRequest, SessionId, SessionMeta,
-    SessionRecord, TurnId, UserCommand, WorktreeDiffSummary,
+    AgentEvent, AgentState, AppSettings, ApprovalDecision, ApprovalRequest,
+    DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, MergeStrategy, SessionId,
+    SessionMeta, SessionRecord, TurnId, UserCommand, WorktreeDiffSummary, WorktreeMergeOptions,
+    WorktreeMergeResult,
 };
 use serde_json::Value;
 
@@ -80,6 +82,67 @@ pub enum NoticeLevel {
 }
 
 /// One row in the conversation timeline.
+/// A provider retry the kernel is waiting on, shown above the composer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryNotice {
+    /// Turn being retried.
+    pub turn_id: TurnId,
+    /// One-based attempt about to be made.
+    pub attempt: u32,
+    /// Total retries the provider allows.
+    pub max_attempts: u32,
+    /// Backoff delay before the next attempt, in milliseconds.
+    pub delay_ms: u64,
+    /// Short reason safe to display.
+    pub reason: String,
+}
+
+/// State of the settings panel's connection probe for one provider profile.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ConnectionTestState {
+    /// No probe was started.
+    #[default]
+    Idle,
+    /// A probe is running.
+    Testing,
+    /// The probe succeeded.
+    Succeeded {
+        /// Human readable status message.
+        message: String,
+        /// Round-trip latency in milliseconds.
+        latency_ms: u64,
+    },
+    /// The probe failed.
+    Failed {
+        /// Human readable failure message.
+        message: String,
+    },
+}
+
+/// Outcome of the latest worktree merge request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeMergeFeedback {
+    /// The merge finished; the result describes the commit it created.
+    Merged(WorktreeMergeResult),
+    /// The main worktree has uncommitted changes.
+    MainDirty {
+        /// Path that is dirty.
+        path: String,
+        /// Porcelain status lines.
+        status: String,
+    },
+    /// The merge stopped on conflicts.
+    Conflict {
+        /// Branch the merge targeted.
+        base_branch: String,
+        /// Branch that was merged in.
+        branch: String,
+        /// Conflicting paths.
+        conflicts: Vec<String>,
+    },
+    /// The request failed for another reason.
+    Failed(String),
+}
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimelineItem {
@@ -134,6 +197,19 @@ pub enum TimelineItem {
         /// When execution started, used to compute `duration_ms`.
         started_at: Option<Instant>,
     },
+    /// A compaction divider: the kernel summarized older messages.
+    ContextCompacted {
+        /// Stable row id.
+        id: ItemId,
+        /// Message count before compaction.
+        before_messages: usize,
+        /// Message count after compaction.
+        after_messages: usize,
+        /// First characters of the generated summary.
+        summary_preview: String,
+        /// Whether the summary preview is expanded.
+        expanded: bool,
+    },
     /// A non-conversational notice (error, cancellation, bridge status).
     SystemNotice {
         /// Stable row id.
@@ -152,6 +228,7 @@ impl TimelineItem {
             Self::UserMessage { id, .. }
             | Self::AssistantMessage { id, .. }
             | Self::ToolCallCard { id, .. }
+            | Self::ContextCompacted { id, .. }
             | Self::SystemNotice { id, .. } => *id,
         }
     }
@@ -388,6 +465,16 @@ fn pretty_arguments(arguments: &Value) -> String {
     serde_json::to_string_pretty(arguments).unwrap_or_else(|_| arguments.to_string())
 }
 
+/// First characters of a compaction summary, trimmed for the divider card.
+fn summary_preview(summary: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    let trimmed = summary.trim();
+    let mut preview: String = trimmed.chars().take(MAX_CHARS).collect();
+    if trimmed.chars().count() > MAX_CHARS {
+        preview.push('…');
+    }
+    preview
+}
 /// The complete, GPUI-free state of one Quench workbench session.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -409,6 +496,16 @@ pub struct AppState {
     pub worktree_branch: Option<String>,
     /// Last computed worktree diff summary, when one was requested.
     pub worktree_diff: Option<WorktreeDiffSummary>,
+    /// Retry the kernel is backing off on, cleared as soon as the turn makes progress.
+    pub retry_status: Option<RetryNotice>,
+    /// Prompt tokens reported by the provider for the latest request.
+    pub last_prompt_tokens: Option<u32>,
+    /// Context window assumed for this session's model.
+    pub context_window_tokens: u32,
+    /// Fraction of the context window that triggers auto-compaction.
+    pub auto_compact_ratio: f32,
+    /// Characters produced since the last usage report, for the live context gauge.
+    pub estimated_context_chars: usize,
     /// Whether the last turn failed; shown as an error badge in the sidebar.
     pub has_error: bool,
     next_id: ItemId,
@@ -427,6 +524,11 @@ impl AppState {
             pending_approval: None,
             worktree_branch: None,
             worktree_diff: None,
+            retry_status: None,
+            last_prompt_tokens: None,
+            context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+            auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
+            estimated_context_chars: 0,
             has_error: false,
             next_id: 1,
         }
@@ -554,6 +656,21 @@ impl AppState {
                     }
                     state.push_notice(NoticeLevel::Warning, format!("turn {turn_id}: cancelled"));
                 }
+                SessionRecord::Compacted {
+                    summary,
+                    before_messages,
+                    after_messages,
+                    ..
+                } => {
+                    let id = state.alloc_id();
+                    state.items.push(TimelineItem::ContextCompacted {
+                        id,
+                        before_messages: *before_messages,
+                        after_messages: *after_messages,
+                        summary_preview: summary_preview(summary),
+                        expanded: false,
+                    });
+                }
                 SessionRecord::Error {
                     turn_id, message, ..
                 } => {
@@ -650,13 +767,16 @@ impl AppState {
                 if thinking {
                     self.has_error = false;
                 }
-                if changed || thinking {
+                let cleared_retry = self.retry_status.take().is_some();
+                if changed || thinking || cleared_retry {
                     ReduceEffect::REPAINT
                 } else {
                     ReduceEffect::NONE
                 }
             }
             AgentEvent::TextDelta { turn_id, delta } => {
+                self.retry_status = None;
+                self.estimated_context_chars += delta.len();
                 let can_append = matches!(
                     self.items.last(),
                     Some(TimelineItem::AssistantMessage { turn_id: id, streaming: true, .. })
@@ -688,6 +808,7 @@ impl AppState {
                 tool_name,
                 arguments,
             } => {
+                self.retry_status = None;
                 self.seal_streaming();
                 let summary = summarize_arguments(&tool_name, &arguments);
                 let arguments_pretty = pretty_arguments(&arguments);
@@ -799,12 +920,15 @@ impl AppState {
             } => {
                 self.prompt_tokens += u64::from(prompt_tokens);
                 self.completion_tokens += u64::from(completion_tokens);
+                self.last_prompt_tokens = Some(prompt_tokens);
+                self.estimated_context_chars = 0;
                 ReduceEffect::REPAINT
             }
             AgentEvent::TurnCompleted {
                 turn_id,
                 final_text,
             } => {
+                self.retry_status = None;
                 let mut effect = ReduceEffect::NONE;
                 let has_streaming = matches!(
                     self.items.last(),
@@ -835,6 +959,7 @@ impl AppState {
                 effect
             }
             AgentEvent::TurnCancelled { turn_id } => {
+                self.retry_status = None;
                 let mut effect = ReduceEffect::NONE;
                 if self.seal_streaming() {
                     effect = ReduceEffect::UPDATED;
@@ -866,6 +991,7 @@ impl AppState {
                 )
             }
             AgentEvent::Error { turn_id, message } => {
+                self.retry_status = None;
                 self.has_error = true;
                 let mut effect = ReduceEffect::NONE;
                 if self.seal_streaming() {
@@ -880,7 +1006,75 @@ impl AppState {
                 };
                 effect.merge(self.push_notice(NoticeLevel::Error, text))
             }
+            AgentEvent::Retrying {
+                turn_id,
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+            } => {
+                self.retry_status = Some(RetryNotice {
+                    turn_id,
+                    attempt,
+                    max_attempts,
+                    delay_ms,
+                    reason,
+                });
+                ReduceEffect::REPAINT
+            }
+            AgentEvent::ContextCompacted {
+                before_messages,
+                after_messages,
+                summary_preview,
+                ..
+            } => {
+                self.last_prompt_tokens = None;
+                self.estimated_context_chars = 0;
+                let id = self.alloc_id();
+                self.push_item(TimelineItem::ContextCompacted {
+                    id,
+                    before_messages,
+                    after_messages,
+                    summary_preview,
+                    expanded: false,
+                })
+            }
         }
+    }
+
+    /// Flips the compacted-conversation summary card; returns the new expanded state.
+    pub fn toggle_compacted_card(&mut self, id: ItemId) -> bool {
+        for item in &mut self.items {
+            if let TimelineItem::ContextCompacted {
+                id: card_id,
+                expanded,
+                ..
+            } = item
+                && *card_id == id
+            {
+                *expanded = !*expanded;
+                return *expanded;
+            }
+        }
+        false
+    }
+
+    /// Estimated prompt tokens currently in context (reported prompt tokens plus incremental text).
+    pub fn context_tokens_used(&self) -> u64 {
+        u64::from(self.last_prompt_tokens.unwrap_or(0)) + (self.estimated_context_chars / 4) as u64
+    }
+
+    /// Fraction of the context window the conversation occupies, clamped to `0..=1`.
+    ///
+    /// The provider's prompt-token count is authoritative; text produced after the last usage
+    /// report is estimated at four characters per token so the gauge moves while a turn streams.
+    pub fn context_usage_ratio(&self) -> f32 {
+        if self.context_window_tokens == 0 {
+            return 0.0;
+        }
+        let reported = self.last_prompt_tokens.unwrap_or(0) as f32;
+        let estimated = (self.estimated_context_chars / 4) as f32;
+        ((reported + estimated) / self.context_window_tokens as f32).clamp(0.0, 1.0)
     }
 
     /// Expands or collapses the tool card for `call_id`; returns the new expanded state.
@@ -1110,6 +1304,32 @@ pub struct WorkbenchState {
     pub sidebar_collapsed: bool,
     /// Whether the primary workspace is a git repository (enables "+ Worktree").
     pub worktree_available: bool,
+    /// Persisted user settings; the settings panel edits a copy and saves via the bridge.
+    pub settings: AppSettings,
+    /// Whether the settings panel is on screen.
+    pub settings_open: bool,
+    /// Whether the settings panel shows the first-run onboarding flow.
+    pub settings_onboarding: bool,
+    /// Profile the settings panel is editing.
+    pub editing_profile_id: Option<String>,
+    /// Connection probe result for the profile being edited.
+    pub connection_test: ConnectionTestState,
+    /// Context window applied to sessions created from now on.
+    pub active_context_window_tokens: u32,
+    /// Auto-compaction ratio applied to sessions created from now on.
+    pub active_auto_compact_ratio: f32,
+    /// Whether the worktree diff and merge panel is on screen.
+    pub worktree_panel_open: bool,
+    /// Strategy used by the merge panel.
+    pub worktree_merge_strategy: MergeStrategy,
+    /// Whether the merge panel commits dirty worktree changes first.
+    pub worktree_auto_commit: bool,
+    /// Whether the merge panel removes the worktree after a successful merge.
+    pub worktree_cleanup_after_merge: bool,
+    /// Whether the merge panel is asking for a second confirming click.
+    pub worktree_merge_confirm_pending: bool,
+    /// Result of the latest merge request.
+    pub worktree_merge_feedback: Option<WorktreeMergeFeedback>,
     /// Session whose title is being edited inline.
     pub renaming_session: Option<SessionId>,
     /// Delete waiting for a forced confirmation.
@@ -1127,6 +1347,19 @@ impl WorkbenchState {
             default_model: default_model.into(),
             sidebar_collapsed: false,
             worktree_available: false,
+            settings: AppSettings::default(),
+            settings_open: false,
+            settings_onboarding: false,
+            editing_profile_id: None,
+            connection_test: ConnectionTestState::Idle,
+            active_context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+            active_auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
+            worktree_panel_open: false,
+            worktree_merge_strategy: MergeStrategy::Squash,
+            worktree_auto_commit: false,
+            worktree_cleanup_after_merge: true,
+            worktree_merge_confirm_pending: false,
+            worktree_merge_feedback: None,
             renaming_session: None,
             dirty_delete_prompt: None,
         }
@@ -1156,6 +1389,100 @@ impl WorkbenchState {
     /// Flips the sidebar.
     pub fn toggle_sidebar(&mut self) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
+    }
+
+    /// Flips the settings panel.
+    pub fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+    }
+
+    /// Flips the worktree panel; it only opens for a session with a worktree branch.
+    pub fn toggle_worktree_panel(&mut self) {
+        let has_worktree = self
+            .active_state()
+            .is_some_and(|state| state.worktree_branch.is_some());
+        self.worktree_panel_open = !self.worktree_panel_open && has_worktree;
+        if self.worktree_panel_open {
+            self.worktree_merge_feedback = None;
+        }
+    }
+
+    /// Asks the kernel to compact the active session; `None` while it is busy.
+    pub fn compact_active_session(&mut self) -> Option<BridgeCommand> {
+        let session_id = self.active_session_id.clone()?;
+        if self.states.get(&session_id)?.is_busy() {
+            return None;
+        }
+        Some(BridgeCommand::CompactSession { session_id })
+    }
+
+    /// Builds the merge request for `session_id`, or `None` when it has no worktree.
+    pub fn start_worktree_merge(
+        &mut self,
+        session_id: &SessionId,
+        commit_message: String,
+    ) -> Option<BridgeCommand> {
+        let meta = self.session_meta(session_id)?;
+        meta.worktree_branch.as_ref()?;
+        self.worktree_merge_confirm_pending = false;
+        self.worktree_merge_feedback = None;
+        Some(BridgeCommand::MergeWorktree {
+            session_id: session_id.clone(),
+            options: WorktreeMergeOptions {
+                strategy: self.worktree_merge_strategy.clone(),
+                commit_message,
+                auto_commit_worktree: self.worktree_auto_commit,
+                cleanup_after_merge: self.worktree_cleanup_after_merge,
+            },
+        })
+    }
+    /// Selects the merge strategy used by the next merge request.
+    pub fn set_merge_strategy(&mut self, strategy: MergeStrategy) {
+        self.worktree_merge_strategy = strategy;
+    }
+
+    /// The default commit message for merging the active worktree into its base branch.
+    pub fn default_merge_message(&self) -> String {
+        let Some(meta) = self.active_meta() else {
+            return String::new();
+        };
+        let Some(branch) = meta.worktree_branch.as_deref() else {
+            return String::new();
+        };
+        let base = meta.worktree_base_branch.as_deref().unwrap_or("main");
+        format!("merge worktree {branch} into {base}")
+    }
+
+    /// The `(base_branch, branch)` pair of the active worktree, if it has one.
+    pub fn active_worktree_branches(&self) -> Option<(String, String)> {
+        let meta = self.active_meta()?;
+        let branch = meta.worktree_branch.clone()?;
+        let base = meta
+            .worktree_base_branch
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
+        Some((base, branch))
+    }
+
+    /// Usage ratio of the active session's context window.
+    pub fn active_context_usage_ratio(&self) -> f32 {
+        self.active_state()
+            .map_or(0.0, AppState::context_usage_ratio)
+    }
+
+    /// Applies the active profile's model and context budget to every hydrated session.
+    fn apply_settings_budget(&mut self) {
+        let Some(profile) = self.settings.active_profile().cloned() else {
+            return;
+        };
+        self.default_model = profile.model.clone();
+        self.active_context_window_tokens = profile.context_window_tokens;
+        self.active_auto_compact_ratio = profile.auto_compact_ratio;
+        for state in self.states.values_mut() {
+            state.model = profile.model.clone();
+            state.context_window_tokens = profile.context_window_tokens;
+            state.auto_compact_ratio = profile.auto_compact_ratio;
+        }
     }
 
     /// Sidebar badge of one session.
@@ -1278,6 +1605,78 @@ impl WorkbenchState {
                 if let Some(state) = self.states.get_mut(&session_id) {
                     state.worktree_diff = Some(summary);
                 }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::SettingsLoaded {
+                settings,
+                needs_onboarding,
+            } => {
+                self.settings = settings;
+                self.settings_onboarding = needs_onboarding;
+                self.settings_open = needs_onboarding;
+                self.apply_settings_budget();
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::SettingsSaved { settings } => {
+                self.settings = settings;
+                self.settings_onboarding = self.settings.needs_onboarding();
+                self.apply_settings_budget();
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::ConnectionTestFinished {
+                profile_id,
+                ok,
+                message,
+                latency_ms,
+            } => {
+                let current = self
+                    .editing_profile_id
+                    .as_deref()
+                    .is_none_or(|editing| editing == profile_id);
+                if current {
+                    self.connection_test = if ok {
+                        ConnectionTestState::Succeeded {
+                            message,
+                            latency_ms,
+                        }
+                    } else {
+                        ConnectionTestState::Failed { message }
+                    };
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::WorktreeMerged { session_id, result } => {
+                self.worktree_merge_confirm_pending = false;
+                let cleaned_up = result.cleaned_up;
+                self.worktree_merge_feedback = Some(WorktreeMergeFeedback::Merged(result));
+                if let Some(state) = self.states.get_mut(&session_id) {
+                    state.worktree_diff = None;
+                    if cleaned_up {
+                        state.worktree_branch = None;
+                    }
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::WorktreeMergeMainDirty { path, status, .. } => {
+                self.worktree_merge_confirm_pending = false;
+                self.worktree_merge_feedback = Some(WorktreeMergeFeedback::MainDirty {
+                    path: path.display().to_string(),
+                    status,
+                });
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::WorktreeMergeConflict {
+                base_branch,
+                branch,
+                conflicts,
+                ..
+            } => {
+                self.worktree_merge_confirm_pending = false;
+                self.worktree_merge_feedback = Some(WorktreeMergeFeedback::Conflict {
+                    base_branch,
+                    branch,
+                    conflicts,
+                });
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::Agent { session_id, event } => {
@@ -2110,7 +2509,7 @@ mod tests {
 #[cfg(test)]
 mod workbench_tests {
     use super::*;
-    use quench_core::ApprovalKind;
+    use quench_core::{ApprovalKind, ProviderProfile};
     use serde_json::json;
 
     fn meta(id: &str, title: &str) -> SessionMeta {
@@ -2562,5 +2961,352 @@ mod workbench_tests {
                 .map(|meta| meta.title.as_str()),
             Some("hello untitled")
         );
+    }
+    fn profile(id: &str, model: &str) -> ProviderProfile {
+        ProviderProfile {
+            id: id.to_string(),
+            name: "Test".to_string(),
+            api_base: "https://api.example.com/v1".to_string(),
+            model: model.to_string(),
+            api_key: "sk-test-secret".to_string(),
+            max_steps: 10,
+            context_window_tokens: 32_768,
+            auto_compact_ratio: 0.6,
+        }
+    }
+
+    #[test]
+    fn compacted_records_replay_as_a_collapsible_divider() {
+        let records = vec![
+            SessionRecord::UserMessage {
+                timestamp_ms: 1,
+                turn_id: 1,
+                content: "one".to_string(),
+            },
+            SessionRecord::Compacted {
+                timestamp_ms: 2,
+                turn_id: None,
+                summary: "the user asked for a long migration plan with follow-ups".to_string(),
+                kept_messages: Vec::new(),
+                before_messages: 9,
+                after_messages: 2,
+            },
+        ];
+        let mut state =
+            AppState::from_meta_and_records(&meta("sess-compacted", "compacted"), &records);
+        let (id, before, after, preview, expanded) = state
+            .items
+            .iter()
+            .find_map(|item| match item {
+                TimelineItem::ContextCompacted {
+                    id,
+                    before_messages,
+                    after_messages,
+                    summary_preview,
+                    expanded,
+                } => Some((
+                    *id,
+                    *before_messages,
+                    *after_messages,
+                    summary_preview.clone(),
+                    *expanded,
+                )),
+                _ => None,
+            })
+            .expect("compaction divider");
+        assert_eq!((before, after), (9, 2));
+        assert!(!expanded);
+        assert!(preview.starts_with("the user asked"));
+        assert!(state.toggle_compacted_card(id));
+        assert!(matches!(
+            state.items.last(),
+            Some(TimelineItem::ContextCompacted { expanded: true, .. })
+        ));
+        assert!(!state.toggle_compacted_card(id + 1_000));
+    }
+
+    #[test]
+    fn retry_notice_clears_on_the_next_progress_event() {
+        let mut state = AppState::new("C:/work", "deepseek-chat");
+        let effect = state.apply_event(AgentEvent::Retrying {
+            turn_id: 4,
+            attempt: 2,
+            max_attempts: 5,
+            delay_ms: 1_500,
+            reason: "rate limited".to_string(),
+        });
+        assert!(effect.repaint);
+        let notice = state.retry_status.as_ref().expect("retry notice");
+        assert_eq!(
+            (notice.attempt, notice.max_attempts, notice.delay_ms),
+            (2, 5, 1_500)
+        );
+        state.apply_event(AgentEvent::TextDelta {
+            turn_id: 4,
+            delta: "hello".to_string(),
+        });
+        assert!(state.retry_status.is_none());
+        state.apply_event(AgentEvent::Retrying {
+            turn_id: 4,
+            attempt: 3,
+            max_attempts: 5,
+            delay_ms: 2_000,
+            reason: "rate limited".to_string(),
+        });
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Idle,
+        });
+        assert!(state.retry_status.is_none());
+    }
+
+    #[test]
+    fn context_usage_ratio_combines_reported_tokens_with_streamed_text() {
+        let mut state = AppState::new("C:/work", "deepseek-chat");
+        state.context_window_tokens = 1_000;
+        assert_eq!(state.context_usage_ratio(), 0.0);
+        state.last_prompt_tokens = Some(400);
+        assert!((state.context_usage_ratio() - 0.4).abs() < 1e-6);
+        state.apply_event(AgentEvent::TextDelta {
+            turn_id: 1,
+            delta: "x".repeat(400),
+        });
+        assert!((state.context_usage_ratio() - 0.5).abs() < 1e-6);
+        state.apply_event(AgentEvent::UsageUpdated {
+            turn_id: 1,
+            prompt_tokens: 50,
+            completion_tokens: 5,
+        });
+        assert_eq!(state.last_prompt_tokens, Some(50));
+        assert_eq!(state.estimated_context_chars, 0);
+        state.apply_event(AgentEvent::TextDelta {
+            turn_id: 1,
+            delta: "y".repeat(100_000),
+        });
+        assert_eq!(state.context_usage_ratio(), 1.0);
+    }
+
+    #[test]
+    fn context_compacted_event_resets_the_estimate_and_appends_a_divider() {
+        let mut state = AppState::new("C:/work", "deepseek-chat");
+        state.last_prompt_tokens = Some(900);
+        state.estimated_context_chars = 400;
+        let effect = state.apply_event(AgentEvent::ContextCompacted {
+            turn_id: Some(7),
+            before_messages: 24,
+            after_messages: 6,
+            summary_preview: "summary text".to_string(),
+        });
+        assert!(effect.appended);
+        assert_eq!(state.last_prompt_tokens, None);
+        assert_eq!(state.estimated_context_chars, 0);
+        assert!(matches!(
+            state.items.last(),
+            Some(TimelineItem::ContextCompacted {
+                before_messages: 24,
+                after_messages: 6,
+                expanded: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn settings_loaded_applies_the_active_budget_and_opens_onboarding() {
+        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
+        let mut settings = AppSettings::default();
+        assert!(settings.needs_onboarding());
+        workbench.apply_bridge_event(BridgeEvent::SettingsLoaded {
+            settings: settings.clone(),
+            needs_onboarding: true,
+        });
+        assert!(workbench.settings_open);
+        assert!(workbench.settings_onboarding);
+        assert_eq!(
+            workbench.active_context_window_tokens,
+            DEFAULT_CONTEXT_WINDOW_TOKENS
+        );
+
+        settings.active_profile_id = Some("p1".to_string());
+        settings.profiles.push(profile("p1", "qwen3-coder"));
+        workbench.apply_bridge_event(BridgeEvent::SettingsLoaded {
+            settings,
+            needs_onboarding: false,
+        });
+        assert!(!workbench.settings_open);
+        assert_eq!(workbench.default_model, "qwen3-coder");
+        assert_eq!(workbench.active_context_window_tokens, 32_768);
+        assert!((workbench.active_auto_compact_ratio - 0.6).abs() < 1e-6);
+
+        workbench.apply_bridge_event(BridgeEvent::SettingsSaved {
+            settings: AppSettings::default(),
+        });
+        assert!(workbench.settings_onboarding);
+    }
+
+    #[test]
+    fn connection_test_state_follows_the_finished_event() {
+        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
+        workbench.connection_test = ConnectionTestState::Testing;
+        workbench.apply_bridge_event(BridgeEvent::ConnectionTestFinished {
+            profile_id: "p1".to_string(),
+            ok: true,
+            message: "ok".to_string(),
+            latency_ms: 42,
+        });
+        assert_eq!(
+            workbench.connection_test,
+            ConnectionTestState::Succeeded {
+                message: "ok".to_string(),
+                latency_ms: 42
+            }
+        );
+        workbench.apply_bridge_event(BridgeEvent::ConnectionTestFinished {
+            profile_id: "p1".to_string(),
+            ok: false,
+            message: "401 unauthorized".to_string(),
+            latency_ms: 0,
+        });
+        assert_eq!(
+            workbench.connection_test,
+            ConnectionTestState::Failed {
+                message: "401 unauthorized".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn merge_intent_requires_a_worktree_and_carries_the_panel_options() {
+        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
+        let mut session = meta("sess-merge", "merge");
+        workbench.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![session.clone()],
+        });
+        workbench.select_session(&session.id);
+        assert!(
+            workbench
+                .start_worktree_merge(&session.id, "msg".to_string())
+                .is_none()
+        );
+
+        session.worktree_branch = Some("quench/sess-merge".to_string());
+        workbench.apply_bridge_event(BridgeEvent::SessionUpdated {
+            meta: session.clone(),
+        });
+        workbench.worktree_auto_commit = true;
+        workbench.worktree_cleanup_after_merge = false;
+        let command = workbench
+            .start_worktree_merge(&session.id, "merge it".to_string())
+            .expect("merge command");
+        match command {
+            BridgeCommand::MergeWorktree {
+                session_id,
+                options,
+            } => {
+                assert_eq!(session_id, session.id);
+                assert_eq!(options.commit_message, "merge it");
+                assert!(options.auto_commit_worktree);
+                assert!(!options.cleanup_after_merge);
+                assert_eq!(options.strategy, MergeStrategy::Squash);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn merge_events_track_feedback_and_clear_the_session_worktree() {
+        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
+        let session = meta("sess-feedback", "feedback");
+        workbench.apply_bridge_event(BridgeEvent::SessionCreated {
+            meta: session.clone(),
+        });
+        workbench.apply_bridge_event(BridgeEvent::WorktreeMergeMainDirty {
+            session_id: session.id.clone(),
+            path: "C:/work".into(),
+            status: " M src/main.rs".to_string(),
+        });
+        assert!(matches!(
+            workbench.worktree_merge_feedback,
+            Some(WorktreeMergeFeedback::MainDirty { ref status, .. })
+                if status == " M src/main.rs"
+        ));
+        workbench.apply_bridge_event(BridgeEvent::WorktreeMergeConflict {
+            session_id: session.id.clone(),
+            base_branch: "main".to_string(),
+            branch: "quench/x".to_string(),
+            conflicts: vec!["src/lib.rs".to_string()],
+        });
+        match workbench.worktree_merge_feedback.as_ref() {
+            Some(WorktreeMergeFeedback::Conflict {
+                base_branch,
+                branch,
+                conflicts,
+            }) => {
+                assert_eq!(base_branch, "main");
+                assert_eq!(branch, "quench/x");
+                assert_eq!(conflicts, &vec!["src/lib.rs".to_string()]);
+            }
+            other => panic!("unexpected feedback: {other:?}"),
+        }
+
+        let mut merged = meta("sess-merged", "merged");
+        merged.worktree_branch = Some("quench/sess-merged".to_string());
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: merged.clone(),
+            records: Vec::new(),
+        });
+        assert_eq!(
+            workbench
+                .states
+                .get(&merged.id)
+                .and_then(|state| state.worktree_branch.clone()),
+            Some("quench/sess-merged".to_string())
+        );
+        workbench.apply_bridge_event(BridgeEvent::WorktreeMerged {
+            session_id: merged.id.clone(),
+            result: WorktreeMergeResult {
+                base_branch: "main".to_string(),
+                source_branch: "quench/sess-merged".to_string(),
+                strategy: MergeStrategy::Squash,
+                merge_commit: "abc1234".to_string(),
+                changed_files: 3,
+                cleaned_up: true,
+            },
+        });
+        assert!(matches!(
+            workbench.worktree_merge_feedback,
+            Some(WorktreeMergeFeedback::Merged(_))
+        ));
+        assert_eq!(
+            workbench
+                .states
+                .get(&merged.id)
+                .and_then(|state| state.worktree_branch.clone()),
+            None
+        );
+    }
+
+    #[test]
+    fn compact_intent_requires_an_idle_hydrated_session() {
+        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
+        assert!(workbench.compact_active_session().is_none());
+        let session = meta("sess-compact-intent", "compact");
+        workbench.apply_bridge_event(BridgeEvent::SessionCreated {
+            meta: session.clone(),
+        });
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: session.clone(),
+            records: Vec::new(),
+        });
+        workbench.select_session(&session.id);
+        match workbench.compact_active_session() {
+            Some(BridgeCommand::CompactSession { session_id }) => {
+                assert_eq!(session_id, session.id);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        if let Some(state) = workbench.active_state_mut() {
+            state.agent_state = AgentState::Thinking;
+        }
+        assert!(workbench.compact_active_session().is_none());
     }
 }

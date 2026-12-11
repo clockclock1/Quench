@@ -2,10 +2,14 @@
 //!
 //! Layout:
 //! 1. `views::sidebar` — every session with its status light, create / rename / delete;
-//! 2. `views::top_bar` — sidebar toggle, workspace switch, worktree branch, model, runtime lamp;
+//! 2. `views::top_bar` — sidebar toggle, workspace switch, worktree branch, model, runtime lamp,
+//!    context gauge, Compact and Settings;
 //! 3. `views::timeline` — a virtualised chat stream backed by `MessageScroller`;
 //! 4. `views::approval` — the human-in-the-loop dock, only while an approval is pending;
-//! 5. `views::composer` — the multiline input with an IME-safe Enter, Send / Stop.
+//! 5. `views::composer` — the multiline input with an IME-safe Enter, Send / Stop and the amber
+//!    retry bar;
+//! 6. `views::settings` — the provider / budget overlay;
+//! 7. `views::worktree_panel` — the worktree diff review and merge sheet.
 //!
 //! This module owns no agent logic and no filesystem access. Every intent is reduced by
 //! [`WorkbenchState`] into a [`BridgeCommand`] that leaves through [`TokioAgentBridge::send`],
@@ -19,6 +23,7 @@ use std::time::Duration;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
+use gpui_kit::component::theme::Theme;
 use gpui_kit::{
     App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement, PathPromptOptions, Render,
@@ -28,9 +33,11 @@ use gpui_kit::{
 use crate::bridge::{BridgeCommand, BridgeEvent, TokioAgentBridge};
 use crate::state::{NoticeLevel, WorkbenchEffect, WorkbenchState};
 use crate::views::composer::ComposerIntent;
+use crate::views::settings::{SettingsActions, SettingsInputs};
 use crate::views::sidebar::SidebarActions;
 use crate::views::top_bar::TokenUsage;
-use quench_core::{AgentConfig, AgentState, SessionId};
+use crate::views::worktree_panel::{WorktreePanelActions, WorktreePanelView};
+use quench_core::{AgentConfig, AgentState, MergeStrategy, ProviderProfile, SessionId};
 
 actions!(quench_ui, [CancelTurn]);
 
@@ -72,12 +79,34 @@ pub fn window_options() -> WindowOptions {
     }
 }
 
-/// The call id of a tool card, used by the timeline toggle callback.
-fn card_call_id(item: &crate::state::TimelineItem) -> Option<String> {
+/// Target of a timeline toggle click (a tool card or a compaction divider).
+enum TimelineToggleKey {
+    Tool(String),
+    Compacted(crate::state::ItemId),
+}
+
+fn timeline_toggle_key(item: &crate::state::TimelineItem) -> Option<TimelineToggleKey> {
     match item {
-        crate::state::TimelineItem::ToolCallCard { call_id, .. } => Some(call_id.clone()),
+        crate::state::TimelineItem::ToolCallCard { call_id, .. } => {
+            Some(TimelineToggleKey::Tool(call_id.clone()))
+        }
+        crate::state::TimelineItem::ContextCompacted { id, .. } => {
+            Some(TimelineToggleKey::Compacted(*id))
+        }
         _ => None,
     }
+}
+
+/// Wraps a closure that needs the app entity again, so panels can report intents.
+type AppCallback = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+
+fn callback(
+    weak: WeakEntity<QuenchApp>,
+    run: impl Fn(&mut QuenchApp, &mut Window, &mut Context<QuenchApp>) + 'static,
+) -> AppCallback {
+    std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+        let _ = weak.update(cx, |app, cx| run(app, window, cx));
+    })
 }
 
 /// The root view of the workbench.
@@ -96,6 +125,10 @@ pub struct QuenchApp {
     reason_input: Entity<InputState>,
     /// Inline session-title editor.
     rename_input: Entity<InputState>,
+    /// Provider-profile fields bound by the settings panel.
+    settings_inputs: SettingsInputs,
+    /// Commit message used by the worktree merge panel.
+    commit_message_input: Entity<InputState>,
     /// Focus target for the root view (receives `Esc`).
     focus_handle: FocusHandle,
     /// Kept alive so the composer keeps forwarding `Enter` presses.
@@ -108,6 +141,10 @@ pub struct QuenchApp {
     startup_error: Option<String>,
     /// Whether the initial `SessionsLoaded` was already turned into an open session.
     initial_sessions_loaded: bool,
+    /// Deferred sync of settings inputs when settings arrive before a `Window` is in hand.
+    pending_settings_sync: bool,
+    /// Deferred default commit message fill when opening the worktree panel.
+    pending_worktree_msg_sync: bool,
 }
 
 impl QuenchApp {
@@ -116,6 +153,9 @@ impl QuenchApp {
         let workbench = WorkbenchState::new(config.workspace.clone(), config.model.clone());
         let (bridge, events, startup_error) = match TokioAgentBridge::start(config.clone()) {
             Ok((bridge, events)) => {
+                if let Err(error) = bridge.send(BridgeCommand::LoadSettings) {
+                    tracing::warn!(%error, "failed to request the settings");
+                }
                 if let Err(error) = bridge.send(BridgeCommand::LoadSessions) {
                     tracing::warn!(%error, "failed to request the session list");
                 }
@@ -135,6 +175,8 @@ impl QuenchApp {
         });
         let reason_input = cx.new(|cx| InputState::new(window, cx));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
+        let settings_inputs = SettingsInputs::new(window, cx);
+        let commit_message_input = cx.new(|cx| InputState::new(window, cx));
         let focus_handle = cx.focus_handle();
         let composer_subscription =
             crate::views::composer::subscribe(&textarea, window, cx, |this, intent, cx| {
@@ -149,12 +191,16 @@ impl QuenchApp {
             textarea,
             reason_input,
             rename_input,
+            settings_inputs,
+            commit_message_input,
             focus_handle,
             _composer_subscription: composer_subscription,
             pump: None,
             rendered_items: 0,
             startup_error,
             initial_sessions_loaded: false,
+            pending_settings_sync: false,
+            pending_worktree_msg_sync: false,
         };
         if let Some(message) = app.startup_error.clone()
             && let Some(state) = app.workbench.active_state_mut()
@@ -241,12 +287,16 @@ impl QuenchApp {
     pub fn apply_bridge_event(&mut self, event: BridgeEvent, cx: &mut Context<Self>) {
         let loaded = matches!(&event, BridgeEvent::SessionsLoaded { .. });
         let created = matches!(&event, BridgeEvent::SessionCreated { .. });
+        let settings_loaded = matches!(&event, BridgeEvent::SettingsLoaded { .. });
         let effect = self.workbench.apply_bridge_event(event);
         if loaded {
             self.open_initial_session(cx);
         }
         if created && let Some(session_id) = self.workbench.active_session_id.clone() {
             self.dispatch(BridgeCommand::OpenSession { session_id }, cx);
+        }
+        if settings_loaded {
+            self.pending_settings_sync = true;
         }
         self.sync_scroller(effect, cx);
         if effect.repaint {
@@ -516,12 +566,21 @@ impl QuenchApp {
         self.dispatch(BridgeCommand::OpenInEditor { path, line }, cx);
     }
 
-    fn toggle_card(&mut self, call_id: &str, cx: &mut Context<Self>) {
-        if let Some(state) = self.workbench.active_state_mut()
-            && state.tool_card(call_id).is_some()
-        {
-            state.toggle_tool_card(call_id);
-            cx.notify();
+    fn toggle_timeline_item(&mut self, key: TimelineToggleKey, cx: &mut Context<Self>) {
+        let Some(state) = self.workbench.active_state_mut() else {
+            return;
+        };
+        match key {
+            TimelineToggleKey::Tool(call_id) => {
+                if state.tool_card(&call_id).is_some() {
+                    state.toggle_tool_card(&call_id);
+                    cx.notify();
+                }
+            }
+            TimelineToggleKey::Compacted(id) => {
+                state.toggle_compacted_card(id);
+                cx.notify();
+            }
         }
     }
 
@@ -572,6 +631,241 @@ impl QuenchApp {
     /// Read-only access to the workbench view model.
     pub fn workbench(&self) -> &WorkbenchState {
         &self.workbench
+    }
+
+    // ----------------------------------------------------------------- provider settings
+
+    /// Flips the settings overlay, reloading the fields whenever it opens.
+    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.toggle_settings();
+        if self.workbench.settings_open {
+            self.load_settings_fields(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Copies the profile under edit into the panel's input entities.
+    fn load_settings_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let profile = self.stored_profile().unwrap_or_else(|| ProviderProfile {
+            id: "default".to_string(),
+            name: "Default".to_string(),
+            api_base: quench_core::DEFAULT_API_BASE.to_string(),
+            model: quench_core::DEFAULT_MODEL.to_string(),
+            api_key: String::new(),
+            max_steps: quench_core::DEFAULT_MAX_STEPS,
+            context_window_tokens: quench_core::DEFAULT_CONTEXT_WINDOW_TOKENS,
+            auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
+        });
+        self.workbench.editing_profile_id = Some(profile.id.clone());
+        self.settings_inputs.load(
+            &profile,
+            self.workbench.settings.editor_command.as_deref(),
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// The stored profile the panel edits: the selected one, else the active one.
+    fn stored_profile(&self) -> Option<ProviderProfile> {
+        crate::views::settings::editing_profile(
+            &self.workbench.settings,
+            self.workbench.editing_profile_id.as_deref(),
+        )
+    }
+
+    /// The stored profile + editor command with the edited fields folded in.
+    fn composed_profile(&self, cx: &Context<Self>) -> (ProviderProfile, Option<String>) {
+        let mut profile = self.stored_profile().unwrap_or_else(|| ProviderProfile {
+            id: "default".to_string(),
+            name: "Default".to_string(),
+            api_base: quench_core::DEFAULT_API_BASE.to_string(),
+            model: quench_core::DEFAULT_MODEL.to_string(),
+            api_key: String::new(),
+            max_steps: quench_core::DEFAULT_MAX_STEPS,
+            context_window_tokens: quench_core::DEFAULT_CONTEXT_WINDOW_TOKENS,
+            auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
+        });
+        let mut editor = self.workbench.settings.editor_command.clone();
+        self.settings_inputs.apply(&mut profile, &mut editor, cx);
+        (profile, editor)
+    }
+
+    /// Replaces (or appends) `profile` in memory and persists the whole settings document.
+    fn persist_profile(
+        &mut self,
+        profile: ProviderProfile,
+        editor_command: Option<String>,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut settings = self.workbench.settings.clone();
+        settings.editor_command = editor_command;
+        match settings
+            .profiles
+            .iter()
+            .position(|known| known.id == profile.id)
+        {
+            Some(index) => settings.profiles[index] = profile.clone(),
+            None => settings.profiles.push(profile.clone()),
+        }
+        if activate || settings.active_profile_id.is_none() {
+            settings.active_profile_id = Some(profile.id.clone());
+        }
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+    }
+
+    /// Stores the edited fields in memory and persists them through the bridge.
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (profile, editor) = self.composed_profile(cx);
+        let id = profile.id.clone();
+        self.workbench.editing_profile_id = Some(id);
+        self.persist_profile(profile, editor, false, cx);
+        self.load_settings_fields(window, cx);
+    }
+
+    /// Makes the profile on screen the active one.
+    fn activate_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (profile, editor) = self.composed_profile(cx);
+        self.persist_profile(profile, editor, true, cx);
+        self.load_settings_fields(window, cx);
+    }
+
+    /// Appends a preset provider profile with a fresh id and switches the panel to it.
+    fn add_settings_template(
+        &mut self,
+        mut profile: ProviderProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut settings = self.workbench.settings.clone();
+        let base_id = profile.id.clone();
+        if settings.profiles.iter().any(|known| known.id == base_id) {
+            let mut suffix = 2usize;
+            while settings
+                .profiles
+                .iter()
+                .any(|known| known.id == format!("{base_id}-{suffix}"))
+            {
+                suffix += 1;
+            }
+            profile.id = format!("{base_id}-{suffix}");
+            profile.name = format!("{} ({suffix})", profile.name);
+        }
+        let id = profile.id.clone();
+        if settings.active_profile_id.is_none() {
+            settings.active_profile_id = Some(id.clone());
+        }
+        settings.profiles.push(profile);
+        self.workbench.editing_profile_id = Some(id);
+        self.workbench.connection_test = crate::state::ConnectionTestState::Idle;
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        self.load_settings_fields(window, cx);
+    }
+
+    /// Removes the profile on screen; the last remaining profile is kept.
+    fn delete_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.workbench.editing_profile_id.clone() else {
+            return;
+        };
+        let mut settings = self.workbench.settings.clone();
+        if settings.profiles.len() <= 1 {
+            return;
+        }
+        settings.profiles.retain(|known| known.id != id);
+        if settings.active_profile_id.as_deref() == Some(id.as_str()) {
+            settings.active_profile_id = settings.profiles.first().map(|known| known.id.clone());
+        }
+        self.workbench.editing_profile_id = settings
+            .active_profile_id
+            .clone()
+            .or_else(|| settings.profiles.first().map(|known| known.id.clone()));
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        self.load_settings_fields(window, cx);
+    }
+
+    /// Probes the profile on screen; the key itself stays on the background thread.
+    fn test_connection(&mut self, cx: &mut Context<Self>) {
+        let (profile, _) = self.composed_profile(cx);
+        self.workbench.connection_test = crate::state::ConnectionTestState::Testing;
+        self.dispatch(BridgeCommand::TestConnection { profile }, cx);
+        cx.notify();
+    }
+
+    // ----------------------------------------------------------------- worktree merge
+
+    /// Flips the merge sheet, refreshing the worktree diff when it opens.
+    fn toggle_worktree_panel(&mut self, cx: &mut Context<Self>) {
+        self.workbench.toggle_worktree_panel();
+        if self.workbench.worktree_panel_open
+            && let Some(session_id) = self.workbench.active_session_id.clone()
+        {
+            self.pending_worktree_msg_sync = true;
+            self.dispatch(BridgeCommand::QueryWorktreeDiff { session_id }, cx);
+        }
+        cx.notify();
+    }
+
+    /// Asks the bridge for a fresh diff summary of the active worktree.
+    fn refresh_worktree_diff(&mut self, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.workbench.active_session_id.clone() {
+            self.dispatch(BridgeCommand::QueryWorktreeDiff { session_id }, cx);
+        }
+    }
+
+    /// Copies the equivalent manual `git` command for the conflict case.
+    fn copy_manual_merge_command(&mut self, cx: &mut Context<Self>) {
+        let Some(meta) = self.workbench.active_meta() else {
+            return;
+        };
+        let Some(branch) = meta.worktree_branch.as_deref() else {
+            return;
+        };
+        let base_branch = meta.worktree_base_branch.as_deref().unwrap_or("main");
+        let command = quench_core::worktree::manual_merge_command(
+            base_branch,
+            branch,
+            self.workbench.worktree_merge_strategy.clone(),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(command));
+    }
+
+    /// Asks the runtime to compact the active conversation.
+    fn compact_active_session(&mut self, cx: &mut Context<Self>) {
+        if let Some(command) = self.workbench.compact_active_session() {
+            self.dispatch(command, cx);
+        }
+        cx.notify();
+    }
+
+    /// Arms confirmation on first click, then merges the active worktree into its base branch.
+    fn merge_active_worktree(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.workbench.active_session_id.clone() else {
+            return;
+        };
+        if !self.workbench.worktree_merge_confirm_pending {
+            self.workbench.worktree_merge_confirm_pending = true;
+            cx.notify();
+            return;
+        }
+        let raw = self.commit_message_input.read(cx).value().to_string();
+        let trimmed = raw.trim().to_string();
+        let message = if trimmed.is_empty()
+            && let Some(meta) = self.workbench.active_meta()
+            && let Some(branch) = meta.worktree_branch.as_deref()
+        {
+            let base = meta.worktree_base_branch.as_deref().unwrap_or("main");
+            crate::views::worktree_panel::default_commit_message(branch, base)
+        } else {
+            trimmed
+        };
+        if let Some(command) = self.workbench.start_worktree_merge(&session_id, message) {
+            self.dispatch(command, cx);
+        }
+        cx.notify();
     }
 
     /// Callbacks the sidebar reports intents through.
@@ -627,6 +921,151 @@ impl QuenchApp {
             cancel_delete: plain(weak, |app, _window, cx| app.cancel_delete(cx)),
         }
     }
+
+    /// The settings overlay callbacks.
+    fn settings_actions(&self, weak: WeakEntity<Self>) -> SettingsActions {
+        SettingsActions {
+            close: Some(callback(weak.clone(), |app, window, cx| {
+                app.toggle_settings(window, cx);
+            })),
+            save: Some(callback(weak.clone(), |app, window, cx| {
+                app.save_settings(window, cx);
+            })),
+            test: Some(callback(weak.clone(), |app, _window, cx| {
+                app.test_connection(cx);
+            })),
+            activate: Some(callback(weak.clone(), |app, window, cx| {
+                app.activate_profile(window, cx);
+            })),
+            delete_profile: Some(callback(weak.clone(), |app, window, cx| {
+                app.delete_profile(window, cx);
+            })),
+            select_profile: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |profile_id: String, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.editing_profile_id = Some(profile_id);
+                        app.workbench.connection_test = crate::state::ConnectionTestState::Idle;
+                        app.load_settings_fields(window, cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            add_template: Some(std::rc::Rc::new({
+                move |template: ProviderProfile, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.add_settings_template(template, window, cx);
+                    });
+                }
+            })),
+        }
+    }
+
+    /// The merge sheet callbacks.
+    fn worktree_actions(&self, weak: WeakEntity<Self>) -> WorktreePanelActions {
+        WorktreePanelActions {
+            close: Some(callback(weak.clone(), |app, _window, cx| {
+                app.toggle_worktree_panel(cx);
+            })),
+            refresh: Some(callback(weak.clone(), |app, _window, cx| {
+                app.refresh_worktree_diff(cx);
+                cx.notify();
+            })),
+            set_strategy: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |strategy: MergeStrategy, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.worktree_merge_strategy = strategy;
+                        cx.notify();
+                    });
+                }
+            })),
+            toggle_auto_commit: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.worktree_auto_commit = !app.workbench.worktree_auto_commit;
+                cx.notify();
+            })),
+            toggle_cleanup: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.worktree_cleanup_after_merge =
+                    !app.workbench.worktree_cleanup_after_merge;
+                cx.notify();
+            })),
+            merge: Some(callback(weak.clone(), |app, _window, cx| {
+                app.merge_active_worktree(cx);
+            })),
+            cancel_merge: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.worktree_merge_confirm_pending = false;
+                cx.notify();
+            })),
+            copy_git_command: Some(callback(weak, |app, _window, cx| {
+                app.copy_manual_merge_command(cx);
+            })),
+        }
+    }
+
+    /// The settings overlay, rendered only while it is open.
+    fn render_settings(
+        &self,
+        weak: WeakEntity<Self>,
+        theme: &Theme,
+    ) -> Option<gpui_kit::AnyElement> {
+        if !self.workbench.settings_open {
+            return None;
+        }
+        Some(
+            crate::views::settings::render(
+                &self.workbench.settings,
+                self.workbench.editing_profile_id.as_deref(),
+                self.workbench.settings_onboarding,
+                &self.workbench.connection_test,
+                self.workbench.active_context_window_tokens,
+                self.workbench.active_auto_compact_ratio,
+                self.settings_inputs.clone(),
+                self.settings_actions(weak),
+                theme,
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// The merge sheet, rendered only while it is open on a worktree session.
+    fn render_worktree_panel(
+        &self,
+        weak: WeakEntity<Self>,
+        theme: &Theme,
+    ) -> Option<gpui_kit::AnyElement> {
+        if !self.workbench.worktree_panel_open {
+            return None;
+        }
+        let meta = self.workbench.active_meta()?;
+        let branch = meta.worktree_branch.clone()?;
+        let base_branch = meta
+            .worktree_base_branch
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
+        let diff = self
+            .workbench
+            .active_state()
+            .and_then(|state| state.worktree_diff.clone());
+        let view = WorktreePanelView {
+            branch,
+            base_branch,
+            diff,
+            strategy: self.workbench.worktree_merge_strategy.clone(),
+            auto_commit: self.workbench.worktree_auto_commit,
+            cleanup_after_merge: self.workbench.worktree_cleanup_after_merge,
+            confirm_pending: self.workbench.worktree_merge_confirm_pending,
+            feedback: self.workbench.worktree_merge_feedback.clone(),
+        };
+        Some(
+            crate::views::worktree_panel::render(
+                view,
+                self.commit_message_input.clone(),
+                self.worktree_actions(weak),
+                theme,
+            )
+            .into_any_element(),
+        )
+    }
 }
 
 /// Whether the bridge receiver still has a live sender.
@@ -638,7 +1077,23 @@ enum DrainOutcome {
 }
 
 impl Render for QuenchApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_settings_sync && self.workbench.settings_open {
+            self.pending_settings_sync = false;
+            self.load_settings_fields(window, cx);
+        }
+        if self.pending_worktree_msg_sync && self.workbench.worktree_panel_open {
+            self.pending_worktree_msg_sync = false;
+            if let Some(meta) = self.workbench.active_meta().cloned()
+                && let Some(branch) = meta.worktree_branch.as_deref()
+            {
+                let base = meta.worktree_base_branch.as_deref().unwrap_or("main");
+                let msg = crate::views::worktree_panel::default_commit_message(branch, base);
+                self.commit_message_input
+                    .update(cx, |state, cx| state.set_value(msg, window, cx));
+            }
+        }
+
         let theme = cx.theme().clone();
         let weak = cx.weak_entity();
 
@@ -674,24 +1129,51 @@ impl Render for QuenchApp {
         let pending = active_state.and_then(|state| state.pending_approval.clone());
         let sidebar_visible = !self.workbench.sidebar_collapsed;
 
-        let toggle_handle = weak.clone();
-        let top_bar = crate::views::top_bar::render(
-            &workspace_display,
-            branch.as_deref(),
-            &model,
-            agent_state,
-            usage,
-            move |_window: &mut Window, cx: &mut App| {
-                let _ = toggle_handle.update(cx, |app, cx| app.toggle_sidebar(cx));
-            },
-            {
-                let switch_handle = weak.clone();
+        let retry_text = active_state
+            .and_then(|state| state.retry_status.as_ref())
+            .map(|notice| {
+                format!(
+                    "retry {}/{} in {}ms — {}",
+                    notice.attempt, notice.max_attempts, notice.delay_ms, notice.reason
+                )
+            });
+        let context_pill = crate::views::top_bar::context_pill(
+            self.workbench.active_context_usage_ratio(),
+            active_state.map_or(0, |state| state.context_tokens_used()),
+            self.workbench.active_context_window_tokens,
+        );
+
+        let top_bar = {
+            let toggle_handle = weak.clone();
+            let switch_handle = weak.clone();
+            let worktree_handle = weak.clone();
+            let compact_handle = weak.clone();
+            let settings_handle = weak.clone();
+            crate::views::top_bar::render(
+                &workspace_display,
+                branch.as_deref(),
+                &model,
+                agent_state,
+                usage,
+                &context_pill,
+                move |_window: &mut Window, cx: &mut App| {
+                    let _ = toggle_handle.update(cx, |app, cx| app.toggle_sidebar(cx));
+                },
                 move |window: &mut Window, cx: &mut App| {
                     let _ = switch_handle.update(cx, |app, cx| app.switch_workspace(window, cx));
-                }
-            },
-            &theme,
-        );
+                },
+                move |_window: &mut Window, cx: &mut App| {
+                    let _ = worktree_handle.update(cx, |app, cx| app.toggle_worktree_panel(cx));
+                },
+                move |_window: &mut Window, cx: &mut App| {
+                    let _ = compact_handle.update(cx, |app, cx| app.compact_active_session(cx));
+                },
+                move |window: &mut Window, cx: &mut App| {
+                    let _ = settings_handle.update(cx, |app, cx| app.toggle_settings(window, cx));
+                },
+                &theme,
+            )
+        };
 
         let toggle_card_handle = weak.clone();
         let open_timeline_handle = weak.clone();
@@ -700,13 +1182,13 @@ impl Render for QuenchApp {
             self.scroller.clone(),
             move |index: usize, _window: &mut Window, cx: &mut App| {
                 let _ = toggle_card_handle.update(cx, |app, cx| {
-                    let call_id = app
+                    let key = app
                         .workbench
                         .active_state()
                         .and_then(|state| state.items.get(index))
-                        .and_then(card_call_id);
-                    if let Some(call_id) = call_id {
-                        app.toggle_card(&call_id, cx);
+                        .and_then(timeline_toggle_key);
+                    if let Some(key) = key {
+                        app.toggle_timeline_item(key, cx);
                     }
                 });
             },
@@ -725,6 +1207,7 @@ impl Render for QuenchApp {
         let composer = crate::views::composer::render(
             self.textarea.clone(),
             busy,
+            retry_text,
             move |window: &mut Window, cx: &mut App| {
                 let _ = primary_handle.update(cx, |app, cx| app.primary_action(window, cx));
             },
@@ -765,6 +1248,9 @@ impl Render for QuenchApp {
             )
         });
 
+        let settings_panel = self.render_settings(weak.clone(), &theme);
+        let worktree_panel = self.render_worktree_panel(weak, &theme);
+
         let app_handle = cx.weak_entity();
         let column = div()
             .flex()
@@ -786,6 +1272,7 @@ impl Render for QuenchApp {
                     app.request_cancel(cx);
                 });
             })
+            .relative()
             .flex()
             .flex_row()
             .size_full()
@@ -793,5 +1280,7 @@ impl Render for QuenchApp {
             .text_color(theme.foreground)
             .children(sidebar)
             .child(column)
+            .children(worktree_panel)
+            .children(settings_panel)
     }
 }

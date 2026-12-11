@@ -1,11 +1,14 @@
-//! GPUI-facing widgets for the four workbench regions.
+//! GPUI-facing widgets for the workbench regions.
 //!
-//! | module      | region                                                         |
-//! | ----------- | -------------------------------------------------------------- |
-//! | [`top_bar`] | workspace switch, model, runtime state light, live token usage  |
-//! | [`timeline`]| virtualized conversation stream with markdown and tool cards    |
-//! | [`approval`]| human-in-the-loop approval dock with diff / command detail      |
-//! | [`composer`]| multiline prompt input with Enter / Shift+Enter and Stop        |
+//! | module              | region                                                          |
+//! | ------------------- | --------------------------------------------------------------- |
+//! | [`top_bar`]         | workspace, worktree badge, model, state light, ctx gauge        |
+//! | [`timeline`]        | virtualized conversation stream with markdown and tool cards    |
+//! | [`approval`]        | human-in-the-loop approval dock with diff / command detail      |
+//! | [`composer`]        | multiline prompt input, retry bar, Enter / Shift+Enter and Stop |
+//! | [`sidebar`]         | session list                                                    |
+//! | [`settings`]        | provider profiles, budgets and the connection probe             |
+//! | [`worktree_panel`]  | worktree diff review and the merge confirmation flow            |
 //!
 //! Every render function takes the resolved [`Theme`] plus a plain snapshot of
 //! [`crate::state::AppState`] and returns user intents to [`crate::QuenchApp`] through closures.
@@ -13,9 +16,11 @@
 
 pub mod approval;
 pub mod composer;
+pub mod settings;
 pub mod sidebar;
 pub mod timeline;
 pub mod top_bar;
+pub mod worktree_panel;
 
 use crate::state::ToolCardStatus;
 use gpui_kit::component::theme::Theme;
