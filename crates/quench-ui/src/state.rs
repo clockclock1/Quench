@@ -2536,10 +2536,9 @@ mod workbench_tests {
             workbench.resolve_editor_path("src/main.rs"),
             PathBuf::from("C:/work/src/main.rs")
         );
-        assert_eq!(
-            workbench.resolve_editor_path("D:/other/file.rs"),
-            PathBuf::from("D:/other/file.rs")
-        );
+        let abs = std::env::temp_dir().join("other").join("file.rs");
+        let abs_str = abs.to_string_lossy().into_owned();
+        assert_eq!(workbench.resolve_editor_path(&abs_str), abs);
         // Custom titles stay untouched, while the placeholder title adopts the first prompt.
         assert_eq!(
             workbench
