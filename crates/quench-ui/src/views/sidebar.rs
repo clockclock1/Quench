@@ -2,13 +2,15 @@
 //!
 //! Top action row: a full-width rounded `+ New chat` button paired with a compact `+ ⎇` worktree
 //! icon button. Each 36px session row displays only a small status dot, a single-line truncated
-//! title and an optional tiny worktree branch glyph; rename (`✎`) and delete (`×`) buttons remain
+//! title and an optional tiny worktree branch icon; rename and delete buttons remain
 //! hidden until the row is hovered or active.
 
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::Disableable as _;
+use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -22,7 +24,7 @@ use quench_core::{SessionId, SessionMeta};
 use crate::state::{DirtyDeletePrompt, SidebarStatus, WorkbenchState};
 use crate::theme::{
     CARD_RADIUS, ITEM_RADIUS, SESSION_ROW_HEIGHT, SIDEBAR_PX, SIDEBAR_WIDTH, TEXT_SMALL_PX,
-    TEXT_UI_PX, ThemeTokens,
+    TEXT_UI_PX, TOP_BAR_HEIGHT, ThemeTokens,
 };
 
 /// Expanded width of the left session rail (re-exported for callers/tests).
@@ -57,7 +59,7 @@ pub fn short_branch_label(branch: &str) -> String {
     }
 }
 
-/// Whether hover/active inline actions (`✎`, `×`) should appear on a session row.
+/// Whether hover/active inline actions (rename, delete) should appear on a session row.
 pub fn row_actions_visible(active: bool, hovered: bool, renaming: bool) -> bool {
     !renaming && (active || hovered)
 }
@@ -116,11 +118,8 @@ pub fn render(
         .id("session-list")
         .flex()
         .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .w_full()
+        .size_full()
         .gap(px(2.0))
-        .py(px(4.0))
         .overflow_y_scroll();
 
     for meta in &workbench.sessions {
@@ -163,42 +162,71 @@ pub fn render(
         .flex_col()
         .w(px(SIDEBAR_WIDTH_PX))
         .h_full()
-        .px(px(SIDEBAR_PX))
-        .py(px(10.0))
-        .gap_2()
         .bg(tokens.sidebar)
         .border_r_1()
         .border_color(tokens.border.opacity(0.45))
         .child(
             div()
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
                 .w_full()
+                .h(px(TOP_BAR_HEIGHT))
+                .px(px(SIDEBAR_PX))
+                .border_b_1()
+                .border_color(tokens.border.opacity(0.45))
                 .child(
                     div().flex_1().min_w(px(0.0)).child(
                         Button::new("new-session")
-                            .label("+ New chat")
+                            .icon(Icon::new(IconName::Plus).size(px(14.0)))
+                            .label("New chat")
                             .small()
                             .secondary()
                             .w_full()
+                            .h(px(28.0))
                             .rounded(px(ITEM_RADIUS))
                             .on_click(move |_, window, cx| create_normal(window, cx)),
                     ),
                 )
                 .child(
                     Button::new("new-worktree-session")
-                        .label("⎇")
+                        .icon(Icon::new(IconName::GitBranchPlus).size(px(15.0)))
                         .small()
                         .secondary()
+                        .outline()
+                        .w(px(30.0))
+                        .h(px(28.0))
                         .rounded(px(ITEM_RADIUS))
+                        .text_color(if worktree_available {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text_muted
+                        })
+                        .hover({
+                            let fg = tokens.text_primary;
+                            let bg = tokens.hover;
+                            move |style| style.text_color(fg).bg(bg)
+                        })
                         .disabled(!worktree_available)
-                        .tooltip("New isolated git worktree session")
+                        .tooltip(if worktree_available {
+                            "New Worktree session"
+                        } else {
+                            "Worktree unavailable (not a Git repository)"
+                        })
                         .on_click(move |_, window, cx| create_worktree(window, cx)),
                 ),
         )
-        .child(list)
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .px(px(SIDEBAR_PX))
+                .py(px(6.0))
+                .child(list),
+        )
 }
 
 struct RowView {
@@ -284,9 +312,14 @@ fn session_row(
             )
             .child(
                 Button::new("cancel-rename")
-                    .label("×")
+                    .icon(
+                        Icon::new(IconName::X)
+                            .size(px(13.0))
+                            .text_color(tokens.text_muted),
+                    )
                     .small()
                     .ghost()
+                    .tooltip("Cancel rename")
                     .on_click(move |_, window, cx| cancel(window, cx)),
             );
     } else {
@@ -303,12 +336,11 @@ fn session_row(
             ),
         );
 
-        if let Some(branch) = meta.worktree_branch.as_deref() {
+        if meta.worktree_branch.is_some() {
             line = line.child(
-                Label::new("⎇")
-                    .text_size(px(TEXT_SMALL_PX))
-                    .text_color(tokens.text_muted)
-                    .secondary(format!("Worktree: {branch}")),
+                Icon::new(IconName::GitBranch)
+                    .size(px(12.0))
+                    .text_color(tokens.text_muted),
             );
         }
 
@@ -320,7 +352,11 @@ fn session_row(
             line = line
                 .child(
                     Button::new(SharedString::from(format!("rename-{}", meta.id.as_str())))
-                        .label("✎")
+                        .icon(
+                            Icon::new(IconName::Pencil)
+                                .size(px(13.0))
+                                .text_color(tokens.text_muted),
+                        )
                         .small()
                         .ghost()
                         .tooltip("Rename")
@@ -328,7 +364,11 @@ fn session_row(
                 )
                 .child(
                     Button::new(SharedString::from(format!("delete-{}", meta.id.as_str())))
-                        .label("×")
+                        .icon(
+                            Icon::new(IconName::X)
+                                .size(px(13.0))
+                                .text_color(tokens.text_muted),
+                        )
                         .small()
                         .ghost()
                         .tooltip("Delete")

@@ -21,6 +21,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Icon;
+use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::message_scroller::MessageScrollerState;
@@ -32,7 +34,7 @@ use gpui_kit::{
 
 use crate::bridge::{BridgeCommand, BridgeEvent, TokioAgentBridge};
 use crate::state::{NoticeLevel, SettingsTab, UiThemeMode, WorkbenchEffect, WorkbenchState};
-use crate::theme::{TEXT_UI_PX, ThemeTokens, apply_to_gpui};
+use crate::theme::{ThemeTokens, apply_to_gpui};
 use crate::views::composer::{ComposerActions, ComposerIntent};
 use crate::views::settings::{SettingsActions, SettingsInputs};
 use crate::views::sidebar::SidebarActions;
@@ -74,9 +76,9 @@ pub fn window_options() -> WindowOptions {
         })),
         titlebar: Some(gpui_kit::TitlebarOptions {
             title: Some(SharedString::from(WINDOW_TITLE)),
-            ..Default::default()
+            ..TitleBar::title_bar_options()
         }),
-        ..Default::default()
+        ..TitleBar::window_options()
     }
 }
 
@@ -1231,6 +1233,7 @@ impl Render for QuenchApp {
             let settings_handle = weak.clone();
             crate::views::top_bar::render(
                 &session_title,
+                !is_empty_welcome,
                 branch.as_deref(),
                 agent_state,
                 busy,
@@ -1341,8 +1344,8 @@ impl Render for QuenchApp {
                                 .rounded_full()
                                 .bg(tokens.accent_tint)
                                 .child(
-                                    Label::new("✦")
-                                        .text_size(px(18.0))
+                                    Icon::new(gpui_kit::assets::IconName::Sparkles)
+                                        .size(px(18.0))
                                         .text_color(tokens.accent),
                                 ),
                         )
@@ -1350,11 +1353,6 @@ impl Render for QuenchApp {
                             Label::new("What would you like to work on?")
                                 .text_size(px(22.0))
                                 .text_color(tokens.text_primary),
-                        )
-                        .child(
-                            Label::new(SharedString::from(format!("{workspace_name} · {model}")))
-                                .text_size(px(TEXT_UI_PX))
-                                .text_color(tokens.text_secondary),
                         ),
                 )
                 .child(composer)

@@ -3,20 +3,22 @@
 //! Upper layer: transparent, borderless multiline [`Textarea`] (native IME candidate support,
 //! `Enter` sends, `Shift+Enter` inserts a newline).
 //! Lower 32px toolbar:
-//! - Left: lightweight workspace capsule (`📁 <folder>`, click to switch) + model/profile capsule
+//! - Left: lightweight workspace pill (`<folder> <name>`, click to switch) + model/profile pill
 //!   (`<model> ▾`, opens inline quick switcher when multiple profiles exist or opens Settings);
 //! - Right: 32×32 terracotta circle Send button (`↑`), switching to a rounded Stop square (`■`)
 //!   while a turn or retry backoff is running.
 
 use std::rc::Rc;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::{
     App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
+    Styled, Subscription, Window, div, px,
 };
 use quench_core::AppSettings;
 
@@ -144,51 +146,28 @@ pub fn render(
 
     let primary_btn = if busy {
         let actions = actions.clone();
-        div()
-            .id("stop")
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(SEND_BUTTON_SIZE))
+        Button::new("stop")
+            .secondary()
+            .outline()
+            .icon(Icon::new(IconName::Square).size(px(11.0)))
             .rounded(px(ITEM_RADIUS))
-            .bg(tokens.stop_bg)
-            .hover({
-                let hover = tokens.hover;
-                move |style| style.bg(hover)
-            })
-            .cursor_pointer()
+            .w(px(SEND_BUTTON_SIZE))
+            .h(px(SEND_BUTTON_SIZE))
+            .tooltip("Stop (Esc)")
+            .accessibility_label("Stop")
             .on_click(move |_, window, cx| call(&actions.primary, window, cx))
-            .child(
-                Label::new("■")
-                    .text_size(px(TEXT_SMALL_PX))
-                    .text_color(tokens.stop_fg)
-                    .secondary("Stop (Esc)"),
-            )
             .into_any_element()
     } else {
         let actions = actions.clone();
-        div()
-            .id("send")
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(SEND_BUTTON_SIZE))
-            .rounded_full()
-            .bg(tokens.accent)
-            .hover({
-                let hover = tokens.accent_hover;
-                move |style| style.bg(hover)
-            })
-            .cursor_pointer()
+        Button::new("send")
+            .primary()
+            .icon(Icon::new(IconName::ArrowUp).size(px(15.0)))
+            .rounded(px(SEND_BUTTON_SIZE / 2.0))
+            .w(px(SEND_BUTTON_SIZE))
+            .h(px(SEND_BUTTON_SIZE))
+            .tooltip("Send (Enter)")
+            .accessibility_label("Send")
             .on_click(move |_, window, cx| call(&actions.primary, window, cx))
-            .child(
-                Label::new("↑")
-                    .text_size(px(15.0))
-                    .text_color(tokens.accent_fg)
-                    .secondary("Send (Enter)"),
-            )
             .into_any_element()
     };
 
@@ -298,28 +277,70 @@ pub fn render(
                         .child({
                             let actions = actions.clone();
                             Button::new("composer-switch-workspace")
-                                .label(SharedString::from(format!("📁 {workspace_name}")))
                                 .small()
                                 .ghost()
+                                .h(px(26.0))
+                                .px(px(10.0))
                                 .rounded(px(PILL_RADIUS))
+                                .border_1()
+                                .border_color(tokens.border.opacity(0.55))
                                 .tooltip(SharedString::from(format!(
                                     "Workspace: {workspace_full_path} (click to switch)"
                                 )))
                                 .on_click(move |_, window, cx| {
                                     call(&actions.switch_workspace, window, cx)
                                 })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            Icon::new(IconName::Folder)
+                                                .size(px(13.0))
+                                                .text_color(tokens.text_muted),
+                                        )
+                                        .child(
+                                            Label::new(SharedString::from(
+                                                workspace_name.to_string(),
+                                            ))
+                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_color(tokens.text_secondary),
+                                        ),
+                                )
                         })
                         .child({
                             let actions = actions.clone();
                             Button::new("composer-model-picker")
-                                .label(SharedString::from(format!("{model_name} ▾")))
                                 .small()
                                 .ghost()
+                                .h(px(26.0))
+                                .px(px(10.0))
                                 .rounded(px(PILL_RADIUS))
+                                .border_1()
+                                .border_color(tokens.border.opacity(0.55))
                                 .tooltip("Switch provider profile or open Settings")
                                 .on_click(move |_, window, cx| {
                                     call(&actions.toggle_model_menu, window, cx)
                                 })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            Label::new(SharedString::from(model_name.to_string()))
+                                                .text_size(px(TEXT_SMALL_PX))
+                                                .text_color(tokens.text_secondary),
+                                        )
+                                        .child(
+                                            Icon::new(IconName::ChevronDown)
+                                                .size(px(12.0))
+                                                .text_color(tokens.text_muted),
+                                        ),
+                                )
                         }),
                 )
                 .child(primary_btn),
@@ -380,17 +401,13 @@ pub fn render(
                 }))
                 .children(model_popover)
                 .child(capsule)
-                .child(
-                    div().flex().flex_row().justify_end().px(px(4.0)).child(
-                        Label::new(if busy {
-                            "Esc or ■ to stop"
-                        } else {
-                            "Enter to send · Shift+Enter for new line"
-                        })
-                        .text_size(px(11.0))
-                        .text_color(tokens.text_muted),
-                    ),
-                ),
+                .children(busy.then(|| {
+                    div().flex().flex_row().justify_center().px(px(4.0)).child(
+                        Label::new("Esc to stop")
+                            .text_size(px(11.0))
+                            .text_color(tokens.text_muted),
+                    )
+                })),
         )
 }
 

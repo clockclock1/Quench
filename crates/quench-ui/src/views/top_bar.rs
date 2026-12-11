@@ -2,11 +2,14 @@
 //!
 //! Left: sidebar toggle button + truncated active session title + optional clickable `⎇ <branch>`
 //! pill (when isolated on a worktree).
-//! Right: compact context occupancy capsule (status dot + `32%`, click to compact) + `⚙` settings
+//! Right: compact context occupancy capsule (status dot + `32%`, click to compact) + settings
 //! icon button. Long workspace paths and model/profile pickers live in the floating composer.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::Disableable as _;
+use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::{App, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
@@ -71,6 +74,28 @@ pub fn context_percent_label(ratio: f32) -> String {
     format!("{percent}%")
 }
 
+/// Whether the top-bar context occupancy capsule should be rendered.
+///
+/// Hides the redundant `0%` pill on a brand-new empty session with no messages or token usage yet.
+pub fn should_show_context_pill(has_messages: bool, context_ratio: f32, usage: TokenUsage) -> bool {
+    let percent = (context_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+    has_messages || usage.total() > 0 || percent > 0
+}
+
+/// Returns the header session title to display, suppressing default placeholder titles while empty.
+pub fn display_session_title(session_title: &str, has_messages: bool) -> Option<&str> {
+    let trimmed = session_title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !has_messages
+        && (trimmed.eq_ignore_ascii_case("new session") || trimmed.eq_ignore_ascii_case("new chat"))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 /// Detailed context tooltip string (`ctx 42% · 53.8k/128k`).
 pub fn context_pill(ratio: f32, used_tokens: u64, window_tokens: u32) -> String {
     let percent = (ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
@@ -95,10 +120,11 @@ fn short_tokens(tokens: u64) -> String {
     }
 }
 
-/// Renders the minimal 46px header bar.
+/// Renders the minimal 46px integrated title/header bar.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     session_title: &str,
+    has_messages: bool,
     worktree_branch: Option<&str>,
     state: AgentState,
     busy: bool,
@@ -113,22 +139,17 @@ pub fn render(
 ) -> impl IntoElement {
     let dot_color = state_color(state, tokens);
     let pct_text = context_percent_label(context_ratio);
+    let show_context = should_show_context_pill(has_messages, context_ratio, usage);
+    let visible_title = display_session_title(session_title, has_messages).map(str::to_string);
     let ctx_tip = format!(
         "{context_tooltip} · {} · {} · Click to compact",
         state_label(state),
         usage.summary()
     );
 
-    div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .w_full()
+    TitleBar::new()
         .h(px(TOP_BAR_HEIGHT))
-        .px(px(14.0))
+        .pl(px(14.0))
         .bg(tokens.canvas)
         .border_b_1()
         .border_color(tokens.border.opacity(0.45))
@@ -142,26 +163,28 @@ pub fn render(
                 .min_w(px(0.0))
                 .child(
                     Button::new("toggle-sidebar")
-                        .label("☰")
+                        .icon(Icon::new(IconName::PanelLeft).size(px(15.0)))
                         .small()
                         .ghost()
+                        .text_color(tokens.text_secondary)
                         .tooltip("Toggle sidebar")
                         .on_click(move |_, window, cx| on_toggle_sidebar(window, cx)),
                 )
-                .child(
+                .children(visible_title.map(|title| {
                     div()
                         .min_w(px(0.0))
                         .max_w(px(420.0))
                         .overflow_hidden()
                         .child(
-                            Label::new(SharedString::from(session_title.to_string()))
+                            Label::new(SharedString::from(title))
                                 .text_size(px(TEXT_UI_PX))
                                 .text_color(tokens.text_primary),
-                        ),
-                )
+                        )
+                }))
                 .children(worktree_branch.map(|branch| {
                     Button::new("open-worktree-panel")
-                        .label(SharedString::from(format!("⎇ {branch}")))
+                        .icon(Icon::new(IconName::GitBranch).size(px(13.0)))
+                        .label(SharedString::from(branch.to_string()))
                         .small()
                         .outline()
                         .rounded(px(PILL_RADIUS))
@@ -176,7 +199,8 @@ pub fn render(
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(
+                .pr(px(6.0))
+                .children(show_context.then(|| {
                     Button::new("compact-conversation")
                         .small()
                         .ghost()
@@ -196,13 +220,14 @@ pub fn render(
                                         .text_size(px(TEXT_SMALL_PX))
                                         .text_color(tokens.text_secondary),
                                 ),
-                        ),
-                )
+                        )
+                }))
                 .child(
                     Button::new("open-settings")
-                        .label("⚙")
+                        .icon(Icon::new(IconName::Settings).size(px(15.0)))
                         .small()
                         .ghost()
+                        .text_color(tokens.text_secondary)
                         .tooltip("Settings")
                         .on_click(move |_, window, cx| on_open_settings(window, cx)),
                 ),
@@ -276,5 +301,33 @@ mod tests {
         assert_eq!(context_pill(0.0, 0, 128_000), "ctx 0% · 0/128k");
         assert_eq!(context_pill(0.42, 53_800, 128_000), "ctx 42% · 53.8k/128k");
         assert_eq!(context_pill(0.999, 900, 128_000), "ctx 100% · 900/128k");
+    }
+
+    #[test]
+    fn empty_session_hides_zero_context_pill_and_default_title() {
+        let zero = TokenUsage {
+            prompt: 0,
+            completion: 0,
+        };
+        assert!(!should_show_context_pill(false, 0.0, zero));
+        assert!(should_show_context_pill(true, 0.0, zero));
+        assert!(should_show_context_pill(
+            false,
+            0.0,
+            TokenUsage {
+                prompt: 12,
+                completion: 0,
+            }
+        ));
+        assert!(should_show_context_pill(false, 0.05, zero));
+
+        assert_eq!(display_session_title("New chat", false), None);
+        assert_eq!(display_session_title("New Session", false), None);
+        assert_eq!(display_session_title("   ", false), None);
+        assert_eq!(
+            display_session_title("Fix parser", false),
+            Some("Fix parser")
+        );
+        assert_eq!(display_session_title("New chat", true), Some("New chat"));
     }
 }

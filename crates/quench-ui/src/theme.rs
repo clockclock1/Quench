@@ -373,6 +373,8 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
         c.scrollbar_thumb = tokens.border;
         c.scrollbar_thumb_hover = tokens.text_muted;
         c.overlay = tokens.scrim;
+        c.title_bar = tokens.canvas;
+        c.title_bar_border = tokens.border.opacity(0.45);
     });
 }
 
