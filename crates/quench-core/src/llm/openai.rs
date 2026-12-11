@@ -27,6 +27,8 @@ pub fn chat_completions_url(api_base: &str) -> String {
 pub enum ParsedEvent {
     /// Assistant text delta.
     Text(String),
+    /// Hidden reasoning delta emitted by a thinking model (`delta.reasoning_content`).
+    Reasoning(String),
     /// Fully assembled tool call.
     ToolCall(ToolCall),
     /// Token accounting.
@@ -140,6 +142,11 @@ impl OpenAiStreamParser {
                 let Some(delta) = choice.get("delta") else {
                     continue;
                 };
+                if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
+                    if !reasoning.is_empty() {
+                        events.push(ParsedEvent::Reasoning(reasoning.to_string()));
+                    }
+                }
                 if let Some(text) = delta.get("content").and_then(Value::as_str) {
                     if !text.is_empty() {
                         events.push(ParsedEvent::Text(text.to_string()));
@@ -201,8 +208,12 @@ impl OpenAiStreamParser {
                     entry.name = name.to_string();
                 }
             }
-            if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-                entry.arguments.push_str(arguments);
+            match function.get("arguments") {
+                Some(Value::String(arguments)) => entry.arguments.push_str(arguments),
+                // Some gateways inline the arguments as a JSON object/array instead of a string
+                // fragment; serialize it so downstream tool dispatch still sees one JSON document.
+                Some(other) if !other.is_null() => entry.arguments.push_str(&other.to_string()),
+                _ => {}
             }
         }
     }
@@ -303,6 +314,9 @@ fn forward(
     match event {
         ParsedEvent::Text(text) => {
             let _ = sink.send(LlmStreamEvent::TextDelta(text));
+        }
+        ParsedEvent::Reasoning(reasoning) => {
+            let _ = sink.send(LlmStreamEvent::ReasoningDelta(reasoning));
         }
         ParsedEvent::ToolCall(call) => {
             let _ = sink.send(LlmStreamEvent::ToolCall(call));
@@ -586,5 +600,49 @@ mod tests {
         let request = LlmRequest::new("m", vec![Message::user("hi")], Vec::new());
         let result = runtime.block_on(provider.stream(request, CancellationToken::new(), tx));
         assert!(matches!(result, Err(LlmError::Config(_))));
+    }
+
+    #[test]
+    fn reasoning_content_deltas_surface_as_parsed_reasoning() {
+        let mut parser = OpenAiStreamParser::new();
+        let reasoning = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me check the tests\"}}]}\n";
+        assert_eq!(
+            parser.push_line(reasoning),
+            vec![ParsedEvent::Reasoning("Let me check the tests".to_string())]
+        );
+
+        let mixed =
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"content\":\"hi\"}}]}\n";
+        assert_eq!(
+            parser.push_line(mixed),
+            vec![ParsedEvent::Text("hi".to_string())],
+            "empty reasoning deltas must not produce events"
+        );
+    }
+
+    #[test]
+    fn json_object_tool_arguments_are_serialized_into_the_arguments_string() {
+        let mut parser = OpenAiStreamParser::new();
+        let line = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",",
+            "\"type\":\"function\",\"function\":{\"name\":\"read_file\",",
+            "\"arguments\":{\"path\":\"a.txt\",\"limit\":10}}}]}}]}\n"
+        );
+        assert!(parser.push_line(line).is_empty());
+
+        let events = parser.push_line("data: [DONE]\n");
+        let call = events
+            .iter()
+            .find_map(|event| match event {
+                ParsedEvent::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .expect("the buffered tool call must be flushed");
+        assert_eq!(call.id, "call_9");
+        assert_eq!(call.name, "read_file");
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.arguments).expect("arguments must be valid JSON"),
+            json!({"path": "a.txt", "limit": 10})
+        );
     }
 }

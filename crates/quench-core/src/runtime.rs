@@ -24,6 +24,8 @@ use crate::event::{
 };
 use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent};
 
+/// Maximum number of consecutive empty assistant responses tolerated before a turn gives up.
+const MAX_EMPTY_RETRIES: usize = 2;
 fn emit(events: &mpsc::UnboundedSender<AgentEvent>, event: AgentEvent) {
     if events.send(event).is_err() {
         tracing::debug!("agent event receiver already dropped");
@@ -166,7 +168,8 @@ impl TurnRunner {
             }
         };
 
-        for _step in 0..self.config.max_steps {
+        let mut empty_retries: usize = 0;
+        for step in 0..self.config.max_steps {
             if self.cancel.is_cancelled() {
                 return TurnOutcome::Cancelled;
             }
@@ -186,6 +189,7 @@ impl TurnRunner {
                 tokio::spawn(async move { provider.stream(request, llm_cancel, llm_tx).await });
 
             let mut text = String::new();
+            let mut reasoning = String::new();
             let mut tool_calls: Vec<ToolCall> = Vec::new();
             loop {
                 tokio::select! {
@@ -200,6 +204,7 @@ impl TurnRunner {
                             text.push_str(&delta);
                             emit(&self.events, AgentEvent::TextDelta { turn_id: self.turn_id, delta });
                         }
+                        Some(LlmStreamEvent::ReasoningDelta(delta)) => reasoning.push_str(&delta),
                         Some(LlmStreamEvent::ToolCall(call)) => tool_calls.push(call),
                         Some(LlmStreamEvent::Usage { prompt_tokens, completion_tokens }) => {
                             emit(&self.events, AgentEvent::UsageUpdated {
@@ -226,10 +231,28 @@ impl TurnRunner {
                 return TurnOutcome::Failed(format!("llm request failed: {error}"));
             }
 
+            if tool_calls.is_empty() && text.trim().is_empty() {
+                if empty_retries < MAX_EMPTY_RETRIES && step + 1 < self.config.max_steps {
+                    empty_retries += 1;
+                    tracing::warn!(
+                        turn_id = self.turn_id,
+                        attempt = empty_retries,
+                        "assistant produced neither text nor tool calls; retrying the step"
+                    );
+                    continue;
+                }
+            } else {
+                empty_retries = 0;
+            }
+
             self.conversation
                 .lock()
                 .await
-                .push(Message::assistant(text.clone(), tool_calls.clone()));
+                .push(Message::assistant_with_reasoning(
+                    text.clone(),
+                    (!reasoning.is_empty()).then_some(reasoning),
+                    tool_calls.clone(),
+                ));
 
             if tool_calls.is_empty() {
                 return TurnOutcome::Completed(text);

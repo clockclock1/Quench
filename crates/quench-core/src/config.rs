@@ -18,9 +18,21 @@ pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
 /// Default hard cap on tool-calling iterations inside a single turn.
 pub const DEFAULT_MAX_STEPS: usize = 20;
 /// Default system prompt used when the caller does not provide one.
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Quench, a careful terminal coding agent. \
-Use the provided tools to inspect and modify files inside the workspace. \
-Read before you write, prefer small precise edits, and explain briefly what you did.";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "\
+You are Quench, a careful terminal coding agent operating inside a sandboxed workspace.\n\
+\n\
+Act, do not narrate. Use the built-in tools (`read_file`, `grep_search`, `edit_file`, `write_file`, \
+`run_command`) to inspect the repository, make the required changes and verify them.\n\
+\n\
+Hard rules:\n\
+- Never end your turn right after announcing a plan (for example \"I'll read the files first\" or \
+\"Next I will update the tests\") without actually calling the tool you just announced.\n\
+- Every turn must either call tools or deliver the final answer. A message that only describes \
+future work is a failure.\n\
+- Keep calling tools until all requested edits are written to disk and the relevant tests or \
+commands have been run successfully.\n\
+- Read before you write, prefer small precise edits, and prefer `grep_search` over guessing paths.\n\
+- When the work is genuinely complete, reply with a short summary of what changed and how it was verified.";
 
 /// Configuration of one [`crate::runtime::AgentRuntime`].
 #[derive(Debug, Clone)]

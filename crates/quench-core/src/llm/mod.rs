@@ -40,6 +40,11 @@ impl LlmRequest {
 pub enum LlmStreamEvent {
     /// A chunk of assistant text.
     TextDelta(String),
+    /// A chunk of the model's hidden reasoning (thinking models such as DeepSeek reasoner).
+    ///
+    /// Reasoning is never shown as answer text, but it must be echoed back with the assistant
+    /// message that carries tool calls so multi-turn tool use stays valid.
+    ReasoningDelta(String),
     /// A fully assembled tool call.
     ToolCall(ToolCall),
     /// Token accounting reported at the end of the stream.

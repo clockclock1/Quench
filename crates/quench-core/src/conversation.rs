@@ -61,6 +61,12 @@ pub struct Message {
     pub content: String,
     /// Tool calls emitted by an assistant message.
     pub tool_calls: Vec<ToolCall>,
+    /// Hidden reasoning emitted by a thinking model for this assistant message.
+    ///
+    /// Only echoed back to the provider for assistant messages that carry tool calls; other
+    /// roles and reasoning-free messages omit the key entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     /// For tool messages: the call they answer.
     pub tool_call_id: Option<String>,
     /// For tool messages: the tool name.
@@ -74,6 +80,7 @@ impl Message {
             role: Role::System,
             content: content.into(),
             tool_calls: Vec::new(),
+            reasoning_content: None,
             tool_call_id: None,
             name: None,
         }
@@ -85,6 +92,7 @@ impl Message {
             role: Role::User,
             content: content.into(),
             tool_calls: Vec::new(),
+            reasoning_content: None,
             tool_call_id: None,
             name: None,
         }
@@ -96,6 +104,26 @@ impl Message {
             role: Role::Assistant,
             content: content.into(),
             tool_calls,
+            reasoning_content: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    /// Assistant message that also carries the model's hidden reasoning.
+    ///
+    /// `reasoning_content` is stored verbatim and only replayed to the provider when the message
+    /// has tool calls, which is what thinking models require for multi-turn tool use.
+    pub fn assistant_with_reasoning(
+        content: impl Into<String>,
+        reasoning_content: Option<String>,
+        tool_calls: Vec<ToolCall>,
+    ) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: content.into(),
+            tool_calls,
+            reasoning_content,
             tool_call_id: None,
             name: None,
         }
@@ -107,6 +135,7 @@ impl Message {
             role: Role::Tool,
             content: content.into(),
             tool_calls: Vec::new(),
+            reasoning_content: None,
             tool_call_id: Some(call.id.clone()),
             name: Some(call.name.clone()),
         }
@@ -132,6 +161,11 @@ impl Message {
                         })
                         .collect();
                     value["tool_calls"] = Value::Array(calls);
+                    if let Some(reasoning) = &self.reasoning_content {
+                        if !reasoning.is_empty() {
+                            value["reasoning_content"] = Value::String(reasoning.clone());
+                        }
+                    }
                 }
                 value
             }
@@ -240,6 +274,42 @@ mod tests {
             json!("edit_file")
         );
         assert_eq!(value["tool_calls"][0]["id"], json!("call_1"));
+    }
+
+    #[test]
+    fn assistant_with_reasoning_projects_reasoning_only_with_tool_calls() {
+        let call = ToolCall::new("call_1", "read_file", "{}");
+        let with_calls = Message::assistant_with_reasoning(
+            "",
+            Some("checking the file first".to_string()),
+            vec![call],
+        );
+        let value = with_calls.to_openai();
+        assert_eq!(value["role"], json!("assistant"));
+        assert_eq!(value["reasoning_content"], json!("checking the file first"));
+        assert_eq!(value["tool_calls"][0]["id"], json!("call_1"));
+
+        let without_calls = Message::assistant_with_reasoning(
+            "done",
+            Some("thought that must be dropped".to_string()),
+            Vec::new(),
+        );
+        let value = without_calls.to_openai();
+        assert!(
+            value.get("reasoning_content").is_none(),
+            "reasoning must not be sent for assistant messages without tool calls"
+        );
+
+        let no_reasoning = Message::assistant_with_reasoning(
+            "",
+            None,
+            vec![ToolCall::new("call_2", "read_file", "{}")],
+        );
+        let value = no_reasoning.to_openai();
+        assert!(
+            value.get("reasoning_content").is_none(),
+            "absent reasoning must not add the key"
+        );
     }
 
     #[test]

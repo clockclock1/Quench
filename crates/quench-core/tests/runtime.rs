@@ -588,3 +588,69 @@ async fn cancelling_a_long_running_tool_returns_to_idle_within_two_seconds() {
     harness.wait_for_state(AgentState::Idle).await;
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn retries_transient_empty_response_after_tool_call() {
+    let call = ToolCall::new(
+        "call_read",
+        "read_file",
+        json!({ "path": "notes/todo.txt" }).to_string(),
+    );
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_response(call),
+        vec![LlmStreamEvent::Done],
+        text_response("the todo list says: buy milk"),
+    ]));
+    let mut harness = Harness::start(provider.clone(), 20);
+    std::fs::create_dir_all(harness.path("notes")).expect("create notes dir");
+    std::fs::write(harness.path("notes/todo.txt"), "buy milk\n").expect("write fixture");
+
+    harness.send(UserCommand::SendMessage {
+        content: "read the todo list".to_string(),
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+            )
+        })
+        .await;
+
+    let final_text = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::TurnCompleted { final_text, .. } => Some(final_text.clone()),
+            AgentEvent::Error { message, .. } => {
+                panic!("the turn must not fail after a transient empty response: {message}")
+            }
+            _ => None,
+        })
+        .expect("the turn must complete");
+    assert_eq!(
+        final_text, "the todo list says: buy milk",
+        "the retried step must deliver the final answer instead of an empty string"
+    );
+
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "the empty response must trigger exactly one retry: {requests:#?}"
+    );
+    assert_eq!(
+        requests[2].len(),
+        requests[1].len(),
+        "an empty assistant message must not be appended to the conversation: {requests:#?}"
+    );
+    assert!(
+        requests[2]
+            .iter()
+            .any(|message| message.contains("buy milk")),
+        "the tool output must stay in the retried request: {:#?}",
+        requests[2]
+    );
+
+    harness.wait_for_state(AgentState::Idle).await;
+    harness.shutdown().await;
+}
