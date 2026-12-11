@@ -497,6 +497,19 @@ impl AgentRuntime {
         Ok((command_tx, event_rx, task))
     }
 
+    /// Starts the runtime and wraps the resulting channels in an [`AgentHandle`].
+    ///
+    /// This is the only entry point desktop shells should use: it keeps the command sender, the
+    /// event receiver and the join handle together so a UI can move the receiver to its own thread.
+    pub fn spawn_handle(config: AgentConfig) -> Result<AgentHandle, CoreError> {
+        let (cmd_tx, event_rx, runtime_task) = Self::spawn(config)?;
+        Ok(AgentHandle {
+            cmd_tx,
+            event_rx,
+            runtime_task,
+        })
+    }
+
     /// Shared conversation handle (for transcripts and tests).
     pub fn conversation(&self) -> Arc<Mutex<Conversation>> {
         self.conversation.clone()
@@ -663,6 +676,50 @@ impl AgentRuntime {
         if let Some(active) = self.active.take() {
             active.cancel.cancel();
             active.task.abort();
+        }
+    }
+}
+
+/// Handle to a running [`AgentRuntime`]: the command sender, the event receiver and the join handle.
+///
+/// Desktop shells move `event_rx` onto the GPUI main thread and keep `cmd_tx` for user commands;
+/// nothing here touches files, shell or the network directly.
+pub struct AgentHandle {
+    /// Sender for [`UserCommand`]s consumed by the runtime loop.
+    pub cmd_tx: mpsc::UnboundedSender<UserCommand>,
+    /// Receiver for [`AgentEvent`]s produced by the runtime loop.
+    pub event_rx: mpsc::UnboundedReceiver<AgentEvent>,
+    /// Task that drives the runtime loop until `Shutdown` or channel closure.
+    runtime_task: JoinHandle<Result<(), CoreError>>,
+}
+
+impl AgentHandle {
+    /// Sends a command without blocking; returns `false` once the runtime loop is gone.
+    pub fn send(&self, cmd: UserCommand) -> bool {
+        self.cmd_tx.send(cmd).is_ok()
+    }
+
+    /// Decomposes the handle into its raw parts for callers that need to drive them manually.
+    #[allow(clippy::type_complexity)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        mpsc::UnboundedSender<UserCommand>,
+        mpsc::UnboundedReceiver<AgentEvent>,
+        JoinHandle<Result<(), CoreError>>,
+    ) {
+        (self.cmd_tx, self.event_rx, self.runtime_task)
+    }
+
+    /// Asks the runtime to stop and waits for the loop task to finish.
+    pub async fn shutdown(self) {
+        let _ = self.cmd_tx.send(UserCommand::Shutdown);
+        drop(self.cmd_tx);
+        drop(self.event_rx);
+        if let Err(error) = self.runtime_task.await
+            && !error.is_cancelled()
+        {
+            tracing::warn!(%error, "agent runtime task ended with an error");
         }
     }
 }

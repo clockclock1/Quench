@@ -21,4 +21,5 @@ pub use event::{
 pub use llm::{
     LlmProvider, LlmRequest, LlmStreamEvent, OpenAiCompatibleProvider, OpenAiStreamParser,
 };
-pub use runtime::AgentRuntime;
+pub use quench_tools::{DiffPreview, OutputStream};
+pub use runtime::{AgentHandle, AgentRuntime};

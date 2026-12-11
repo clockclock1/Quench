@@ -12,7 +12,7 @@ AGENTS.md                   # 本文件
 crates/quench-tools/        # 路径沙箱 + Tool trait + 内置工具（零 GUI、零 quench-core）
 crates/quench-core/         # Agent 状态机 + LLM 接入（依赖 quench-tools，零 GUI）
 crates/quench-cli/          # 终端测试壳（二进制，依赖 core + tools + anyhow）
-crates/quench-ui/           # 占位库（Milestone 2 接入 GPUI + gpui-component）
+crates/quench-ui/           # 桌面壳（唯一允许依赖 gpui-kit；经 quench-core::AgentHandle 通信）
 crates/quench-eval/         # 无头端到端评测运行器（二进制 + 库，依赖 core + tools）
 evals/tasks/                # 10 道分级实战评测题与隐藏验收测试
 ```
@@ -22,13 +22,16 @@ evals/tasks/                # 10 道分级实战评测题与隐藏验收测试
 ```
 quench-cli ──► quench-core ──► quench-tools
      └────────► quench-tools
-quench-ui      (暂无内部依赖)
+quench-ui   ──► quench-core ──► quench-tools
 ```
 
 - 依赖版本一律在根 `Cargo.toml` 的 `[workspace.dependencies]` 中声明，成员 crate 只写 `x.workspace = true`。
 - `crates/quench-tools/Cargo.toml` 与 `crates/quench-core/Cargo.toml` **严禁**出现任何 GUI crate
   （`gpui`、`gpui-component`、`winit`、`tao`、`egui`、`iced` 等）。
 - `quench-tools` **严禁**依赖 `quench-core`；`quench-core` 严禁依赖 `quench-cli`。
+- `quench-ui` 是**唯一**允许依赖 `gpui-kit` 的 crate（它自带匹配版本的 `gpui`、`gpui-base`、`gpui-component` 与图标资源）；严禁单独引入 `gpui = "0.3.0"` 等会造成类型冲突的独立版本。
+- `quench-ui` 只通过 `quench_core::AgentHandle`（`cmd_tx` / `event_rx`）与后台内核通信：**严禁**在 UI 层直接调用 LLM、读写工作区文件或执行 Shell 命令，也严禁依赖 `quench-tools`。
+- 后台 Tokio Runtime 必须跑在独立 OS 线程（`quench-tokio-runtime`），经异步通道把 `AgentEvent` 桥接到 GPUI 前台；严禁阻塞 GPUI 主渲染线程。
 - Rust edition 2024，workspace `resolver = "3"`。
 
 ## 3. 错误处理与日志

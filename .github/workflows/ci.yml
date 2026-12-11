@@ -10,8 +10,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: ${{ matrix.os }}
+  core:
+    name: core / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -33,8 +33,53 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Clippy on the GUI-free crates
+        run: cargo clippy -p quench-tools -p quench-core -p quench-cli -p quench-eval --all-targets -- -D warnings
 
-      - name: Run workspace tests
-        run: cargo test --workspace
+      - name: Run tests for the GUI-free crates
+        run: cargo test -p quench-tools -p quench-core -p quench-cli -p quench-eval
+
+  ui:
+    name: ui / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GPUI system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-render0-dev \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            libssl-dev \
+            libclang-dev
+
+      - name: Install Rust toolchain (nightly)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy on the desktop shell
+        run: cargo clippy -p quench-ui --all-targets -- -D warnings
+
+      - name: Run headless bridge and panel tests
+        run: cargo test -p quench-ui --lib

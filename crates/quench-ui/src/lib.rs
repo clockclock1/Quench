@@ -1,13 +1,13 @@
-//! Quench desktop UI — placeholder crate.
+//! Quench desktop shell (Milestone 2): a GPUI + gpui-component window over the agent kernel.
 //!
-//! Milestone 1 keeps the UI out of scope so `quench-tools` and `quench-core` stay free of
-//! GUI dependencies. Milestone 2 will build the desktop shell here with GPUI +
-//! `gpui-component`; those crates must only ever be added to this member.
+//! Architectural contract (see `AGENTS.md`):
+//! - this crate is the only one allowed to depend on `gpui-kit`;
+//! - it talks to the kernel exclusively through [`quench_core::AgentHandle`] channels exposed by
+//!   [`bridge::TokioAgentBridge`] — no LLM calls, no file IO, no shell commands here;
+//! - the kernel runs on its own OS thread so the GPUI render thread is never blocked.
 
-/// Marker showing the UI crate is intentionally empty for Milestone 1.
-pub const MILESTONE: &str = "m1";
+pub mod app;
+pub mod bridge;
 
-/// Planned GUI stack for Milestone 2.
-pub fn planned_stack() -> &'static str {
-    "GPUI + gpui-component"
-}
+pub use app::QuenchApp;
+pub use bridge::{RUNTIME_THREAD_NAME, TokioAgentBridge};

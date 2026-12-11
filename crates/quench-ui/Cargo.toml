@@ -1,9 +1,26 @@
 [package]
 name = "quench-ui"
-description = "Quench desktop UI placeholder (Milestone 2: GPUI + gpui-component)"
+description = "Quench desktop UI (Milestone 2: GPUI + gpui-component via gpui-kit)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "quench_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quench-ui"
+path = "src/main.rs"
+
 [dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
+quench-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

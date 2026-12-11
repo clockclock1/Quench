@@ -295,6 +295,16 @@ fn safe_relative_path_rejects_escapes() {
     // A bare `.` and the empty string are harmless references to the workspace root.
     assert!(safe_relative_path(".").is_ok());
     assert!(safe_relative_path("").is_ok());
+
+    // Drive-letter prefixes must be rejected on every platform, not just on Windows.
+    for drive in ["c:/tmp/x", "Z:evil.txt", "D:\\code\\x"] {
+        assert!(
+            safe_relative_path(drive).is_err(),
+            "{drive} must be rejected on every platform"
+        );
+    }
+    // A colon that is not in the second byte position is a legal file name fragment.
+    assert!(safe_relative_path("notes/12:30.txt").is_ok());
 }
 
 #[test]

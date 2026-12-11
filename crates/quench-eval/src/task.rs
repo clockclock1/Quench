@@ -223,6 +223,11 @@ pub fn safe_relative_path(path: &str) -> anyhow::Result<PathBuf> {
     if candidate.is_absolute() {
         bail!("absolute path is not allowed: {path}");
     }
+    // `Path::new("C:/abs")` only yields `Component::Prefix` on Windows; reject drive-letter
+    // paths explicitly so the check behaves identically on Linux CI runners.
+    if has_windows_drive_prefix(path) {
+        bail!("absolute path is not allowed: {path}");
+    }
     for component in candidate.components() {
         match component {
             Component::Normal(_) | Component::CurDir => {}
@@ -233,4 +238,12 @@ pub fn safe_relative_path(path: &str) -> anyhow::Result<PathBuf> {
         }
     }
     Ok(candidate.to_path_buf())
+}
+
+/// Returns true when `path` starts with a Windows drive designator such as `C:` or `c:/`.
+///
+/// Platform independent on purpose: the same task manifests are validated on Windows and Linux.
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
