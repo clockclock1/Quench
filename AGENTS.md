@@ -1,6 +1,6 @@
 # AGENTS.md — Quench 开发与架构红线
 
-Quench 是一个用原生 Rust 构建的桌面编程 Agent（Milestone 1：无 GUI 的最小可运行闭环）。
+Quench 是一个用原生 Rust 构建的桌面编程 Agent（已实现 Milestone 1–3：安全核心与沙箱工具集、GPUI 桌面端、JSONL 会话持久化与 Git Worktree 多任务并行）。
 本文件是仓库内所有人类与 AI 贡献者必须遵守的契约。任何改动若与本文件冲突，以本文件为准；
 需要变更红线时，必须在新里程碑的 SPEC 中显式修订。
 
@@ -9,10 +9,11 @@ Quench 是一个用原生 Rust 构建的桌面编程 Agent（Milestone 1：无 G
 ```
 Cargo.toml                  # workspace 根，统一 [workspace.dependencies]
 AGENTS.md                   # 本文件
-crates/quench-tools/        # 路径沙箱 + Tool trait + 内置工具（零 GUI、零 quench-core）
-crates/quench-core/         # Agent 状态机 + LLM 接入（依赖 quench-tools，零 GUI）
+.github/workflows/          # ci.yml（双平台校验）与 release.yml（v* 标签自动发布二进制）
+crates/quench-tools/        # 路径沙箱 + Tool trait + 内置工具 + git worktree 隔离（零 GUI、零 quench-core）
+crates/quench-core/         # Agent 状态机 + LLM 接入 + JSONL SessionStore + worktree facade（依赖 quench-tools，零 GUI）
 crates/quench-cli/          # 终端测试壳（二进制，依赖 core + tools + anyhow）
-crates/quench-ui/           # 桌面壳（唯一允许依赖 gpui-kit；经 quench-core::AgentHandle 通信）
+crates/quench-ui/           # 桌面壳（唯一允许依赖 gpui-kit；经 TokioAgentBridge 与 quench-core 通信）
 crates/quench-eval/         # 无头端到端评测运行器（二进制 + 库，依赖 core + tools）
 evals/tasks/                # 10 道分级实战评测题与隐藏验收测试
 ```
@@ -29,9 +30,9 @@ quench-ui   ──► quench-core ──► quench-tools
 - `crates/quench-tools/Cargo.toml` 与 `crates/quench-core/Cargo.toml` **严禁**出现任何 GUI crate
   （`gpui`、`gpui-component`、`winit`、`tao`、`egui`、`iced` 等）。
 - `quench-tools` **严禁**依赖 `quench-core`；`quench-core` 严禁依赖 `quench-cli`。
-- `quench-ui` 是**唯一**允许依赖 `gpui-kit` 的 crate（它自带匹配版本的 `gpui`、`gpui-base`、`gpui-component` 与图标资源）；严禁单独引入 `gpui = "0.3.0"` 等会造成类型冲突的独立版本。
-- `quench-ui` 只通过 `quench_core::AgentHandle`（`cmd_tx` / `event_rx`）与后台内核通信：**严禁**在 UI 层直接调用 LLM、读写工作区文件或执行 Shell 命令，也严禁依赖 `quench-tools`。
-- 后台 Tokio Runtime 必须跑在独立 OS 线程（`quench-tokio-runtime`），经异步通道把 `AgentEvent` 桥接到 GPUI 前台；严禁阻塞 GPUI 主渲染线程。
+- `quench-ui` 是**唯一**允许依赖 `gpui-kit` 的 crate（它自带匹配版本的 `gpui`、`gpui-base`、`gpui-component` 与图标资源；当前锁定 `gpui-kit = "0.11.0"`）；严禁单独引入 `gpui = "0.3.0"` 等会造成类型冲突的独立版本。
+- `quench-ui` 只通过 `TokioAgentBridge` 封装的 `quench_core::AgentHandle` / `SessionStore` / `quench_core::worktree` 与后台内核交互：**严禁**在 GPUI 主线程直接调用 LLM、读写工作区或持久化文件、启动外部编辑器或执行 Shell/`git` 命令，也严禁依赖 `quench-tools`。
+- 后台 Tokio Runtime 必须跑在独立 OS 线程（`quench-tokio-runtime`），统一托管多个并发活跃会话的 `AgentRuntime` 实例、`FileSessionStore` 持久化与 `worktree` 操作，经异步通道将事件桥接到 GPUI 前台；严禁阻塞 GPUI 主渲染线程。
 - Rust edition 2024，workspace `resolver = "3"`。
 
 ## 3. 错误处理与日志
