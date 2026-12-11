@@ -1,17 +1,29 @@
-//! Region 4 — the bottom composer.
+//! Floating 18px rounded input capsule centered at max-width 780px.
 //!
-//! A multiline [`Textarea`] (native Windows IME candidate window and composition support).
-//! `Enter` sends, `Shift+Enter` inserts a newline; while a turn is running the primary button
-//! becomes a red **Stop** that cancels the turn.
+//! Upper layer: transparent, borderless multiline [`Textarea`] (native IME candidate support,
+//! `Enter` sends, `Shift+Enter` inserts a newline).
+//! Lower 32px toolbar:
+//! - Left: lightweight workspace capsule (`📁 <folder>`, click to switch) + model/profile capsule
+//!   (`<model> ▾`, opens inline quick switcher when multiple profiles exist or opens Settings);
+//! - Right: 32×32 terracotta circle Send button (`↑`), switching to a rounded Stop square (`■`)
+//!   while a turn or retry backoff is running.
+
+use std::rc::Rc;
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::theme::Theme;
 use gpui_kit::{
-    App, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Subscription, Window,
-    div, px,
+    App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
+};
+use quench_core::AppSettings;
+
+use crate::theme::{
+    CARD_RADIUS, COMPOSER_BOTTOM_MARGIN, COMPOSER_RADIUS, COMPOSER_TOOLBAR_HEIGHT,
+    CONTENT_MAX_WIDTH, CONTENT_PX, ITEM_RADIUS, PILL_RADIUS, SEND_BUTTON_SIZE, TEXT_SMALL_PX,
+    ThemeTokens,
 };
 
 /// What the composer asks the app to do after one key or click.
@@ -27,9 +39,9 @@ pub enum ComposerIntent {
 
 /// Decides what an `Enter` press means.
 ///
-/// `secondary` (Shift+Enter) keeps the newline and `ime_composing` (a live IME composition,
-/// where Enter confirms the candidate) is swallowed; a bare `Enter` sends, and whitespace-only
-/// text is never sent.
+/// `secondary` (Shift+Enter) keeps the newline and `ime_composing` (live IME composition, where
+/// `Enter` confirms the candidate) is swallowed; bare `Enter` sends, and whitespace-only text is
+/// never sent.
 pub fn enter_intent(text: &str, secondary: bool, ime_composing: bool) -> ComposerIntent {
     if ime_composing || secondary {
         return ComposerIntent::None;
@@ -42,14 +54,12 @@ pub fn enter_intent(text: &str, secondary: bool, ime_composing: bool) -> Compose
     }
 }
 
-/// Primary button label: a red Stop while the agent is busy, otherwise Send.
+/// Primary button label: Stop while the agent is busy, otherwise Send.
 pub fn primary_label(busy: bool) -> &'static str {
     if busy { "Stop" } else { "Send" }
 }
 
 /// Subscribes to the textarea and translates its events into [`ComposerIntent`]s.
-///
-/// A sent message clears the input; `Shift+Enter` leaves the newline in place.
 pub fn subscribe(
     textarea: &Entity<TextareaState>,
     window: &Window,
@@ -82,87 +92,305 @@ pub fn subscribe(
     )
 }
 
-/// Renders the composer.
+type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
+type ProfileHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Actions emitted by the floating composer capsule.
+#[derive(Clone, Default)]
+pub struct ComposerActions {
+    /// Primary Send / Stop button click.
+    pub primary: Option<Handler>,
+    /// Workspace capsule click (opens directory picker).
+    pub switch_workspace: Option<Handler>,
+    /// Model capsule click (toggles quick profile switcher).
+    pub toggle_model_menu: Option<Handler>,
+    /// Quick-selects a saved provider profile from the popover.
+    pub activate_profile: Option<ProfileHandler>,
+    /// Opens Settings -> Providers from the popover.
+    pub open_settings: Option<Handler>,
+}
+
+fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
+    if let Some(action) = action {
+        action(window, cx);
+    }
+}
+
+/// Renders the floating 780px composer capsule.
 ///
-/// `busy` selects Stop over Send, `retrying` is the optional amber retry line (it appears only
-/// while the runtime is backing off after a transient provider error). `on_intent` fires for the
-/// primary button.
+/// When `centered_welcome` is `true`, bottom margin is omitted so the parent empty-state screen
+/// centers the capsule cleanly inside the canvas.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     textarea: Entity<TextareaState>,
     busy: bool,
+    focused: bool,
+    centered_welcome: bool,
+    workspace_name: &str,
+    workspace_full_path: &str,
+    model_name: &str,
+    settings: &AppSettings,
+    model_menu_open: bool,
     retrying: Option<String>,
-    on_intent: impl Fn(&mut Window, &mut App) + 'static,
-    theme: &Theme,
+    actions: ComposerActions,
+    tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let theme = theme.clone();
-    let hint = if busy {
-        "Running — press Stop or Esc to cancel"
+    let actions = Rc::new(actions);
+    let border_color = if focused {
+        tokens.border_focus
     } else {
-        "Enter to send · Shift+Enter for a new line"
+        tokens.border
+    };
+
+    let primary_btn = if busy {
+        let actions = actions.clone();
+        div()
+            .id("stop")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(SEND_BUTTON_SIZE))
+            .rounded(px(ITEM_RADIUS))
+            .bg(tokens.stop_bg)
+            .hover({
+                let hover = tokens.hover;
+                move |style| style.bg(hover)
+            })
+            .cursor_pointer()
+            .on_click(move |_, window, cx| call(&actions.primary, window, cx))
+            .child(
+                Label::new("■")
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.stop_fg)
+                    .secondary("Stop (Esc)"),
+            )
+            .into_any_element()
+    } else {
+        let actions = actions.clone();
+        div()
+            .id("send")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(SEND_BUTTON_SIZE))
+            .rounded_full()
+            .bg(tokens.accent)
+            .hover({
+                let hover = tokens.accent_hover;
+                move |style| style.bg(hover)
+            })
+            .cursor_pointer()
+            .on_click(move |_, window, cx| call(&actions.primary, window, cx))
+            .child(
+                Label::new("↑")
+                    .text_size(px(15.0))
+                    .text_color(tokens.accent_fg)
+                    .secondary("Send (Enter)"),
+            )
+            .into_any_element()
+    };
+
+    let model_popover = model_menu_open.then(|| {
+        let mut menu = div()
+            .id("composer-model-popover")
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .w(px(260.0))
+            .p(px(6.0))
+            .rounded(px(CARD_RADIUS))
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border);
+
+        let active_id = settings.active_profile_id.as_deref();
+        for profile in &settings.profiles {
+            let selected = active_id == Some(profile.id.as_str());
+            let marker = if selected { "●" } else { "○" };
+            let profile_id = profile.id.clone();
+            let actions_ref = actions.clone();
+            let btn = Button::new(SharedString::from(format!("quick-profile-{}", profile.id)))
+                .label(SharedString::from(format!(
+                    "{marker} {} · {}",
+                    profile.name, profile.model
+                )))
+                .small();
+            let btn = if selected {
+                btn.secondary()
+            } else {
+                btn.ghost()
+            };
+            menu = menu.child(btn.w_full().on_click(move |_, window, cx| {
+                if let Some(action) = &actions_ref.activate_profile {
+                    action(profile_id.clone(), window, cx);
+                }
+            }));
+        }
+
+        if settings.profiles.is_empty() {
+            menu = menu.child(
+                div().px(px(8.0)).py(px(4.0)).child(
+                    Label::new("No saved profiles yet")
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_muted),
+                ),
+            );
+        }
+
+        let actions_ref = actions.clone();
+        menu = menu
+            .child(
+                div()
+                    .w_full()
+                    .h(px(1.0))
+                    .my(px(2.0))
+                    .bg(tokens.border.opacity(0.6)),
+            )
+            .child(
+                Button::new("quick-open-settings")
+                    .label("Manage providers…")
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .on_click(move |_, window, cx| call(&actions_ref.open_settings, window, cx)),
+            );
+
+        div().flex().flex_row().justify_start().w_full().child(menu)
+    });
+
+    let capsule = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .w_full()
+        .px(px(14.0))
+        .py(px(12.0))
+        .rounded(px(COMPOSER_RADIUS))
+        .bg(tokens.surface)
+        .border_1()
+        .border_color(border_color)
+        .child(
+            div().w_full().child(
+                Textarea::new(&textarea)
+                    .h(px(72.0))
+                    .appearance(false)
+                    .bordered(false),
+            ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .w_full()
+                .h(px(COMPOSER_TOOLBAR_HEIGHT))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w(px(0.0))
+                        .child({
+                            let actions = actions.clone();
+                            Button::new("composer-switch-workspace")
+                                .label(SharedString::from(format!("📁 {workspace_name}")))
+                                .small()
+                                .ghost()
+                                .rounded(px(PILL_RADIUS))
+                                .tooltip(SharedString::from(format!(
+                                    "Workspace: {workspace_full_path} (click to switch)"
+                                )))
+                                .on_click(move |_, window, cx| {
+                                    call(&actions.switch_workspace, window, cx)
+                                })
+                        })
+                        .child({
+                            let actions = actions.clone();
+                            Button::new("composer-model-picker")
+                                .label(SharedString::from(format!("{model_name} ▾")))
+                                .small()
+                                .ghost()
+                                .rounded(px(PILL_RADIUS))
+                                .tooltip("Switch provider profile or open Settings")
+                                .on_click(move |_, window, cx| {
+                                    call(&actions.toggle_model_menu, window, cx)
+                                })
+                        }),
+                )
+                .child(primary_btn),
+        );
+
+    let bottom_pad = if centered_welcome {
+        px(0.0)
+    } else {
+        px(COMPOSER_BOTTOM_MARGIN)
     };
 
     div()
         .flex_none()
         .flex()
         .flex_col()
-        .gap_2()
+        .items_center()
         .w_full()
-        .px(px(16.0))
-        .py(px(10.0))
-        .border_t_1()
-        .border_color(theme.border)
-        .bg(theme.background)
-        .children(retrying.map(|notice| {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .w_full()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(theme.radius)
-                .bg(theme.warning.opacity(0.18))
-                .child(Label::new("⟳").text_xs().text_color(theme.warning))
-                .child(
-                    Label::new(SharedString::from(notice))
-                        .text_xs()
-                        .text_color(theme.warning_foreground),
-                )
-        }))
+        .pt(px(6.0))
+        .pb(bottom_pad)
         .child(
             div()
                 .flex()
-                .flex_row()
-                .items_end()
-                .gap_2()
+                .flex_col()
+                .gap(px(8.0))
                 .w_full()
-                .child(
+                .max_w(px(CONTENT_MAX_WIDTH))
+                .px(px(CONTENT_PX))
+                .children(retrying.map(|notice| {
                     div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(Textarea::new(&textarea).h(px(92.0)).bordered(true)),
-                )
-                .child(if busy {
-                    Button::new("stop")
-                        .label(primary_label(true))
-                        .small()
-                        .danger()
-                        .on_click(move |_, window, cx| on_intent(window, cx))
-                        .into_any_element()
-                } else {
-                    Button::new("send")
-                        .label(primary_label(false))
-                        .small()
-                        .primary()
-                        .on_click(move |_, window, cx| on_intent(window, cx))
-                        .into_any_element()
-                }),
-        )
-        .child(
-            Label::new(hint)
-                .text_xs()
-                .text_color(theme.muted_foreground),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(12.0))
+                                .py(px(4.0))
+                                .rounded(px(PILL_RADIUS))
+                                .bg(tokens.surface)
+                                .border_1()
+                                .border_color(tokens.status_approval.opacity(0.5))
+                                .child(
+                                    Label::new("⟳")
+                                        .text_size(px(TEXT_SMALL_PX))
+                                        .text_color(tokens.status_approval),
+                                )
+                                .child(
+                                    Label::new(SharedString::from(notice))
+                                        .text_size(px(TEXT_SMALL_PX))
+                                        .text_color(tokens.text_secondary),
+                                ),
+                        )
+                }))
+                .children(model_popover)
+                .child(capsule)
+                .child(
+                    div().flex().flex_row().justify_end().px(px(4.0)).child(
+                        Label::new(if busy {
+                            "Esc or ■ to stop"
+                        } else {
+                            "Enter to send · Shift+Enter for new line"
+                        })
+                        .text_size(px(11.0))
+                        .text_color(tokens.text_muted),
+                    ),
+                ),
         )
 }
 
@@ -191,10 +419,8 @@ mod tests {
 
     #[test]
     fn ime_composition_blocks_enter_send() {
-        // While an IME composition is active, Enter confirms the candidate instead of sending.
         assert_eq!(enter_intent("ni hao", false, true), ComposerIntent::None);
         assert_eq!(enter_intent("你好", false, true), ComposerIntent::None);
-        // Once the composition ends the same text sends normally.
         assert_eq!(
             enter_intent("你好", false, false),
             ComposerIntent::Send("你好".to_string())
@@ -209,7 +435,6 @@ mod tests {
 
     #[test]
     fn retry_bar_is_only_rendered_while_a_retry_is_pending() {
-        // The app passes `None` once the turn produces any progress event, so the bar disappears.
         let active: Option<String> = Some("retry 2/4 in 1500ms — rate limited".to_string());
         assert!(
             active

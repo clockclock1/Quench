@@ -1,13 +1,8 @@
-//! Region 6 — the settings panel.
+//! Centered modal Settings drawer (`Providers` / `Appearance` / `Editor`).
 //!
-//! An overlay with one card per provider profile: name, API base, model, masked API key
-//! (`InputState::masked`), max steps, context window and auto-compact ratio. The panel edits the
-//! copy held by [`crate::state::WorkbenchState::settings`]; nothing is written to disk until the
-//! user presses **Save**, which sends `BridgeCommand::SaveSettings` so the write happens on the
-//! background runtime thread.
-//!
-//! The API key field is created masked and re-masked on every load, and the connection result is
-//! rendered from the message the bridge already redacted with `mask_api_key`.
+//! Opens over a semi-transparent backdrop (click outside or press `Esc` to dismiss). Edits the
+//! in-memory copy held by `WorkbenchState::settings` and persists via `BridgeCommand::SaveSettings`
+//! on the background Tokio thread.
 
 use std::rc::Rc;
 
@@ -15,19 +10,21 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::theme::Theme;
 use gpui_kit::{
-    App, AppContext as _, Entity, InteractiveElement as _, IntoElement, ParentElement,
-    SharedString, Styled, Window, div, px,
+    App, AppContext as _, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
-
-use crate::state::ConnectionTestState;
 use quench_core::{
     AppSettings, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_STEPS,
     ProviderProfile,
 };
 
-/// The input entities the settings panel binds to the profile being edited.
+use crate::state::{ConnectionTestState, SettingsTab, UiThemeMode};
+use crate::theme::{
+    CARD_RADIUS, ITEM_RADIUS, PILL_RADIUS, TEXT_BODY_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
+};
+
+/// Input entities bound by the Settings modal.
 #[derive(Debug, Clone)]
 pub struct SettingsInputs {
     /// Provider display name.
@@ -36,13 +33,13 @@ pub struct SettingsInputs {
     pub api_base: Entity<InputState>,
     /// Model identifier.
     pub model: Entity<InputState>,
-    /// API key, always created masked.
+    /// API key (created masked with `.mask_toggle()`).
     pub api_key: Entity<InputState>,
     /// Tool-loop step ceiling.
     pub max_steps: Entity<InputState>,
     /// Context window in tokens.
     pub context_window: Entity<InputState>,
-    /// Auto-compaction ratio in percent (0–100).
+    /// Auto-compaction ratio in percent (10–95).
     pub compact_ratio: Entity<InputState>,
     /// Optional external editor command (`code -g`, `hx {path}:{line}`, etc.).
     pub editor_command: Entity<InputState>,
@@ -59,7 +56,8 @@ impl SettingsInputs {
             max_steps: cx.new(|cx| InputState::new(window, cx)),
             context_window: cx.new(|cx| InputState::new(window, cx)),
             compact_ratio: cx.new(|cx| InputState::new(window, cx)),
-            editor_command: cx.new(|cx| InputState::new(window, cx)),
+            editor_command: cx
+                .new(|cx| InputState::new(window, cx).placeholder("code -g {path}:{line}")),
         }
     }
 
@@ -98,7 +96,7 @@ impl SettingsInputs {
             .update(cx, |state, cx| state.set_masked(true, window, cx));
     }
 
-    /// Reads the panel fields back into `profile` and `editor_command`, keeping the stored key when blank.
+    /// Reads the panel fields back into `profile` and `editor_command`.
     pub fn apply(
         &self,
         profile: &mut ProviderProfile,
@@ -145,12 +143,18 @@ fn read(input: &Entity<InputState>, cx: &App) -> String {
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 type ProfileHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type TemplateHandler = Rc<dyn Fn(ProviderProfile, &mut Window, &mut App)>;
+type TabHandler = Rc<dyn Fn(SettingsTab, &mut Window, &mut App)>;
+type ThemeHandler = Rc<dyn Fn(UiThemeMode, &mut Window, &mut App)>;
 
-/// What the settings panel reports back to the app.
+/// Intents emitted by the Settings modal.
 #[derive(Clone, Default)]
 pub struct SettingsActions {
-    /// Closes the panel.
+    /// Closes the modal.
     pub close: Option<Handler>,
+    /// Switches the active Settings tab (`Providers` / `Appearance` / `Editor`).
+    pub select_tab: Option<TabHandler>,
+    /// Switches theme mode (`WarmDark` / `WarmLight`) immediately.
+    pub set_theme: Option<ThemeHandler>,
     /// Saves the edited settings through the bridge.
     pub save: Option<Handler>,
     /// Probes the profile on screen.
@@ -173,51 +177,194 @@ fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
 
 /// The profile the panel currently edits, falling back to the active one.
 pub fn editing_profile(settings: &AppSettings, id: Option<&str>) -> Option<ProviderProfile> {
-    if let Some(id) = id {
-        if let Some(profile) = settings.profiles.iter().find(|profile| profile.id == id) {
-            return Some(profile.clone());
-        }
+    if let Some(id) = id
+        && let Some(profile) = settings.profiles.iter().find(|profile| profile.id == id)
+    {
+        return Some(profile.clone());
     }
     settings.active_profile().cloned()
 }
 
-/// The connection-test line and its colour.
-fn connection_line(connection: &ConnectionTestState, theme: &Theme) -> (String, gpui_kit::Hsla) {
+fn connection_line(connection: &ConnectionTestState, tokens: &ThemeTokens) -> (String, Hsla) {
     match connection {
-        ConnectionTestState::Idle => (String::new(), theme.muted_foreground),
-        ConnectionTestState::Testing => ("Testing…".to_string(), theme.warning),
+        ConnectionTestState::Idle => (String::new(), tokens.text_muted),
+        ConnectionTestState::Testing => ("Testing connection…".to_string(), tokens.status_approval),
         ConnectionTestState::Succeeded {
             message,
             latency_ms,
-        } => (format!("{message} · {latency_ms} ms"), theme.success),
-        ConnectionTestState::Failed { message } => (message.clone(), theme.danger),
+        } => (format!("{message} · {latency_ms} ms"), tokens.status_ok),
+        ConnectionTestState::Failed { message } => (message.clone(), tokens.status_error),
     }
 }
 
-/// Renders the settings overlay.
+/// Renders the centered Settings modal overlay.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     settings: &AppSettings,
     editing_profile_id: Option<&str>,
     onboarding: bool,
+    active_tab: SettingsTab,
+    theme_mode: UiThemeMode,
     connection: &ConnectionTestState,
     context_window_tokens: u32,
     auto_compact_ratio: f32,
     inputs: SettingsInputs,
     actions: SettingsActions,
-    theme: &Theme,
+    tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let theme = theme.clone();
     let actions = Rc::new(actions);
-    let (connection_text, connection_color) = connection_line(connection, &theme);
+    let title = if onboarding {
+        "Welcome to Quench — configure a provider"
+    } else {
+        "Settings"
+    };
+
+    let nav_tabs = [
+        SettingsTab::Providers,
+        SettingsTab::Appearance,
+        SettingsTab::Editor,
+    ];
+    let mut nav = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .w(px(156.0))
+        .flex_none();
+    for tab in nav_tabs {
+        let selected = tab == active_tab;
+        let actions_ref = actions.clone();
+        let btn = Button::new(SharedString::from(format!("settings-tab-{:?}", tab)))
+            .label(tab.label())
+            .small()
+            .w_full()
+            .rounded(px(ITEM_RADIUS));
+        let btn = if selected {
+            btn.secondary()
+        } else {
+            btn.ghost()
+        };
+        nav = nav.child(btn.on_click(move |_, window, cx| {
+            if let Some(action) = &actions_ref.select_tab {
+                action(tab, window, cx);
+            }
+        }));
+    }
+
+    let body = match active_tab {
+        SettingsTab::Providers => render_providers_tab(
+            settings,
+            editing_profile_id,
+            connection,
+            context_window_tokens,
+            auto_compact_ratio,
+            &inputs,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
+        SettingsTab::Appearance => {
+            render_appearance_tab(theme_mode, &actions, tokens).into_any_element()
+        }
+        SettingsTab::Editor => render_editor_tab(&inputs, &actions, tokens).into_any_element(),
+    };
+
+    div()
+        .id("settings-overlay")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(tokens.scrim)
+        .on_click({
+            let actions = actions.clone();
+            move |_, window, cx| call(&actions.close, window, cx)
+        })
+        .child(
+            div()
+                .id("settings-modal")
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .w(px(740.0))
+                .max_h(px(640.0))
+                .overflow_hidden()
+                .p(px(20.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface)
+                .border_1()
+                .border_color(tokens.border)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .pb(px(10.0))
+                        .border_b_1()
+                        .border_color(tokens.border.opacity(0.6))
+                        .child(
+                            Label::new(title)
+                                .text_size(px(16.0))
+                                .text_color(tokens.text_primary),
+                        )
+                        .child({
+                            let actions = actions.clone();
+                            Button::new("settings-close")
+                                .label("×")
+                                .small()
+                                .ghost()
+                                .tooltip("Close (Esc)")
+                                .on_click(move |_, window, cx| call(&actions.close, window, cx))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(18.0))
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(nav)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .child(body),
+                        ),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_providers_tab(
+    settings: &AppSettings,
+    editing_profile_id: Option<&str>,
+    connection: &ConnectionTestState,
+    context_window_tokens: u32,
+    auto_compact_ratio: f32,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let (connection_text, connection_color) = connection_line(connection, tokens);
     let active_id = settings.active_profile_id.clone();
 
-    let mut list = div().flex().flex_col().gap_1().w_full();
+    let mut profile_chips = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
     for profile in &settings.profiles {
         let is_active = active_id.as_ref() == Some(&profile.id);
         let is_selected = editing_profile_id == Some(profile.id.as_str());
         let marker = if is_active { "●" } else { "○" };
-        let label = format!("{marker} {} ({})", profile.name, profile.model);
+        let label = format!("{marker} {} · {}", profile.name, profile.model);
         let profile_id = profile.id.clone();
         let actions_ref = actions.clone();
         let btn = Button::new(SharedString::from(format!(
@@ -225,20 +372,21 @@ pub fn render(
             profile.id
         )))
         .label(SharedString::from(label))
-        .small();
+        .small()
+        .rounded(px(PILL_RADIUS));
         let btn = if is_selected {
-            btn.outline()
+            btn.secondary()
         } else {
             btn.ghost()
         };
-        list = list.child(btn.on_click(move |_, window, cx| {
+        profile_chips = profile_chips.child(btn.on_click(move |_, window, cx| {
             if let Some(action) = &actions_ref.select_profile {
                 action(profile_id.clone(), window, cx);
             }
         }));
     }
 
-    let mut presets = div().flex().flex_row().flex_wrap().gap_1().w_full();
+    let mut presets = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
     for template in AppSettings::preset_templates() {
         let actions_ref = actions.clone();
         let tpl = template.clone();
@@ -247,6 +395,7 @@ pub fn render(
                 .label(SharedString::from(format!("+ {}", template.name)))
                 .small()
                 .outline()
+                .rounded(px(PILL_RADIUS))
                 .on_click(move |_, window, cx| {
                     if let Some(action) = &actions_ref.add_template {
                         action(tpl.clone(), window, cx);
@@ -256,191 +405,281 @@ pub fn render(
     }
 
     let compact_percent = format!("{:.0}", auto_compact_ratio * 100.0);
-    let title = if onboarding {
-        "Welcome to Quench — configure a provider"
-    } else {
-        "Settings"
-    };
     let can_delete = settings.profiles.len() > 1 && editing_profile_id.is_some();
 
     div()
-        .id("settings-overlay")
-        .absolute()
-        .inset_0()
+        .id("settings-providers-scroll")
         .flex()
-        .items_center()
-        .justify_center()
-        .bg(theme.overlay)
+        .flex_col()
+        .gap(px(10.0))
+        .flex_1()
+        .overflow_y_scroll()
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .w(px(720.0))
-                .max_h(px(680.0))
-                .overflow_hidden()
-                .p(px(16.0))
-                .rounded(theme.radius_lg)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.popover)
+                .gap(px(6.0))
+                .child(
+                    Label::new("Saved profiles")
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary),
+                )
+                .child(profile_chips)
+                .child(presets)
+                .child(
+                    Label::new(SharedString::from(format!(
+                        "Active budget: auto-compact at {compact_percent}% of {context_window_tokens} tokens"
+                    )))
+                    .text_size(px(11.0))
+                    .text_color(tokens.text_muted),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(field("Display name", &inputs.name, tokens))
+                .child(field("Model", &inputs.model, tokens)),
+        )
+        .child(field("OpenAI-compatible API base URL", &inputs.api_base, tokens))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    Label::new("API key")
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary),
+                )
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .child(Label::new(title).text_lg())
-                        .child({
-                            let actions = actions.clone();
-                            Button::new("settings-close")
-                                .label("Close")
-                                .small()
-                                .ghost()
-                                .on_click(move |_, window, cx| call(&actions.close, window, cx))
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_3()
-                        .flex_1()
+                        .gap(px(8.0))
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .w(px(210.0))
-                                .child(Label::new("Providers").text_xs())
-                                .child(list)
-                                .child(
-                                    Label::new(SharedString::from(format!(
-                                        "ctx {compact_percent}% · {context_window_tokens} tokens"
-                                    )))
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground),
-                                )
-                                .child(Label::new("Presets").text_xs())
-                                .child(presets),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .child(field("Name", &inputs.name, &theme))
-                                .child(field("API base", &inputs.api_base, &theme))
-                                .child(field("Model", &inputs.model, &theme))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            Label::new("API key")
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(div().flex_1().min_w(px(0.0)).child(
-                                                    Input::new(&inputs.api_key).mask_toggle(),
-                                                ))
-                                                .child({
-                                                    let actions = actions.clone();
-                                                    Button::new("settings-test")
-                                                        .label("Test Connection")
-                                                        .small()
-                                                        .outline()
-                                                        .on_click(move |_, window, cx| {
-                                                            call(&actions.test, window, cx)
-                                                        })
-                                                }),
-                                        )
-                                        .child(
-                                            Label::new(SharedString::from(connection_text))
-                                                .text_xs()
-                                                .text_color(connection_color),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap_2()
-                                        .child(field("Max steps", &inputs.max_steps, &theme))
-                                        .child(field(
-                                            "Context window",
-                                            &inputs.context_window,
-                                            &theme,
-                                        ))
-                                        .child(field(
-                                            "Auto-compact %",
-                                            &inputs.compact_ratio,
-                                            &theme,
-                                        )),
-                                )
-                                .child(field(
-                                    "External editor (optional, e.g. code -g or hx {path}:{line})",
-                                    &inputs.editor_command,
-                                    &theme,
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap_2()
-                        .children(can_delete.then(|| {
-                            let actions = actions.clone();
-                            Button::new("settings-delete")
-                                .label("Delete")
-                                .small()
-                                .danger()
-                                .on_click(move |_, window, cx| {
-                                    call(&actions.delete_profile, window, cx)
-                                })
-                        }))
+                                .child(Input::new(&inputs.api_key).mask_toggle()),
+                        )
                         .child({
                             let actions = actions.clone();
-                            Button::new("settings-activate")
-                                .label("Use this profile")
+                            Button::new("settings-test")
+                                .label("Test Connection")
                                 .small()
                                 .outline()
-                                .on_click(move |_, window, cx| call(&actions.activate, window, cx))
-                        })
-                        .child({
-                            let actions = actions.clone();
-                            Button::new("settings-save")
-                                .label("Save")
-                                .small()
-                                .primary()
-                                .on_click(move |_, window, cx| call(&actions.save, window, cx))
+                                .on_click(move |_, window, cx| call(&actions.test, window, cx))
                         }),
-                ),
+                )
+                .children((!connection_text.is_empty()).then(|| {
+                    Label::new(SharedString::from(connection_text))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(connection_color)
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(field("Max steps", &inputs.max_steps, tokens))
+                .child(field("Context window", &inputs.context_window, tokens))
+                .child(field("Auto-compact %", &inputs.compact_ratio, tokens)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.0))
+                .pt(px(6.0))
+                .children(can_delete.then(|| {
+                    let actions = actions.clone();
+                    Button::new("settings-delete")
+                        .label("Delete")
+                        .small()
+                        .ghost()
+                        .on_click(move |_, window, cx| call(&actions.delete_profile, window, cx))
+                }))
+                .child({
+                    let actions = actions.clone();
+                    Button::new("settings-activate")
+                        .label("Use this profile")
+                        .small()
+                        .outline()
+                        .on_click(move |_, window, cx| call(&actions.activate, window, cx))
+                })
+                .child({
+                    let actions = actions.clone();
+                    Button::new("settings-save")
+                        .label("Save & Apply")
+                        .small()
+                        .primary()
+                        .on_click(move |_, window, cx| call(&actions.save, window, cx))
+                }),
         )
 }
 
-fn field(label: &'static str, input: &Entity<InputState>, theme: &Theme) -> impl IntoElement {
+fn render_appearance_tab(
+    theme_mode: UiThemeMode,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let modes = [UiThemeMode::WarmDark, UiThemeMode::WarmLight];
+    let mut cards = div().flex().flex_row().gap(px(12.0)).w_full();
+    for mode in modes {
+        let selected = mode == theme_mode;
+        let preview = ThemeTokens::for_mode(mode);
+        let swatch_bg: Hsla = preview.canvas;
+        let swatch_sidebar: Hsla = preview.sidebar;
+        let swatch_bubble: Hsla = preview.user_bubble;
+        let swatch_accent: Hsla = preview.accent;
+        let border_col = if selected {
+            tokens.accent
+        } else {
+            tokens.border
+        };
+        let actions_ref = actions.clone();
+
+        cards =
+            cards.child(
+                div()
+                    .id(SharedString::from(format!("theme-card-{:?}", mode)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .flex_1()
+                    .p(px(14.0))
+                    .rounded(px(CARD_RADIUS))
+                    .bg(tokens.surface_deep)
+                    .border_1()
+                    .border_color(border_col)
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        if let Some(action) = &actions_ref.set_theme {
+                            action(mode, window, cx);
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .h(px(64.0))
+                            .w_full()
+                            .overflow_hidden()
+                            .rounded(px(ITEM_RADIUS))
+                            .border_1()
+                            .border_color(tokens.border)
+                            .child(div().w(px(34.0)).h_full().bg(swatch_sidebar))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .p(px(8.0))
+                                    .bg(swatch_bg)
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .w(px(72.0))
+                                            .h(px(10.0))
+                                            .rounded_full()
+                                            .bg(swatch_bubble),
+                                    )
+                                    .child(div().flex().flex_row().justify_end().child(
+                                        div().size(px(12.0)).rounded_full().bg(swatch_accent),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Label::new(mode.label())
+                                    .text_size(px(TEXT_BODY_PX))
+                                    .text_color(tokens.text_primary),
+                            )
+                            .children(selected.then(|| {
+                                Label::new("Active")
+                                    .text_size(px(TEXT_SMALL_PX))
+                                    .text_color(tokens.accent)
+                            })),
+                    )
+                    .child(
+                        Label::new(mode.description())
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_secondary),
+                    ),
+            );
+    }
+
     div()
         .flex()
         .flex_col()
-        .gap_1()
+        .gap(px(12.0))
+        .child(
+            Label::new("Theme palette")
+                .text_size(px(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+        )
+        .child(cards)
+}
+
+fn render_editor_tab(
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(field(
+            "External editor command (used by Open in Editor)",
+            &inputs.editor_command,
+            tokens,
+        ))
+        .child(
+            Label::new(
+                "Supports `{path}` and `{line}` placeholders (for example `hx {path}:{line}`). Leave blank to try VS Code (`code -g`) and fall back to your OS opener.",
+            )
+            .text_size(px(TEXT_SMALL_PX))
+            .text_color(tokens.text_muted),
+        )
+        .child(
+            div().flex().flex_row().justify_end().pt(px(6.0)).child({
+                let actions = actions.clone();
+                Button::new("settings-editor-save")
+                    .label("Save Editor Setting")
+                    .small()
+                    .primary()
+                    .on_click(move |_, window, cx| call(&actions.save, window, cx))
+            }),
+        )
+}
+
+fn field(
+    label: &'static str,
+    input: &Entity<InputState>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
         .flex_1()
         .min_w(px(0.0))
         .child(
             Label::new(label)
-                .text_xs()
-                .text_color(theme.muted_foreground),
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_secondary),
         )
         .child(Input::new(input))
 }
@@ -485,11 +724,11 @@ mod tests {
 
     #[test]
     fn connection_line_reflects_state() {
-        let theme = Theme::default();
-        let (text, _) = connection_line(&ConnectionTestState::Idle, &theme);
+        let tokens = ThemeTokens::for_mode(UiThemeMode::WarmDark);
+        let (text, _) = connection_line(&ConnectionTestState::Idle, &tokens);
         assert!(text.is_empty());
 
-        let (text, _) = connection_line(&ConnectionTestState::Testing, &theme);
+        let (text, _) = connection_line(&ConnectionTestState::Testing, &tokens);
         assert!(text.contains("Testing"));
 
         let (text, _) = connection_line(
@@ -497,7 +736,7 @@ mod tests {
                 message: "ok".to_string(),
                 latency_ms: 42,
             },
-            &theme,
+            &tokens,
         );
         assert!(text.contains("ok"));
         assert!(text.contains("42 ms"));
@@ -506,7 +745,7 @@ mod tests {
             &ConnectionTestState::Failed {
                 message: "bad key".to_string(),
             },
-            &theme,
+            &tokens,
         );
         assert_eq!(text, "bad key");
     }

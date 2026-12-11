@@ -12,6 +12,7 @@
 pub mod app;
 pub mod bridge;
 pub mod state;
+pub mod theme;
 pub mod views;
 
 pub use app::{
@@ -20,6 +21,7 @@ pub use app::{
 pub use bridge::{BridgeCommand, BridgeEvent, RUNTIME_THREAD_NAME, TokioAgentBridge};
 pub use state::{
     AppState, ConnectionTestState, DirtyDeletePrompt, NoticeLevel, ReduceEffect, RetryNotice,
-    SidebarStatus, TimelineItem, ToolCardStatus, WorkbenchEffect, WorkbenchState,
-    WorktreeMergeFeedback,
+    SettingsTab, SidebarStatus, TimelineItem, ToolCardStatus, UiThemeMode, WorkbenchEffect,
+    WorkbenchState, WorktreeMergeFeedback,
 };
+pub use theme::{ThemeTokens, apply_to_gpui, palette_hex};

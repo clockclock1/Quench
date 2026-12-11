@@ -22,17 +22,18 @@ use std::time::Duration;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::message_scroller::MessageScrollerState;
-use gpui_kit::component::theme::Theme;
 use gpui_kit::{
-    App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle,
+    App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement, PathPromptOptions, Render,
     SharedString, Styled, Subscription, Task, WeakEntity, Window, WindowOptions, actions, div, px,
 };
 
 use crate::bridge::{BridgeCommand, BridgeEvent, TokioAgentBridge};
-use crate::state::{NoticeLevel, WorkbenchEffect, WorkbenchState};
-use crate::views::composer::ComposerIntent;
+use crate::state::{NoticeLevel, SettingsTab, UiThemeMode, WorkbenchEffect, WorkbenchState};
+use crate::theme::{TEXT_UI_PX, ThemeTokens, apply_to_gpui};
+use crate::views::composer::{ComposerActions, ComposerIntent};
 use crate::views::settings::{SettingsActions, SettingsInputs};
 use crate::views::sidebar::SidebarActions;
 use crate::views::top_bar::TokenUsage;
@@ -151,6 +152,7 @@ impl QuenchApp {
     /// Builds the workbench, starting the agent bridge for `config` and loading the sessions.
     pub fn new(config: AgentConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workbench = WorkbenchState::new(config.workspace.clone(), config.model.clone());
+        apply_to_gpui(workbench.theme_mode, cx);
         let (bridge, events, startup_error) = match TokioAgentBridge::start(config.clone()) {
             Ok((bridge, events)) => {
                 if let Err(error) = bridge.send(BridgeCommand::LoadSettings) {
@@ -169,14 +171,17 @@ impl QuenchApp {
 
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let textarea = cx.new(|cx| {
-            let mut state = TextareaState::new(window, cx);
+            let mut state = TextareaState::new(window, cx)
+                .placeholder("Ask Quench to read, edit, or run commands…");
             state.set_submit_on_enter(true, cx);
             state
         });
-        let reason_input = cx.new(|cx| InputState::new(window, cx));
+        let reason_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional rejection reason…"));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         let settings_inputs = SettingsInputs::new(window, cx);
-        let commit_message_input = cx.new(|cx| InputState::new(window, cx));
+        let commit_message_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Merge commit message"));
         let focus_handle = cx.focus_handle();
         let composer_subscription =
             crate::views::composer::subscribe(&textarea, window, cx, |this, intent, cx| {
@@ -413,6 +418,48 @@ impl QuenchApp {
             self.dispatch(command, cx);
             self.sync_scroller(APPENDED, cx);
         }
+        cx.notify();
+    }
+
+    /// Handles `Esc`: dismisses modal overlays/popovers first, otherwise cancels the active turn.
+    fn on_escape_action(&mut self, cx: &mut Context<Self>) {
+        if self.workbench.settings_open {
+            self.workbench.settings_open = false;
+            cx.notify();
+            return;
+        }
+        if self.workbench.model_menu_open {
+            self.workbench.close_model_menu();
+            cx.notify();
+            return;
+        }
+        self.request_cancel(cx);
+    }
+
+    /// Switches between Warm Dark and Warm Light palettes immediately.
+    fn set_theme_mode(&mut self, mode: UiThemeMode, cx: &mut Context<Self>) {
+        self.workbench.set_theme_mode(mode);
+        apply_to_gpui(mode, cx);
+        cx.notify();
+    }
+
+    /// Switches the active Settings modal section tab.
+    fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.workbench.set_settings_tab(tab);
+        cx.notify();
+    }
+
+    /// Activates an existing profile directly from the inline composer quick switcher.
+    fn activate_profile_by_id(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        let mut settings = self.workbench.settings.clone();
+        if !settings.profiles.iter().any(|p| p.id == profile_id) {
+            return;
+        }
+        settings.active_profile_id = Some(profile_id.clone());
+        self.workbench.editing_profile_id = Some(profile_id);
+        self.workbench.settings = settings.clone();
+        self.workbench.close_model_menu();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
         cx.notify();
     }
 
@@ -888,6 +935,7 @@ impl QuenchApp {
             })
         }
 
+        let hover_weak = weak.clone();
         SidebarActions {
             create_normal: plain(weak.clone(), |app, _window, cx| {
                 let workspace = app.workbench.primary_workspace.clone();
@@ -897,9 +945,23 @@ impl QuenchApp {
                 let workspace = app.workbench.primary_workspace.clone();
                 app.create_session(workspace, true, cx);
             }),
-            collapse: plain(weak.clone(), |app, _window, cx| app.toggle_sidebar(cx)),
             select: with(weak.clone(), |app, id, _window, cx| {
                 app.select_session(id, cx);
+            }),
+            hover: std::rc::Rc::new(move |id, entered, _window, cx| {
+                let _ = hover_weak.update(cx, |app, cx| {
+                    let next = if entered {
+                        Some(id)
+                    } else if app.workbench.hovered_session.as_ref() == Some(&id) {
+                        None
+                    } else {
+                        return;
+                    };
+                    if app.workbench.hovered_session != next {
+                        app.workbench.set_hovered_session(next);
+                        cx.notify();
+                    }
+                });
             }),
             start_rename: with(weak.clone(), |app, id, window, cx| {
                 app.start_rename(id, window, cx);
@@ -927,6 +989,18 @@ impl QuenchApp {
         SettingsActions {
             close: Some(callback(weak.clone(), |app, window, cx| {
                 app.toggle_settings(window, cx);
+            })),
+            select_tab: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |tab: SettingsTab, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.set_settings_tab(tab, cx));
+                }
+            })),
+            set_theme: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |mode: UiThemeMode, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.set_theme_mode(mode, cx));
+                }
             })),
             save: Some(callback(weak.clone(), |app, window, cx| {
                 app.save_settings(window, cx);
@@ -1006,7 +1080,7 @@ impl QuenchApp {
     fn render_settings(
         &self,
         weak: WeakEntity<Self>,
-        theme: &Theme,
+        tokens: &ThemeTokens,
     ) -> Option<gpui_kit::AnyElement> {
         if !self.workbench.settings_open {
             return None;
@@ -1016,12 +1090,14 @@ impl QuenchApp {
                 &self.workbench.settings,
                 self.workbench.editing_profile_id.as_deref(),
                 self.workbench.settings_onboarding,
+                self.workbench.settings_tab,
+                self.workbench.theme_mode,
                 &self.workbench.connection_test,
                 self.workbench.active_context_window_tokens,
                 self.workbench.active_auto_compact_ratio,
                 self.settings_inputs.clone(),
                 self.settings_actions(weak),
-                theme,
+                tokens,
             )
             .into_any_element(),
         )
@@ -1031,7 +1107,7 @@ impl QuenchApp {
     fn render_worktree_panel(
         &self,
         weak: WeakEntity<Self>,
-        theme: &Theme,
+        tokens: &ThemeTokens,
     ) -> Option<gpui_kit::AnyElement> {
         if !self.workbench.worktree_panel_open {
             return None;
@@ -1061,7 +1137,7 @@ impl QuenchApp {
                 view,
                 self.commit_message_input.clone(),
                 self.worktree_actions(weak),
-                theme,
+                tokens,
             )
             .into_any_element(),
         )
@@ -1094,11 +1170,12 @@ impl Render for QuenchApp {
             }
         }
 
-        let theme = cx.theme().clone();
+        let gpui_theme = cx.theme().clone();
+        let tokens = ThemeTokens::for_mode(self.workbench.theme_mode);
         let weak = cx.weak_entity();
 
         let active_state = self.workbench.active_state();
-        let workspace_display = active_state
+        let workspace_full_path = active_state
             .map(|state| state.workspace.display().to_string())
             .or_else(|| {
                 self.workbench
@@ -1106,6 +1183,8 @@ impl Render for QuenchApp {
                     .map(|meta| meta.workspace.display().to_string())
             })
             .unwrap_or_else(|| self.workbench.primary_workspace.display().to_string());
+        let workspace_name = self.workbench.active_workspace_name();
+        let session_title = self.workbench.active_session_title();
         let model = active_state
             .map(|state| state.model.clone())
             .unwrap_or_else(|| self.workbench.default_model.clone());
@@ -1128,39 +1207,38 @@ impl Render for QuenchApp {
             .unwrap_or_default();
         let pending = active_state.and_then(|state| state.pending_approval.clone());
         let sidebar_visible = !self.workbench.sidebar_collapsed;
+        let is_empty_welcome = items.is_empty() && pending.is_none();
 
         let retry_text = active_state
             .and_then(|state| state.retry_status.as_ref())
             .map(|notice| {
                 format!(
-                    "retry {}/{} in {}ms — {}",
+                    "Retry {}/{} in {}ms · {}",
                     notice.attempt, notice.max_attempts, notice.delay_ms, notice.reason
                 )
             });
-        let context_pill = crate::views::top_bar::context_pill(
-            self.workbench.active_context_usage_ratio(),
+        let context_ratio = self.workbench.active_context_usage_ratio();
+        let context_tooltip = crate::views::top_bar::context_pill(
+            context_ratio,
             active_state.map_or(0, |state| state.context_tokens_used()),
             self.workbench.active_context_window_tokens,
         );
 
         let top_bar = {
             let toggle_handle = weak.clone();
-            let switch_handle = weak.clone();
             let worktree_handle = weak.clone();
             let compact_handle = weak.clone();
             let settings_handle = weak.clone();
             crate::views::top_bar::render(
-                &workspace_display,
+                &session_title,
                 branch.as_deref(),
-                &model,
                 agent_state,
+                busy,
                 usage,
-                &context_pill,
+                context_ratio,
+                &context_tooltip,
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = toggle_handle.update(cx, |app, cx| app.toggle_sidebar(cx));
-                },
-                move |window: &mut Window, cx: &mut App| {
-                    let _ = switch_handle.update(cx, |app, cx| app.switch_workspace(window, cx));
                 },
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = worktree_handle.update(cx, |app, cx| app.toggle_worktree_panel(cx));
@@ -1171,72 +1249,58 @@ impl Render for QuenchApp {
                 move |window: &mut Window, cx: &mut App| {
                     let _ = settings_handle.update(cx, |app, cx| app.toggle_settings(window, cx));
                 },
-                &theme,
+                &tokens,
             )
         };
 
-        let toggle_card_handle = weak.clone();
-        let open_timeline_handle = weak.clone();
-        let timeline = crate::views::timeline::render(
-            &items,
-            self.scroller.clone(),
-            move |index: usize, _window: &mut Window, cx: &mut App| {
-                let _ = toggle_card_handle.update(cx, |app, cx| {
-                    let key = app
-                        .workbench
-                        .active_state()
-                        .and_then(|state| state.items.get(index))
-                        .and_then(timeline_toggle_key);
-                    if let Some(key) = key {
-                        app.toggle_timeline_item(key, cx);
-                    }
-                });
-            },
-            move |text: String, cx: &mut App| {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            },
-            move |path: String, line: Option<u32>, _window: &mut Window, cx: &mut App| {
-                let _ = open_timeline_handle.update(cx, |app, cx| {
-                    app.open_in_editor(&path, line, cx);
-                });
-            },
-            &theme,
-        );
-
-        let primary_handle = weak.clone();
-        let composer = crate::views::composer::render(
-            self.textarea.clone(),
-            busy,
-            retry_text,
-            move |window: &mut Window, cx: &mut App| {
-                let _ = primary_handle.update(cx, |app, cx| app.primary_action(window, cx));
-            },
-            &theme,
-        );
-
-        let approval = pending.as_ref().map(|request| {
-            let approve_handle = weak.clone();
-            let reject_handle = weak.clone();
-            let cancel_handle = weak.clone();
-            let open_handle = weak.clone();
-            crate::views::approval::render(
-                request,
-                self.reason_input.clone(),
-                move |window: &mut Window, cx: &mut App| {
-                    let _ = approve_handle.update(cx, |app, cx| app.approve(window, cx));
+        let composer_focused = self.textarea.read(cx).focus_handle(cx).is_focused(window);
+        let composer = {
+            let primary_h = weak.clone();
+            let switch_h = weak.clone();
+            let model_h = weak.clone();
+            let activate_h = weak.clone();
+            let settings_h = weak.clone();
+            crate::views::composer::render(
+                self.textarea.clone(),
+                busy,
+                composer_focused,
+                is_empty_welcome,
+                &workspace_name,
+                &workspace_full_path,
+                &model,
+                &self.workbench.settings,
+                self.workbench.model_menu_open,
+                retry_text,
+                ComposerActions {
+                    primary: Some(std::rc::Rc::new(move |window, cx| {
+                        let _ = primary_h.update(cx, |app, cx| app.primary_action(window, cx));
+                    })),
+                    switch_workspace: Some(std::rc::Rc::new(move |window, cx| {
+                        let _ = switch_h.update(cx, |app, cx| app.switch_workspace(window, cx));
+                    })),
+                    toggle_model_menu: Some(std::rc::Rc::new(move |_, cx| {
+                        let _ = model_h.update(cx, |app, cx| {
+                            app.workbench.toggle_model_menu();
+                            cx.notify();
+                        });
+                    })),
+                    activate_profile: Some(std::rc::Rc::new(move |id, _, cx| {
+                        let _ = activate_h.update(cx, |app, cx| {
+                            app.activate_profile_by_id(id, cx);
+                        });
+                    })),
+                    open_settings: Some(std::rc::Rc::new(move |window, cx| {
+                        let _ = settings_h.update(cx, |app, cx| {
+                            app.workbench.close_model_menu();
+                            app.workbench.set_settings_tab(SettingsTab::Providers);
+                            app.workbench.settings_open = true;
+                            app.load_settings_fields(window, cx);
+                        });
+                    })),
                 },
-                move |window: &mut Window, cx: &mut App| {
-                    let _ = reject_handle.update(cx, |app, cx| app.reject(window, cx));
-                },
-                move |_window: &mut Window, cx: &mut App| {
-                    let _ = cancel_handle.update(cx, |app, cx| app.request_cancel(cx));
-                },
-                move |path: String, line: Option<u32>, _window: &mut Window, cx: &mut App| {
-                    let _ = open_handle.update(cx, |app, cx| app.open_in_editor(&path, line, cx));
-                },
-                &theme,
+                &tokens,
             )
-        });
+        };
 
         let sidebar = sidebar_visible.then(|| {
             let actions = self.sidebar_actions(weak.clone());
@@ -1244,40 +1308,151 @@ impl Render for QuenchApp {
                 &self.workbench,
                 self.rename_input.clone(),
                 actions,
-                &theme,
+                &tokens,
             )
         });
 
-        let settings_panel = self.render_settings(weak.clone(), &theme);
-        let worktree_panel = self.render_worktree_panel(weak, &theme);
+        let settings_panel = self.render_settings(weak.clone(), &tokens);
+        let worktree_panel = self.render_worktree_panel(weak.clone(), &tokens);
 
-        let app_handle = cx.weak_entity();
+        let main_area = if is_empty_welcome {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(24.0))
+                .pb(px(48.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(36.0))
+                                .rounded_full()
+                                .bg(tokens.accent_tint)
+                                .child(
+                                    Label::new("✦")
+                                        .text_size(px(18.0))
+                                        .text_color(tokens.accent),
+                                ),
+                        )
+                        .child(
+                            Label::new("What would you like to work on?")
+                                .text_size(px(22.0))
+                                .text_color(tokens.text_primary),
+                        )
+                        .child(
+                            Label::new(SharedString::from(format!("{workspace_name} · {model}")))
+                                .text_size(px(TEXT_UI_PX))
+                                .text_color(tokens.text_secondary),
+                        ),
+                )
+                .child(composer)
+                .into_any_element()
+        } else {
+            let toggle_card_handle = weak.clone();
+            let open_timeline_handle = weak.clone();
+            let timeline = crate::views::timeline::render(
+                &items,
+                self.scroller.clone(),
+                move |index: usize, _window: &mut Window, cx: &mut App| {
+                    let _ = toggle_card_handle.update(cx, |app, cx| {
+                        let key = app
+                            .workbench
+                            .active_state()
+                            .and_then(|state| state.items.get(index))
+                            .and_then(timeline_toggle_key);
+                        if let Some(key) = key {
+                            app.toggle_timeline_item(key, cx);
+                        }
+                    });
+                },
+                move |text: String, cx: &mut App| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                },
+                move |path: String, line: Option<u32>, _window: &mut Window, cx: &mut App| {
+                    let _ = open_timeline_handle.update(cx, |app, cx| {
+                        app.open_in_editor(&path, line, cx);
+                    });
+                },
+                &tokens,
+                &gpui_theme,
+            );
+
+            let approval = pending.as_ref().map(|request| {
+                let approve_handle = weak.clone();
+                let reject_handle = weak.clone();
+                let cancel_handle = weak.clone();
+                let open_handle = weak.clone();
+                crate::views::approval::render(
+                    request,
+                    self.reason_input.clone(),
+                    move |window: &mut Window, cx: &mut App| {
+                        let _ = approve_handle.update(cx, |app, cx| app.approve(window, cx));
+                    },
+                    move |window: &mut Window, cx: &mut App| {
+                        let _ = reject_handle.update(cx, |app, cx| app.reject(window, cx));
+                    },
+                    move |_window: &mut Window, cx: &mut App| {
+                        let _ = cancel_handle.update(cx, |app, cx| app.request_cancel(cx));
+                    },
+                    move |path: String, line: Option<u32>, _window: &mut Window, cx: &mut App| {
+                        let _ =
+                            open_handle.update(cx, |app, cx| app.open_in_editor(&path, line, cx));
+                    },
+                    &tokens,
+                    &gpui_theme,
+                )
+            });
+
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h(px(0.0)).w_full().child(timeline))
+                .children(approval)
+                .child(composer)
+                .into_any_element()
+        };
+
         let column = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
+            .bg(tokens.canvas)
             .child(top_bar)
-            .child(div().flex_1().min_h(px(0.0)).w_full().child(timeline))
-            .children(approval)
-            .child(composer);
+            .child(main_area);
 
+        let app_handle = cx.weak_entity();
         div()
             .id("quench-root")
             .key_context("Quench")
             .track_focus(&self.focus_handle)
             .on_action(move |_: &CancelTurn, _window, cx| {
                 let _ = app_handle.update(cx, |app, cx| {
-                    app.request_cancel(cx);
+                    app.on_escape_action(cx);
                 });
             })
             .relative()
             .flex()
             .flex_row()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(tokens.canvas)
+            .text_color(tokens.text_primary)
             .children(sidebar)
             .child(column)
             .children(worktree_panel)

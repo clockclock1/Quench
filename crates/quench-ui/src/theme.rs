@@ -1,0 +1,436 @@
+//! Centralized Claude-inspired warm design system (`WarmDark` & `WarmLight`).
+//!
+//! Every colour hex, spacing step, radius and typography token lives here so individual views
+//! never hardcode `rgb(...)` values or invent ad-hoc borders. Calling [`apply_to_gpui`] projects
+//! the active palette onto `gpui_kit::component::theme::Theme` and `gpui-base` (`TextView`,
+//! `Input`, `Textarea`, scrollbars).
+
+use gpui_kit::component::text::TextViewStyle;
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::{App, HighlightStyle, Hsla, StyleRefinement, Styled as _, px, rems, rgb};
+use quench_core::AgentState;
+
+use crate::state::{DiffLineKind, SidebarStatus, ToolCardStatus, UiThemeMode};
+
+/// Layout dimensions shared across the workbench shell.
+pub const SIDEBAR_WIDTH: f32 = 248.0;
+/// Minimal top bar height.
+pub const TOP_BAR_HEIGHT: f32 = 46.0;
+/// Centered reading column width used by the timeline, inline approvals and composer.
+pub const CONTENT_MAX_WIDTH: f32 = 780.0;
+/// Horizontal padding inside the centered column.
+pub const CONTENT_PX: f32 = 24.0;
+/// Vertical gap between distinct user / assistant message groups.
+pub const MESSAGE_GAP: f32 = 20.0;
+/// Tight vertical gap between consecutive tool-call step rows.
+pub const TOOL_STACK_GAP: f32 = 4.0;
+/// Single-line tool-call step height.
+pub const TOOL_ROW_HEIGHT: f32 = 32.0;
+/// Sidebar session row height.
+pub const SESSION_ROW_HEIGHT: f32 = 36.0;
+/// Sidebar horizontal padding.
+pub const SIDEBAR_PX: f32 = 10.0;
+/// Bottom breathing space under the floating composer.
+pub const COMPOSER_BOTTOM_MARGIN: f32 = 16.0;
+/// Height of the bottom toolbar inside the composer capsule.
+pub const COMPOSER_TOOLBAR_HEIGHT: f32 = 32.0;
+/// Diameter of the primary Send / Stop circle button.
+pub const SEND_BUTTON_SIZE: f32 = 32.0;
+/// Left accent bar thickness on inline approval cards.
+pub const APPROVAL_ACCENT_BAR_WIDTH: f32 = 3.0;
+/// Maximum scroll height for expanded inline approval diffs / previews.
+pub const APPROVAL_MAX_BODY_HEIGHT: f32 = 320.0;
+
+/// Corner radii.
+pub const COMPOSER_RADIUS: f32 = 18.0;
+pub const USER_BUBBLE_RADIUS: f32 = 16.0;
+pub const CARD_RADIUS: f32 = 12.0;
+pub const CODE_BLOCK_RADIUS: f32 = 10.0;
+pub const ITEM_RADIUS: f32 = 8.0;
+pub const PILL_RADIUS: f32 = 999.0;
+
+/// Typography sizes (in px).
+pub const TEXT_BODY_PX: f32 = 15.0;
+pub const TEXT_UI_PX: f32 = 13.0;
+pub const TEXT_SMALL_PX: f32 = 12.0;
+pub const TEXT_MONO_PX: f32 = 12.5;
+pub const ASSISTANT_LINE_HEIGHT_REMS: f32 = 1.65;
+
+/// Semantic palette hex codes (kept in `u32` so pure-Rust tests can assert exact contrast & values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaletteHex {
+    pub canvas: u32,
+    pub sidebar: u32,
+    pub surface: u32,
+    pub surface_deep: u32,
+    pub user_bubble: u32,
+    pub hover: u32,
+    pub border: u32,
+    pub border_focus: u32,
+    pub text_primary: u32,
+    pub text_secondary: u32,
+    pub text_muted: u32,
+    pub accent: u32,
+    pub accent_hover: u32,
+    pub accent_fg: u32,
+    pub diff_surface: u32,
+    pub diff_add_bg: u32,
+    pub diff_add_fg: u32,
+    pub diff_del_bg: u32,
+    pub diff_del_fg: u32,
+    pub diff_hunk_fg: u32,
+    pub status_running: u32,
+    pub status_approval: u32,
+    pub status_error: u32,
+    pub status_idle: u32,
+    pub status_ok: u32,
+    pub stop_bg: u32,
+    pub stop_fg: u32,
+}
+
+/// Warm Charcoal Dark palette (default, Claude Dark inspired).
+pub const WARM_DARK_HEX: PaletteHex = PaletteHex {
+    canvas: 0x262624,
+    sidebar: 0x1F1F1D,
+    surface: 0x30302E,
+    surface_deep: 0x1C1C1A,
+    user_bubble: 0x30302E,
+    hover: 0x383835,
+    border: 0x3D3D3A,
+    border_focus: 0x5A5852,
+    text_primary: 0xECEBE4,
+    text_secondary: 0xA3A198,
+    text_muted: 0x73716A,
+    accent: 0xD97757,
+    accent_hover: 0xE08668,
+    accent_fg: 0xFFFFFF,
+    diff_surface: 0x1F1F1D,
+    diff_add_bg: 0x1E2D24,
+    diff_add_fg: 0x8CD1A4,
+    diff_del_bg: 0x332020,
+    diff_del_fg: 0xE58E8E,
+    diff_hunk_fg: 0xA3A198,
+    status_running: 0xD97757,
+    status_approval: 0xD4A359,
+    status_error: 0xD96B6B,
+    status_idle: 0x6E6C66,
+    status_ok: 0x8CD1A4,
+    stop_bg: 0x3D3D3A,
+    stop_fg: 0xECEBE4,
+};
+
+/// Warm Parchment Light palette (Claude Light inspired).
+pub const WARM_LIGHT_HEX: PaletteHex = PaletteHex {
+    canvas: 0xFAF9F5,
+    sidebar: 0xF4F3EE,
+    surface: 0xFFFFFF,
+    surface_deep: 0xF0EFE9,
+    user_bubble: 0xF0EFE9,
+    hover: 0xEAE8E0,
+    border: 0xE5E4DC,
+    border_focus: 0xC6C4BA,
+    text_primary: 0x1F1E1D,
+    text_secondary: 0x6B6962,
+    text_muted: 0x99968E,
+    accent: 0xD97757,
+    accent_hover: 0xC96848,
+    accent_fg: 0xFFFFFF,
+    diff_surface: 0xF4F3EE,
+    diff_add_bg: 0xE6F2EA,
+    diff_add_fg: 0x1E6B3A,
+    diff_del_bg: 0xFBE9E8,
+    diff_del_fg: 0xA83834,
+    diff_hunk_fg: 0x6B6962,
+    status_running: 0xD97757,
+    status_approval: 0xC28A2E,
+    status_error: 0xC94F4F,
+    status_idle: 0x9E9B92,
+    status_ok: 0x2F7D4E,
+    stop_bg: 0xE5E4DC,
+    stop_fg: 0x1F1E1D,
+};
+
+/// Resolved `Hsla` design tokens for a [`UiThemeMode`].
+#[derive(Debug, Clone)]
+pub struct ThemeTokens {
+    pub mode: UiThemeMode,
+    pub hex: PaletteHex,
+    pub canvas: Hsla,
+    pub sidebar: Hsla,
+    pub surface: Hsla,
+    pub surface_deep: Hsla,
+    pub user_bubble: Hsla,
+    pub hover: Hsla,
+    pub border: Hsla,
+    pub border_focus: Hsla,
+    pub text_primary: Hsla,
+    pub text_secondary: Hsla,
+    pub text_muted: Hsla,
+    pub accent: Hsla,
+    pub accent_hover: Hsla,
+    pub accent_fg: Hsla,
+    pub diff_surface: Hsla,
+    pub diff_add_bg: Hsla,
+    pub diff_add_fg: Hsla,
+    pub diff_del_bg: Hsla,
+    pub diff_del_fg: Hsla,
+    pub diff_hunk_fg: Hsla,
+    pub status_running: Hsla,
+    pub status_approval: Hsla,
+    pub status_error: Hsla,
+    pub status_idle: Hsla,
+    pub status_ok: Hsla,
+    pub stop_bg: Hsla,
+    pub stop_fg: Hsla,
+    pub scrim: Hsla,
+    pub accent_tint: Hsla,
+}
+
+impl ThemeTokens {
+    /// Returns the full semantic token set for `mode`.
+    pub fn for_mode(mode: UiThemeMode) -> Self {
+        let hex = palette_hex(mode);
+        let dark = mode.is_dark();
+        let scrim: Hsla = rgb(if dark { 0x141413 } else { 0x1F1E1D }).into();
+        let accent: Hsla = rgb(hex.accent).into();
+        Self {
+            mode,
+            hex,
+            canvas: rgb(hex.canvas).into(),
+            sidebar: rgb(hex.sidebar).into(),
+            surface: rgb(hex.surface).into(),
+            surface_deep: rgb(hex.surface_deep).into(),
+            user_bubble: rgb(hex.user_bubble).into(),
+            hover: rgb(hex.hover).into(),
+            border: rgb(hex.border).into(),
+            border_focus: rgb(hex.border_focus).into(),
+            text_primary: rgb(hex.text_primary).into(),
+            text_secondary: rgb(hex.text_secondary).into(),
+            text_muted: rgb(hex.text_muted).into(),
+            accent,
+            accent_hover: rgb(hex.accent_hover).into(),
+            accent_fg: rgb(hex.accent_fg).into(),
+            diff_surface: rgb(hex.diff_surface).into(),
+            diff_add_bg: rgb(hex.diff_add_bg).into(),
+            diff_add_fg: rgb(hex.diff_add_fg).into(),
+            diff_del_bg: rgb(hex.diff_del_bg).into(),
+            diff_del_fg: rgb(hex.diff_del_fg).into(),
+            diff_hunk_fg: rgb(hex.diff_hunk_fg).into(),
+            status_running: rgb(hex.status_running).into(),
+            status_approval: rgb(hex.status_approval).into(),
+            status_error: rgb(hex.status_error).into(),
+            status_idle: rgb(hex.status_idle).into(),
+            status_ok: rgb(hex.status_ok).into(),
+            stop_bg: rgb(hex.stop_bg).into(),
+            stop_fg: rgb(hex.stop_fg).into(),
+            scrim: scrim.opacity(if dark { 0.62 } else { 0.36 }),
+            accent_tint: accent.opacity(if dark { 0.14 } else { 0.12 }),
+        }
+    }
+
+    /// Low-saturation status dot colour for a sidebar session state.
+    pub fn sidebar_status_color(&self, status: SidebarStatus) -> Hsla {
+        match status {
+            SidebarStatus::Idle => self.status_idle,
+            SidebarStatus::Running => self.status_running,
+            SidebarStatus::AwaitingApproval => self.status_approval,
+            SidebarStatus::Error => self.status_error,
+        }
+    }
+
+    /// Low-saturation status colour for an [`AgentState`].
+    pub fn agent_state_color(&self, state: AgentState) -> Hsla {
+        match state {
+            AgentState::Idle => self.status_idle,
+            AgentState::Thinking | AgentState::ExecutingTool => self.status_running,
+            AgentState::AwaitingApproval => self.status_approval,
+            AgentState::Cancelling => self.status_error,
+        }
+    }
+
+    /// Low-saturation status colour for a [`ToolCardStatus`].
+    pub fn tool_status_color(&self, status: ToolCardStatus) -> Hsla {
+        match status {
+            ToolCardStatus::PendingApproval => self.status_approval,
+            ToolCardStatus::Running => self.status_running,
+            ToolCardStatus::Succeeded => self.status_ok,
+            ToolCardStatus::Failed => self.status_error,
+            ToolCardStatus::Rejected | ToolCardStatus::Cancelled => self.status_idle,
+        }
+    }
+
+    /// Foreground colour of one unified diff line.
+    pub fn diff_line_fg(&self, kind: DiffLineKind) -> Hsla {
+        match kind {
+            DiffLineKind::Header => self.text_primary,
+            DiffLineKind::Hunk => self.diff_hunk_fg,
+            DiffLineKind::Added => self.diff_add_fg,
+            DiffLineKind::Removed => self.diff_del_fg,
+            DiffLineKind::Context => self.text_secondary,
+        }
+    }
+
+    /// Optional background highlight of one unified diff line.
+    pub fn diff_line_bg(&self, kind: DiffLineKind) -> Option<Hsla> {
+        match kind {
+            DiffLineKind::Added => Some(self.diff_add_bg),
+            DiffLineKind::Removed => Some(self.diff_del_bg),
+            _ => None,
+        }
+    }
+}
+
+/// Returns the pure-integer palette hex values for `mode` (GPUI-independent for unit testing).
+pub const fn palette_hex(mode: UiThemeMode) -> PaletteHex {
+    match mode {
+        UiThemeMode::WarmDark => WARM_DARK_HEX,
+        UiThemeMode::WarmLight => WARM_LIGHT_HEX,
+    }
+}
+
+/// Rich-text / Markdown [`TextViewStyle`] tuned for the warm Claude reading column.
+pub fn text_view_style(tokens: &ThemeTokens, gpui_theme: &Theme) -> TextViewStyle {
+    let code_block = StyleRefinement::default()
+        .bg(tokens.surface_deep)
+        .border_1()
+        .border_color(tokens.border.opacity(0.6))
+        .rounded(px(CODE_BLOCK_RADIUS));
+
+    TextViewStyle {
+        paragraph_gap: rems(0.75),
+        highlight_theme: gpui_theme.highlight_theme.clone(),
+        code_block,
+        inline_code: HighlightStyle {
+            background_color: Some(tokens.surface_deep),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Synchronizes `mode` onto `gpui-kit`'s global `Theme` and Base layer (`TextView`, inputs, scrollbars).
+pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
+    let target_mode = if mode.is_dark() {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    Theme::change(target_mode, None, cx);
+
+    let tokens = ThemeTokens::for_mode(mode);
+    Theme::update(cx, |theme| {
+        theme.radius = px(ITEM_RADIUS);
+        theme.radius_lg = px(CARD_RADIUS);
+
+        let c = &mut theme.colors;
+        c.background = tokens.canvas;
+        c.foreground = tokens.text_primary;
+        c.muted = tokens.surface;
+        c.muted_foreground = tokens.text_secondary;
+        c.popover = tokens.surface;
+        c.popover_foreground = tokens.text_primary;
+        c.accent = tokens.hover;
+        c.accent_foreground = tokens.text_primary;
+        c.border = tokens.border;
+        c.input = tokens.border;
+        c.ring = tokens.accent;
+        c.caret = tokens.accent;
+        c.selection = tokens.accent.opacity(0.24);
+
+        c.primary = tokens.accent;
+        c.primary_hover = tokens.accent_hover;
+        c.primary_active = tokens.accent_hover;
+        c.primary_foreground = tokens.accent_fg;
+
+        c.secondary = tokens.surface;
+        c.secondary_hover = tokens.hover;
+        c.secondary_active = tokens.hover;
+        c.secondary_foreground = tokens.text_primary;
+
+        c.sidebar = tokens.sidebar;
+        c.sidebar_foreground = tokens.text_primary;
+        c.sidebar_accent = tokens.hover;
+        c.sidebar_accent_foreground = tokens.text_primary;
+        c.sidebar_border = tokens.border;
+        c.sidebar_primary = tokens.accent;
+        c.sidebar_primary_foreground = tokens.accent_fg;
+
+        c.warning = tokens.status_approval;
+        c.warning_foreground = tokens.text_primary;
+        c.info = tokens.accent;
+        c.info_foreground = tokens.text_primary;
+        c.success = tokens.status_ok;
+        c.success_foreground = tokens.text_primary;
+        c.danger = tokens.status_error;
+        c.danger_hover = tokens.status_error;
+        c.danger_active = tokens.status_error;
+        c.danger_foreground = tokens.accent_fg;
+        c.link = tokens.accent;
+        c.link_hover = tokens.accent_hover;
+        c.link_active = tokens.accent_hover;
+
+        c.scrollbar = tokens.canvas.opacity(0.0);
+        c.scrollbar_thumb = tokens.border;
+        c.scrollbar_thumb_hover = tokens.text_muted;
+        c.overlay = tokens.scrim;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_dark_palette_matches_claude_charcoal_spec() {
+        let p = palette_hex(UiThemeMode::WarmDark);
+        assert_eq!(p.canvas, 0x262624);
+        assert_eq!(p.sidebar, 0x1F1F1D);
+        assert_eq!(p.surface, 0x30302E);
+        assert_eq!(p.user_bubble, 0x30302E);
+        assert_eq!(p.hover, 0x383835);
+        assert_eq!(p.border, 0x3D3D3A);
+        assert_eq!(p.text_primary, 0xECEBE4);
+        assert_eq!(p.text_secondary, 0xA3A198);
+        assert_eq!(p.text_muted, 0x73716A);
+        assert_eq!(p.accent, 0xD97757);
+        assert_eq!(p.accent_hover, 0xE08668);
+        assert_eq!(p.diff_add_bg, 0x1E2D24);
+        assert_eq!(p.diff_add_fg, 0x8CD1A4);
+        assert_eq!(p.diff_del_bg, 0x332020);
+        assert_eq!(p.diff_del_fg, 0xE58E8E);
+        assert_eq!(p.status_running, 0xD97757);
+        assert_eq!(p.status_approval, 0xD4A359);
+        assert_eq!(p.status_error, 0xD96B6B);
+        assert_eq!(p.status_idle, 0x6E6C66);
+    }
+
+    #[test]
+    fn warm_light_palette_matches_claude_cream_spec() {
+        let p = palette_hex(UiThemeMode::WarmLight);
+        assert_eq!(p.canvas, 0xFAF9F5);
+        assert_eq!(p.sidebar, 0xF4F3EE);
+        assert_eq!(p.surface, 0xFFFFFF);
+        assert_eq!(p.user_bubble, 0xF0EFE9);
+        assert_eq!(p.border, 0xE5E4DC);
+        assert_eq!(p.text_primary, 0x1F1E1D);
+        assert_eq!(p.text_secondary, 0x6B6962);
+        assert_eq!(p.accent, 0xD97757);
+    }
+
+    #[test]
+    fn status_colours_remain_distinct_across_both_themes() {
+        for mode in [UiThemeMode::WarmDark, UiThemeMode::WarmLight] {
+            let tokens = ThemeTokens::for_mode(mode);
+            let colors = [
+                tokens.sidebar_status_color(SidebarStatus::Idle),
+                tokens.sidebar_status_color(SidebarStatus::Running),
+                tokens.sidebar_status_color(SidebarStatus::AwaitingApproval),
+                tokens.sidebar_status_color(SidebarStatus::Error),
+            ];
+            let mut formatted: Vec<String> = colors.iter().map(|c| format!("{c:?}")).collect();
+            formatted.sort();
+            formatted.dedup();
+            assert_eq!(formatted.len(), colors.len());
+        }
+    }
+}

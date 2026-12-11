@@ -1,12 +1,7 @@
-//! Region 5 — the worktree diff and merge panel.
+//! Side sheet for reviewing a worktree diff and safely merging back to its base branch.
 //!
-//! Opened from the `⎇ <branch>` badge in the top bar. It shows the per-file diff summary the
-//! kernel already computed ([`WorktreeDiffSummary`]), the merge strategy / auto-commit / cleanup
-//! switches, and a two-step **Merge into <base>** button: the first click arms the request, the
-//! second one actually sends `BridgeCommand::MergeWorktree` from [`crate::QuenchApp`].
-//!
-//! Every git command runs on the background runtime thread, so this module only renders the
-//! snapshot it is handed and reports intents through closures.
+//! Styled with [`ThemeTokens`] so it blends cleanly with the main warm canvas while retaining
+//! two-step confirmation, Squash / Merge Commit toggle, conflict file lists and manual fallback.
 
 use std::rc::Rc;
 
@@ -15,14 +10,14 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::theme::Theme;
 use gpui_kit::{
-    App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString, Styled,
-    Window, div, px,
+    App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, div, px,
 };
+use quench_core::{MergeStrategy, WorktreeDiffSummary};
 
 use crate::state::WorktreeMergeFeedback;
-use quench_core::{MergeStrategy, WorktreeDiffSummary};
+use crate::theme::{CARD_RADIUS, ITEM_RADIUS, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens};
 
 /// Everything the panel renders, snapshotted from [`crate::state::WorkbenchState`].
 #[derive(Debug, Clone)]
@@ -45,11 +40,11 @@ pub struct WorktreePanelView {
     pub feedback: Option<WorktreeMergeFeedback>,
 }
 
-/// Human readable name of a merge strategy.
+/// Human-readable name of a merge strategy.
 pub fn strategy_label(strategy: &MergeStrategy) -> &'static str {
     match strategy {
         MergeStrategy::Squash => "Squash into one commit",
-        MergeStrategy::MergeCommit => "Keep the merge commit",
+        MergeStrategy::MergeCommit => "Keep merge commit",
     }
 }
 
@@ -68,10 +63,10 @@ pub fn default_commit_message(branch: &str, base_branch: &str) -> String {
     format!("merge worktree {branch} into {base_branch}")
 }
 
-/// A feedback message, independent of any theme.
+/// Feedback text independent of any theme.
 pub fn feedback_text(feedback: &Option<WorktreeMergeFeedback>, confirm_pending: bool) -> String {
     match feedback {
-        None if confirm_pending => "Click Merge again to confirm.".to_string(),
+        None if confirm_pending => "Click Confirm to merge back into base branch.".to_string(),
         None => String::new(),
         Some(WorktreeMergeFeedback::Merged(result)) => {
             let commit = result.merge_commit.as_str();
@@ -100,7 +95,7 @@ pub fn feedback_text(feedback: &Option<WorktreeMergeFeedback>, confirm_pending: 
             branch,
             conflicts,
         }) => format!(
-            "conflict merging {branch} into {base_branch}: {} file(s)\n{}",
+            "Conflict merging {branch} into {base_branch} (aborted cleanly): {} file(s)\n{}",
             conflicts.len(),
             conflicts.join("\n")
         ),
@@ -108,19 +103,19 @@ pub fn feedback_text(feedback: &Option<WorktreeMergeFeedback>, confirm_pending: 
     }
 }
 
-/// The colour of a feedback message.
+/// Low-saturation colour of a feedback message.
 pub fn feedback_color(
     feedback: &Option<WorktreeMergeFeedback>,
     confirm_pending: bool,
-    theme: &Theme,
+    tokens: &ThemeTokens,
 ) -> Hsla {
     match feedback {
-        None if confirm_pending => theme.warning,
-        None => theme.muted_foreground,
-        Some(WorktreeMergeFeedback::Merged(_)) => theme.success,
-        Some(WorktreeMergeFeedback::MainDirty { .. }) => theme.warning,
+        None if confirm_pending => tokens.status_approval,
+        None => tokens.text_muted,
+        Some(WorktreeMergeFeedback::Merged(_)) => tokens.status_ok,
+        Some(WorktreeMergeFeedback::MainDirty { .. }) => tokens.status_approval,
         Some(WorktreeMergeFeedback::Conflict { .. }) | Some(WorktreeMergeFeedback::Failed(_)) => {
-            theme.danger
+            tokens.status_error
         }
     }
 }
@@ -155,47 +150,72 @@ fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Renders the worktree panel.
+/// Renders the worktree merge sheet.
 pub fn render(
     view: WorktreePanelView,
     commit_message: Entity<InputState>,
     actions: WorktreePanelActions,
-    theme: &Theme,
+    tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let theme = theme.clone();
     let actions = Rc::new(actions);
     let message = feedback_text(&view.feedback, view.confirm_pending);
-    let message_color = feedback_color(&view.feedback, view.confirm_pending, &theme);
+    let message_color = feedback_color(&view.feedback, view.confirm_pending, tokens);
 
-    let mut files = div().flex().flex_col().gap_1().w_full();
+    let mut files = div().flex().flex_col().gap(px(4.0)).w_full();
     if let Some(diff) = &view.diff {
-        for file in &diff.files {
+        if diff.files.is_empty() {
             files = files.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        Label::new(SharedString::from(format!("{} {}", file.status, file.path)))
-                            .text_xs(),
-                    )
-                    .child(
-                        Label::new(SharedString::from(format!(
-                            "+{} −{}",
-                            file.insertions, file.deletions
-                        )))
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                    ),
+                Label::new("No file changes ahead of base branch")
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.text_muted),
             );
+        } else {
+            for file in &diff.files {
+                files = files.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .child(
+                            div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                                Label::new(SharedString::from(format!(
+                                    "{} {}",
+                                    file.status, file.path
+                                )))
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_primary),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .gap(px(4.0))
+                                .child(
+                                    Label::new(SharedString::from(format!("+{}", file.insertions)))
+                                        .text_size(px(TEXT_SMALL_PX))
+                                        .text_color(tokens.diff_add_fg),
+                                )
+                                .child(
+                                    Label::new(SharedString::from(format!("−{}", file.deletions)))
+                                        .text_size(px(TEXT_SMALL_PX))
+                                        .text_color(tokens.diff_del_fg),
+                                ),
+                        ),
+                );
+            }
         }
     } else {
         files = files.child(
-            Label::new("No diff loaded yet")
-                .text_xs()
-                .text_color(theme.muted_foreground),
+            Label::new("Loading diff…")
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
         );
     }
 
@@ -205,13 +225,13 @@ pub fn render(
         MergeStrategy::MergeCommit => MergeStrategy::Squash,
     };
     let merge_label = if view.confirm_pending {
-        format!("Confirm merge into {}", view.base_branch)
+        format!("Confirm merge → {}", view.base_branch)
     } else {
         format!("Merge into {}", view.base_branch)
     };
     let summary = match &view.diff {
         Some(diff) => diff_summary(diff),
-        None => "diff not loaded".to_string(),
+        None => "Diff pending".to_string(),
     };
 
     div()
@@ -219,23 +239,28 @@ pub fn render(
         .flex_none()
         .flex()
         .flex_col()
-        .gap_2()
-        .w(px(360.0))
-        .p(px(12.0))
+        .gap(px(10.0))
+        .w(px(340.0))
+        .h_full()
+        .p(px(14.0))
         .border_l_1()
-        .border_color(theme.border)
-        .bg(theme.background)
+        .border_color(tokens.border.opacity(0.6))
+        .bg(tokens.sidebar)
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(Label::new(SharedString::from(format!("⎇ {}", view.branch))).text_sm())
+                .child(
+                    Label::new(SharedString::from(format!("⎇ {}", view.branch)))
+                        .text_size(px(TEXT_UI_PX))
+                        .text_color(tokens.text_primary),
+                )
                 .child({
                     let actions = actions.clone();
                     Button::new("worktree-close")
-                        .label("Close")
+                        .label("×")
                         .small()
                         .ghost()
                         .on_click(move |_, window, cx| call(&actions.close, window, cx))
@@ -243,16 +268,20 @@ pub fn render(
         )
         .child(
             Label::new(SharedString::from(summary))
-                .text_xs()
-                .text_color(theme.muted_foreground),
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_secondary),
         )
         .child(
             div()
+                .id("worktree-files-scroll")
                 .flex()
                 .flex_col()
-                .gap_1()
-                .max_h(px(240.0))
-                .overflow_hidden()
+                .gap(px(4.0))
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .p(px(8.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface)
                 .child(files),
         )
         .child(
@@ -260,7 +289,7 @@ pub fn render(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap(px(6.0))
                 .child({
                     let actions = actions.clone();
                     Button::new("worktree-refresh")
@@ -276,7 +305,7 @@ pub fn render(
                         .label(SharedString::from(strategy_button_label))
                         .small()
                         .outline()
-                        .tooltip("Switch the merge strategy")
+                        .tooltip("Switch merge strategy")
                         .on_click(move |_, window, cx| {
                             if let Some(action) = &actions.set_strategy {
                                 action(strategy.clone(), window, cx);
@@ -289,8 +318,13 @@ pub fn render(
                 .flex()
                 .flex_row()
                 .items_center()
+                .justify_between()
                 .gap_2()
-                .child(Label::new("Commit worktree changes first").text_xs())
+                .child(
+                    Label::new("Auto-commit dirty worktree")
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary),
+                )
                 .child({
                     let actions = actions.clone();
                     Switch::new("worktree-auto-commit")
@@ -305,8 +339,13 @@ pub fn render(
                 .flex()
                 .flex_row()
                 .items_center()
+                .justify_between()
                 .gap_2()
-                .child(Label::new("Remove the worktree after merge").text_xs())
+                .child(
+                    Label::new("Clean up worktree after merge")
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary),
+                )
                 .child({
                     let actions = actions.clone();
                     Switch::new("worktree-cleanup")
@@ -318,11 +357,11 @@ pub fn render(
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(4.0))
                 .child(
                     Label::new("Commit message")
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary),
                 )
                 .child(Input::new(&commit_message)),
         )
@@ -330,8 +369,9 @@ pub fn render(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
-                .gap_2()
+                .gap(px(6.0))
                 .child({
                     let actions = actions.clone();
                     Button::new("worktree-merge")
@@ -357,16 +397,25 @@ pub fn render(
                         .on_click(move |_, window, cx| call(&actions.copy_git_command, window, cx))
                 }),
         )
-        .child(
-            Label::new(SharedString::from(message))
-                .text_xs()
-                .text_color(message_color),
-        )
+        .children((!message.is_empty()).then(|| {
+            div()
+                .p(px(8.0))
+                .rounded(px(ITEM_RADIUS))
+                .bg(tokens.surface)
+                .border_1()
+                .border_color(message_color.opacity(0.45))
+                .child(
+                    Label::new(SharedString::from(message))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(message_color),
+                )
+        }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::UiThemeMode;
     use quench_core::{WorktreeFileStat, WorktreeMergeResult};
 
     fn diff() -> WorktreeDiffSummary {
@@ -413,8 +462,9 @@ mod tests {
 
     #[test]
     fn feedback_text_covers_every_outcome() {
+        let tokens = ThemeTokens::for_mode(UiThemeMode::WarmDark);
         assert!(feedback_text(&None, false).is_empty());
-        assert!(feedback_text(&None, true).contains("confirm"));
+        assert!(feedback_text(&None, true).contains("Confirm"));
 
         let merged = WorktreeMergeFeedback::Merged(WorktreeMergeResult {
             base_branch: "main".to_string(),
@@ -424,10 +474,14 @@ mod tests {
             changed_files: 3,
             cleaned_up: true,
         });
-        let text = feedback_text(&Some(merged), false);
+        let text = feedback_text(&Some(merged.clone()), false);
         assert!(text.contains("0123456789ab"), "{text}");
         assert!(!text.contains("0123456789abcdef"), "{text}");
         assert!(text.contains("worktree removed"), "{text}");
+        assert_eq!(
+            feedback_color(&Some(merged), false, &tokens),
+            tokens.status_ok
+        );
 
         let dirty = WorktreeMergeFeedback::MainDirty {
             path: "/repo".to_string(),

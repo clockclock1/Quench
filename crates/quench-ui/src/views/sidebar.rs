@@ -1,11 +1,9 @@
-//! Region 0 — the collapsible session sidebar.
+//! Serene 248px collapsible session rail.
 //!
-//! Lists every persisted session with its live status light, lets the user create a normal or
-//! isolated (`git worktree`) session, select one, rename it inline and delete it. A delete that
-//! would drop uncommitted worktree changes stops here and asks for a forced confirmation.
-//!
-//! The module renders a plain snapshot of [`WorkbenchState`] and reports intents through
-//! [`SidebarActions`]; it never talks to the kernel, the disk or the git binary.
+//! Top action row: a full-width rounded `+ New chat` button paired with a compact `+ ⎇` worktree
+//! icon button. Each 36px session row displays only a small status dot, a single-line truncated
+//! title and an optional tiny worktree branch glyph; rename (`✎`) and delete (`×`) buttons remain
+//! hidden until the row is hovered or active.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -15,22 +13,25 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::theme::Theme;
 use gpui_kit::{
     App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled, Window, div, px, rgb,
+    StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use quench_core::{SessionId, SessionMeta};
 
 use crate::state::{DirtyDeletePrompt, SidebarStatus, WorkbenchState};
+use crate::theme::{
+    CARD_RADIUS, ITEM_RADIUS, SESSION_ROW_HEIGHT, SIDEBAR_PX, SIDEBAR_WIDTH, TEXT_SMALL_PX,
+    TEXT_UI_PX, ThemeTokens,
+};
 
-/// Width of the expanded sidebar.
-pub const SIDEBAR_WIDTH: f32 = 256.0;
+/// Expanded width of the left session rail (re-exported for callers/tests).
+pub const SIDEBAR_WIDTH_PX: f32 = SIDEBAR_WIDTH;
 
-/// Longest branch label rendered before it is abbreviated with an ellipsis.
+/// Longest branch label rendered in auxiliary helpers before ellipsis.
 pub const MAX_BRANCH_CHARS: usize = 18;
 
-/// Human readable label of a sidebar status light.
+/// Human-readable label of a sidebar status light.
 pub fn sidebar_status_label(status: SidebarStatus) -> &'static str {
     match status {
         SidebarStatus::Idle => "idle",
@@ -40,17 +41,12 @@ pub fn sidebar_status_label(status: SidebarStatus) -> &'static str {
     }
 }
 
-/// Colour of a sidebar status light: green idle, blue running, amber approval, red error.
-pub fn sidebar_status_color(status: SidebarStatus) -> Hsla {
-    match status {
-        SidebarStatus::Idle => rgb(0x22c55e).into(),
-        SidebarStatus::Running => rgb(0x3b82f6).into(),
-        SidebarStatus::AwaitingApproval => rgb(0xf59e0b).into(),
-        SidebarStatus::Error => rgb(0xef4444).into(),
-    }
+/// Low-saturation status dot colour resolved from [`ThemeTokens`].
+pub fn sidebar_status_color(status: SidebarStatus, tokens: &ThemeTokens) -> Hsla {
+    tokens.sidebar_status_color(status)
 }
 
-/// Abbreviates a worktree branch for the compact `⎇` badge.
+/// Abbreviates a worktree branch for compact tooltips/badges.
 pub fn short_branch_label(branch: &str) -> String {
     let trimmed = branch.trim();
     let head: String = trimmed.chars().take(MAX_BRANCH_CHARS).collect();
@@ -61,25 +57,31 @@ pub fn short_branch_label(branch: &str) -> String {
     }
 }
 
-/// Callback invoked by sidebar buttons that need no session identifier.
+/// Whether hover/active inline actions (`✎`, `×`) should appear on a session row.
+pub fn row_actions_visible(active: bool, hovered: bool, renaming: bool) -> bool {
+    !renaming && (active || hovered)
+}
+
+/// Callback invoked by sidebar actions that need no session id.
 pub type SidebarCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Callback invoked by sidebar rows targeting a specific session.
 pub type SessionCallback = Rc<dyn Fn(SessionId, &mut Window, &mut App)>;
 
+/// Hover state callback for one session row (`true` on enter, `false` on leave).
+pub type HoverCallback = Rc<dyn Fn(SessionId, bool, &mut Window, &mut App)>;
+
 /// Callbacks the sidebar reports user intents through.
-///
-/// Every field is an `Rc` so one closure can be attached to any number of session rows.
 #[derive(Clone)]
 pub struct SidebarActions {
-    /// `+ 新会话` — create a session in the primary workspace.
+    /// `+ New chat` — create a session in the primary workspace.
     pub create_normal: SidebarCallback,
-    /// `+ Worktree` — create a session on an isolated git worktree.
+    /// `⎇` — create a session on an isolated git worktree.
     pub create_worktree: SidebarCallback,
-    /// `«` — collapse the sidebar.
-    pub collapse: SidebarCallback,
     /// Select a session.
     pub select: SessionCallback,
+    /// Pointer hover entered/left a row.
+    pub hover: HoverCallback,
     /// Start editing a session title inline.
     pub start_rename: SessionCallback,
     /// Save the edited title.
@@ -94,20 +96,19 @@ pub struct SidebarActions {
     pub cancel_delete: SidebarCallback,
 }
 
-/// A small filled circle used as a status light.
 fn status_dot(color: Hsla) -> impl IntoElement {
-    div().flex_none().size(px(8.0)).rounded_full().bg(color)
+    div().flex_none().size(px(6.5)).rounded_full().bg(color)
 }
 
-/// Renders the session list.
+/// Renders the serene 248px left session rail.
 pub fn render(
     workbench: &WorkbenchState,
     rename_input: Entity<InputState>,
     actions: SidebarActions,
-    theme: &Theme,
+    tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let theme = theme.clone();
     let active = workbench.active_session_id.clone();
+    let hovered = workbench.hovered_session.clone();
     let renaming = workbench.renaming_session.clone();
     let dirty = workbench.dirty_delete_prompt.clone();
 
@@ -118,13 +119,14 @@ pub fn render(
         .flex_1()
         .min_h(px(0.0))
         .w_full()
-        .gap_1()
-        .py(px(6.0))
+        .gap(px(2.0))
+        .py(px(4.0))
         .overflow_y_scroll();
 
     for meta in &workbench.sessions {
         let row_view = RowView {
             active: active.as_ref() == Some(&meta.id),
+            hovered: hovered.as_ref() == Some(&meta.id),
             status: workbench.session_status(&meta.id),
             renaming: renaming.as_ref() == Some(&meta.id),
             dirty: dirty
@@ -137,68 +139,63 @@ pub fn render(
             row_view,
             rename_input.clone(),
             &actions,
-            &theme,
+            tokens,
         ));
     }
 
     if workbench.sessions.is_empty() {
         list = list.child(
-            div().px(px(10.0)).py(px(6.0)).child(
-                Label::new("No sessions yet")
-                    .text_xs()
-                    .text_color(theme.muted_foreground),
+            div().px(px(10.0)).py(px(12.0)).child(
+                Label::new("No conversations yet")
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.text_muted),
             ),
         );
     }
 
     let create_normal = actions.create_normal.clone();
     let create_worktree = actions.create_worktree.clone();
-    let collapse = actions.collapse.clone();
     let worktree_available = workbench.worktree_available;
 
     div()
         .flex_none()
         .flex()
         .flex_col()
-        .w(px(SIDEBAR_WIDTH))
+        .w(px(SIDEBAR_WIDTH_PX))
         .h_full()
+        .px(px(SIDEBAR_PX))
+        .py(px(10.0))
+        .gap_2()
+        .bg(tokens.sidebar)
         .border_r_1()
-        .border_color(theme.border)
-        .bg(theme.muted)
+        .border_color(tokens.border.opacity(0.45))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .gap(px(6.0))
                 .w_full()
-                .px(px(8.0))
-                .py(px(8.0))
-                .border_b_1()
-                .border_color(theme.border)
                 .child(
-                    Button::new("new-session")
-                        .label("+ 新会话")
-                        .small()
-                        .outline()
-                        .on_click(move |_, window, cx| create_normal(window, cx)),
+                    div().flex_1().min_w(px(0.0)).child(
+                        Button::new("new-session")
+                            .label("+ New chat")
+                            .small()
+                            .secondary()
+                            .w_full()
+                            .rounded(px(ITEM_RADIUS))
+                            .on_click(move |_, window, cx| create_normal(window, cx)),
+                    ),
                 )
                 .child(
                     Button::new("new-worktree-session")
-                        .label("+ Worktree")
+                        .label("⎇")
                         .small()
-                        .outline()
+                        .secondary()
+                        .rounded(px(ITEM_RADIUS))
                         .disabled(!worktree_available)
-                        .tooltip("Create the session on an isolated git worktree")
+                        .tooltip("New isolated git worktree session")
                         .on_click(move |_, window, cx| create_worktree(window, cx)),
-                )
-                .child(
-                    Button::new("collapse-sidebar")
-                        .label("«")
-                        .small()
-                        .ghost()
-                        .tooltip("Hide the session list")
-                        .on_click(move |_, window, cx| collapse(window, cx)),
                 ),
         )
         .child(list)
@@ -206,85 +203,78 @@ pub fn render(
 
 struct RowView {
     active: bool,
+    hovered: bool,
     status: SidebarStatus,
     renaming: bool,
     dirty: Option<DirtyDeletePrompt>,
 }
 
-/// One session row plus, when it is waiting for one, its dirty-worktree confirmation.
 fn session_row(
     meta: &SessionMeta,
     row_view: RowView,
     rename_input: Entity<InputState>,
     actions: &SidebarActions,
-    theme: &Theme,
+    tokens: &ThemeTokens,
 ) -> Stateful<gpui_kit::Div> {
     let RowView {
         active,
+        hovered,
         status,
         renaming,
         dirty,
     } = row_view;
     let id = meta.id.clone();
-    let muted = theme.muted_foreground;
-    let background = if active { theme.accent } else { theme.muted };
+
+    let background = if active {
+        tokens.surface
+    } else if hovered {
+        tokens.hover
+    } else {
+        tokens.sidebar
+    };
+    let hover_bg = tokens.hover;
 
     let select = actions.select.clone();
     let select_id = id.clone();
+    let hover_cb = actions.hover.clone();
+    let hover_id = id.clone();
     let mut row = div()
         .id(SharedString::from(format!("session-{}", meta.id.as_str())))
         .flex()
         .flex_col()
         .gap_1()
         .w_full()
-        .px(px(8.0))
-        .py(px(6.0))
-        .rounded(theme.radius)
+        .rounded(px(ITEM_RADIUS))
         .bg(background)
+        .hover(move |style| style.bg(hover_bg))
+        .on_hover(move |is_hovered, window, cx| {
+            hover_cb(hover_id.clone(), *is_hovered, window, cx);
+        })
         .cursor_pointer()
         .on_click(move |_, window, cx| select(select_id.clone(), window, cx));
 
-    let mut head = div()
+    let dot = status_dot(sidebar_status_color(status, tokens));
+    let mut line = div()
         .flex()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap(px(8.0))
         .w_full()
-        .child(status_dot(sidebar_status_color(status)))
-        .child({
-            let mut column = div().flex_1().min_w(px(0.0)).flex().flex_col().gap_1();
-            column = if renaming {
-                column.child(Input::new(&rename_input).small())
-            } else {
-                column.child(
-                    Label::new(meta.title.clone())
-                        .text_sm()
-                        .text_color(theme.foreground),
-                )
-            };
-            if let Some(branch) = meta.worktree_branch.as_deref() {
-                column = column.child(
-                    Label::new(SharedString::from(format!(
-                        "⎇ {}",
-                        short_branch_label(branch)
-                    )))
-                    .text_xs()
-                    .text_color(muted),
-                );
-            }
-            column
-        })
-        .child(
-            Label::new(sidebar_status_label(status))
-                .text_xs()
-                .text_color(muted),
-        );
+        .h(px(SESSION_ROW_HEIGHT))
+        .px(px(8.0))
+        .child(dot);
 
     if renaming {
         let commit = actions.commit_rename.clone();
         let commit_id = id.clone();
         let cancel = actions.cancel_rename.clone();
-        head = head
+        line = line
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(Input::new(&rename_input).small()),
+            )
             .child(
                 Button::new("save-rename")
                     .label("Save")
@@ -294,35 +284,60 @@ fn session_row(
             )
             .child(
                 Button::new("cancel-rename")
-                    .label("Cancel")
+                    .label("×")
                     .small()
                     .ghost()
                     .on_click(move |_, window, cx| cancel(window, cx)),
             );
     } else {
-        let start = actions.start_rename.clone();
-        let start_id = id.clone();
-        let delete = actions.delete.clone();
-        let delete_id = id.clone();
-        head = head
-            .child(
-                Button::new(SharedString::from(format!("rename-{}", meta.id.as_str())))
-                    .label("✎")
-                    .small()
-                    .ghost()
-                    .tooltip("Rename this session")
-                    .on_click(move |_, window, cx| start(start_id.clone(), window, cx)),
-            )
-            .child(
-                Button::new(SharedString::from(format!("delete-{}", meta.id.as_str())))
-                    .label("×")
-                    .small()
-                    .ghost()
-                    .tooltip("Delete this session")
-                    .on_click(move |_, window, cx| delete(delete_id.clone(), window, cx)),
+        let title_color = if active {
+            tokens.text_primary
+        } else {
+            tokens.text_secondary
+        };
+        line = line.child(
+            div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                Label::new(meta.title.clone())
+                    .text_size(px(TEXT_UI_PX))
+                    .text_color(title_color),
+            ),
+        );
+
+        if let Some(branch) = meta.worktree_branch.as_deref() {
+            line = line.child(
+                Label::new("⎇")
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.text_muted)
+                    .secondary(format!("Worktree: {branch}")),
             );
+        }
+
+        if row_actions_visible(active, hovered, renaming) {
+            let start = actions.start_rename.clone();
+            let start_id = id.clone();
+            let delete = actions.delete.clone();
+            let delete_id = id.clone();
+            line = line
+                .child(
+                    Button::new(SharedString::from(format!("rename-{}", meta.id.as_str())))
+                        .label("✎")
+                        .small()
+                        .ghost()
+                        .tooltip("Rename")
+                        .on_click(move |_, window, cx| start(start_id.clone(), window, cx)),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("delete-{}", meta.id.as_str())))
+                        .label("×")
+                        .small()
+                        .ghost()
+                        .tooltip("Delete")
+                        .on_click(move |_, window, cx| delete(delete_id.clone(), window, cx)),
+                );
+        }
     }
-    row = row.child(head);
+
+    row = row.child(line);
 
     if let Some(prompt) = dirty {
         let force = actions.force_delete.clone();
@@ -332,23 +347,23 @@ fn session_row(
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(6.0))
                 .w_full()
-                .p(px(6.0))
-                .rounded(theme.radius)
+                .p(px(8.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface)
                 .border_1()
-                .border_color(theme.danger)
+                .border_color(tokens.status_error.opacity(0.6))
                 .child(
-                    Label::new("Worktree has uncommitted changes")
-                        .text_xs()
-                        .text_color(theme.danger),
+                    Label::new("Uncommitted worktree changes")
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.status_error),
                 )
                 .child(
-                    Label::new(prompt.worktree_path.display().to_string())
-                        .text_xs()
-                        .text_color(muted),
+                    Label::new(prompt.status)
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary),
                 )
-                .child(Label::new(prompt.status).text_xs().text_color(muted))
                 .child(
                     div()
                         .flex()
@@ -356,7 +371,7 @@ fn session_row(
                         .gap_2()
                         .child(
                             Button::new("force-delete")
-                                .label("Force Delete")
+                                .label("Force delete")
                                 .small()
                                 .danger()
                                 .on_click(move |_, window, cx| force(force_id.clone(), window, cx)),
@@ -375,7 +390,7 @@ fn session_row(
     row
 }
 
-/// Resolves the branch badge shown next to a session title, when it has a worktree.
+/// Resolves the branch badge shown for a worktree session, if any.
 pub fn branch_badge(meta: &SessionMeta) -> Option<String> {
     meta.worktree_branch
         .as_deref()
@@ -390,6 +405,7 @@ pub fn dirty_worktree_path(prompt: Option<&DirtyDeletePrompt>) -> Option<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::UiThemeMode;
 
     #[test]
     fn sidebar_status_label_names_every_state() {
@@ -404,6 +420,7 @@ mod tests {
 
     #[test]
     fn sidebar_status_color_is_distinct_per_state() {
+        let tokens = ThemeTokens::for_mode(UiThemeMode::WarmDark);
         let statuses = [
             SidebarStatus::Idle,
             SidebarStatus::Running,
@@ -412,15 +429,23 @@ mod tests {
         ];
         let mut seen = Vec::new();
         for status in statuses {
-            let color = format!("{:?}", sidebar_status_color(status));
+            let color = format!("{:?}", sidebar_status_color(status, &tokens));
             assert!(!seen.contains(&color), "duplicate colour for {status:?}");
             seen.push(color);
         }
         assert_eq!(seen.len(), 4);
         assert_eq!(
-            sidebar_status_color(SidebarStatus::AwaitingApproval),
-            Hsla::from(rgb(0xf59e0b))
+            sidebar_status_color(SidebarStatus::AwaitingApproval, &tokens),
+            tokens.status_approval
         );
+    }
+
+    #[test]
+    fn row_actions_only_appear_on_hover_or_active() {
+        assert!(!row_actions_visible(false, false, false));
+        assert!(row_actions_visible(true, false, false));
+        assert!(row_actions_visible(false, true, false));
+        assert!(!row_actions_visible(true, true, true));
     }
 
     #[test]

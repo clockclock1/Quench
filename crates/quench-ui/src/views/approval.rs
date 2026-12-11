@@ -1,11 +1,8 @@
-//! Region 3 — the human-in-the-loop approval dock.
+//! Inline human-in-the-loop approval & Diff review card centered inside the 780px column.
 //!
-//! Docked directly above the composer whenever [`crate::state::AppState::pending_approval`] is
-//! set. An `ApprovalKind::Diff` request shows the unified diff with added lines green, removed
-//! lines red and hunk headers cyan; an `ApprovalKind::ToolExecution` request shows the command
-//! summary plus the full JSON arguments. Both offer an optional rejection reason and the
-//! Approve / Reject buttons that make the app emit
-//! [`quench_core::UserCommand::RespondApproval`].
+//! Styled as a subtly lifted surface card (`12px` radius, `1px` faint border, `3px` terracotta
+//! left accent strip) rather than a stark bottom dock. Unified diffs display line numbers parsed
+//! from `@@` hunk headers using the palette's low-saturation green/red highlights.
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -14,28 +11,123 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::{
-    App, DefiniteLength, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement as _, Styled, Window, div, px, rgb,
+    App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
-
-use crate::state::{DiffLine, DiffLineKind, parse_unified_diff};
 use quench_core::{ApprovalKind, ApprovalRequest};
 
-/// Added lines: green on green.
-pub const ADDED_BG: u32 = 0x10361f;
-/// Added lines: foreground.
-pub const ADDED_FG: u32 = 0x4ade80;
-/// Removed lines: red on red.
-pub const REMOVED_BG: u32 = 0x3b1414;
-/// Removed lines: foreground.
-pub const REMOVED_FG: u32 = 0xf87171;
-/// Hunk headers (`@@`) are cyan so they stand out from both sides of the diff.
-pub const HUNK_FG: u32 = 0x22d3ee;
+use crate::state::{DiffLine, DiffLineKind, parse_unified_diff};
+use crate::theme::{
+    APPROVAL_ACCENT_BAR_WIDTH, APPROVAL_MAX_BODY_HEIGHT, CARD_RADIUS, CONTENT_MAX_WIDTH,
+    CONTENT_PX, ITEM_RADIUS, TEXT_MONO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens, text_view_style,
+};
 
 /// Longest diff rendered before the list is truncated for display.
 pub const MAX_RENDERED_DIFF_LINES: usize = 2_000;
 
-/// Total line counts of a diff, used for the `+n / -m` badge.
+/// One unified diff row paired with optional old/new line numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberedDiffLine<'a> {
+    pub kind: DiffLineKind,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub text: &'a str,
+}
+
+/// Annotates [`DiffLine`] entries with old/new line numbers parsed from `@@ -a,b +c,d @@` hunks.
+pub fn number_diff_lines<'a>(lines: &'a [DiffLine]) -> Vec<NumberedDiffLine<'a>> {
+    let mut old_cur: Option<usize> = None;
+    let mut new_cur: Option<usize> = None;
+    let mut out = Vec::with_capacity(lines.len());
+
+    for line in lines {
+        match line.kind {
+            DiffLineKind::Hunk => {
+                let (o, n) = parse_hunk_starts(&line.text);
+                old_cur = o;
+                new_cur = n;
+                out.push(NumberedDiffLine {
+                    kind: line.kind,
+                    old_line: None,
+                    new_line: None,
+                    text: &line.text,
+                });
+            }
+            DiffLineKind::Added => {
+                let n = new_cur;
+                if let Some(ref mut v) = new_cur {
+                    *v += 1;
+                }
+                out.push(NumberedDiffLine {
+                    kind: line.kind,
+                    old_line: None,
+                    new_line: n,
+                    text: &line.text,
+                });
+            }
+            DiffLineKind::Removed => {
+                let o = old_cur;
+                if let Some(ref mut v) = old_cur {
+                    *v += 1;
+                }
+                out.push(NumberedDiffLine {
+                    kind: line.kind,
+                    old_line: o,
+                    new_line: None,
+                    text: &line.text,
+                });
+            }
+            DiffLineKind::Context => {
+                let o = old_cur;
+                let n = new_cur;
+                if let Some(ref mut v) = old_cur {
+                    *v += 1;
+                }
+                if let Some(ref mut v) = new_cur {
+                    *v += 1;
+                }
+                out.push(NumberedDiffLine {
+                    kind: line.kind,
+                    old_line: o,
+                    new_line: n,
+                    text: &line.text,
+                });
+            }
+            DiffLineKind::Header => {
+                out.push(NumberedDiffLine {
+                    kind: line.kind,
+                    old_line: None,
+                    new_line: None,
+                    text: &line.text,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn parse_hunk_starts(header: &str) -> (Option<usize>, Option<usize>) {
+    let Some(rest) = header.strip_prefix("@@ ") else {
+        return (None, None);
+    };
+    let Some((range_part, _)) = rest.split_once(" @@") else {
+        return (None, None);
+    };
+    let mut parts = range_part.split_whitespace();
+    let old_start = parts
+        .next()
+        .and_then(|s| s.strip_prefix('-'))
+        .and_then(|s| s.split(',').next())
+        .and_then(|n| n.parse::<usize>().ok());
+    let new_start = parts
+        .next()
+        .and_then(|s| s.strip_prefix('+'))
+        .and_then(|s| s.split(',').next())
+        .and_then(|n| n.parse::<usize>().ok());
+    (old_start, new_start)
+}
+
+/// Total line counts of a diff, used for the `+n -m` badge.
 pub fn diff_counts(diff: &str) -> (usize, usize) {
     let lines = parse_unified_diff(diff);
     let added = lines
@@ -55,47 +147,55 @@ pub fn diff_badge(diff: &str) -> String {
     format!("+{added} -{removed}")
 }
 
-/// Foreground colour of a diff line by kind.
-pub fn diff_line_fg(kind: DiffLineKind) -> u32 {
-    match kind {
-        DiffLineKind::Header => 0xd4d4d8,
-        DiffLineKind::Hunk => HUNK_FG,
-        DiffLineKind::Added => ADDED_FG,
-        DiffLineKind::Removed => REMOVED_FG,
-        DiffLineKind::Context => 0xa1a1aa,
-    }
+/// Foreground colour of a diff line resolved from [`ThemeTokens`].
+pub fn diff_line_fg(kind: DiffLineKind, tokens: &ThemeTokens) -> Hsla {
+    tokens.diff_line_fg(kind)
 }
 
-/// Background colour of a diff line by kind (contextual lines borrow the surface).
-pub fn diff_line_bg(kind: DiffLineKind) -> Option<u32> {
-    match kind {
-        DiffLineKind::Added => Some(ADDED_BG),
-        DiffLineKind::Removed => Some(REMOVED_BG),
-        _ => None,
-    }
+/// Background colour of a diff line resolved from [`ThemeTokens`].
+pub fn diff_line_bg(kind: DiffLineKind, tokens: &ThemeTokens) -> Option<Hsla> {
+    tokens.diff_line_bg(kind)
 }
 
-/// Renders one diff line with its gutter prefix preserved.
-fn render_diff_line(line: &DiffLine, index: usize) -> impl IntoElement {
+fn render_diff_line(
+    line: &NumberedDiffLine<'_>,
+    index: usize,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let gutter_num = line
+        .new_line
+        .or(line.old_line)
+        .map(|n| format!("{n:>4}"))
+        .unwrap_or_else(|| "    ".to_string());
     let mut element = div()
         .id(ElementId::Name(SharedString::from(format!("diff-{index}"))))
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(8.0))
         .w_full()
-        .px(px(8.0))
+        .px(px(10.0))
+        .py(px(1.5))
         .child(
-            Label::new(line.text.clone())
-                .text_sm()
-                .text_color(gpui_kit::Hsla::from(rgb(diff_line_fg(line.kind)))),
+            Label::new(SharedString::from(gutter_num))
+                .text_size(px(TEXT_MONO_PX))
+                .text_color(tokens.text_muted),
+        )
+        .child(
+            div().flex_1().min_w(px(0.0)).child(
+                Label::new(SharedString::from(line.text.to_string()))
+                    .text_size(px(TEXT_MONO_PX))
+                    .text_color(diff_line_fg(line.kind, tokens)),
+            ),
         );
-    if let Some(bg) = diff_line_bg(line.kind) {
-        element = element.bg(gpui_kit::Hsla::from(rgb(bg)));
+    if let Some(bg) = diff_line_bg(line.kind, tokens) {
+        element = element.bg(bg);
     }
     element
 }
 
-/// Renders the approval dock.
-///
-/// `reason_input` holds the optional rejection reason. `on_approve`, `on_reject` and
-/// `on_cancel` return the intent to the app, which is the only place that talks to the bridge.
+/// Renders the inline centered approval card.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     request: &ApprovalRequest,
     reason_input: Entity<InputState>,
@@ -103,79 +203,60 @@ pub fn render(
     on_reject: impl Fn(&mut Window, &mut App) + 'static,
     on_cancel: impl Fn(&mut Window, &mut App) + 'static,
     on_open_editor: impl Fn(String, Option<u32>, &mut Window, &mut App) + 'static,
-    theme: &Theme,
+    tokens: &ThemeTokens,
+    gpui_theme: &Theme,
 ) -> impl IntoElement {
-    let theme = theme.clone();
-    let accent = theme.warning;
+    let rich_style = text_view_style(tokens, gpui_theme);
 
-    let (tool_name, body) = match &request.kind {
+    let (action_kind_label, header_detail, counts_badge, open_target, body) = match &request.kind {
         ApprovalKind::Diff { tool_name, preview } => {
-            let lines = parse_unified_diff(&preview.unified_diff);
+            let parsed = parse_unified_diff(&preview.unified_diff);
+            let numbered = number_diff_lines(&parsed);
             let display_path = preview.display_path.clone();
-            let total = lines.len();
+            let (added, removed) = diff_counts(&preview.unified_diff);
+            let total = numbered.len();
+
             let mut list = div()
                 .id("approval-diff")
                 .flex()
                 .flex_col()
                 .w_full()
-                .py(px(4.0))
-                .rounded(theme.radius)
-                .bg(gpui_kit::Hsla::from(rgb(0x18181b)))
-                .text_size(px(12.0));
-            for (index, line) in lines.iter().take(MAX_RENDERED_DIFF_LINES).enumerate() {
-                list = list.child(render_diff_line(line, index));
+                .py(px(6.0))
+                .rounded(px(ITEM_RADIUS))
+                .bg(tokens.diff_surface)
+                .text_size(px(TEXT_MONO_PX));
+            for (index, line) in numbered.iter().take(MAX_RENDERED_DIFF_LINES).enumerate() {
+                list = list.child(render_diff_line(line, index, tokens));
             }
             if total > MAX_RENDERED_DIFF_LINES {
                 list = list.child(
-                    Label::new(format!(
-                        "… {} more diff lines not rendered",
-                        total - MAX_RENDERED_DIFF_LINES
-                    ))
-                    .text_xs()
-                    .text_color(theme.muted_foreground),
+                    div().px(px(10.0)).py(px(4.0)).child(
+                        Label::new(format!(
+                            "… {} more diff lines omitted",
+                            total - MAX_RENDERED_DIFF_LINES
+                        ))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_muted),
+                    ),
                 );
             }
+
+            let op_label = if tool_name == "write_file" {
+                "Write file"
+            } else {
+                "Edit file"
+            };
             (
-                tool_name.clone(),
+                op_label,
+                display_path.clone(),
+                Some((added, removed)),
+                Some(display_path),
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                    .id("approval-diff-scroll")
                     .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                Label::new(display_path.clone())
-                                    .text_sm()
-                                    .text_color(theme.foreground),
-                            )
-                            .child(
-                                Label::new(diff_badge(&preview.unified_diff))
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground),
-                            )
-                            .child(
-                                Button::new("open-diff-editor")
-                                    .label("Open in Editor")
-                                    .small()
-                                    .outline()
-                                    .on_click(move |_, window, cx| {
-                                        on_open_editor(display_path.clone(), None, window, cx)
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("approval-diff-scroll")
-                            .w_full()
-                            .max_h(DefiniteLength::Fraction(0.45))
-                            .overflow_y_scroll()
-                            .child(list),
-                    )
+                    .max_h(px(APPROVAL_MAX_BODY_HEIGHT))
+                    .overflow_y_scroll()
+                    .child(list)
                     .into_any_element(),
             )
         }
@@ -186,112 +267,183 @@ pub fn render(
         } => {
             let pretty =
                 serde_json::to_string_pretty(arguments).unwrap_or_else(|_| arguments.to_string());
+            let op_label = if tool_name == "run_command" {
+                "Run command"
+            } else {
+                "Execute tool"
+            };
             (
-                tool_name.clone(),
+                op_label,
+                summary.clone(),
+                None,
+                None,
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                    .id("approval-args-scroll")
                     .w_full()
+                    .max_h(px(APPROVAL_MAX_BODY_HEIGHT))
+                    .overflow_y_scroll()
+                    .p(px(10.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(tokens.diff_surface)
+                    .text_size(px(TEXT_MONO_PX))
                     .child(
-                        Label::new(summary.clone())
-                            .text_sm()
-                            .text_color(theme.foreground),
-                    )
-                    .child(
-                        div()
-                            .id("approval-args-scroll")
-                            .w_full()
-                            .max_h(DefiniteLength::Fraction(0.35))
-                            .overflow_y_scroll()
-                            .child(
-                                TextView::markdown(
-                                    ElementId::Name(SharedString::from("approval-args")),
-                                    format!("```json\n{pretty}\n```"),
-                                )
-                                .selectable(true),
-                            ),
+                        TextView::markdown(
+                            ElementId::Name(SharedString::from("approval-args")),
+                            format!("```json\n{pretty}\n```"),
+                        )
+                        .style(rich_style)
+                        .selectable(true),
                     )
                     .into_any_element(),
             )
         }
     };
 
-    div()
-        .flex_none()
+    let card = div()
         .flex()
-        .flex_col()
-        .gap_2()
+        .flex_row()
         .w_full()
-        .px(px(16.0))
-        .py(px(12.0))
-        .border_t_1()
-        .border_color(accent)
-        .bg(theme.popover)
+        .overflow_hidden()
+        .rounded(px(CARD_RADIUS))
+        .bg(tokens.surface)
+        .border_1()
+        .border_color(tokens.border)
         .child(
             div()
+                .flex_none()
+                .w(px(APPROVAL_ACCENT_BAR_WIDTH))
+                .bg(tokens.accent),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_3()
+                .flex_col()
+                .gap(px(10.0))
+                .p(px(14.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    Label::new(action_kind_label)
+                                        .text_size(px(TEXT_SMALL_PX))
+                                        .text_color(tokens.accent),
+                                )
+                                .child(
+                                    div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                                        Label::new(SharedString::from(header_detail))
+                                            .text_size(px(TEXT_UI_PX))
+                                            .text_color(tokens.text_primary),
+                                    ),
+                                )
+                                .children(counts_badge.map(|(added, removed)| {
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Label::new(SharedString::from(format!("+{added}")))
+                                                .text_size(px(TEXT_SMALL_PX))
+                                                .text_color(tokens.diff_add_fg),
+                                        )
+                                        .child(
+                                            Label::new(SharedString::from(format!("-{removed}")))
+                                                .text_size(px(TEXT_SMALL_PX))
+                                                .text_color(tokens.diff_del_fg),
+                                        )
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(open_target.map(|path| {
+                                    Button::new("open-diff-editor")
+                                        .label("Open in Editor")
+                                        .small()
+                                        .ghost()
+                                        .on_click(move |_, window, cx| {
+                                            on_open_editor(path.clone(), None, window, cx)
+                                        })
+                                }))
+                                .child(
+                                    Button::new("cancel-turn")
+                                        .label("Stop")
+                                        .small()
+                                        .ghost()
+                                        .on_click(move |_, window, cx| on_cancel(window, cx)),
+                                ),
+                        ),
+                )
+                .child(body)
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_none().size(px(8.0)).rounded_full().bg(accent))
+                        .w_full()
                         .child(
-                            Label::new(SharedString::from(format!(
-                                "Approval needed · {tool_name}"
-                            )))
-                            .text_sm()
-                            .text_color(theme.foreground),
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(Input::new(&reason_input).small()),
+                        )
+                        .child(
+                            Button::new("reject")
+                                .label("Reject")
+                                .small()
+                                .outline()
+                                .on_click(move |_, window, cx| on_reject(window, cx)),
+                        )
+                        .child(
+                            Button::new("approve")
+                                .label("Approve")
+                                .small()
+                                .primary()
+                                .on_click(move |_, window, cx| on_approve(window, cx)),
                         ),
-                )
-                .child(
-                    Button::new("cancel-turn")
-                        .label("Stop")
-                        .small()
-                        .ghost()
-                        .on_click(move |_, window, cx| on_cancel(window, cx)),
                 ),
-        )
-        .child(body)
+        );
+
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .items_center()
+        .w_full()
+        .pb(px(10.0))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
                 .w_full()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(Input::new(&reason_input).small()),
-                )
-                .child(
-                    Button::new("approve")
-                        .label("Approve")
-                        .small()
-                        .primary()
-                        .on_click(move |_, window, cx| on_approve(window, cx)),
-                )
-                .child(
-                    Button::new("reject")
-                        .label("Reject")
-                        .small()
-                        .danger()
-                        .on_click(move |_, window, cx| on_reject(window, cx)),
-                ),
+                .max_w(px(CONTENT_MAX_WIDTH))
+                .px(px(CONTENT_PX))
+                .child(card),
         )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::UiThemeMode;
 
     const SAMPLE: &str = "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    old();\n+    new();\n+    more();\n }\n";
 
@@ -303,14 +455,50 @@ mod tests {
 
     #[test]
     fn colours_distinguish_added_and_removed_lines() {
+        let tokens = ThemeTokens::for_mode(UiThemeMode::WarmDark);
         assert_ne!(
-            diff_line_fg(DiffLineKind::Added),
-            diff_line_fg(DiffLineKind::Removed)
+            diff_line_fg(DiffLineKind::Added, &tokens),
+            diff_line_fg(DiffLineKind::Removed, &tokens)
         );
-        assert_eq!(diff_line_bg(DiffLineKind::Added), Some(ADDED_BG));
-        assert_eq!(diff_line_bg(DiffLineKind::Removed), Some(REMOVED_BG));
-        assert_eq!(diff_line_bg(DiffLineKind::Context), None);
-        assert_eq!(diff_line_fg(DiffLineKind::Hunk), HUNK_FG);
+        assert_eq!(
+            diff_line_bg(DiffLineKind::Added, &tokens),
+            Some(tokens.diff_add_bg)
+        );
+        assert_eq!(
+            diff_line_bg(DiffLineKind::Removed, &tokens),
+            Some(tokens.diff_del_bg)
+        );
+        assert_eq!(diff_line_bg(DiffLineKind::Context, &tokens), None);
+        assert_eq!(
+            diff_line_fg(DiffLineKind::Hunk, &tokens),
+            tokens.diff_hunk_fg
+        );
+    }
+
+    #[test]
+    fn number_diff_lines_tracks_old_and_new_hunk_lines() {
+        let parsed = parse_unified_diff(SAMPLE);
+        let numbered = number_diff_lines(&parsed);
+        let ctx_first = numbered
+            .iter()
+            .find(|line| line.text == " fn main() {")
+            .expect("context line");
+        assert_eq!(ctx_first.old_line, Some(1));
+        assert_eq!(ctx_first.new_line, Some(1));
+
+        let removed = numbered
+            .iter()
+            .find(|line| line.text == "-    old();")
+            .expect("removed line");
+        assert_eq!(removed.old_line, Some(2));
+        assert_eq!(removed.new_line, None);
+
+        let added_second = numbered
+            .iter()
+            .find(|line| line.text == "+    more();")
+            .expect("second added line");
+        assert_eq!(added_second.old_line, None);
+        assert_eq!(added_second.new_line, Some(3));
     }
 
     #[test]

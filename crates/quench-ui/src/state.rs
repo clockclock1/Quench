@@ -1284,6 +1284,62 @@ fn derive_session_title(text: &str) -> String {
     title
 }
 
+/// Palette mode for the desktop workbench (defaults to [`Self::WarmDark`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiThemeMode {
+    /// Warm charcoal palette aligned with Claude Dark (`#262624` canvas).
+    #[default]
+    WarmDark,
+    /// Warm cream palette aligned with Claude Light (`#FAF9F5` canvas).
+    WarmLight,
+}
+
+impl UiThemeMode {
+    /// Human-readable label shown in Settings -> Appearance.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WarmDark => "Warm Dark",
+            Self::WarmLight => "Warm Light",
+        }
+    }
+
+    /// Short description shown in Settings -> Appearance.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::WarmDark => "Warm charcoal surfaces (#262624) with terracotta accents",
+            Self::WarmLight => "Warm parchment canvas (#FAF9F5) with high-clarity ink",
+        }
+    }
+
+    /// Whether this mode uses dark surfaces.
+    pub fn is_dark(self) -> bool {
+        matches!(self, Self::WarmDark)
+    }
+}
+
+/// Active section tab inside the modal Settings dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    /// Provider profiles, API keys, presets and connection probing.
+    #[default]
+    Providers,
+    /// Theme selection (Warm Dark / Warm Light).
+    Appearance,
+    /// External editor command configuration.
+    Editor,
+}
+
+impl SettingsTab {
+    /// Short navigation label inside the Settings modal.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Providers => "Providers",
+            Self::Appearance => "Appearance",
+            Self::Editor => "Editor",
+        }
+    }
+}
+
 /// Every session the workbench knows about plus the one shown in the main column.
 ///
 /// The shell owns exactly one of these. It is GPUI-free, so the multi-session rules (background
@@ -1332,8 +1388,16 @@ pub struct WorkbenchState {
     pub worktree_merge_feedback: Option<WorktreeMergeFeedback>,
     /// Session whose title is being edited inline.
     pub renaming_session: Option<SessionId>,
+    /// Session row currently under the pointer (reveals subtle rename/delete actions).
+    pub hovered_session: Option<SessionId>,
     /// Delete waiting for a forced confirmation.
     pub dirty_delete_prompt: Option<DirtyDeletePrompt>,
+    /// Current UI palette mode (Warm Dark by default).
+    pub theme_mode: UiThemeMode,
+    /// Active tab inside the Settings modal.
+    pub settings_tab: SettingsTab,
+    /// Whether the inline composer profile quick-switcher popover is open.
+    pub model_menu_open: bool,
 }
 
 impl WorkbenchState {
@@ -1361,7 +1425,11 @@ impl WorkbenchState {
             worktree_merge_confirm_pending: false,
             worktree_merge_feedback: None,
             renaming_session: None,
+            hovered_session: None,
             dirty_delete_prompt: None,
+            theme_mode: UiThemeMode::default(),
+            settings_tab: SettingsTab::default(),
+            model_menu_open: false,
         }
     }
 
@@ -1391,9 +1459,59 @@ impl WorkbenchState {
         self.sidebar_collapsed = !self.sidebar_collapsed;
     }
 
+    /// Switches the active colour palette mode.
+    pub fn set_theme_mode(&mut self, mode: UiThemeMode) {
+        self.theme_mode = mode;
+    }
+
+    /// Switches the active Settings modal section tab.
+    pub fn set_settings_tab(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+    }
+
+    /// Toggles the composer's quick profile switcher menu.
+    pub fn toggle_model_menu(&mut self) {
+        self.model_menu_open = !self.model_menu_open;
+    }
+
+    /// Closes the composer's quick profile switcher menu.
+    pub fn close_model_menu(&mut self) {
+        self.model_menu_open = false;
+    }
+
+    /// Tracks which sidebar row currently has pointer hover.
+    pub fn set_hovered_session(&mut self, id: Option<SessionId>) {
+        self.hovered_session = id;
+    }
+
+    /// Display title of the currently active session, falling back to `New chat`.
+    pub fn active_session_title(&self) -> String {
+        self.active_meta()
+            .map(|meta| meta.title.trim())
+            .filter(|title| !title.is_empty())
+            .unwrap_or("New chat")
+            .to_string()
+    }
+
+    /// Short workspace folder label shown inside the composer bottom toolbar.
+    pub fn active_workspace_name(&self) -> String {
+        let path = self
+            .active_state()
+            .map(|state| &state.workspace)
+            .or_else(|| self.active_meta().map(|meta| &meta.workspace))
+            .unwrap_or(&self.primary_workspace);
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| path.display().to_string())
+    }
+
     /// Flips the settings panel.
     pub fn toggle_settings(&mut self) {
         self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.model_menu_open = false;
+        }
     }
 
     /// Flips the worktree panel; it only opens for a session with a worktree branch.
@@ -3308,5 +3426,30 @@ mod workbench_tests {
             state.agent_state = AgentState::Thinking;
         }
         assert!(workbench.compact_active_session().is_none());
+    }
+
+    #[test]
+    fn theme_mode_settings_tab_and_model_menu_transitions() {
+        let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
+        assert_eq!(workbench.theme_mode, UiThemeMode::WarmDark);
+        assert_eq!(workbench.settings_tab, SettingsTab::Providers);
+        assert!(!workbench.model_menu_open);
+        assert_eq!(workbench.active_session_title(), "New chat");
+        assert_eq!(workbench.active_workspace_name(), "Quench");
+
+        workbench.set_theme_mode(UiThemeMode::WarmLight);
+        assert_eq!(workbench.theme_mode, UiThemeMode::WarmLight);
+
+        workbench.set_settings_tab(SettingsTab::Appearance);
+        assert_eq!(workbench.settings_tab, SettingsTab::Appearance);
+
+        workbench.toggle_model_menu();
+        assert!(workbench.model_menu_open);
+        workbench.toggle_settings();
+        assert!(workbench.settings_open);
+        assert!(
+            !workbench.model_menu_open,
+            "opening settings dismisses the inline model popover"
+        );
     }
 }

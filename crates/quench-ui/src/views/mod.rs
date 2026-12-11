@@ -1,18 +1,18 @@
-//! GPUI-facing widgets for the workbench regions.
+//! GPUI-facing widgets for the warm Claude-inspired workbench.
 //!
 //! | module              | region                                                          |
 //! | ------------------- | --------------------------------------------------------------- |
-//! | [`top_bar`]         | workspace, worktree badge, model, state light, ctx gauge        |
-//! | [`timeline`]        | virtualized conversation stream with markdown and tool cards    |
-//! | [`approval`]        | human-in-the-loop approval dock with diff / command detail      |
-//! | [`composer`]        | multiline prompt input, retry bar, Enter / Shift+Enter and Stop |
-//! | [`sidebar`]         | session list                                                    |
-//! | [`settings`]        | provider profiles, budgets and the connection probe             |
-//! | [`worktree_panel`]  | worktree diff review and the merge confirmation flow            |
+//! | [`top_bar`]         | minimal 46px header: sidebar toggle, session title, branch, ctx |
+//! | [`sidebar`]         | serene 248px session rail with hover-only actions               |
+//! | [`timeline`]        | centered 780px reading stream with single-line tool step rows   |
+//! | [`approval`]        | inline elevated review card with terracotta accent bar          |
+//! | [`composer`]        | floating 18px rounded input capsule with model/workspace pills  |
+//! | [`settings`]        | modal drawer (Providers / Appearance / Editor)                  |
+//! | [`worktree_panel`]  | worktree diff review and safe merge confirmation sheet          |
 //!
-//! Every render function takes the resolved [`Theme`] plus a plain snapshot of
-//! [`crate::state::AppState`] and returns user intents to [`crate::QuenchApp`] through closures.
-//! No module here reads files, runs commands or calls a model.
+//! Every render function consumes [`ThemeTokens`] from [`crate::theme`] and a plain snapshot of
+//! [`crate::state::AppState`] / [`crate::state::WorkbenchState`], reporting intents back to
+//! [`crate::QuenchApp`] through closures. No view ever touches files, git, or the LLM directly.
 
 pub mod approval;
 pub mod composer;
@@ -22,21 +22,12 @@ pub mod timeline;
 pub mod top_bar;
 pub mod worktree_panel;
 
+use gpui_kit::Hsla;
+
 use crate::state::ToolCardStatus;
-use gpui_kit::component::theme::Theme;
-use gpui_kit::{Hsla, rgb};
+use crate::theme::ThemeTokens;
 
-/// Re-export so views can name the theme without reaching into `gpui_kit`.
-pub type ViewTheme = Theme;
-
-/// Colour of a runtime / tool status light.
-pub fn status_color(status: ToolCardStatus) -> Hsla {
-    match status {
-        ToolCardStatus::PendingApproval => rgb(0xf59e0b).into(),
-        ToolCardStatus::Running => rgb(0x8b5cf6).into(),
-        ToolCardStatus::Succeeded => rgb(0x22c55e).into(),
-        ToolCardStatus::Failed => rgb(0xef4444).into(),
-        ToolCardStatus::Rejected => rgb(0x71717a).into(),
-        ToolCardStatus::Cancelled => rgb(0xa1a1aa).into(),
-    }
+/// Colour of a tool status indicator dot resolved from the active palette.
+pub fn status_color(status: ToolCardStatus, tokens: &ThemeTokens) -> Hsla {
+    tokens.tool_status_color(status)
 }
