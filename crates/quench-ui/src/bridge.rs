@@ -973,6 +973,11 @@ impl Worker {
         // tools inside it are shared `Arc`s, so one server process serves all sessions.
         let mut tools = quench_core::builtin_registry();
         self.mcp.extend_registry(&mut tools);
+        // A sub-agent gets the same tool set minus `task` itself, so a job can never
+        // recurse without bound.
+        let subagent_tools = tools.clone();
+        let subagent = quench_core::SubagentTool::from_config(&config, subagent_tools);
+        tools.register(std::sync::Arc::new(subagent));
         let handle = AgentRuntime::spawn_handle_with_session_and_tools(
             config,
             tools,

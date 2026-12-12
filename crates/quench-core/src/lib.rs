@@ -16,6 +16,7 @@ pub mod plans;
 pub mod runtime;
 pub mod session;
 pub mod settings;
+pub mod subagent;
 pub mod worktree;
 
 pub use compaction::{
@@ -64,6 +65,12 @@ pub use session::{
 pub use settings::{
     AppSettings, ConnectionTestResult, FileSettingsStore, ProviderProfile, SettingsStore,
     mask_api_key, test_provider_connection,
+};
+pub use subagent::{
+    DEFAULT_SUBAGENT_STEPS, DEFAULT_SUBAGENT_TIMEOUT, MAX_SUBAGENT_REPORT_CHARS,
+    MAX_SUBAGENT_STEPS, MAX_SUBAGENT_TASK_CHARS, MAX_SUBAGENT_TIMEOUT, SubagentProgress,
+    SubagentReport, SubagentTool, TASK_TOOL_NAME, clamp_report, clamp_steps, clamp_timeout_seconds,
+    run_subagent, subagent_job_title,
 };
 pub use worktree::{
     MergeStrategy, WorktreeDiffSummary, WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions,
