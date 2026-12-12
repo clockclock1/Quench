@@ -194,7 +194,14 @@ fn connection_line(connection: &ConnectionTestState, tokens: &ThemeTokens) -> (S
         ConnectionTestState::Succeeded {
             message,
             latency_ms,
-        } => (format!("{message} · {latency_ms} ms"), tokens.status_ok),
+        } => {
+            let text = if message.contains(" ms") {
+                message.clone()
+            } else {
+                format!("{message} · {latency_ms} ms")
+            };
+            (text, tokens.status_ok)
+        }
         ConnectionTestState::Failed { message } => (message.clone(), tokens.status_error),
     }
 }
@@ -462,7 +469,13 @@ fn render_providers_tab(
                 .child(field("Display name", &inputs.name, tokens))
                 .child(field("Model", &inputs.model, tokens)),
         )
-        .child(field("OpenAI-compatible API base URL", &inputs.api_base, tokens))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .child(field("OpenAI-compatible API base URL", &inputs.api_base, tokens)),
+        )
         .child(
             div()
                 .flex()

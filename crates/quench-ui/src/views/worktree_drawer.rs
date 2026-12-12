@@ -413,6 +413,9 @@ fn render_files_tab(
                             div().flex_1().min_w(px(0.0)).overflow_hidden().child(
                                 Label::new(SharedString::from(file.path.clone()))
                                     .id(SharedString::from(format!("drawer-touched-path-{idx}")))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
                                     .text_size(px(TEXT_MONO_PX))
                                     .text_color(tokens.text_primary),
                             ),
@@ -486,6 +489,9 @@ fn render_worktree_tab(
                                     file.status, file.path
                                 )))
                                 .id(SharedString::from(format!("wt-file-path-{idx}")))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
                                 .text_size(px(TEXT_MONO_PX))
                                 .text_color(tokens.text_primary),
                             ),

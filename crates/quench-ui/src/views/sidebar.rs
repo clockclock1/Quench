@@ -313,6 +313,9 @@ pub fn render(
                                 .overflow_hidden()
                                 .child(
                                     Label::new(SharedString::from(active_model.to_string()))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
                                         .text_size(px(TEXT_MICRO_PX))
                                         .text_color(tokens.text_muted),
                                 ),
@@ -383,6 +386,7 @@ fn session_row(
         .w_full()
         .h(px(SESSION_ROW_HEIGHT))
         .px(px(10.0))
+        .overflow_hidden()
         .children(status_dot(status, tokens));
 
     if renaming {
@@ -429,6 +433,9 @@ fn session_row(
                         "sidebar-title-{}",
                         meta.id.as_str()
                     )))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
                     .text_size(px(TEXT_UI_PX))
                     .text_color(title_color),
             ),

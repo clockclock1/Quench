@@ -232,9 +232,11 @@ pub fn render(
     let gpui_theme = gpui_theme.clone();
 
     div()
+        .flex()
+        .flex_col()
         .flex_1()
+        .size_full()
         .min_h(px(0.0))
-        .w_full()
         .child(
             MessageScroller::new("timeline", state, move |index, _window, _cx| {
                 let Some(item) = snapshot.get(index) else {
@@ -262,7 +264,7 @@ pub fn render(
             })
             .scrollbar(true)
             .jump_button(true)
-            .with_jump_button_renderer(|button| button.label("↓ Scroll to bottom")),
+            .with_jump_button_renderer(|button| button.label("Scroll to bottom")),
         )
         .into_any_element()
 }
@@ -532,6 +534,9 @@ fn render_item(
                             div().flex_1().min_w(px(0.0)).overflow_hidden().child(
                                 Label::new(SharedString::from(target))
                                     .id(SharedString::from(format!("tool-target-{card_id}")))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
                                     .text_size(px(TEXT_MONO_PX))
                                     .text_color(tokens.text_secondary),
                             ),

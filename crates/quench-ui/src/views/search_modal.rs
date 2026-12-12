@@ -185,6 +185,9 @@ pub fn render(
                                             "palette-session-title-{}",
                                             meta.id.as_str()
                                         )))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
                                         .text_size(px(TEXT_UI_PX))
                                         .text_color(tokens.text_primary),
                                 ),

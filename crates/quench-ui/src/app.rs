@@ -1770,7 +1770,15 @@ impl Render for QuenchApp {
                 .w_full()
                 .flex()
                 .flex_col()
-                .child(div().flex_1().min_h(px(0.0)).w_full().child(timeline))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .child(timeline),
+                )
                 .children(approval)
                 .child(composer)
                 .into_any_element()

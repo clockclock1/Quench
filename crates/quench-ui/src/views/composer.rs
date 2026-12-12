@@ -209,7 +209,7 @@ pub fn render(
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .w(px(340.0))
+            .w(px(380.0))
             .p(px(6.0))
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
@@ -308,6 +308,9 @@ pub fn render(
                             "quick-profile-label-{}",
                             profile.id
                         )))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_primary),
                     )

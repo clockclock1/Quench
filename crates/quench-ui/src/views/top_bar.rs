@@ -232,6 +232,9 @@ pub fn render(
                 .overflow_hidden()
                 .child(
                     Label::new(SharedString::from(title))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
                         .text_size(px(TEXT_UI_PX))
                         .text_color(tokens.text_primary),
                 )
