@@ -3,12 +3,14 @@
 //! Every tool is a two-phase [`crate::tool::Tool`]: `prepare` validates and (for mutating
 //! tools) stages the write, `execute` performs the effect after approval.
 
+mod ask;
 mod edit_file;
 mod glob;
 mod grep_search;
 mod read_file;
 mod run_command;
 mod todo;
+mod web_fetch;
 mod write_file;
 
 use std::sync::Arc;
@@ -16,6 +18,10 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use similar::{ChangeTag, TextDiff};
 
+pub use ask::{
+    AskQuestion, AskTool, MAX_ASK_LABEL_CHARS, MAX_ASK_OPTIONS, MAX_ASK_QUESTIONS, ask_summary,
+    parse_ask_questions,
+};
 pub use edit_file::EditFileTool;
 pub use glob::GlobTool;
 pub use grep_search::GrepSearchTool;
@@ -23,6 +29,11 @@ pub use read_file::ReadFileTool;
 pub use run_command::RunCommandTool;
 pub use todo::{
     MAX_TODO_ITEMS, TodoItem, TodoStatus, TodoTool, parse_todo_items, render_todo_list,
+};
+pub use web_fetch::{
+    WEB_FETCH_DEFAULT_CHARS, WEB_FETCH_MAX_BYTES, WEB_FETCH_MAX_CHARS, WEB_FETCH_MAX_REDIRECTS,
+    WEB_FETCH_TIMEOUT, WebFetchTool, clamp_text, is_textual_content_type, normalize_whitespace,
+    validate_url,
 };
 pub use write_file::WriteFileTool;
 
@@ -32,6 +43,7 @@ use crate::tool::Tool;
 /// Every built-in tool, ready to be registered.
 pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
     vec![
+        Arc::new(AskTool),
         Arc::new(ReadFileTool),
         Arc::new(EditFileTool),
         Arc::new(WriteFileTool),
@@ -39,6 +51,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(GlobTool),
         Arc::new(RunCommandTool),
         Arc::new(TodoTool),
+        Arc::new(WebFetchTool),
     ]
 }
 

@@ -17,8 +17,11 @@ pub use worktree::{
 };
 
 pub use builtin::{
-    GlobTool, MAX_TODO_ITEMS, TodoItem, TodoStatus, TodoTool, builtin_tools, parse_todo_items,
-    render_todo_list,
+    AskQuestion, AskTool, GlobTool, MAX_ASK_LABEL_CHARS, MAX_ASK_OPTIONS, MAX_ASK_QUESTIONS,
+    MAX_TODO_ITEMS, TodoItem, TodoStatus, TodoTool, WEB_FETCH_DEFAULT_CHARS, WEB_FETCH_MAX_BYTES,
+    WEB_FETCH_MAX_CHARS, WEB_FETCH_MAX_REDIRECTS, WEB_FETCH_TIMEOUT, WebFetchTool, ask_summary,
+    builtin_tools, clamp_text, is_textual_content_type, normalize_whitespace, parse_ask_questions,
+    parse_todo_items, render_todo_list, validate_url,
 };
 pub use error::ToolError;
 pub use mcp::{
