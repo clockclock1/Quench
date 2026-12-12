@@ -297,7 +297,22 @@ pub fn render(
         .into_any_element()
 }
 
+/// Dispatches one timeline row to its specialised renderer.
+///
+/// Each match arm builds a deep element tree by value; building it in this frame allocated ~519 KB
+/// of stack, which tripped `clippy::large_stack_frames`. The arms live in [`render_item_inner`] and
+/// the result is boxed so this frame stays small.
 fn render_item(
+    item: &TimelineItem,
+    index: usize,
+    prev_is_tool: bool,
+    next_is_tool: bool,
+    ctx: &TimelineRenderCtx<'_>,
+) -> gpui_kit::AnyElement {
+    render_item_inner(item, index, prev_is_tool, next_is_tool, ctx).into_any_element()
+}
+
+fn render_item_inner(
     item: &TimelineItem,
     index: usize,
     prev_is_tool: bool,

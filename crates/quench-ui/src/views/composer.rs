@@ -279,7 +279,19 @@ fn completion_hint(locale: Locale, tokens: &ThemeTokens) -> impl IntoElement {
 }
 
 /// Renders the floating 760px composer capsule with PI-Desktop toolbar, queue, and popovers.
+///
+/// The body builds a deep element tree by value, so it is delegated to [`render_capsule`] and erased
+/// to `AnyElement` here. Building it directly in this frame allocated ~660 KB of stack, which tripped
+/// `clippy::large_stack_frames` and risked overflowing on smaller stacks.
 pub fn render(
+    props: ComposerProps<'_>,
+    actions: ComposerActions,
+    tokens: &ThemeTokens,
+) -> gpui_kit::AnyElement {
+    render_capsule(props, actions, tokens).into_any_element()
+}
+
+fn render_capsule(
     props: ComposerProps<'_>,
     actions: ComposerActions,
     tokens: &ThemeTokens,
