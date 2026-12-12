@@ -2144,6 +2144,13 @@ impl WorkbenchState {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Todo list of the active session, empty when no session is open.
+    pub fn active_todos(&self) -> Vec<quench_core::TodoItem> {
+        self.active_state()
+            .map(|state| state.todos.clone())
+            .unwrap_or_default()
+    }
+
     /// Appends a follow-up prompt to the active session's FIFO queue.
     pub fn enqueue_prompt(&mut self, text: String, attachments: Vec<String>) -> Option<u64> {
         let session_id = self.active_session_id.clone()?;

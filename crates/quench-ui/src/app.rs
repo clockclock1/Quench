@@ -2292,6 +2292,10 @@ impl Render for QuenchApp {
             context_ratio,
             usage,
         );
+        // The todo strip sits directly above the composer so a long plan never pushes the
+        // conversation out of view the way a full timeline card would.
+        let todo_strip =
+            crate::views::todo_strip::render(locale, &self.workbench.active_todos(), &tokens);
         let composer = {
             let actions = self.composer_actions(weak.clone());
             crate::views::composer::render(
@@ -2534,6 +2538,7 @@ impl Render for QuenchApp {
                         .child(timeline),
                 )
                 .children(approval)
+                .children(todo_strip)
                 .child(composer)
                 .into_any_element()
         };

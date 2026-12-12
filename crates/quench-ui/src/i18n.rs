@@ -309,6 +309,8 @@ pub enum TextKey {
     CloseTip,
     DisplayTruncated,
     PlanArtifactSaved,
+    TodoStripTitle,
+    TodoHidden,
     ConsoleLimitReached,
 
     // Search & Command Palette
@@ -476,6 +478,8 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::CloseTip,
     TextKey::DisplayTruncated,
     TextKey::PlanArtifactSaved,
+    TextKey::TodoStripTitle,
+    TextKey::TodoHidden,
     TextKey::ConsoleLimitReached,
     TextKey::EditFileTitle,
     TextKey::CreateFileTitle,
@@ -1232,6 +1236,20 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "計畫已儲存到",
             Locale::Ja => "プランを保存しました:",
             Locale::Ko => "계획을 저장했습니다:",
+        },
+        TextKey::TodoStripTitle => match locale {
+            Locale::En => "Tasks",
+            Locale::ZhCn => "任务进度",
+            Locale::ZhTw => "任務進度",
+            Locale::Ja => "タスク",
+            Locale::Ko => "작업",
+        },
+        TextKey::TodoHidden => match locale {
+            Locale::En => "more",
+            Locale::ZhCn => "更多",
+            Locale::ZhTw => "更多",
+            Locale::Ja => "件を省略",
+            Locale::Ko => "개 더",
         },
         TextKey::ConsoleLimitReached => match locale {
             Locale::En => "[console output limit reached]",
@@ -2235,6 +2253,28 @@ pub fn fmt_plan_artifact(locale: Locale, display: &str, truncated: bool) -> Stri
         format!("{head} {}", t(locale, TextKey::DisplayTruncated))
     } else {
         head
+    }
+}
+
+/// Formats the `done/total` counter in the todo strip header.
+pub fn fmt_todo_summary(locale: Locale, done: usize, total: usize) -> String {
+    match locale {
+        Locale::En => format!("{done}/{total} done"),
+        Locale::ZhCn => format!("已完成 {done}/{total}"),
+        Locale::ZhTw => format!("已完成 {done}/{total}"),
+        Locale::Ja => format!("完了 {done}/{total}"),
+        Locale::Ko => format!("완료 {done}/{total}"),
+    }
+}
+
+/// Formats the "+N more" tail of the todo strip when items do not fit.
+pub fn fmt_todo_hidden(locale: Locale, hidden: usize) -> String {
+    match locale {
+        Locale::En => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),
+        Locale::ZhCn => format!("还有 {hidden} 项{}", t(locale, TextKey::TodoHidden)),
+        Locale::ZhTw => format!("還有 {hidden} 項{}", t(locale, TextKey::TodoHidden)),
+        Locale::Ja => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),
+        Locale::Ko => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),
     }
 }
 

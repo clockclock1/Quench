@@ -6,6 +6,7 @@
 //! | [`sidebar`]           | 248px session rail with Pinned/Recents, hover actions & Settings  |
 //! | [`timeline`]          | centered 760px stream with borderless prose & 28px tool steps    |
 //! | [`approval`]          | inline elevated review card above the composer                   |
+//! | [`todo_strip`]        | compact todo progress strip above the composer                    |
 //! | [`composer`]          | floating 18px rounded capsule with `/` commands & 30×30 send/stop|
 //! | [`settings`]          | 640×500 modal drawer (Providers / Appearance / Editor / Shortcuts)|
 //! | [`search_modal`]      | `Ctrl+K` session search & quick command palette                  |
@@ -24,6 +25,7 @@ pub mod search_modal;
 pub mod settings;
 pub mod sidebar;
 pub mod timeline;
+pub mod todo_strip;
 pub mod top_bar;
 pub mod worktree_drawer;
 pub mod worktree_panel;
