@@ -1,0 +1,167 @@
+//! Centralized monochrome Lucide SVG icon builders for `quench-ui`.
+//!
+//! Zero color Unicode emojis are permitted anywhere in the UI; every icon goes through these
+//! typed helpers so size and semantic ink colour stay consistent across Warm Dark and Warm Light.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::{Hsla, Styled as _, px};
+
+/// Typed monochrome icon constructors backed by `gpui-kit-assets`.
+pub struct Icons;
+
+impl Icons {
+    fn build(name: IconName, size: f32, color: Hsla) -> Icon {
+        Icon::new(name).size(px(size)).text_color(color)
+    }
+
+    /// Minimal brand / sparkle mark used in the integrated titlebar and welcome header.
+    pub fn brand(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Sparkles, size, color)
+    }
+
+    /// Left sidebar collapse / expand icon.
+    pub fn sidebar(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::PanelLeft, size, color)
+    }
+
+    /// Right Worktree & Files inspector drawer toggle icon.
+    pub fn panel_right(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::PanelRight, size, color)
+    }
+
+    /// New chat / add action icon.
+    pub fn plus(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Plus, size, color)
+    }
+
+    /// Git worktree branch icon.
+    pub fn branch(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::GitBranch, size, color)
+    }
+
+    /// Create worktree branch icon.
+    pub fn branch_plus(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::GitBranchPlus, size, color)
+    }
+
+    /// Settings gear icon.
+    pub fn settings(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Settings, size, color)
+    }
+
+    /// Command palette / session search icon.
+    pub fn search(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Search, size, color)
+    }
+
+    /// Workspace folder icon.
+    pub fn folder(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Folder, size, color)
+    }
+
+    /// Inline rename pencil icon.
+    pub fn pencil(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Pencil, size, color)
+    }
+
+    /// Delete trash icon.
+    pub fn trash(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Trash, size, color)
+    }
+
+    /// Close / dismiss icon.
+    pub fn close(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::X, size, color)
+    }
+
+    /// Composer circular send arrow icon.
+    pub fn send(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::ArrowUp, size, color)
+    }
+
+    /// Composer stop square icon.
+    pub fn stop(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Square, size, color)
+    }
+
+    /// Dropdown / expanded chevron icon.
+    pub fn chevron_down(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::ChevronDown, size, color)
+    }
+
+    /// Collapsed chevron icon.
+    pub fn chevron_right(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::ChevronRight, size, color)
+    }
+
+    /// Open-in-editor jump icon.
+    pub fn external_link(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::ExternalLink, size, color)
+    }
+
+    /// Copy-to-clipboard icon.
+    pub fn copy(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Copy, size, color)
+    }
+
+    /// Success / copied checkmark icon.
+    pub fn check(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Check, size, color)
+    }
+
+    /// Touched-files tab icon.
+    pub fn files(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Files, size, color)
+    }
+
+    /// Single-file icon.
+    pub fn file(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::FileText, size, color)
+    }
+
+    /// Embedded terminal / run command icon.
+    pub fn terminal(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Terminal, size, color)
+    }
+
+    /// Pin session icon.
+    pub fn pin(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Pin, size, color)
+    }
+
+    /// Unpin session icon.
+    pub fn pin_off(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::PinOff, size, color)
+    }
+
+    /// Sparkles / welcome emblem icon.
+    pub fn sparkles(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Sparkles, size, color)
+    }
+
+    /// Command palette / slash shortcut icon.
+    pub fn command(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Command, size, color)
+    }
+
+    /// Pending / running clock icon.
+    pub fn clock(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Clock, size, color)
+    }
+
+    /// Warning / approval alert icon.
+    pub fn alert(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::CircleAlert, size, color)
+    }
+
+    /// Refresh / retrying icon.
+    pub fn refresh(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::RefreshCw, size, color)
+    }
+
+    /// Scroll-to-bottom down arrow icon.
+    pub fn arrow_down(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::ArrowDown, size, color)
+    }
+}

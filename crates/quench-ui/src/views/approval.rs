@@ -1,8 +1,11 @@
-//! Inline human-in-the-loop approval & Diff review card centered inside the 780px column.
+//! Inline human-in-the-loop approval & Diff review card pinned directly above the composer.
 //!
-//! Styled as a subtly lifted surface card (`12px` radius, `1px` faint border, `3px` terracotta
-//! left accent strip) rather than a stark bottom dock. Unified diffs display line numbers parsed
-//! from `@@` hunk headers using the palette's low-saturation green/red highlights.
+//! - 40px header: action label (`Edit file` / `Create file` / `Run command`) + monospace target
+//!   + `+N -M` counts + `Open in Editor` monochrome icon button;
+//! - Recessed 300px scrollable body (`bg = diff_surface`) with numbered soft red/green diffs or
+//!   command preview;
+//! - 48px compact single-line footer: borderless `Reject with feedback (optional)...` input on the
+//!   left, `Deny` (`outline`) and `Allow` (`primary` terracotta) buttons on the right.
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -12,14 +15,16 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::{
     App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled, Window, div, px, rems,
 };
 use quench_core::{ApprovalKind, ApprovalRequest};
 
+use crate::icons::Icons;
 use crate::state::{DiffLine, DiffLineKind, parse_unified_diff};
 use crate::theme::{
     APPROVAL_ACCENT_BAR_WIDTH, APPROVAL_MAX_BODY_HEIGHT, CARD_RADIUS, CONTENT_MAX_WIDTH,
-    CONTENT_PX, ITEM_RADIUS, TEXT_MONO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens, text_view_style,
+    CONTENT_PX, ITEM_RADIUS, MONO_LINE_HEIGHT_REMS, TEXT_MONO_PX, TEXT_SMALL_PX, ThemeTokens,
+    text_view_style,
 };
 
 /// Longest diff rendered before the list is truncated for display.
@@ -176,14 +181,17 @@ fn render_diff_line(
         .w_full()
         .px(px(10.0))
         .py(px(1.5))
+        .line_height(rems(MONO_LINE_HEIGHT_REMS))
         .child(
             Label::new(SharedString::from(gutter_num))
+                .id(SharedString::from(format!("diff-ln-{index}")))
                 .text_size(px(TEXT_MONO_PX))
                 .text_color(tokens.text_muted),
         )
         .child(
             div().flex_1().min_w(px(0.0)).child(
                 Label::new(SharedString::from(line.text.to_string()))
+                    .id(SharedString::from(format!("diff-txt-{index}")))
                     .text_size(px(TEXT_MONO_PX))
                     .text_color(diff_line_fg(line.kind, tokens)),
             ),
@@ -194,7 +202,7 @@ fn render_diff_line(
     element
 }
 
-/// Renders the inline centered approval card.
+/// Renders the inline centered approval card above the composer.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     request: &ApprovalRequest,
@@ -242,7 +250,7 @@ pub fn render(
             }
 
             let op_label = if tool_name == "write_file" {
-                "Write file"
+                "Create file"
             } else {
                 "Edit file"
             };
@@ -286,6 +294,7 @@ pub fn render(
                     .rounded(px(ITEM_RADIUS))
                     .bg(tokens.diff_surface)
                     .text_size(px(TEXT_MONO_PX))
+                    .line_height(rems(MONO_LINE_HEIGHT_REMS))
                     .child(
                         TextView::markdown(
                             ElementId::Name(SharedString::from("approval-args")),
@@ -320,8 +329,6 @@ pub fn render(
                 .min_w(px(0.0))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
-                .p(px(14.0))
                 .child(
                     div()
                         .flex()
@@ -329,6 +336,8 @@ pub fn render(
                         .items_center()
                         .justify_between()
                         .gap_2()
+                        .h(px(40.0))
+                        .px(px(14.0))
                         .child(
                             div()
                                 .flex()
@@ -345,7 +354,7 @@ pub fn render(
                                 .child(
                                     div().flex_1().min_w(px(0.0)).overflow_hidden().child(
                                         Label::new(SharedString::from(header_detail))
-                                            .text_size(px(TEXT_UI_PX))
+                                            .text_size(px(TEXT_MONO_PX))
                                             .text_color(tokens.text_primary),
                                     ),
                                 )
@@ -377,6 +386,7 @@ pub fn render(
                                 .gap(px(4.0))
                                 .children(open_target.map(|path| {
                                     Button::new("open-diff-editor")
+                                        .icon(Icons::external_link(12.0, tokens.text_secondary))
                                         .label("Open in Editor")
                                         .small()
                                         .ghost()
@@ -386,14 +396,15 @@ pub fn render(
                                 }))
                                 .child(
                                     Button::new("cancel-turn")
-                                        .label("Stop")
+                                        .icon(Icons::stop(10.0, tokens.text_secondary))
                                         .small()
                                         .ghost()
+                                        .tooltip("Stop turn (Esc)")
                                         .on_click(move |_, window, cx| on_cancel(window, cx)),
                                 ),
                         ),
                 )
-                .child(body)
+                .child(div().px(px(14.0)).child(body))
                 .child(
                     div()
                         .flex()
@@ -401,22 +412,33 @@ pub fn render(
                         .items_center()
                         .gap_2()
                         .w_full()
+                        .h(px(48.0))
+                        .px(px(14.0))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .child(Input::new(&reason_input).small()),
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(ITEM_RADIUS))
+                                .bg(tokens.canvas)
+                                .child(
+                                    Input::new(&reason_input)
+                                        .small()
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
                         )
                         .child(
                             Button::new("reject")
-                                .label("Reject")
+                                .label("Deny")
                                 .small()
                                 .outline()
                                 .on_click(move |_, window, cx| on_reject(window, cx)),
                         )
                         .child(
                             Button::new("approve")
-                                .label("Approve")
+                                .label("Allow")
                                 .small()
                                 .primary()
                                 .on_click(move |_, window, cx| on_approve(window, cx)),

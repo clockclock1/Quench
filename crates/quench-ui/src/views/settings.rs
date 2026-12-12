@@ -6,8 +6,6 @@
 
 use std::rc::Rc;
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -21,9 +19,11 @@ use quench_core::{
     ProviderProfile,
 };
 
+use crate::icons::Icons;
 use crate::state::{ConnectionTestState, SettingsTab, UiThemeMode};
 use crate::theme::{
-    CARD_RADIUS, ITEM_RADIUS, PILL_RADIUS, TEXT_BODY_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
+    CARD_RADIUS, ITEM_RADIUS, MODAL_RADIUS, PILL_RADIUS, TEXT_BODY_PX, TEXT_MICRO_PX,
+    TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
 };
 
 /// Input entities bound by the Settings modal.
@@ -225,12 +225,13 @@ pub fn render(
         SettingsTab::Providers,
         SettingsTab::Appearance,
         SettingsTab::Editor,
+        SettingsTab::Shortcuts,
     ];
     let mut nav = div()
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .w(px(156.0))
+        .w(px(140.0))
         .flex_none();
     for tab in nav_tabs {
         let selected = tab == active_tab;
@@ -282,6 +283,7 @@ pub fn render(
             render_appearance_tab(theme_mode, &actions, tokens).into_any_element()
         }
         SettingsTab::Editor => render_editor_tab(&inputs, &actions, tokens).into_any_element(),
+        SettingsTab::Shortcuts => render_shortcuts_tab(tokens).into_any_element(),
     };
 
     div()
@@ -302,11 +304,11 @@ pub fn render(
                 .flex()
                 .flex_col()
                 .gap(px(14.0))
-                .w(px(740.0))
-                .max_h(px(640.0))
+                .w(px(660.0))
+                .h(px(548.0))
                 .overflow_hidden()
                 .p(px(20.0))
-                .rounded(px(CARD_RADIUS))
+                .rounded(px(MODAL_RADIUS))
                 .bg(tokens.surface)
                 .border_1()
                 .border_color(tokens.border)
@@ -333,11 +335,7 @@ pub fn render(
                         .child({
                             let actions = actions.clone();
                             Button::new("settings-close")
-                                .icon(
-                                    Icon::new(IconName::X)
-                                        .size(px(14.0))
-                                        .text_color(tokens.text_secondary),
-                                )
+                                .icon(Icons::close(14.0, tokens.text_secondary))
                                 .small()
                                 .ghost()
                                 .tooltip("Close (Esc)")
@@ -354,11 +352,13 @@ pub fn render(
                         .child(nav)
                         .child(
                             div()
+                                .id("settings-body-scroll")
                                 .flex()
                                 .flex_col()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .min_h(px(0.0))
+                                .overflow_y_scroll()
                                 .child(body),
                         ),
                 ),
@@ -637,11 +637,13 @@ fn render_appearance_tab(
                             .min_w(px(0.0))
                             .child(
                                 Label::new(mode.label())
+                                    .id(SharedString::from(format!("theme-mode-title-{mode:?}")))
                                     .text_size(px(TEXT_BODY_PX))
                                     .text_color(tokens.text_primary),
                             )
                             .children(selected.then(|| {
                                 Label::new("Active")
+                                    .id(SharedString::from(format!("theme-mode-active-{mode:?}")))
                                     .text_size(px(TEXT_SMALL_PX))
                                     .text_color(tokens.accent)
                             })),
@@ -649,6 +651,7 @@ fn render_appearance_tab(
                     .child(
                         div().w_full().min_w(px(0.0)).overflow_hidden().child(
                             Label::new(caption)
+                                .id(SharedString::from(format!("theme-mode-caption-{mode:?}")))
                                 .text_size(px(TEXT_SMALL_PX))
                                 .text_color(tokens.text_secondary),
                         ),
@@ -703,6 +706,69 @@ fn render_editor_tab(
         )
 }
 
+fn render_shortcuts_tab(tokens: &ThemeTokens) -> impl IntoElement {
+    let items = [
+        ("Send message", "Enter"),
+        ("Insert newline", "Shift+Enter"),
+        ("Search & Command Palette", "Ctrl+K"),
+        ("New chat", "Ctrl+N"),
+        ("Toggle sidebar", "Ctrl+B"),
+        ("Open Settings", "Ctrl+,"),
+        ("Stop active turn / Dismiss modal", "Esc"),
+        ("Slash commands in composer", "/"),
+    ];
+
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .p(px(12.0))
+        .rounded(px(CARD_RADIUS))
+        .bg(tokens.surface_deep);
+    for (idx, (label, keys)) in items.into_iter().enumerate() {
+        list = list.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .py(px(4.0))
+                .child(
+                    Label::new(label)
+                        .id(SharedString::from(format!("shortcut-label-{idx}")))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(tokens.surface)
+                        .border_1()
+                        .border_color(tokens.border)
+                        .child(
+                            Label::new(keys)
+                                .id(SharedString::from(format!("shortcut-keys-{idx}")))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_secondary),
+                        ),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            Label::new("Keyboard shortcuts & slash commands")
+                .text_size(px(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+        )
+        .child(list)
+}
+
 fn field(
     label: &'static str,
     input: &Entity<InputState>,
@@ -716,6 +782,7 @@ fn field(
         .min_w(px(0.0))
         .child(
             Label::new(label)
+                .id(SharedString::from(format!("settings-field-{label}")))
                 .text_size(px(TEXT_SMALL_PX))
                 .text_color(tokens.text_secondary),
         )

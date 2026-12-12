@@ -1,31 +1,31 @@
-//! Floating 18px rounded input capsule centered at max-width 780px.
+//! Floating 18px rounded input capsule centered at max-width 760px (740px on welcome).
 //!
-//! Upper layer: transparent, borderless multiline [`Textarea`] (native IME candidate support,
-//! `Enter` sends, `Shift+Enter` inserts a newline).
+//! Upper layer: transparent, borderless multiline [`Textarea`] growing dynamically from 44px up
+//! to 180px (native IME candidate protection, `Enter` sends, `Shift+Enter` inserts a newline, `/`
+//! opens the inline slash-command menu).
 //! Lower 32px toolbar:
-//! - Left: lightweight workspace pill (`<folder> <name>`, click to switch) + model/profile pill
-//!   (`<model> ▾`, opens inline quick switcher when multiple profiles exist or opens Settings);
-//! - Right: 32×32 terracotta circle Send button (`↑`), switching to a rounded Stop square (`■`)
-//!   while a turn or retry backoff is running.
+//! - Left: lightweight workspace pill + model/profile pill (`gap-1.5`);
+//! - Right: strict 30×30 circular icon-only Send button (`Icons::send`) or rounded Stop square
+//!   (`Icons::stop`) with zero overflow text and clean bottom breathing room.
 
 use std::rc::Rc;
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::{
     App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    Styled, Subscription, Window, div, px,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
 };
 use quench_core::AppSettings;
 
+use crate::icons::Icons;
+use crate::state::{SlashCommand, matching_slash_commands};
 use crate::theme::{
     CARD_RADIUS, COMPOSER_BOTTOM_MARGIN, COMPOSER_RADIUS, COMPOSER_TOOLBAR_HEIGHT,
-    CONTENT_MAX_WIDTH, CONTENT_PX, ITEM_RADIUS, PILL_RADIUS, SEND_BUTTON_SIZE, TEXT_SMALL_PX,
-    ThemeTokens,
+    CONTENT_MAX_WIDTH, CONTENT_PX, ITEM_RADIUS, PILL_RADIUS, SEND_BUTTON_SIZE, TEXT_MICRO_PX,
+    TEXT_MONO_PX, TEXT_SMALL_PX, ThemeTokens, WELCOME_MAX_WIDTH,
 };
 
 /// What the composer asks the app to do after one key or click.
@@ -59,6 +59,14 @@ pub fn enter_intent(text: &str, secondary: bool, ime_composing: bool) -> Compose
 /// Primary button label: Stop while the agent is busy, otherwise Send.
 pub fn primary_label(busy: bool) -> &'static str {
     if busy { "Stop" } else { "Send" }
+}
+
+/// Computes the multiline composer textarea height clamped to `[44.0, 180.0]` px.
+pub fn dynamic_textarea_height(text: &str) -> f32 {
+    let lines = text.lines().count().max(1);
+    let extra_newline = usize::from(text.ends_with('\n'));
+    let total_lines = (lines + extra_newline).max(2);
+    ((total_lines as f32) * 22.0).clamp(44.0, 180.0)
 }
 
 /// Subscribes to the textarea and translates its events into [`ComposerIntent`]s.
@@ -96,6 +104,7 @@ pub fn subscribe(
 
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 type ProfileHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type SlashHandler = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
 
 /// Actions emitted by the floating composer capsule.
 #[derive(Clone, Default)]
@@ -110,6 +119,8 @@ pub struct ComposerActions {
     pub activate_profile: Option<ProfileHandler>,
     /// Opens Settings -> Providers from the popover.
     pub open_settings: Option<Handler>,
+    /// Runs a slash command chosen from the `/` autocomplete popup.
+    pub run_slash_command: Option<SlashHandler>,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -118,13 +129,14 @@ fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Renders the floating 780px composer capsule.
+/// Renders the floating 760px composer capsule.
 ///
-/// When `centered_welcome` is `true`, bottom margin is omitted so the parent empty-state screen
-/// centers the capsule cleanly inside the canvas.
+/// When `centered_welcome` is `true`, bottom margin is omitted and max width narrows to `740px`
+/// so the empty-state screen centers the capsule cleanly inside the canvas.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     textarea: Entity<TextareaState>,
+    draft_text: &str,
     busy: bool,
     focused: bool,
     centered_welcome: bool,
@@ -138,6 +150,14 @@ pub fn render(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let actions = Rc::new(actions);
+    let has_text = !draft_text.trim().is_empty();
+    let textarea_h = dynamic_textarea_height(draft_text);
+    let slash_matches: Vec<SlashCommand> = if !busy && !model_menu_open {
+        matching_slash_commands(draft_text)
+    } else {
+        Vec::new()
+    };
+
     let border_color = if focused {
         tokens.border_focus
     } else {
@@ -149,7 +169,7 @@ pub fn render(
         Button::new("stop")
             .secondary()
             .outline()
-            .icon(Icon::new(IconName::Square).size(px(11.0)))
+            .icon(Icons::stop(11.0, tokens.stop_fg))
             .rounded(px(ITEM_RADIUS))
             .w(px(SEND_BUTTON_SIZE))
             .h(px(SEND_BUTTON_SIZE))
@@ -157,11 +177,11 @@ pub fn render(
             .accessibility_label("Stop")
             .on_click(move |_, window, cx| call(&actions.primary, window, cx))
             .into_any_element()
-    } else {
+    } else if has_text {
         let actions = actions.clone();
         Button::new("send")
             .primary()
-            .icon(Icon::new(IconName::ArrowUp).size(px(15.0)))
+            .icon(Icons::send(14.0, tokens.accent_fg))
             .rounded(px(SEND_BUTTON_SIZE / 2.0))
             .w(px(SEND_BUTTON_SIZE))
             .h(px(SEND_BUTTON_SIZE))
@@ -169,7 +189,72 @@ pub fn render(
             .accessibility_label("Send")
             .on_click(move |_, window, cx| call(&actions.primary, window, cx))
             .into_any_element()
+    } else {
+        div()
+            .id("send-idle")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(SEND_BUTTON_SIZE))
+            .rounded_full()
+            .bg(tokens.accent.opacity(0.32))
+            .child(Icons::send(14.0, tokens.accent_fg.opacity(0.65)))
+            .into_any_element()
     };
+
+    let slash_popover = (!slash_matches.is_empty()).then(|| {
+        let mut menu = div()
+            .id("composer-slash-popover")
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .w(px(340.0))
+            .p(px(6.0))
+            .rounded(px(CARD_RADIUS))
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border);
+
+        for cmd in slash_matches {
+            let actions_ref = actions.clone();
+            let hover_bg = tokens.hover;
+            let cmd_name = cmd.name;
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!("slash-{cmd_name}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &actions_ref.run_slash_command {
+                            cb(cmd_name, window, cx);
+                        }
+                    })
+                    .child(
+                        Label::new(cmd.name)
+                            .id(SharedString::from(format!("slash-name-{cmd_name}")))
+                            .text_size(px(TEXT_MONO_PX))
+                            .text_color(tokens.accent),
+                    )
+                    .child(
+                        Label::new(cmd.description)
+                            .id(SharedString::from(format!("slash-desc-{cmd_name}")))
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_muted),
+                    ),
+            );
+        }
+
+        div().flex().flex_row().justify_start().w_full().child(menu)
+    });
 
     let model_popover = model_menu_open.then(|| {
         let mut menu = div()
@@ -177,7 +262,7 @@ pub fn render(
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .w(px(260.0))
+            .w(px(268.0))
             .p(px(6.0))
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
@@ -187,25 +272,47 @@ pub fn render(
         let active_id = settings.active_profile_id.as_deref();
         for profile in &settings.profiles {
             let selected = active_id == Some(profile.id.as_str());
-            let marker = if selected { "●" } else { "○" };
             let profile_id = profile.id.clone();
             let actions_ref = actions.clone();
-            let btn = Button::new(SharedString::from(format!("quick-profile-{}", profile.id)))
-                .label(SharedString::from(format!(
-                    "{marker} {} · {}",
-                    profile.name, profile.model
-                )))
-                .small();
-            let btn = if selected {
-                btn.secondary()
+            let hover_bg = tokens.hover;
+            let row_bg = if selected {
+                tokens.active
             } else {
-                btn.ghost()
+                tokens.surface
             };
-            menu = menu.child(btn.w_full().on_click(move |_, window, cx| {
-                if let Some(action) = &actions_ref.activate_profile {
-                    action(profile_id.clone(), window, cx);
-                }
-            }));
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!("quick-profile-{}", profile.id)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(row_bg)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        if let Some(action) = &actions_ref.activate_profile {
+                            action(profile_id.clone(), window, cx);
+                        }
+                    })
+                    .child(
+                        Label::new(SharedString::from(format!(
+                            "{} · {}",
+                            profile.name, profile.model
+                        )))
+                        .id(SharedString::from(format!(
+                            "quick-profile-label-{}",
+                            profile.id
+                        )))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary),
+                    )
+                    .children(selected.then(|| Icons::check(13.0, tokens.accent))),
+            );
         }
 
         if settings.profiles.is_empty() {
@@ -220,13 +327,7 @@ pub fn render(
 
         let actions_ref = actions.clone();
         menu = menu
-            .child(
-                div()
-                    .w_full()
-                    .h(px(1.0))
-                    .my(px(2.0))
-                    .bg(tokens.border.opacity(0.6)),
-            )
+            .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(tokens.border))
             .child(
                 Button::new("quick-open-settings")
                     .label("Manage providers…")
@@ -244,8 +345,9 @@ pub fn render(
         .flex_col()
         .gap(px(8.0))
         .w_full()
+        .pt(px(12.0))
         .px(px(14.0))
-        .py(px(12.0))
+        .pb(px(10.0))
         .rounded(px(COMPOSER_RADIUS))
         .bg(tokens.surface)
         .border_1()
@@ -253,7 +355,7 @@ pub fn render(
         .child(
             div().w_full().child(
                 Textarea::new(&textarea)
-                    .h(px(72.0))
+                    .h(px(textarea_h))
                     .appearance(false)
                     .bordered(false),
             ),
@@ -280,10 +382,8 @@ pub fn render(
                                 .small()
                                 .ghost()
                                 .h(px(26.0))
-                                .px(px(10.0))
-                                .rounded(px(PILL_RADIUS))
-                                .border_1()
-                                .border_color(tokens.border.opacity(0.55))
+                                .px(px(8.0))
+                                .rounded(px(ITEM_RADIUS))
                                 .tooltip(SharedString::from(format!(
                                     "Workspace: {workspace_full_path} (click to switch)"
                                 )))
@@ -296,16 +396,12 @@ pub fn render(
                                         .flex_row()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .child(
-                                            Icon::new(IconName::Folder)
-                                                .size(px(13.0))
-                                                .text_color(tokens.text_muted),
-                                        )
+                                        .child(Icons::folder(13.0, tokens.text_secondary))
                                         .child(
                                             Label::new(SharedString::from(
                                                 workspace_name.to_string(),
                                             ))
-                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_size(px(TEXT_MONO_PX))
                                             .text_color(tokens.text_secondary),
                                         ),
                                 )
@@ -316,10 +412,8 @@ pub fn render(
                                 .small()
                                 .ghost()
                                 .h(px(26.0))
-                                .px(px(10.0))
-                                .rounded(px(PILL_RADIUS))
-                                .border_1()
-                                .border_color(tokens.border.opacity(0.55))
+                                .px(px(8.0))
+                                .rounded(px(ITEM_RADIUS))
                                 .tooltip("Switch provider profile or open Settings")
                                 .on_click(move |_, window, cx| {
                                     call(&actions.toggle_model_menu, window, cx)
@@ -332,14 +426,10 @@ pub fn render(
                                         .gap(px(5.0))
                                         .child(
                                             Label::new(SharedString::from(model_name.to_string()))
-                                                .text_size(px(TEXT_SMALL_PX))
+                                                .text_size(px(TEXT_MONO_PX))
                                                 .text_color(tokens.text_secondary),
                                         )
-                                        .child(
-                                            Icon::new(IconName::ChevronDown)
-                                                .size(px(12.0))
-                                                .text_color(tokens.text_muted),
-                                        ),
+                                        .child(Icons::chevron_down(12.0, tokens.text_muted)),
                                 )
                         }),
                 )
@@ -350,6 +440,11 @@ pub fn render(
         px(0.0)
     } else {
         px(COMPOSER_BOTTOM_MARGIN)
+    };
+    let max_width = if centered_welcome {
+        WELCOME_MAX_WIDTH
+    } else {
+        CONTENT_MAX_WIDTH
     };
 
     div()
@@ -366,7 +461,7 @@ pub fn render(
                 .flex_col()
                 .gap(px(8.0))
                 .w_full()
-                .max_w(px(CONTENT_MAX_WIDTH))
+                .max_w(px(max_width))
                 .px(px(CONTENT_PX))
                 .children(retrying.map(|notice| {
                     div()
@@ -387,11 +482,7 @@ pub fn render(
                                 .bg(tokens.surface)
                                 .border_1()
                                 .border_color(tokens.status_approval.opacity(0.5))
-                                .child(
-                                    Label::new("⟳")
-                                        .text_size(px(TEXT_SMALL_PX))
-                                        .text_color(tokens.status_approval),
-                                )
+                                .child(Icons::refresh(12.0, tokens.status_approval))
                                 .child(
                                     Label::new(SharedString::from(notice))
                                         .text_size(px(TEXT_SMALL_PX))
@@ -399,12 +490,13 @@ pub fn render(
                                 ),
                         )
                 }))
+                .children(slash_popover)
                 .children(model_popover)
                 .child(capsule)
                 .children(busy.then(|| {
                     div().flex().flex_row().justify_center().px(px(4.0)).child(
                         Label::new("Esc to stop")
-                            .text_size(px(11.0))
+                            .text_size(px(TEXT_MICRO_PX))
                             .text_color(tokens.text_muted),
                     )
                 })),
@@ -448,6 +540,14 @@ mod tests {
     fn primary_button_switches_to_stop_while_busy() {
         assert_eq!(primary_label(true), "Stop");
         assert_eq!(primary_label(false), "Send");
+    }
+
+    #[test]
+    fn dynamic_height_grows_within_44_to_180_bounds() {
+        assert_eq!(dynamic_textarea_height(""), 44.0);
+        assert_eq!(dynamic_textarea_height("one line"), 44.0);
+        assert!(dynamic_textarea_height("a\nb\nc\nd\ne") > 44.0);
+        assert_eq!(dynamic_textarea_height(&"line\n".repeat(20)), 180.0);
     }
 
     #[test]

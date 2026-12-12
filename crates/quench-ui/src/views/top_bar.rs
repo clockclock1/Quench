@@ -1,22 +1,29 @@
-//! Minimal 46px header bar matching the main canvas surface.
+//! Minimal 40px split integrated title bar matching both sidebar and main canvas.
 //!
-//! Left: sidebar toggle button + truncated active session title + optional clickable `⎇ <branch>`
-//! pill (when isolated on a worktree).
-//! Right: compact context occupancy capsule (status dot + `32%`, click to compact) + settings
-//! icon button. Long workspace paths and model/profile pickers live in the floating composer.
+//! Layout inside `gpui_kit::component::TitleBar` (`h = 40px`):
+//! - Left rail header (`248px` when sidebar is open, `bg = sidebar`): sidebar toggle + `Quench`
+//!   brand mark; collapses cleanly into a compact left header when the sidebar is hidden;
+//! - Center draggable canvas strip (`bg = canvas`): truncated session title (suppressed when empty)
+//!   + optional clickable Worktree pill (`[branch] <name> · +N -M`);
+//! - Right action cluster (left of native Min/Max/Close controls): Search (`Ctrl+K`), Context
+//!   occupancy pill (only when `usage > 0%`, toggles Context Inspector), and Right Drawer toggle.
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::Disableable as _;
-use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
-use gpui_kit::{App, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use gpui_kit::{
+    App, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, div, px,
+};
 use quench_core::AgentState;
 
+use crate::icons::Icons;
 use crate::state::AppState;
-use crate::theme::{PILL_RADIUS, TEXT_SMALL_PX, TEXT_UI_PX, TOP_BAR_HEIGHT, ThemeTokens};
+use crate::theme::{
+    ITEM_RADIUS, PILL_RADIUS, SIDEBAR_PX, SIDEBAR_WIDTH, TEXT_SMALL_PX, TEXT_UI_PX, TOP_BAR_HEIGHT,
+    ThemeTokens,
+};
 
 /// Human-readable label of a runtime state.
 pub fn state_label(state: AgentState) -> &'static str {
@@ -34,7 +41,7 @@ pub fn state_color(state: AgentState, tokens: &ThemeTokens) -> Hsla {
     tokens.agent_state_color(state)
 }
 
-/// Compact token counts used for tooltip diagnostics.
+/// Compact token counts used for tooltip and Context Inspector diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenUsage {
     /// Cumulative prompt tokens.
@@ -74,6 +81,16 @@ pub fn context_percent_label(ratio: f32) -> String {
     format!("{percent}%")
 }
 
+/// Detailed context tooltip string (`ctx 42% · 53.8k/128k`).
+pub fn context_pill(ratio: f32, used_tokens: u64, window_tokens: u32) -> String {
+    let percent = (ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+    format!(
+        "ctx {percent}% · {}/{}",
+        short_tokens(used_tokens),
+        short_tokens(u64::from(window_tokens))
+    )
+}
+
 /// Whether the top-bar context occupancy capsule should be rendered.
 ///
 /// Hides the redundant `0%` pill on a brand-new empty session with no messages or token usage yet.
@@ -96,14 +113,12 @@ pub fn display_session_title(session_title: &str, has_messages: bool) -> Option<
     Some(trimmed)
 }
 
-/// Detailed context tooltip string (`ctx 42% · 53.8k/128k`).
-pub fn context_pill(ratio: f32, used_tokens: u64, window_tokens: u32) -> String {
-    let percent = (ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-    format!(
-        "ctx {percent}% · {}/{}",
-        short_tokens(used_tokens),
-        short_tokens(u64::from(window_tokens))
-    )
+/// Formats the titlebar worktree pill label (`quench/abcd · +12 -4` when diff counts exist).
+pub fn worktree_pill_label(branch: &str, diff_counts: Option<(usize, usize)>) -> String {
+    match diff_counts {
+        Some((add, del)) if add > 0 || del > 0 => format!("{branch} · +{add} -{del}"),
+        _ => branch.to_string(),
+    }
 }
 
 fn short_tokens(tokens: u64) -> String {
@@ -120,21 +135,24 @@ fn short_tokens(tokens: u64) -> String {
     }
 }
 
-/// Renders the minimal 46px integrated title/header bar.
+/// Renders the minimal 40px split integrated title/header bar.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     session_title: &str,
     has_messages: bool,
+    sidebar_collapsed: bool,
+    drawer_open: bool,
     worktree_branch: Option<&str>,
+    worktree_diff_counts: Option<(usize, usize)>,
     state: AgentState,
-    busy: bool,
     usage: TokenUsage,
     context_ratio: f32,
     context_tooltip: &str,
     on_toggle_sidebar: impl Fn(&mut Window, &mut App) + 'static,
     on_open_worktree: impl Fn(&mut Window, &mut App) + 'static,
-    on_compact: impl Fn(&mut Window, &mut App) + 'static,
-    on_open_settings: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_context_inspector: impl Fn(&mut Window, &mut App) + 'static,
+    on_open_search: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_drawer: impl Fn(&mut Window, &mut App) + 'static,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let dot_color = state_color(state, tokens);
@@ -142,96 +160,188 @@ pub fn render(
     let show_context = should_show_context_pill(has_messages, context_ratio, usage);
     let visible_title = display_session_title(session_title, has_messages).map(str::to_string);
     let ctx_tip = format!(
-        "{context_tooltip} · {} · {} · Click to compact",
+        "{context_tooltip} · {} · {} · Inspect & compact",
         state_label(state),
         usage.summary()
     );
 
+    let brand_group = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            Button::new("toggle-sidebar")
+                .icon(Icons::sidebar(15.0, tokens.text_secondary))
+                .small()
+                .ghost()
+                .tooltip("Toggle sidebar (Ctrl+B)")
+                .on_click(move |_, window, cx| on_toggle_sidebar(window, cx)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(Icons::brand(14.0, tokens.accent))
+                .child(
+                    Label::new("Quench")
+                        .text_size(px(TEXT_UI_PX))
+                        .text_color(tokens.text_primary),
+                ),
+        );
+
+    let left_header = if sidebar_collapsed {
+        div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h_full()
+            .pl(px(12.0))
+            .pr(px(6.0))
+            .child(brand_group)
+    } else {
+        div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .px(px(SIDEBAR_PX))
+            .bg(tokens.sidebar)
+            .border_r_1()
+            .border_color(tokens.border)
+            .child(brand_group)
+    };
+
+    let center_cluster = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .flex_1()
+        .min_w(px(0.0))
+        .pl(px(14.0))
+        .children(visible_title.map(|title| {
+            div()
+                .min_w(px(0.0))
+                .max_w(px(420.0))
+                .overflow_hidden()
+                .child(
+                    Label::new(SharedString::from(title))
+                        .text_size(px(TEXT_UI_PX))
+                        .text_color(tokens.text_primary),
+                )
+        }))
+        .children(worktree_branch.map(|branch| {
+            let label = worktree_pill_label(branch, worktree_diff_counts);
+            let hover_bg = tokens.hover;
+            div()
+                .id("open-worktree-panel")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(24.0))
+                .px(px(10.0))
+                .rounded(px(PILL_RADIUS))
+                .bg(tokens.surface)
+                .border_1()
+                .border_color(tokens.border)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_, window, cx| on_open_worktree(window, cx))
+                .child(Icons::branch(12.0, tokens.text_secondary))
+                .child(
+                    Label::new(SharedString::from(label))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary),
+                )
+        }));
+
+    let drawer_icon_color = if drawer_open {
+        tokens.text_primary
+    } else {
+        tokens.text_secondary
+    };
+
+    let right_cluster = div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .pr(px(8.0))
+        .children(show_context.then(|| {
+            Button::new("compact-conversation")
+                .small()
+                .ghost()
+                .rounded(px(PILL_RADIUS))
+                .tooltip(SharedString::from(ctx_tip))
+                .on_click(move |_, window, cx| on_toggle_context_inspector(window, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().flex_none().size(px(7.0)).rounded_full().bg(dot_color))
+                        .child(
+                            Label::new(SharedString::from(pct_text))
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary),
+                        ),
+                )
+        }))
+        .child(
+            Button::new("open-search")
+                .icon(Icons::search(14.0, tokens.text_secondary))
+                .small()
+                .ghost()
+                .rounded(px(ITEM_RADIUS))
+                .tooltip("Search & Commands (Ctrl+K)")
+                .on_click(move |_, window, cx| on_open_search(window, cx)),
+        )
+        .child(
+            div()
+                .rounded(px(ITEM_RADIUS))
+                .bg(if drawer_open {
+                    tokens.hover
+                } else {
+                    tokens.canvas
+                })
+                .child(
+                    Button::new("toggle-work-drawer")
+                        .icon(Icons::panel_right(14.0, drawer_icon_color))
+                        .small()
+                        .ghost()
+                        .rounded(px(ITEM_RADIUS))
+                        .tooltip("Toggle Worktree & Files drawer")
+                        .on_click(move |_, window, cx| on_toggle_drawer(window, cx)),
+                ),
+        );
+
     TitleBar::new()
         .h(px(TOP_BAR_HEIGHT))
-        .pl(px(14.0))
+        .pl(px(0.0))
         .bg(tokens.canvas)
         .border_b_1()
-        .border_color(tokens.border.opacity(0.45))
+        .border_color(tokens.border)
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
                 .flex_1()
                 .min_w(px(0.0))
-                .child(
-                    Button::new("toggle-sidebar")
-                        .icon(Icon::new(IconName::PanelLeft).size(px(15.0)))
-                        .small()
-                        .ghost()
-                        .text_color(tokens.text_secondary)
-                        .tooltip("Toggle sidebar")
-                        .on_click(move |_, window, cx| on_toggle_sidebar(window, cx)),
-                )
-                .children(visible_title.map(|title| {
-                    div()
-                        .min_w(px(0.0))
-                        .max_w(px(420.0))
-                        .overflow_hidden()
-                        .child(
-                            Label::new(SharedString::from(title))
-                                .text_size(px(TEXT_UI_PX))
-                                .text_color(tokens.text_primary),
-                        )
-                }))
-                .children(worktree_branch.map(|branch| {
-                    Button::new("open-worktree-panel")
-                        .icon(Icon::new(IconName::GitBranch).size(px(13.0)))
-                        .label(SharedString::from(branch.to_string()))
-                        .small()
-                        .outline()
-                        .rounded(px(PILL_RADIUS))
-                        .tooltip("Review worktree diff & merge back to base branch")
-                        .on_click(move |_, window, cx| on_open_worktree(window, cx))
-                })),
+                .h_full()
+                .child(left_header)
+                .child(center_cluster),
         )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .pr(px(6.0))
-                .children(show_context.then(|| {
-                    Button::new("compact-conversation")
-                        .small()
-                        .ghost()
-                        .rounded(px(PILL_RADIUS))
-                        .disabled(busy)
-                        .tooltip(SharedString::from(ctx_tip))
-                        .on_click(move |_, window, cx| on_compact(window, cx))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(div().flex_none().size(px(7.0)).rounded_full().bg(dot_color))
-                                .child(
-                                    Label::new(SharedString::from(pct_text))
-                                        .text_size(px(TEXT_SMALL_PX))
-                                        .text_color(tokens.text_secondary),
-                                ),
-                        )
-                }))
-                .child(
-                    Button::new("open-settings")
-                        .icon(Icon::new(IconName::Settings).size(px(15.0)))
-                        .small()
-                        .ghost()
-                        .text_color(tokens.text_secondary)
-                        .tooltip("Settings")
-                        .on_click(move |_, window, cx| on_open_settings(window, cx)),
-                ),
-        )
+        .child(right_cluster)
 }
 
 #[cfg(test)]
@@ -329,5 +439,18 @@ mod tests {
             Some("Fix parser")
         );
         assert_eq!(display_session_title("New chat", true), Some("New chat"));
+    }
+
+    #[test]
+    fn worktree_pill_formats_branch_with_optional_diff_counts() {
+        assert_eq!(worktree_pill_label("quench/1234", None), "quench/1234");
+        assert_eq!(
+            worktree_pill_label("quench/1234", Some((0, 0))),
+            "quench/1234"
+        );
+        assert_eq!(
+            worktree_pill_label("quench/1234", Some((12, 4))),
+            "quench/1234 · +12 -4"
+        );
     }
 }

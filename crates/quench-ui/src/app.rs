@@ -21,28 +21,46 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::Icon;
 use gpui_kit::component::TitleBar;
-use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::{
     App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement, PathPromptOptions, Render,
-    SharedString, Styled, Subscription, Task, WeakEntity, Window, WindowOptions, actions, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, WeakEntity, Window,
+    WindowOptions, actions, div, px,
 };
 
 use crate::bridge::{BridgeCommand, BridgeEvent, TokioAgentBridge};
-use crate::state::{NoticeLevel, SettingsTab, UiThemeMode, WorkbenchEffect, WorkbenchState};
-use crate::theme::{ThemeTokens, apply_to_gpui};
+use crate::icons::Icons;
+use crate::state::{
+    CommandAction, NoticeLevel, SettingsTab, UiThemeMode, WELCOME_SUGGESTIONS, WorkDrawerTab,
+    WorkbenchEffect, WorkbenchState, session_touched_files,
+};
+use crate::theme::{
+    PILL_RADIUS, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens, WELCOME_MAX_WIDTH, apply_to_gpui,
+};
 use crate::views::composer::{ComposerActions, ComposerIntent};
+use crate::views::context_popover::ContextPopoverActions;
+use crate::views::search_modal::SearchModalActions;
 use crate::views::settings::{SettingsActions, SettingsInputs};
 use crate::views::sidebar::SidebarActions;
 use crate::views::top_bar::TokenUsage;
-use crate::views::worktree_panel::{WorktreePanelActions, WorktreePanelView};
+use crate::views::worktree_drawer::{WorktreePanelActions, WorktreePanelView};
 use quench_core::{AgentConfig, AgentState, MergeStrategy, ProviderProfile, SessionId};
 
-actions!(quench_ui, [CancelTurn]);
+actions!(
+    quench_ui,
+    [
+        CancelTurn,
+        ToggleSearch,
+        ToggleSidebar,
+        NewChat,
+        ToggleSettings,
+        ToggleDrawer
+    ]
+);
 
 /// Preferred width of the workbench window.
 pub const WINDOW_WIDTH: f32 = 1160.0;
@@ -62,9 +80,15 @@ const APPENDED: WorkbenchEffect = WorkbenchEffect {
     active_updated_last: false,
 };
 
-/// Installs the global key bindings used by the workbench (`Esc` cancels the running turn).
+/// Installs the global key bindings used by the workbench (`Esc`, `Ctrl+K`, `Ctrl+B`, `Ctrl+N`, `Ctrl+,`).
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", CancelTurn, None)]);
+    cx.bind_keys([
+        KeyBinding::new("escape", CancelTurn, None),
+        KeyBinding::new("ctrl-k", ToggleSearch, None),
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
+        KeyBinding::new("ctrl-n", NewChat, None),
+        KeyBinding::new("ctrl-,", ToggleSettings, None),
+    ]);
 }
 
 /// Window options for the workbench: 1160 × 780, titled `Quench`.
@@ -128,14 +152,18 @@ pub struct QuenchApp {
     reason_input: Entity<InputState>,
     /// Inline session-title editor.
     rename_input: Entity<InputState>,
+    /// `Ctrl+K` Search & Command Palette input.
+    search_input: Entity<InputState>,
     /// Provider-profile fields bound by the settings panel.
     settings_inputs: SettingsInputs,
     /// Commit message used by the worktree merge panel.
     commit_message_input: Entity<InputState>,
-    /// Focus target for the root view (receives `Esc`).
+    /// Focus target for the root view (receives `Esc` and shortcuts).
     focus_handle: FocusHandle,
     /// Kept alive so the composer keeps forwarding `Enter` presses.
     _composer_subscription: Subscription,
+    /// Kept alive so search input edits filter live.
+    _search_subscription: Subscription,
     /// Background event pump.
     pump: Option<Task<()>>,
     /// Number of timeline items the scroller currently knows about.
@@ -178,9 +206,11 @@ impl QuenchApp {
             state.set_submit_on_enter(true, cx);
             state
         });
-        let reason_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Optional rejection reason…"));
+        let reason_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Reject with feedback (optional)…"));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
+        let search_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Search conversations or commands…"));
         let settings_inputs = SettingsInputs::new(window, cx);
         let commit_message_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Merge commit message"));
@@ -189,6 +219,36 @@ impl QuenchApp {
             crate::views::composer::subscribe(&textarea, window, cx, |this, intent, cx| {
                 this.handle_composer_intent(intent, cx);
             });
+        let search_subscription = cx.subscribe_in(
+            &search_input,
+            window,
+            |this: &mut Self, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let query = state.read(cx).value().to_string();
+                    this.workbench.set_search_query(query);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let query = this.workbench.search_query.clone();
+                    if let Some(cmd) =
+                        WorkbenchState::filter_commands(&query, this.workbench.worktree_available)
+                            .into_iter()
+                            .find(|c| c.enabled)
+                    {
+                        this.run_command_action(cmd.action, window, cx);
+                    } else if let Some(id) = this
+                        .workbench
+                        .filter_sessions(&query)
+                        .first()
+                        .map(|m| m.id.clone())
+                    {
+                        this.workbench.close_search();
+                        this.select_session(id, cx);
+                    }
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
 
         let mut app = Self {
             workbench,
@@ -198,10 +258,12 @@ impl QuenchApp {
             textarea,
             reason_input,
             rename_input,
+            search_input,
             settings_inputs,
             commit_message_input,
             focus_handle,
             _composer_subscription: composer_subscription,
+            _search_subscription: search_subscription,
             pump: None,
             rendered_items: 0,
             startup_error,
@@ -430,12 +492,127 @@ impl QuenchApp {
             cx.notify();
             return;
         }
+        if self.workbench.search_open {
+            self.workbench.close_search();
+            cx.notify();
+            return;
+        }
+        if self.workbench.context_inspector_open {
+            self.workbench.close_context_inspector();
+            cx.notify();
+            return;
+        }
         if self.workbench.model_menu_open {
             self.workbench.close_model_menu();
             cx.notify();
             return;
         }
         self.request_cancel(cx);
+    }
+
+    /// Toggles the `Ctrl+K` Search & Command Palette modal and focuses its input when opened.
+    fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.toggle_search();
+        if self.workbench.search_open {
+            self.search_input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Toggles the right Worktree & Files inspector drawer, loading git diff stats if on a worktree.
+    fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
+        self.workbench.toggle_drawer();
+        if self.workbench.worktree_panel_open
+            && let Some(session_id) = self.workbench.active_session_id.clone()
+        {
+            self.pending_worktree_msg_sync = true;
+            self.dispatch(BridgeCommand::QueryWorktreeDiff { session_id }, cx);
+        }
+        cx.notify();
+    }
+
+    /// Marks one code block as recently copied (`Copied` for 1.5s).
+    fn on_code_copied(&mut self, key: String, cx: &mut Context<Self>) {
+        self.workbench.mark_code_copied(key.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.workbench.clear_code_copied(&key) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Runs a command chosen from the `Ctrl+K` Command Palette.
+    fn run_command_action(
+        &mut self,
+        action: CommandAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench.close_search();
+        match action {
+            CommandAction::NewChat => {
+                let workspace = self.workbench.primary_workspace.clone();
+                self.create_session(workspace, false, cx);
+            }
+            CommandAction::NewWorktree => {
+                if self.workbench.worktree_available {
+                    let workspace = self.workbench.primary_workspace.clone();
+                    self.create_session(workspace, true, cx);
+                }
+            }
+            CommandAction::ToggleSidebar => self.toggle_sidebar(cx),
+            CommandAction::ToggleDrawer => self.toggle_drawer(cx),
+            CommandAction::CompactContext => self.compact_active_session(cx),
+            CommandAction::ToggleTheme => {
+                let next = match self.workbench.theme_mode {
+                    UiThemeMode::WarmDark => UiThemeMode::WarmLight,
+                    UiThemeMode::WarmLight => UiThemeMode::WarmDark,
+                };
+                self.set_theme_mode(next, cx);
+            }
+            CommandAction::OpenSettings => self.toggle_settings(window, cx),
+        }
+    }
+
+    /// Runs a slash command selected from the composer's `/` autocomplete menu.
+    fn run_slash_command(
+        &mut self,
+        cmd: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.textarea.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        match cmd {
+            "/compact" => self.compact_active_session(cx),
+            "/new" => self.run_command_action(CommandAction::NewChat, window, cx),
+            "/worktree" => self.run_command_action(CommandAction::NewWorktree, window, cx),
+            "/drawer" => self.toggle_drawer(cx),
+            "/theme" => self.run_command_action(CommandAction::ToggleTheme, window, cx),
+            "/settings" => self.run_command_action(CommandAction::OpenSettings, window, cx),
+            "/clear" => cx.notify(),
+            _ => {}
+        }
+    }
+
+    /// Inserts a welcome suggestion prompt into the composer textarea and focuses it.
+    fn fill_suggestion(&mut self, text: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.textarea.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
     }
 
     /// Switches between Warm Dark and Warm Light palettes immediately.
@@ -965,6 +1142,10 @@ impl QuenchApp {
                     }
                 });
             }),
+            toggle_pin: with(weak.clone(), |app, id, _window, cx| {
+                app.workbench.toggle_pin_session(&id);
+                cx.notify();
+            }),
             start_rename: with(weak.clone(), |app, id, window, cx| {
                 app.start_rename(id, window, cx);
             }),
@@ -982,7 +1163,8 @@ impl QuenchApp {
             force_delete: with(weak.clone(), |app, id, _window, cx| {
                 app.force_delete_session(id, cx);
             }),
-            cancel_delete: plain(weak, |app, _window, cx| app.cancel_delete(cx)),
+            cancel_delete: plain(weak.clone(), |app, _window, cx| app.cancel_delete(cx)),
+            open_settings: plain(weak, |app, window, cx| app.toggle_settings(window, cx)),
         }
     }
 
@@ -1037,11 +1219,28 @@ impl QuenchApp {
         }
     }
 
-    /// The merge sheet callbacks.
+    /// The right Worktree & Files drawer callbacks.
     fn worktree_actions(&self, weak: WeakEntity<Self>) -> WorktreePanelActions {
         WorktreePanelActions {
             close: Some(callback(weak.clone(), |app, _window, cx| {
-                app.toggle_worktree_panel(cx);
+                app.workbench.close_drawer();
+                cx.notify();
+            })),
+            select_tab: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |tab: WorkDrawerTab, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.set_drawer_tab(tab);
+                        if tab == WorkDrawerTab::Worktree
+                            && app.workbench.worktree_panel_open
+                            && let Some(session_id) = app.workbench.active_session_id.clone()
+                        {
+                            app.pending_worktree_msg_sync = true;
+                            app.dispatch(BridgeCommand::QueryWorktreeDiff { session_id }, cx);
+                        }
+                        cx.notify();
+                    });
+                }
             })),
             refresh: Some(callback(weak.clone(), |app, _window, cx| {
                 app.refresh_worktree_diff(cx);
@@ -1072,10 +1271,60 @@ impl QuenchApp {
                 app.workbench.worktree_merge_confirm_pending = false;
                 cx.notify();
             })),
-            copy_git_command: Some(callback(weak, |app, _window, cx| {
+            copy_git_command: Some(callback(weak.clone(), |app, _window, cx| {
                 app.copy_manual_merge_command(cx);
             })),
+            create_worktree: Some(callback(weak.clone(), |app, _window, cx| {
+                let workspace = app.workbench.primary_workspace.clone();
+                app.create_session(workspace, true, cx);
+            })),
+            open_editor: Some(std::rc::Rc::new(
+                move |path: String, line: Option<u32>, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.open_in_editor(&path, line, cx));
+                },
+            )),
         }
+    }
+
+    /// The `Ctrl+K` Search & Command Palette modal overlay, rendered only while open.
+    fn render_search_modal(
+        &self,
+        weak: WeakEntity<Self>,
+        tokens: &ThemeTokens,
+    ) -> Option<gpui_kit::AnyElement> {
+        if !self.workbench.search_open {
+            return None;
+        }
+        let close_h = weak.clone();
+        let select_h = weak.clone();
+        let cmd_h = weak;
+        Some(
+            crate::views::search_modal::render(
+                &self.workbench,
+                self.search_input.clone(),
+                SearchModalActions {
+                    close: Some(std::rc::Rc::new(move |_, cx| {
+                        let _ = close_h.update(cx, |app, cx| {
+                            app.workbench.close_search();
+                            cx.notify();
+                        });
+                    })),
+                    select_session: Some(std::rc::Rc::new(move |id, _, cx| {
+                        let _ = select_h.update(cx, |app, cx| {
+                            app.workbench.close_search();
+                            app.select_session(id, cx);
+                        });
+                    })),
+                    run_command: Some(std::rc::Rc::new(move |action, window, cx| {
+                        let _ = cmd_h.update(cx, |app, cx| {
+                            app.run_command_action(action, window, cx);
+                        });
+                    })),
+                },
+                tokens,
+            )
+            .into_any_element(),
+        )
     }
 
     /// The settings overlay, rendered only while it is open.
@@ -1105,38 +1354,47 @@ impl QuenchApp {
         )
     }
 
-    /// The merge sheet, rendered only while it is open on a worktree session.
+    /// The right 360px Worktree & Files drawer, rendered only while open.
     fn render_worktree_panel(
         &self,
         weak: WeakEntity<Self>,
         tokens: &ThemeTokens,
     ) -> Option<gpui_kit::AnyElement> {
-        if !self.workbench.worktree_panel_open {
+        if !self.workbench.drawer_open {
             return None;
         }
-        let meta = self.workbench.active_meta()?;
-        let branch = meta.worktree_branch.clone()?;
-        let base_branch = meta
-            .worktree_base_branch
-            .clone()
-            .unwrap_or_else(|| "main".to_string());
-        let diff = self
+        let worktree_view = self.workbench.active_meta().and_then(|meta| {
+            let branch = meta.worktree_branch.clone()?;
+            let base_branch = meta
+                .worktree_base_branch
+                .clone()
+                .unwrap_or_else(|| "main".to_string());
+            let diff = self
+                .workbench
+                .active_state()
+                .and_then(|state| state.worktree_diff.clone());
+            Some(WorktreePanelView {
+                branch,
+                base_branch,
+                diff,
+                strategy: self.workbench.worktree_merge_strategy.clone(),
+                auto_commit: self.workbench.worktree_auto_commit,
+                cleanup_after_merge: self.workbench.worktree_cleanup_after_merge,
+                confirm_pending: self.workbench.worktree_merge_confirm_pending,
+                feedback: self.workbench.worktree_merge_feedback.clone(),
+            })
+        });
+        let touched = self
             .workbench
             .active_state()
-            .and_then(|state| state.worktree_diff.clone());
-        let view = WorktreePanelView {
-            branch,
-            base_branch,
-            diff,
-            strategy: self.workbench.worktree_merge_strategy.clone(),
-            auto_commit: self.workbench.worktree_auto_commit,
-            cleanup_after_merge: self.workbench.worktree_cleanup_after_merge,
-            confirm_pending: self.workbench.worktree_merge_confirm_pending,
-            feedback: self.workbench.worktree_merge_feedback.clone(),
-        };
+            .map(|state| session_touched_files(&state.items))
+            .unwrap_or_default();
         Some(
-            crate::views::worktree_panel::render(
-                view,
+            crate::views::worktree_drawer::render(
+                self.workbench.drawer_tab,
+                self.workbench.worktree_available,
+                worktree_view,
+                &touched,
                 self.commit_message_input.clone(),
                 self.worktree_actions(weak),
                 tokens,
@@ -1220,23 +1478,30 @@ impl Render for QuenchApp {
                 )
             });
         let context_ratio = self.workbench.active_context_usage_ratio();
+        let context_tokens_used = active_state.map_or(0, |state| state.context_tokens_used());
         let context_tooltip = crate::views::top_bar::context_pill(
             context_ratio,
-            active_state.map_or(0, |state| state.context_tokens_used()),
+            context_tokens_used,
             self.workbench.active_context_window_tokens,
         );
+        let worktree_diff_counts = active_state
+            .and_then(|s| s.worktree_diff.as_ref())
+            .map(|d| (d.total_insertions, d.total_deletions));
 
         let top_bar = {
             let toggle_handle = weak.clone();
             let worktree_handle = weak.clone();
-            let compact_handle = weak.clone();
-            let settings_handle = weak.clone();
+            let ctx_handle = weak.clone();
+            let search_handle = weak.clone();
+            let drawer_handle = weak.clone();
             crate::views::top_bar::render(
                 &session_title,
                 !is_empty_welcome,
+                self.workbench.sidebar_collapsed,
+                self.workbench.drawer_open,
                 branch.as_deref(),
+                worktree_diff_counts,
                 agent_state,
-                busy,
                 usage,
                 context_ratio,
                 &context_tooltip,
@@ -1247,24 +1512,33 @@ impl Render for QuenchApp {
                     let _ = worktree_handle.update(cx, |app, cx| app.toggle_worktree_panel(cx));
                 },
                 move |_window: &mut Window, cx: &mut App| {
-                    let _ = compact_handle.update(cx, |app, cx| app.compact_active_session(cx));
+                    let _ = ctx_handle.update(cx, |app, cx| {
+                        app.workbench.toggle_context_inspector();
+                        cx.notify();
+                    });
                 },
                 move |window: &mut Window, cx: &mut App| {
-                    let _ = settings_handle.update(cx, |app, cx| app.toggle_settings(window, cx));
+                    let _ = search_handle.update(cx, |app, cx| app.toggle_search(window, cx));
+                },
+                move |_window: &mut Window, cx: &mut App| {
+                    let _ = drawer_handle.update(cx, |app, cx| app.toggle_drawer(cx));
                 },
                 &tokens,
             )
         };
 
         let composer_focused = self.textarea.read(cx).focus_handle(cx).is_focused(window);
+        let draft_text = self.textarea.read(cx).value().to_string();
         let composer = {
             let primary_h = weak.clone();
             let switch_h = weak.clone();
             let model_h = weak.clone();
             let activate_h = weak.clone();
             let settings_h = weak.clone();
+            let slash_h = weak.clone();
             crate::views::composer::render(
                 self.textarea.clone(),
+                &draft_text,
                 busy,
                 composer_focused,
                 is_empty_welcome,
@@ -1300,6 +1574,11 @@ impl Render for QuenchApp {
                             app.load_settings_fields(window, cx);
                         });
                     })),
+                    run_slash_command: Some(std::rc::Rc::new(move |cmd, window, cx| {
+                        let _ = slash_h.update(cx, |app, cx| {
+                            app.run_slash_command(cmd, window, cx);
+                        });
+                    })),
                 },
                 &tokens,
             )
@@ -1309,6 +1588,7 @@ impl Render for QuenchApp {
             let actions = self.sidebar_actions(weak.clone());
             crate::views::sidebar::render(
                 &self.workbench,
+                &model,
                 self.rename_input.clone(),
                 actions,
                 &tokens,
@@ -1316,9 +1596,76 @@ impl Render for QuenchApp {
         });
 
         let settings_panel = self.render_settings(weak.clone(), &tokens);
+        let search_modal = self.render_search_modal(weak.clone(), &tokens);
         let worktree_panel = self.render_worktree_panel(weak.clone(), &tokens);
+        let context_popover = self.workbench.context_inspector_open.then(|| {
+            let close_h = weak.clone();
+            let compact_h = weak.clone();
+            crate::views::context_popover::render(
+                usage,
+                context_tokens_used,
+                self.workbench.active_context_window_tokens,
+                self.workbench.active_auto_compact_ratio,
+                context_ratio,
+                busy,
+                ContextPopoverActions {
+                    close: Some(std::rc::Rc::new(move |_, cx| {
+                        let _ = close_h.update(cx, |app, cx| {
+                            app.workbench.close_context_inspector();
+                            cx.notify();
+                        });
+                    })),
+                    compact: Some(std::rc::Rc::new(move |_, cx| {
+                        let _ = compact_h.update(cx, |app, cx| {
+                            app.workbench.close_context_inspector();
+                            app.compact_active_session(cx);
+                        });
+                    })),
+                },
+                &tokens,
+            )
+            .into_any_element()
+        });
 
         let main_area = if is_empty_welcome {
+            let mut chips = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .w_full()
+                .max_w(px(WELCOME_MAX_WIDTH));
+            for (idx, suggestion) in WELCOME_SUGGESTIONS.iter().enumerate() {
+                let fill_h = weak.clone();
+                let hover_bg = tokens.hover;
+                let prompt = *suggestion;
+                chips = chips.child(
+                    div()
+                        .id(SharedString::from(format!("welcome-chip-{idx}")))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(PILL_RADIUS))
+                        .bg(tokens.surface)
+                        .border_1()
+                        .border_color(tokens.border)
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            let _ = fill_h.update(cx, |app, cx| {
+                                app.fill_suggestion(prompt, window, cx);
+                            });
+                        })
+                        .child(
+                            Label::new(prompt)
+                                .id(SharedString::from(format!("welcome-chip-label-{idx}")))
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary),
+                        ),
+                );
+            }
+
             div()
                 .flex_1()
                 .min_h(px(0.0))
@@ -1327,14 +1674,14 @@ impl Render for QuenchApp {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(24.0))
-                .pb(px(48.0))
+                .gap(px(20.0))
+                .pb(px(40.0))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .flex()
@@ -1343,26 +1690,25 @@ impl Render for QuenchApp {
                                 .size(px(36.0))
                                 .rounded_full()
                                 .bg(tokens.accent_tint)
-                                .child(
-                                    Icon::new(gpui_kit::assets::IconName::Sparkles)
-                                        .size(px(18.0))
-                                        .text_color(tokens.accent),
-                                ),
+                                .child(Icons::sparkles(18.0, tokens.accent)),
                         )
                         .child(
                             Label::new("What would you like to work on?")
-                                .text_size(px(22.0))
+                                .text_size(px(TEXT_WELCOME_PX))
                                 .text_color(tokens.text_primary),
                         ),
                 )
                 .child(composer)
+                .child(chips)
                 .into_any_element()
         } else {
             let toggle_card_handle = weak.clone();
+            let copy_code_handle = weak.clone();
             let open_timeline_handle = weak.clone();
             let timeline = crate::views::timeline::render(
                 &items,
                 self.scroller.clone(),
+                self.workbench.copied_code_key.clone(),
                 move |index: usize, _window: &mut Window, cx: &mut App| {
                     let _ = toggle_card_handle.update(cx, |app, cx| {
                         let key = app
@@ -1377,6 +1723,11 @@ impl Render for QuenchApp {
                 },
                 move |text: String, cx: &mut App| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
+                },
+                move |key: String, cx: &mut App| {
+                    let _ = copy_code_handle.update(cx, |app, cx| {
+                        app.on_code_copied(key, cx);
+                    });
                 },
                 move |path: String, line: Option<u32>, _window: &mut Window, cx: &mut App| {
                     let _ = open_timeline_handle.update(cx, |app, cx| {
@@ -1425,35 +1776,66 @@ impl Render for QuenchApp {
                 .into_any_element()
         };
 
-        let column = div()
+        let body_row = div()
             .flex()
-            .flex_col()
+            .flex_row()
             .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .bg(tokens.canvas)
-            .child(top_bar)
-            .child(main_area);
+            .min_h(px(0.0))
+            .w_full()
+            .children(sidebar)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .bg(tokens.canvas)
+                    .child(main_area),
+            )
+            .children(worktree_panel);
 
-        let app_handle = cx.weak_entity();
+        let cancel_h = weak.clone();
+        let search_h = weak.clone();
+        let sidebar_h = weak.clone();
+        let new_chat_h = weak.clone();
+        let settings_h = weak.clone();
+        let drawer_h = weak;
         div()
             .id("quench-root")
             .key_context("Quench")
             .track_focus(&self.focus_handle)
             .on_action(move |_: &CancelTurn, _window, cx| {
-                let _ = app_handle.update(cx, |app, cx| {
-                    app.on_escape_action(cx);
+                let _ = cancel_h.update(cx, |app, cx| app.on_escape_action(cx));
+            })
+            .on_action(move |_: &ToggleSearch, window, cx| {
+                let _ = search_h.update(cx, |app, cx| app.toggle_search(window, cx));
+            })
+            .on_action(move |_: &ToggleSidebar, _window, cx| {
+                let _ = sidebar_h.update(cx, |app, cx| app.toggle_sidebar(cx));
+            })
+            .on_action(move |_: &NewChat, _window, cx| {
+                let _ = new_chat_h.update(cx, |app, cx| {
+                    let workspace = app.workbench.primary_workspace.clone();
+                    app.create_session(workspace, false, cx);
                 });
+            })
+            .on_action(move |_: &ToggleSettings, window, cx| {
+                let _ = settings_h.update(cx, |app, cx| app.toggle_settings(window, cx));
+            })
+            .on_action(move |_: &ToggleDrawer, _window, cx| {
+                let _ = drawer_h.update(cx, |app, cx| app.toggle_drawer(cx));
             })
             .relative()
             .flex()
-            .flex_row()
+            .flex_col()
             .size_full()
             .bg(tokens.canvas)
             .text_color(tokens.text_primary)
-            .children(sidebar)
-            .child(column)
-            .children(worktree_panel)
+            .child(top_bar)
+            .child(body_row)
+            .children(context_popover)
+            .children(search_modal)
             .children(settings_panel)
     }
 }

@@ -1327,6 +1327,8 @@ pub enum SettingsTab {
     Appearance,
     /// External editor command configuration.
     Editor,
+    /// Keyboard shortcuts reference.
+    Shortcuts,
 }
 
 impl SettingsTab {
@@ -1336,8 +1338,190 @@ impl SettingsTab {
             Self::Providers => "Providers",
             Self::Appearance => "Appearance",
             Self::Editor => "Editor",
+            Self::Shortcuts => "Shortcuts",
         }
     }
+}
+
+/// Active tab inside the collapsible 360px right Worktree & Files drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkDrawerTab {
+    /// Git worktree diff stats, strategy selector and merge controls.
+    #[default]
+    Worktree,
+    /// Files read, edited or created during the active session.
+    Files,
+}
+
+impl WorkDrawerTab {
+    /// Segmented tab label inside the right drawer.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Worktree => "Worktree",
+            Self::Files => "Files",
+        }
+    }
+}
+
+/// Welcome screen quick-start prompt chips (clicking inserts into composer).
+pub const WELCOME_SUGGESTIONS: [&str; 3] = [
+    "Explain this codebase",
+    "Run cargo test & fix failures",
+    "Review git diff",
+];
+
+/// Action triggered by an item in the Search & Command Palette modal (`Ctrl+K`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandAction {
+    NewChat,
+    NewWorktree,
+    ToggleSidebar,
+    ToggleDrawer,
+    CompactContext,
+    ToggleTheme,
+    OpenSettings,
+}
+
+/// Single command entry in the `Ctrl+K` Command Palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandItem {
+    pub action: CommandAction,
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub enabled: bool,
+}
+
+/// Slash command matched when typing `/` in the composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlashCommand {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// Built-in workbench slash commands.
+pub const SLASH_COMMANDS: [SlashCommand; 7] = [
+    SlashCommand {
+        name: "/compact",
+        description: "Summarize older turns to free context budget",
+    },
+    SlashCommand {
+        name: "/new",
+        description: "Start a new chat session",
+    },
+    SlashCommand {
+        name: "/worktree",
+        description: "Start an isolated git worktree session",
+    },
+    SlashCommand {
+        name: "/drawer",
+        description: "Toggle the right Worktree & Files drawer",
+    },
+    SlashCommand {
+        name: "/theme",
+        description: "Switch between Warm Dark and Warm Light",
+    },
+    SlashCommand {
+        name: "/settings",
+        description: "Open Settings modal",
+    },
+    SlashCommand {
+        name: "/clear",
+        description: "Clear the composer draft",
+    },
+];
+
+/// Returns matching built-in slash commands while the first line starts with `/`.
+pub fn matching_slash_commands(draft: &str) -> Vec<SlashCommand> {
+    let trimmed = draft.trim_start();
+    if !trimmed.starts_with('/') || trimmed.contains('\n') || trimmed.contains(' ') {
+        return Vec::new();
+    }
+    let query = trimmed.to_ascii_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|cmd| cmd.name.starts_with(&query))
+        .collect()
+}
+
+/// Kind of file touch observed inside a session's timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTouchKind {
+    Read,
+    Edit,
+    Write,
+}
+
+impl FileTouchKind {
+    /// Short pill tag shown in the right Files drawer tab.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Read => "Read",
+            Self::Edit => "Edit",
+            Self::Write => "Write",
+        }
+    }
+}
+
+/// Deduplicated file touched in the active conversation (`Files` drawer tab).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TouchedFile {
+    pub path: String,
+    pub line: Option<u32>,
+    pub kind: FileTouchKind,
+}
+
+/// Collects unique files touched via `read_file`, `edit_file`, or `write_file`, newest touch first.
+///
+/// Write/Edit takes priority over Read when the same path appears multiple times.
+pub fn session_touched_files(items: &[TimelineItem]) -> Vec<TouchedFile> {
+    let mut out: Vec<TouchedFile> = Vec::new();
+    for item in items.iter().rev() {
+        let TimelineItem::ToolCallCard {
+            tool_name,
+            file_path,
+            line,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let Some(path) = file_path.as_ref().filter(|p| !p.trim().is_empty()) else {
+            continue;
+        };
+        let kind = match tool_name.as_str() {
+            "write_file" => FileTouchKind::Write,
+            "edit_file" => FileTouchKind::Edit,
+            "read_file" => FileTouchKind::Read,
+            _ => continue,
+        };
+        if let Some(existing) = out.iter_mut().find(|entry| &entry.path == path) {
+            if matches!(existing.kind, FileTouchKind::Read) && !matches!(kind, FileTouchKind::Read)
+            {
+                existing.kind = kind;
+            }
+            if existing.line.is_none() {
+                existing.line = *line;
+            }
+        } else {
+            out.push(TouchedFile {
+                path: path.clone(),
+                line: *line,
+                kind,
+            });
+        }
+    }
+    out
+}
+
+/// Returns the trailing `max_lines` lines of `text` for live mini-terminal previews.
+pub fn tail_lines(text: &str, max_lines: usize) -> String {
+    if max_lines == 0 || text.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
 }
 
 /// Every session the workbench knows about plus the one shown in the main column.
@@ -1374,7 +1558,11 @@ pub struct WorkbenchState {
     pub active_context_window_tokens: u32,
     /// Auto-compaction ratio applied to sessions created from now on.
     pub active_auto_compact_ratio: f32,
-    /// Whether the worktree diff and merge panel is on screen.
+    /// Whether the right Worktree & Files drawer is open.
+    pub drawer_open: bool,
+    /// Active tab inside the right drawer.
+    pub drawer_tab: WorkDrawerTab,
+    /// Compatibility mirror: `true` when the Worktree tab is open in the drawer.
     pub worktree_panel_open: bool,
     /// Strategy used by the merge panel.
     pub worktree_merge_strategy: MergeStrategy,
@@ -1390,6 +1578,8 @@ pub struct WorkbenchState {
     pub renaming_session: Option<SessionId>,
     /// Session row currently under the pointer (reveals subtle rename/delete actions).
     pub hovered_session: Option<SessionId>,
+    /// Pinned session ids shown at the top of the sidebar.
+    pub pinned_sessions: Vec<SessionId>,
     /// Delete waiting for a forced confirmation.
     pub dirty_delete_prompt: Option<DirtyDeletePrompt>,
     /// Current UI palette mode (Warm Dark by default).
@@ -1398,6 +1588,14 @@ pub struct WorkbenchState {
     pub settings_tab: SettingsTab,
     /// Whether the inline composer profile quick-switcher popover is open.
     pub model_menu_open: bool,
+    /// Whether the `Ctrl+K` Search & Command Palette modal is open.
+    pub search_open: bool,
+    /// Current query inside the Search & Command Palette modal.
+    pub search_query: String,
+    /// Whether the top-right Context Usage Inspector popover is open.
+    pub context_inspector_open: bool,
+    /// Code block key currently showing a transient `Copied` badge.
+    pub copied_code_key: Option<String>,
 }
 
 impl WorkbenchState {
@@ -1418,6 +1616,8 @@ impl WorkbenchState {
             connection_test: ConnectionTestState::Idle,
             active_context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
             active_auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
+            drawer_open: false,
+            drawer_tab: WorkDrawerTab::default(),
             worktree_panel_open: false,
             worktree_merge_strategy: MergeStrategy::Squash,
             worktree_auto_commit: false,
@@ -1426,10 +1626,15 @@ impl WorkbenchState {
             worktree_merge_feedback: None,
             renaming_session: None,
             hovered_session: None,
+            pinned_sessions: Vec::new(),
             dirty_delete_prompt: None,
             theme_mode: UiThemeMode::default(),
             settings_tab: SettingsTab::default(),
             model_menu_open: false,
+            search_open: false,
+            search_query: String::new(),
+            context_inspector_open: false,
+            copied_code_key: None,
         }
     }
 
@@ -1511,17 +1716,218 @@ impl WorkbenchState {
         self.settings_open = !self.settings_open;
         if self.settings_open {
             self.model_menu_open = false;
+            self.search_open = false;
+            self.context_inspector_open = false;
         }
     }
 
-    /// Flips the worktree panel; it only opens for a session with a worktree branch.
+    /// Toggles the right Worktree & Files drawer.
+    pub fn toggle_drawer(&mut self) {
+        self.drawer_open = !self.drawer_open;
+        self.sync_worktree_panel_flag();
+        if self.drawer_open {
+            self.context_inspector_open = false;
+            if self.drawer_tab == WorkDrawerTab::Worktree {
+                self.worktree_merge_feedback = None;
+            }
+        }
+    }
+
+    /// Opens the right drawer on a specific tab.
+    pub fn open_drawer(&mut self, tab: WorkDrawerTab) {
+        self.drawer_open = true;
+        self.drawer_tab = tab;
+        self.context_inspector_open = false;
+        self.sync_worktree_panel_flag();
+        if tab == WorkDrawerTab::Worktree {
+            self.worktree_merge_feedback = None;
+        }
+    }
+
+    /// Closes the right drawer.
+    pub fn close_drawer(&mut self) {
+        self.drawer_open = false;
+        self.worktree_panel_open = false;
+    }
+
+    /// Selects a tab inside the right drawer.
+    pub fn set_drawer_tab(&mut self, tab: WorkDrawerTab) {
+        self.drawer_tab = tab;
+        self.sync_worktree_panel_flag();
+    }
+
+    fn sync_worktree_panel_flag(&mut self) {
+        let has_worktree = self
+            .active_state()
+            .is_some_and(|state| state.worktree_branch.is_some());
+        self.worktree_panel_open =
+            self.drawer_open && self.drawer_tab == WorkDrawerTab::Worktree && has_worktree;
+    }
+
+    /// Flips the worktree panel; opens the right drawer on the Worktree tab when a worktree exists.
     pub fn toggle_worktree_panel(&mut self) {
         let has_worktree = self
             .active_state()
             .is_some_and(|state| state.worktree_branch.is_some());
-        self.worktree_panel_open = !self.worktree_panel_open && has_worktree;
-        if self.worktree_panel_open {
+        if !has_worktree {
+            self.worktree_panel_open = false;
+            return;
+        }
+        if self.drawer_open && self.drawer_tab == WorkDrawerTab::Worktree {
+            self.drawer_open = false;
+        } else {
+            self.drawer_open = true;
+            self.drawer_tab = WorkDrawerTab::Worktree;
             self.worktree_merge_feedback = None;
+        }
+        self.sync_worktree_panel_flag();
+    }
+
+    /// Pins or unpins a sidebar session.
+    pub fn toggle_pin_session(&mut self, id: &SessionId) {
+        if let Some(pos) = self.pinned_sessions.iter().position(|known| known == id) {
+            self.pinned_sessions.remove(pos);
+        } else {
+            self.pinned_sessions.push(id.clone());
+        }
+    }
+
+    /// Whether `id` is currently pinned at the top of the sidebar.
+    pub fn is_pinned(&self, id: &SessionId) -> bool {
+        self.pinned_sessions.iter().any(|known| known == id)
+    }
+
+    /// Splits known sessions into `(pinned, recents)` while preserving newest-first order.
+    pub fn ordered_sessions(&self) -> (Vec<&SessionMeta>, Vec<&SessionMeta>) {
+        let mut pinned = Vec::new();
+        let mut recents = Vec::new();
+        for meta in &self.sessions {
+            if self.is_pinned(&meta.id) {
+                pinned.push(meta);
+            } else {
+                recents.push(meta);
+            }
+        }
+        (pinned, recents)
+    }
+
+    /// Opens or closes the `Ctrl+K` Search & Command Palette modal.
+    pub fn toggle_search(&mut self) {
+        self.search_open = !self.search_open;
+        if self.search_open {
+            self.search_query.clear();
+            self.model_menu_open = false;
+            self.context_inspector_open = false;
+            self.settings_open = false;
+        }
+    }
+
+    /// Closes the Search & Command Palette modal.
+    pub fn close_search(&mut self) {
+        self.search_open = false;
+    }
+
+    /// Updates the search palette filter query.
+    pub fn set_search_query(&mut self, query: impl Into<String>) {
+        self.search_query = query.into();
+    }
+
+    /// Filters sessions by case-insensitive title or workspace path substring.
+    pub fn filter_sessions(&self, query: &str) -> Vec<&SessionMeta> {
+        let needle = query.trim().to_ascii_lowercase();
+        self.sessions
+            .iter()
+            .filter(|meta| {
+                needle.is_empty()
+                    || meta.title.to_ascii_lowercase().contains(&needle)
+                    || meta
+                        .workspace
+                        .display()
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Filters built-in palette commands matching `query`.
+    pub fn filter_commands(query: &str, worktree_available: bool) -> Vec<CommandItem> {
+        let needle = query.trim().to_ascii_lowercase();
+        let all = [
+            CommandItem {
+                action: CommandAction::NewChat,
+                label: "New chat",
+                shortcut: "Ctrl+N",
+                enabled: true,
+            },
+            CommandItem {
+                action: CommandAction::NewWorktree,
+                label: "New isolated Worktree session",
+                shortcut: "",
+                enabled: worktree_available,
+            },
+            CommandItem {
+                action: CommandAction::ToggleSidebar,
+                label: "Toggle left sidebar",
+                shortcut: "Ctrl+B",
+                enabled: true,
+            },
+            CommandItem {
+                action: CommandAction::ToggleDrawer,
+                label: "Toggle Worktree & Files drawer",
+                shortcut: "",
+                enabled: true,
+            },
+            CommandItem {
+                action: CommandAction::CompactContext,
+                label: "Compact conversation context",
+                shortcut: "",
+                enabled: true,
+            },
+            CommandItem {
+                action: CommandAction::ToggleTheme,
+                label: "Switch Warm Dark / Warm Light theme",
+                shortcut: "",
+                enabled: true,
+            },
+            CommandItem {
+                action: CommandAction::OpenSettings,
+                label: "Open Settings",
+                shortcut: "Ctrl+,",
+                enabled: true,
+            },
+        ];
+        all.into_iter()
+            .filter(|cmd| needle.is_empty() || cmd.label.to_ascii_lowercase().contains(&needle))
+            .collect()
+    }
+
+    /// Toggles the top-right Context Usage Inspector popover.
+    pub fn toggle_context_inspector(&mut self) {
+        self.context_inspector_open = !self.context_inspector_open;
+        if self.context_inspector_open {
+            self.model_menu_open = false;
+            self.search_open = false;
+        }
+    }
+
+    /// Closes the Context Usage Inspector popover.
+    pub fn close_context_inspector(&mut self) {
+        self.context_inspector_open = false;
+    }
+
+    /// Marks one code block key as recently copied (for transient `Copied` UI feedback).
+    pub fn mark_code_copied(&mut self, key: String) {
+        self.copied_code_key = Some(key);
+    }
+
+    /// Clears transient `Copied` state when the timer expires for `key`.
+    pub fn clear_code_copied(&mut self, key: &str) -> bool {
+        if self.copied_code_key.as_deref() == Some(key) {
+            self.copied_code_key = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -1675,6 +2081,7 @@ impl WorkbenchState {
             BridgeEvent::SessionDeleted { session_id } => {
                 self.sessions.retain(|meta| meta.id != session_id);
                 self.states.remove(&session_id);
+                self.pinned_sessions.retain(|id| id != &session_id);
                 if self
                     .dirty_delete_prompt
                     .as_ref()
@@ -3451,5 +3858,86 @@ mod workbench_tests {
             !workbench.model_menu_open,
             "opening settings dismisses the inline model popover"
         );
+    }
+
+    #[test]
+    fn drawer_pin_search_slash_and_touched_files_behave_cleanly() {
+        let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
+        let a = meta("sess-a", "Fix parser");
+        let b = meta("sess-b", "Audit UI");
+        workbench.apply_bridge_event(BridgeEvent::SessionCreated { meta: a.clone() });
+        workbench.apply_bridge_event(BridgeEvent::SessionCreated { meta: b.clone() });
+
+        workbench.toggle_pin_session(&a.id);
+        let (pinned, recents) = workbench.ordered_sessions();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].id, a.id);
+        assert_eq!(recents.len(), 1);
+        assert_eq!(recents[0].id, b.id);
+
+        assert_eq!(workbench.filter_sessions("audit").len(), 1);
+        assert!(
+            !WorkbenchState::filter_commands("theme", true).is_empty(),
+            "command palette must match theme command"
+        );
+
+        workbench.open_drawer(WorkDrawerTab::Files);
+        assert!(workbench.drawer_open);
+        assert_eq!(workbench.drawer_tab, WorkDrawerTab::Files);
+        workbench.close_drawer();
+        assert!(!workbench.drawer_open);
+
+        workbench.toggle_search();
+        assert!(workbench.search_open);
+        workbench.toggle_context_inspector();
+        assert!(workbench.context_inspector_open);
+        assert!(!workbench.search_open);
+
+        assert_eq!(matching_slash_commands("/com").len(), 1);
+        assert_eq!(matching_slash_commands("/com")[0].name, "/compact");
+        assert!(matching_slash_commands("/compact now").is_empty());
+
+        let items = vec![
+            TimelineItem::ToolCallCard {
+                id: 1,
+                turn_id: 1,
+                call_id: "1".into(),
+                tool_name: "read_file".into(),
+                file_path: Some("src/lib.rs".into()),
+                line: Some(12),
+                summary: "src/lib.rs".into(),
+                arguments_pretty: String::new(),
+                status: ToolCardStatus::Succeeded,
+                expanded: false,
+                duration_ms: Some(10),
+                output: String::new(),
+                command_output: String::new(),
+                command_output_truncated: false,
+                started_at: None,
+            },
+            TimelineItem::ToolCallCard {
+                id: 2,
+                turn_id: 1,
+                call_id: "2".into(),
+                tool_name: "edit_file".into(),
+                file_path: Some("src/lib.rs".into()),
+                line: Some(40),
+                summary: "src/lib.rs".into(),
+                arguments_pretty: String::new(),
+                status: ToolCardStatus::Succeeded,
+                expanded: false,
+                duration_ms: Some(20),
+                output: String::new(),
+                command_output: String::new(),
+                command_output_truncated: false,
+                started_at: None,
+            },
+        ];
+        let touched = session_touched_files(&items);
+        assert_eq!(touched.len(), 1);
+        assert_eq!(touched[0].kind, FileTouchKind::Edit);
+        assert_eq!(touched[0].path, "src/lib.rs");
+
+        assert_eq!(tail_lines("a\nb\nc\nd", 2), "c\nd");
     }
 }

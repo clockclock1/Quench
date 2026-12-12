@@ -1,14 +1,17 @@
-//! GPUI-facing widgets for the warm Claude-inspired workbench.
+//! GPUI-facing widgets for the Claude Code Desktop + Zed inspired workbench.
 //!
-//! | module              | region                                                          |
-//! | ------------------- | --------------------------------------------------------------- |
-//! | [`top_bar`]         | minimal 46px header: sidebar toggle, session title, branch, ctx |
-//! | [`sidebar`]         | serene 248px session rail with hover-only actions               |
-//! | [`timeline`]        | centered 780px reading stream with single-line tool step rows   |
-//! | [`approval`]        | inline elevated review card with terracotta accent bar          |
-//! | [`composer`]        | floating 18px rounded input capsule with model/workspace pills  |
-//! | [`settings`]        | modal drawer (Providers / Appearance / Editor)                  |
-//! | [`worktree_panel`]  | worktree diff review and safe merge confirmation sheet          |
+//! | module                | region                                                           |
+//! | --------------------- | ---------------------------------------------------------------- |
+//! | [`top_bar`]           | 40px split integrated titlebar: brand, title, branch, search, ctx |
+//! | [`sidebar`]           | 248px session rail with Pinned/Recents, hover actions & Settings  |
+//! | [`timeline`]          | centered 760px stream with borderless prose & 28px tool steps    |
+//! | [`approval`]          | inline elevated review card above the composer                   |
+//! | [`composer`]          | floating 18px rounded capsule with `/` commands & 30×30 send/stop|
+//! | [`settings`]          | 640×500 modal drawer (Providers / Appearance / Editor / Shortcuts)|
+//! | [`search_modal`]      | `Ctrl+K` session search & quick command palette                  |
+//! | [`context_popover`]   | compact top-right context budget inspector & Compact trigger     |
+//! | [`worktree_drawer`]   | 360px right Worktree diff/merge & session-touched Files drawer   |
+//! | [`worktree_panel`]    | compatibility facade re-exporting worktree diff/merge helpers    |
 //!
 //! Every render function consumes [`ThemeTokens`] from [`crate::theme`] and a plain snapshot of
 //! [`crate::state::AppState`] / [`crate::state::WorkbenchState`], reporting intents back to
@@ -16,10 +19,13 @@
 
 pub mod approval;
 pub mod composer;
+pub mod context_popover;
+pub mod search_modal;
 pub mod settings;
 pub mod sidebar;
 pub mod timeline;
 pub mod top_bar;
+pub mod worktree_drawer;
 pub mod worktree_panel;
 
 use gpui_kit::Hsla;

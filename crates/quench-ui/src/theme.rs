@@ -1,9 +1,9 @@
-//! Centralized Claude-inspired warm design system (`WarmDark` & `WarmLight`).
+//! Centralized Claude Code Desktop + Zed GPUI design system (`WarmDark` & `WarmLight`).
 //!
 //! Every colour hex, spacing step, radius and typography token lives here so individual views
 //! never hardcode `rgb(...)` values or invent ad-hoc borders. Calling [`apply_to_gpui`] projects
 //! the active palette onto `gpui_kit::component::theme::Theme` and `gpui-base` (`TextView`,
-//! `Input`, `Textarea`, scrollbars).
+//! `Input`, `Textarea`, scrollbars, `TitleBar`).
 
 use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::theme::{Theme, ThemeMode};
@@ -14,47 +14,58 @@ use crate::state::{DiffLineKind, SidebarStatus, ToolCardStatus, UiThemeMode};
 
 /// Layout dimensions shared across the workbench shell.
 pub const SIDEBAR_WIDTH: f32 = 248.0;
-/// Minimal top bar height.
-pub const TOP_BAR_HEIGHT: f32 = 46.0;
+/// Right Worktree & Files inspector drawer width.
+pub const DRAWER_WIDTH: f32 = 360.0;
+/// Minimal 40px integrated split title bar height.
+pub const TOP_BAR_HEIGHT: f32 = 40.0;
 /// Centered reading column width used by the timeline, inline approvals and composer.
-pub const CONTENT_MAX_WIDTH: f32 = 780.0;
+pub const CONTENT_MAX_WIDTH: f32 = 760.0;
+/// Centered composer max width on the empty welcome screen.
+pub const WELCOME_MAX_WIDTH: f32 = 740.0;
 /// Horizontal padding inside the centered column.
 pub const CONTENT_PX: f32 = 24.0;
-/// Vertical gap between distinct user / assistant message groups.
-pub const MESSAGE_GAP: f32 = 20.0;
+/// Vertical gap between distinct user / assistant turns.
+pub const MESSAGE_GAP: f32 = 22.0;
 /// Tight vertical gap between consecutive tool-call step rows.
-pub const TOOL_STACK_GAP: f32 = 4.0;
-/// Single-line tool-call step height.
-pub const TOOL_ROW_HEIGHT: f32 = 32.0;
+pub const TOOL_STACK_GAP: f32 = 2.0;
+/// Compact single-line tool-call step height.
+pub const TOOL_ROW_HEIGHT: f32 = 28.0;
 /// Sidebar session row height.
-pub const SESSION_ROW_HEIGHT: f32 = 36.0;
+pub const SESSION_ROW_HEIGHT: f32 = 34.0;
 /// Sidebar horizontal padding.
 pub const SIDEBAR_PX: f32 = 10.0;
 /// Bottom breathing space under the floating composer.
-pub const COMPOSER_BOTTOM_MARGIN: f32 = 16.0;
+pub const COMPOSER_BOTTOM_MARGIN: f32 = 14.0;
 /// Height of the bottom toolbar inside the composer capsule.
 pub const COMPOSER_TOOLBAR_HEIGHT: f32 = 32.0;
 /// Diameter of the primary Send / Stop circle button.
-pub const SEND_BUTTON_SIZE: f32 = 32.0;
+pub const SEND_BUTTON_SIZE: f32 = 30.0;
 /// Left accent bar thickness on inline approval cards.
 pub const APPROVAL_ACCENT_BAR_WIDTH: f32 = 3.0;
 /// Maximum scroll height for expanded inline approval diffs / previews.
-pub const APPROVAL_MAX_BODY_HEIGHT: f32 = 320.0;
+pub const APPROVAL_MAX_BODY_HEIGHT: f32 = 300.0;
+/// Maximum height for an expanded tool-call drawer.
+pub const TOOL_DRAWER_MAX_HEIGHT: f32 = 240.0;
 
 /// Corner radii.
 pub const COMPOSER_RADIUS: f32 = 18.0;
+pub const MODAL_RADIUS: f32 = 16.0;
 pub const USER_BUBBLE_RADIUS: f32 = 16.0;
 pub const CARD_RADIUS: f32 = 12.0;
 pub const CODE_BLOCK_RADIUS: f32 = 10.0;
 pub const ITEM_RADIUS: f32 = 8.0;
+pub const STEP_RADIUS: f32 = 6.0;
 pub const PILL_RADIUS: f32 = 999.0;
 
 /// Typography sizes (in px).
-pub const TEXT_BODY_PX: f32 = 15.0;
+pub const TEXT_WELCOME_PX: f32 = 24.0;
+pub const TEXT_BODY_PX: f32 = 14.0;
 pub const TEXT_UI_PX: f32 = 13.0;
 pub const TEXT_SMALL_PX: f32 = 12.0;
+pub const TEXT_MICRO_PX: f32 = 11.0;
 pub const TEXT_MONO_PX: f32 = 12.5;
 pub const ASSISTANT_LINE_HEIGHT_REMS: f32 = 1.65;
+pub const MONO_LINE_HEIGHT_REMS: f32 = 1.55;
 
 /// Semantic palette hex codes (kept in `u32` so pure-Rust tests can assert exact contrast & values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +76,7 @@ pub struct PaletteHex {
     pub surface_deep: u32,
     pub user_bubble: u32,
     pub hover: u32,
+    pub active: u32,
     pub border: u32,
     pub border_focus: u32,
     pub text_primary: u32,
@@ -88,65 +100,67 @@ pub struct PaletteHex {
     pub stop_fg: u32,
 }
 
-/// Warm Charcoal Dark palette (default, Claude Dark inspired).
+/// Warm Charcoal Dark palette (default, aligned with Claude Dark).
 pub const WARM_DARK_HEX: PaletteHex = PaletteHex {
     canvas: 0x262624,
     sidebar: 0x1F1F1D,
     surface: 0x30302E,
-    surface_deep: 0x1C1C1A,
+    surface_deep: 0x1A1917,
     user_bubble: 0x30302E,
-    hover: 0x383835,
-    border: 0x3D3D3A,
-    border_focus: 0x5A5852,
+    hover: 0x383734,
+    active: 0x3D3C38,
+    border: 0x3A3935,
+    border_focus: 0x56544E,
     text_primary: 0xECEBE4,
-    text_secondary: 0xA3A198,
-    text_muted: 0x73716A,
+    text_secondary: 0xA6A49B,
+    text_muted: 0x74726A,
     accent: 0xD97757,
-    accent_hover: 0xE08668,
+    accent_hover: 0xE28566,
     accent_fg: 0xFFFFFF,
-    diff_surface: 0x1F1F1D,
-    diff_add_bg: 0x1E2D24,
-    diff_add_fg: 0x8CD1A4,
-    diff_del_bg: 0x332020,
-    diff_del_fg: 0xE58E8E,
-    diff_hunk_fg: 0xA3A198,
+    diff_surface: 0x1A1917,
+    diff_add_bg: 0x1E2E24,
+    diff_add_fg: 0x8AD1A3,
+    diff_del_bg: 0x342020,
+    diff_del_fg: 0xE68F8F,
+    diff_hunk_fg: 0xA6A49B,
     status_running: 0xD97757,
-    status_approval: 0xD4A359,
+    status_approval: 0xD9A757,
     status_error: 0xD96B6B,
-    status_idle: 0x6E6C66,
-    status_ok: 0x8CD1A4,
-    stop_bg: 0x3D3D3A,
+    status_idle: 0x74726A,
+    status_ok: 0x8AD1A3,
+    stop_bg: 0x3D3C38,
     stop_fg: 0xECEBE4,
 };
 
-/// Warm Parchment Light palette (Claude Light inspired).
+/// Warm Parchment Light palette (aligned with Claude Light).
 pub const WARM_LIGHT_HEX: PaletteHex = PaletteHex {
     canvas: 0xFAF9F5,
-    sidebar: 0xF4F3EE,
+    sidebar: 0xF3F1EA,
     surface: 0xFFFFFF,
-    surface_deep: 0xF0EFE9,
-    user_bubble: 0xF0EFE9,
-    hover: 0xEAE8E0,
-    border: 0xE5E4DC,
-    border_focus: 0xC6C4BA,
+    surface_deep: 0xF0EEE6,
+    user_bubble: 0xF0EEE6,
+    hover: 0xEAE7DE,
+    active: 0xE4E0D5,
+    border: 0xE6E3DA,
+    border_focus: 0xC7C2B6,
     text_primary: 0x1F1E1D,
-    text_secondary: 0x6B6962,
-    text_muted: 0x99968E,
+    text_secondary: 0x66645D,
+    text_muted: 0x96938A,
     accent: 0xD97757,
     accent_hover: 0xC96848,
     accent_fg: 0xFFFFFF,
-    diff_surface: 0xF4F3EE,
-    diff_add_bg: 0xE6F2EA,
-    diff_add_fg: 0x1E6B3A,
-    diff_del_bg: 0xFBE9E8,
-    diff_del_fg: 0xA83834,
-    diff_hunk_fg: 0x6B6962,
+    diff_surface: 0xF0EEE6,
+    diff_add_bg: 0xE6F4EA,
+    diff_add_fg: 0x1E6F3D,
+    diff_del_bg: 0xFCE8E6,
+    diff_del_fg: 0xB3261E,
+    diff_hunk_fg: 0x66645D,
     status_running: 0xD97757,
-    status_approval: 0xC28A2E,
-    status_error: 0xC94F4F,
-    status_idle: 0x9E9B92,
-    status_ok: 0x2F7D4E,
-    stop_bg: 0xE5E4DC,
+    status_approval: 0xB87D14,
+    status_error: 0xC43E3E,
+    status_idle: 0x96938A,
+    status_ok: 0x1E6F3D,
+    stop_bg: 0xE4E0D5,
     stop_fg: 0x1F1E1D,
 };
 
@@ -161,6 +175,7 @@ pub struct ThemeTokens {
     pub surface_deep: Hsla,
     pub user_bubble: Hsla,
     pub hover: Hsla,
+    pub active: Hsla,
     pub border: Hsla,
     pub border_focus: Hsla,
     pub text_primary: Hsla,
@@ -202,6 +217,7 @@ impl ThemeTokens {
             surface_deep: rgb(hex.surface_deep).into(),
             user_bubble: rgb(hex.user_bubble).into(),
             hover: rgb(hex.hover).into(),
+            active: rgb(hex.active).into(),
             border: rgb(hex.border).into(),
             border_focus: rgb(hex.border_focus).into(),
             text_primary: rgb(hex.text_primary).into(),
@@ -293,7 +309,7 @@ pub fn text_view_style(tokens: &ThemeTokens, gpui_theme: &Theme) -> TextViewStyl
     let code_block = StyleRefinement::default()
         .bg(tokens.surface_deep)
         .border_1()
-        .border_color(tokens.border.opacity(0.6))
+        .border_color(tokens.border)
         .rounded(px(CODE_BLOCK_RADIUS));
 
     TextViewStyle {
@@ -301,7 +317,7 @@ pub fn text_view_style(tokens: &ThemeTokens, gpui_theme: &Theme) -> TextViewStyl
         highlight_theme: gpui_theme.highlight_theme.clone(),
         code_block,
         inline_code: HighlightStyle {
-            background_color: Some(tokens.surface_deep),
+            background_color: Some(tokens.surface),
             ..Default::default()
         },
         ..Default::default()
@@ -321,6 +337,11 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.radius = px(ITEM_RADIUS);
         theme.radius_lg = px(CARD_RADIUS);
+        theme.mono_font_family = if cfg!(target_os = "windows") {
+            "Cascadia Mono".into()
+        } else {
+            "JetBrains Mono".into()
+        };
 
         let c = &mut theme.colors;
         c.background = tokens.canvas;
@@ -386,7 +407,7 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
         c.scrollbar_thumb_hover = tokens.text_muted;
         c.overlay = tokens.scrim;
         c.title_bar = tokens.canvas;
-        c.title_bar_border = tokens.border.opacity(0.45);
+        c.title_bar_border = tokens.border;
     });
 }
 
@@ -400,35 +421,44 @@ mod tests {
         assert_eq!(p.canvas, 0x262624);
         assert_eq!(p.sidebar, 0x1F1F1D);
         assert_eq!(p.surface, 0x30302E);
+        assert_eq!(p.surface_deep, 0x1A1917);
         assert_eq!(p.user_bubble, 0x30302E);
-        assert_eq!(p.hover, 0x383835);
-        assert_eq!(p.border, 0x3D3D3A);
+        assert_eq!(p.hover, 0x383734);
+        assert_eq!(p.active, 0x3D3C38);
+        assert_eq!(p.border, 0x3A3935);
+        assert_eq!(p.border_focus, 0x56544E);
         assert_eq!(p.text_primary, 0xECEBE4);
-        assert_eq!(p.text_secondary, 0xA3A198);
-        assert_eq!(p.text_muted, 0x73716A);
+        assert_eq!(p.text_secondary, 0xA6A49B);
+        assert_eq!(p.text_muted, 0x74726A);
         assert_eq!(p.accent, 0xD97757);
-        assert_eq!(p.accent_hover, 0xE08668);
-        assert_eq!(p.diff_add_bg, 0x1E2D24);
-        assert_eq!(p.diff_add_fg, 0x8CD1A4);
-        assert_eq!(p.diff_del_bg, 0x332020);
-        assert_eq!(p.diff_del_fg, 0xE58E8E);
+        assert_eq!(p.accent_hover, 0xE28566);
+        assert_eq!(p.diff_add_bg, 0x1E2E24);
+        assert_eq!(p.diff_add_fg, 0x8AD1A3);
+        assert_eq!(p.diff_del_bg, 0x342020);
+        assert_eq!(p.diff_del_fg, 0xE68F8F);
         assert_eq!(p.status_running, 0xD97757);
-        assert_eq!(p.status_approval, 0xD4A359);
+        assert_eq!(p.status_approval, 0xD9A757);
         assert_eq!(p.status_error, 0xD96B6B);
-        assert_eq!(p.status_idle, 0x6E6C66);
+        assert_eq!(p.status_idle, 0x74726A);
     }
 
     #[test]
     fn warm_light_palette_matches_claude_cream_spec() {
         let p = palette_hex(UiThemeMode::WarmLight);
         assert_eq!(p.canvas, 0xFAF9F5);
-        assert_eq!(p.sidebar, 0xF4F3EE);
+        assert_eq!(p.sidebar, 0xF3F1EA);
         assert_eq!(p.surface, 0xFFFFFF);
-        assert_eq!(p.user_bubble, 0xF0EFE9);
-        assert_eq!(p.border, 0xE5E4DC);
+        assert_eq!(p.surface_deep, 0xF0EEE6);
+        assert_eq!(p.user_bubble, 0xF0EEE6);
+        assert_eq!(p.hover, 0xEAE7DE);
+        assert_eq!(p.active, 0xE4E0D5);
+        assert_eq!(p.border, 0xE6E3DA);
+        assert_eq!(p.border_focus, 0xC7C2B6);
         assert_eq!(p.text_primary, 0x1F1E1D);
-        assert_eq!(p.text_secondary, 0x6B6962);
+        assert_eq!(p.text_secondary, 0x66645D);
+        assert_eq!(p.text_muted, 0x96938A);
         assert_eq!(p.accent, 0xD97757);
+        assert_eq!(p.accent_hover, 0xC96848);
     }
 
     #[test]

@@ -1,16 +1,16 @@
 //! Serene 248px collapsible session rail.
 //!
-//! Top action row: a full-width rounded `+ New chat` button paired with a compact `+ ⎇` worktree
-//! icon button. Each 36px session row displays only a small status dot, a single-line truncated
-//! title and an optional tiny worktree branch icon; rename and delete buttons remain
-//! hidden until the row is hovered or active.
+//! Layout:
+//! - Top 36px action row: `[+] New chat` (`flex-1`, `rounded-[8px]`) paired with `36×36`
+//!   `[branch-plus]` Worktree button (high-contrast monochrome icon when in a Git repo);
+//! - Scrollable session list grouped into optional `Pinned` and `Recents` (`34px` borderless rows,
+//!   hover/active-only 22×22 monochrome Pin / Rename / Delete buttons);
+//! - Fixed bottom footer with subtle top border, `[settings] Settings`, and active model hint.
 
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -21,10 +21,11 @@ use gpui_kit::{
 };
 use quench_core::{SessionId, SessionMeta};
 
+use crate::icons::Icons;
 use crate::state::{DirtyDeletePrompt, SidebarStatus, WorkbenchState};
 use crate::theme::{
-    CARD_RADIUS, ITEM_RADIUS, SESSION_ROW_HEIGHT, SIDEBAR_PX, SIDEBAR_WIDTH, TEXT_SMALL_PX,
-    TEXT_UI_PX, TOP_BAR_HEIGHT, ThemeTokens,
+    CARD_RADIUS, ITEM_RADIUS, SESSION_ROW_HEIGHT, SIDEBAR_PX, SIDEBAR_WIDTH, TEXT_MICRO_PX,
+    TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
 };
 
 /// Expanded width of the left session rail (re-exported for callers/tests).
@@ -59,7 +60,7 @@ pub fn short_branch_label(branch: &str) -> String {
     }
 }
 
-/// Whether hover/active inline actions (rename, delete) should appear on a session row.
+/// Whether hover/active inline actions (pin, rename, delete) should appear on a session row.
 pub fn row_actions_visible(active: bool, hovered: bool, renaming: bool) -> bool {
     !renaming && (active || hovered)
 }
@@ -78,12 +79,14 @@ pub type HoverCallback = Rc<dyn Fn(SessionId, bool, &mut Window, &mut App)>;
 pub struct SidebarActions {
     /// `+ New chat` — create a session in the primary workspace.
     pub create_normal: SidebarCallback,
-    /// `⎇` — create a session on an isolated git worktree.
+    /// Worktree button — create a session on an isolated git worktree.
     pub create_worktree: SidebarCallback,
     /// Select a session.
     pub select: SessionCallback,
     /// Pointer hover entered/left a row.
     pub hover: HoverCallback,
+    /// Pin or unpin a session row.
+    pub toggle_pin: SessionCallback,
     /// Start editing a session title inline.
     pub start_rename: SessionCallback,
     /// Save the edited title.
@@ -96,15 +99,32 @@ pub struct SidebarActions {
     pub force_delete: SessionCallback,
     /// Leave the dirty worktree alone and keep the session.
     pub cancel_delete: SidebarCallback,
+    /// Bottom fixed `Settings` footer button.
+    pub open_settings: SidebarCallback,
 }
 
-fn status_dot(color: Hsla) -> impl IntoElement {
-    div().flex_none().size(px(6.5)).rounded_full().bg(color)
+fn status_dot(status: SidebarStatus, tokens: &ThemeTokens) -> Option<impl IntoElement> {
+    let color = sidebar_status_color(status, tokens);
+    let dot_color = match status {
+        SidebarStatus::Idle => color.opacity(0.42),
+        _ => color,
+    };
+    Some(div().flex_none().size(px(6.0)).rounded_full().bg(dot_color))
+}
+
+fn section_header(label: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
+    div().px(px(8.0)).pt(px(10.0)).pb(px(4.0)).child(
+        Label::new(label)
+            .id(SharedString::from(format!("sidebar-sec-{label}")))
+            .text_size(px(TEXT_MICRO_PX))
+            .text_color(tokens.text_muted),
+    )
 }
 
 /// Renders the serene 248px left session rail.
 pub fn render(
     workbench: &WorkbenchState,
+    active_model: &str,
     rename_input: Entity<InputState>,
     actions: SidebarActions,
     tokens: &ThemeTokens,
@@ -113,6 +133,7 @@ pub fn render(
     let hovered = workbench.hovered_session.clone();
     let renaming = workbench.renaming_session.clone();
     let dirty = workbench.dirty_delete_prompt.clone();
+    let (pinned, recents) = workbench.ordered_sessions();
 
     let mut list = div()
         .id("session-list")
@@ -122,24 +143,52 @@ pub fn render(
         .gap(px(2.0))
         .overflow_y_scroll();
 
-    for meta in &workbench.sessions {
-        let row_view = RowView {
-            active: active.as_ref() == Some(&meta.id),
-            hovered: hovered.as_ref() == Some(&meta.id),
-            status: workbench.session_status(&meta.id),
-            renaming: renaming.as_ref() == Some(&meta.id),
-            dirty: dirty
-                .as_ref()
-                .filter(|prompt| prompt.session_id == meta.id)
-                .cloned(),
-        };
-        list = list.child(session_row(
-            meta,
-            row_view,
-            rename_input.clone(),
-            &actions,
-            tokens,
-        ));
+    if !pinned.is_empty() {
+        list = list.child(section_header("Pinned", tokens));
+        for meta in pinned {
+            let row_view = RowView {
+                active: active.as_ref() == Some(&meta.id),
+                hovered: hovered.as_ref() == Some(&meta.id),
+                pinned: true,
+                status: workbench.session_status(&meta.id),
+                renaming: renaming.as_ref() == Some(&meta.id),
+                dirty: dirty
+                    .as_ref()
+                    .filter(|prompt| prompt.session_id == meta.id)
+                    .cloned(),
+            };
+            list = list.child(session_row(
+                meta,
+                row_view,
+                rename_input.clone(),
+                &actions,
+                tokens,
+            ));
+        }
+    }
+
+    if !recents.is_empty() {
+        list = list.child(section_header("Recents", tokens));
+        for meta in recents {
+            let row_view = RowView {
+                active: active.as_ref() == Some(&meta.id),
+                hovered: hovered.as_ref() == Some(&meta.id),
+                pinned: false,
+                status: workbench.session_status(&meta.id),
+                renaming: renaming.as_ref() == Some(&meta.id),
+                dirty: dirty
+                    .as_ref()
+                    .filter(|prompt| prompt.session_id == meta.id)
+                    .cloned(),
+            };
+            list = list.child(session_row(
+                meta,
+                row_view,
+                rename_input.clone(),
+                &actions,
+                tokens,
+            ));
+        }
     }
 
     if workbench.sessions.is_empty() {
@@ -154,7 +203,9 @@ pub fn render(
 
     let create_normal = actions.create_normal.clone();
     let create_worktree = actions.create_worktree.clone();
+    let open_settings = actions.open_settings.clone();
     let worktree_available = workbench.worktree_available;
+    let footer_hover = tokens.hover;
 
     div()
         .flex_none()
@@ -164,7 +215,7 @@ pub fn render(
         .h_full()
         .bg(tokens.sidebar)
         .border_r_1()
-        .border_color(tokens.border.opacity(0.45))
+        .border_color(tokens.border)
         .child(
             div()
                 .flex_none()
@@ -173,40 +224,37 @@ pub fn render(
                 .items_center()
                 .gap(px(6.0))
                 .w_full()
-                .h(px(TOP_BAR_HEIGHT))
                 .px(px(SIDEBAR_PX))
-                .border_b_1()
-                .border_color(tokens.border.opacity(0.45))
+                .pt(px(10.0))
+                .pb(px(4.0))
                 .child(
                     div().flex_1().min_w(px(0.0)).child(
                         Button::new("new-session")
-                            .icon(Icon::new(IconName::Plus).size(px(14.0)))
+                            .icon(Icons::plus(14.0, tokens.text_primary))
                             .label("New chat")
                             .small()
                             .secondary()
                             .w_full()
-                            .h(px(28.0))
+                            .h(px(36.0))
                             .rounded(px(ITEM_RADIUS))
+                            .text_color(tokens.text_primary)
+                            .tooltip("New chat (Ctrl+N)")
                             .on_click(move |_, window, cx| create_normal(window, cx)),
                     ),
                 )
                 .child(
                     Button::new("new-worktree-session")
-                        .icon(Icon::new(IconName::GitBranchPlus).size(px(15.0)))
+                        .icon(Icons::branch_plus(15.0, tokens.text_primary))
                         .small()
                         .secondary()
                         .outline()
-                        .w(px(30.0))
-                        .h(px(28.0))
+                        .w(px(36.0))
+                        .h(px(36.0))
                         .rounded(px(ITEM_RADIUS))
-                        .text_color(if worktree_available {
-                            tokens.text_secondary
-                        } else {
-                            tokens.text_muted
-                        })
+                        .opacity(if worktree_available { 1.0 } else { 0.38 })
                         .disabled(!worktree_available)
                         .tooltip(if worktree_available {
-                            "New Worktree session"
+                            "New isolated git worktree session"
                         } else {
                             "Worktree unavailable (not a Git repository)"
                         })
@@ -219,14 +267,64 @@ pub fn render(
                 .min_h(px(0.0))
                 .w_full()
                 .px(px(SIDEBAR_PX))
-                .py(px(6.0))
+                .py(px(4.0))
                 .child(list),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w_full()
+                .px(px(SIDEBAR_PX))
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(tokens.border)
+                .child(
+                    div()
+                        .id("sidebar-settings-footer")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .w_full()
+                        .h(px(36.0))
+                        .px(px(10.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(footer_hover))
+                        .on_click(move |_, window, cx| open_settings(window, cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(Icons::settings(14.0, tokens.text_secondary))
+                                .child(
+                                    Label::new("Settings")
+                                        .text_size(px(TEXT_UI_PX))
+                                        .text_color(tokens.text_primary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .max_w(px(110.0))
+                                .overflow_hidden()
+                                .child(
+                                    Label::new(SharedString::from(active_model.to_string()))
+                                        .text_size(px(TEXT_MICRO_PX))
+                                        .text_color(tokens.text_muted),
+                                ),
+                        ),
+                ),
         )
 }
 
 struct RowView {
     active: bool,
     hovered: bool,
+    pinned: bool,
     status: SidebarStatus,
     renaming: bool,
     dirty: Option<DirtyDeletePrompt>,
@@ -242,6 +340,7 @@ fn session_row(
     let RowView {
         active,
         hovered,
+        pinned,
         status,
         renaming,
         dirty,
@@ -249,13 +348,13 @@ fn session_row(
     let id = meta.id.clone();
 
     let background = if active {
-        tokens.surface
+        tokens.active
     } else if hovered {
         tokens.hover
     } else {
         tokens.sidebar
     };
-    let hover_bg = tokens.hover;
+    let hover_bg = if active { tokens.active } else { tokens.hover };
 
     let select = actions.select.clone();
     let select_id = id.clone();
@@ -276,7 +375,6 @@ fn session_row(
         .cursor_pointer()
         .on_click(move |_, window, cx| select(select_id.clone(), window, cx));
 
-    let dot = status_dot(sidebar_status_color(status, tokens));
     let mut line = div()
         .flex()
         .flex_row()
@@ -284,8 +382,8 @@ fn session_row(
         .gap(px(8.0))
         .w_full()
         .h(px(SESSION_ROW_HEIGHT))
-        .px(px(8.0))
-        .child(dot);
+        .px(px(10.0))
+        .children(status_dot(status, tokens));
 
     if renaming {
         let commit = actions.commit_rename.clone();
@@ -300,20 +398,21 @@ fn session_row(
             )
             .child(
                 Button::new("save-rename")
-                    .label("Save")
+                    .icon(Icons::check(13.0, tokens.accent_fg))
                     .small()
                     .primary()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .tooltip("Save title")
                     .on_click(move |_, window, cx| commit(commit_id.clone(), window, cx)),
             )
             .child(
                 Button::new("cancel-rename")
-                    .icon(
-                        Icon::new(IconName::X)
-                            .size(px(13.0))
-                            .text_color(tokens.text_muted),
-                    )
+                    .icon(Icons::close(13.0, tokens.text_muted))
                     .small()
                     .ghost()
+                    .w(px(22.0))
+                    .h(px(22.0))
                     .tooltip("Cancel rename")
                     .on_click(move |_, window, cx| cancel(window, cx)),
             );
@@ -326,46 +425,58 @@ fn session_row(
         line = line.child(
             div().flex_1().min_w(px(0.0)).overflow_hidden().child(
                 Label::new(meta.title.clone())
+                    .id(SharedString::from(format!(
+                        "sidebar-title-{}",
+                        meta.id.as_str()
+                    )))
                     .text_size(px(TEXT_UI_PX))
                     .text_color(title_color),
             ),
         );
 
         if meta.worktree_branch.is_some() {
-            line = line.child(
-                Icon::new(IconName::GitBranch)
-                    .size(px(12.0))
-                    .text_color(tokens.text_muted),
-            );
+            line = line.child(Icons::branch(12.0, tokens.text_muted));
         }
 
         if row_actions_visible(active, hovered, renaming) {
+            let pin_cb = actions.toggle_pin.clone();
+            let pin_id = id.clone();
             let start = actions.start_rename.clone();
             let start_id = id.clone();
             let delete = actions.delete.clone();
             let delete_id = id.clone();
             line = line
                 .child(
-                    Button::new(SharedString::from(format!("rename-{}", meta.id.as_str())))
-                        .icon(
-                            Icon::new(IconName::Pencil)
-                                .size(px(13.0))
-                                .text_color(tokens.text_muted),
-                        )
+                    Button::new(SharedString::from(format!("pin-{}", meta.id.as_str())))
+                        .icon(if pinned {
+                            Icons::pin_off(12.0, tokens.accent)
+                        } else {
+                            Icons::pin(12.0, tokens.text_muted)
+                        })
                         .small()
                         .ghost()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .tooltip(if pinned { "Unpin" } else { "Pin to top" })
+                        .on_click(move |_, window, cx| pin_cb(pin_id.clone(), window, cx)),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("rename-{}", meta.id.as_str())))
+                        .icon(Icons::pencil(12.0, tokens.text_muted))
+                        .small()
+                        .ghost()
+                        .w(px(22.0))
+                        .h(px(22.0))
                         .tooltip("Rename")
                         .on_click(move |_, window, cx| start(start_id.clone(), window, cx)),
                 )
                 .child(
                     Button::new(SharedString::from(format!("delete-{}", meta.id.as_str())))
-                        .icon(
-                            Icon::new(IconName::X)
-                                .size(px(13.0))
-                                .text_color(tokens.text_muted),
-                        )
+                        .icon(Icons::trash(12.0, tokens.text_muted))
                         .small()
                         .ghost()
+                        .w(px(22.0))
+                        .h(px(22.0))
                         .tooltip("Delete")
                         .on_click(move |_, window, cx| delete(delete_id.clone(), window, cx)),
                 );
@@ -391,11 +502,19 @@ fn session_row(
                 .border_color(tokens.status_error.opacity(0.6))
                 .child(
                     Label::new("Uncommitted worktree changes")
+                        .id(SharedString::from(format!(
+                            "sidebar-dirty-title-{}",
+                            meta.id.as_str()
+                        )))
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.status_error),
                 )
                 .child(
                     Label::new(prompt.status)
+                        .id(SharedString::from(format!(
+                            "sidebar-dirty-status-{}",
+                            meta.id.as_str()
+                        )))
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_secondary),
                 )

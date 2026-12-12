@@ -11,17 +11,21 @@
 
 pub mod app;
 pub mod bridge;
+pub mod icons;
 pub mod state;
 pub mod theme;
 pub mod views;
 
 pub use app::{
-    CancelTurn, QuenchApp, WINDOW_HEIGHT, WINDOW_TITLE, WINDOW_WIDTH, init, window_options,
+    CancelTurn, NewChat, QuenchApp, ToggleDrawer, ToggleSearch, ToggleSettings, ToggleSidebar,
+    WINDOW_HEIGHT, WINDOW_TITLE, WINDOW_WIDTH, init, window_options,
 };
 pub use bridge::{BridgeCommand, BridgeEvent, RUNTIME_THREAD_NAME, TokioAgentBridge};
+pub use icons::Icons;
 pub use state::{
-    AppState, ConnectionTestState, DirtyDeletePrompt, NoticeLevel, ReduceEffect, RetryNotice,
-    SettingsTab, SidebarStatus, TimelineItem, ToolCardStatus, UiThemeMode, WorkbenchEffect,
-    WorkbenchState, WorktreeMergeFeedback,
+    AppState, CommandAction, CommandItem, ConnectionTestState, DirtyDeletePrompt, FileTouchKind,
+    NoticeLevel, ReduceEffect, RetryNotice, SettingsTab, SidebarStatus, SlashCommand, TimelineItem,
+    ToolCardStatus, TouchedFile, UiThemeMode, WorkDrawerTab, WorkbenchEffect, WorkbenchState,
+    WorktreeMergeFeedback,
 };
 pub use theme::{ThemeTokens, apply_to_gpui, palette_hex};

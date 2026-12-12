@@ -1,14 +1,18 @@
-//! Centered 780px conversation stream with serene prose and single-line tool steps.
+//! Centered 760px Claude Code + Zed conversation stream.
 //!
-//! - User prompts sit inside a borderless 16px warm-tinted bubble;
-//! - Assistant replies sit directly on the main canvas (no card/border) at 1.65 line height,
-//!   with 10px rounded code blocks carrying a language badge and one-click `Copy`;
-//! - Tool calls render as compact 32px single-line step rows (`Read runtime.rs`, `Edit ...`,
-//!   `Search "..."`, `Run cargo test`) spaced 4px apart when consecutive; clicking expands
-//!   monospaced scrollable details;
-//! - Compaction checkpoints render as hairline pill dividers.
+//! - User messages sit inside a borderless 16px warm-tinted bubble;
+//! - Assistant replies sit directly on the main canvas (`14px`, `1.65` line height, zero card or
+//!   border), with 10px rounded recessed code blocks carrying a language badge and `Copy` /
+//!   `Copied` toggle;
+//! - Tool calls render as compact 28px single-line step rows spaced 2px apart with a subtle left
+//!   guide line (`Read`, `Edit`, `Write`, `Search`, `Run`), optional `Open in Editor`, duration,
+//!   expandable scrollable details, and an embedded 12-line live mini-terminal while `run_command`
+//!   is running;
+//! - Compaction checkpoints render as centered hairline dividers;
+//! - Smart sticky bottom preserves user scroll position and surfaces `↓ Scroll to bottom`.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -21,11 +25,13 @@ use gpui_kit::{
     SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div, px, rems,
 };
 
-use crate::state::{NoticeLevel, TimelineItem, ToolCardStatus};
+use crate::icons::Icons;
+use crate::state::{NoticeLevel, TimelineItem, ToolCardStatus, tail_lines};
 use crate::theme::{
     ASSISTANT_LINE_HEIGHT_REMS, CONTENT_MAX_WIDTH, CONTENT_PX, ITEM_RADIUS, MESSAGE_GAP,
-    PILL_RADIUS, TEXT_BODY_PX, TEXT_MONO_PX, TEXT_SMALL_PX, TEXT_UI_PX, TOOL_ROW_HEIGHT,
-    TOOL_STACK_GAP, ThemeTokens, USER_BUBBLE_RADIUS, text_view_style,
+    MONO_LINE_HEIGHT_REMS, PILL_RADIUS, STEP_RADIUS, TEXT_BODY_PX, TEXT_MICRO_PX, TEXT_MONO_PX,
+    TEXT_SMALL_PX, TEXT_UI_PX, TOOL_DRAWER_MAX_HEIGHT, TOOL_ROW_HEIGHT, TOOL_STACK_GAP,
+    ThemeTokens, USER_BUBBLE_RADIUS, text_view_style,
 };
 use crate::views::status_color;
 
@@ -46,7 +52,7 @@ pub fn tool_status_label(status: ToolCardStatus) -> &'static str {
     status.label()
 }
 
-/// Compact glyph for a single-line tool step row.
+/// Compact glyph retained for callers/tests.
 pub fn tool_status_glyph(status: ToolCardStatus) -> &'static str {
     match status {
         ToolCardStatus::PendingApproval => "◐",
@@ -57,52 +63,77 @@ pub fn tool_status_glyph(status: ToolCardStatus) -> &'static str {
     }
 }
 
-/// Formats a tool invocation as a concise Claude Code verb phrase (`Read runtime.rs`, `Run cargo test`).
-pub fn tool_verb_summary(tool_name: &str, summary: &str) -> String {
+fn tool_status_icon(status: ToolCardStatus, tokens: &ThemeTokens) -> impl IntoElement {
+    let color = status_color(status, tokens);
+    match status {
+        ToolCardStatus::PendingApproval => Icons::alert(14.0, color),
+        ToolCardStatus::Running => Icons::clock(14.0, color),
+        ToolCardStatus::Succeeded => Icons::check(14.0, color),
+        ToolCardStatus::Failed => Icons::close(14.0, color),
+        ToolCardStatus::Rejected | ToolCardStatus::Cancelled => Icons::close(14.0, color),
+    }
+}
+
+/// Splits a tool invocation into `(Verb, target_summary)` for Claude Code style step rows.
+pub fn tool_verb_and_target(tool_name: &str, summary: &str) -> (&'static str, String) {
     let clean = summary.trim();
     match tool_name {
-        "read_file" => {
+        "read_file" => (
+            "Read",
             if clean.is_empty() {
-                "Read file".to_string()
+                "file".to_string()
             } else {
-                format!("Read {}", short_path_label(clean))
-            }
-        }
-        "edit_file" => {
+                short_path_label(clean)
+            },
+        ),
+        "edit_file" => (
+            "Edit",
             if clean.is_empty() {
-                "Edit file".to_string()
+                "file".to_string()
             } else {
-                format!("Edit {}", short_path_label(clean))
-            }
-        }
-        "write_file" => {
+                short_path_label(clean)
+            },
+        ),
+        "write_file" => (
+            "Write",
             if clean.is_empty() {
-                "Write file".to_string()
+                "file".to_string()
             } else {
-                format!("Write {}", short_path_label(clean))
-            }
-        }
-        "grep_search" => {
+                short_path_label(clean)
+            },
+        ),
+        "grep_search" => (
+            "Search",
             if clean.is_empty() {
-                "Search workspace".to_string()
+                "workspace".to_string()
             } else {
-                format!("Search \"{clean}\"")
-            }
-        }
-        "run_command" => {
+                format!("\"{clean}\"")
+            },
+        ),
+        "run_command" => (
+            "Run",
             if clean.is_empty() {
-                "Run command".to_string()
+                "command".to_string()
             } else {
-                format!("Run {}", truncate_chars(clean, 56))
-            }
-        }
-        other => {
-            if clean.is_empty() {
-                other.to_string()
-            } else {
-                format!("{other} {}", truncate_chars(clean, 52))
-            }
-        }
+                truncate_chars(clean, 60)
+            },
+        ),
+        _ => ("Tool", truncate_chars(clean, 56)),
+    }
+}
+
+/// Formats a tool invocation as a concise Claude Code verb phrase (`Read runtime.rs`, `Run cargo test`).
+pub fn tool_verb_summary(tool_name: &str, summary: &str) -> String {
+    let (verb, target) = tool_verb_and_target(tool_name, summary);
+    if matches!(
+        tool_name,
+        "read_file" | "edit_file" | "write_file" | "grep_search" | "run_command"
+    ) {
+        format!("{verb} {target}")
+    } else if target.is_empty() {
+        tool_name.to_string()
+    } else {
+        format!("{tool_name} {target}")
     }
 }
 
@@ -167,21 +198,27 @@ pub fn card_header_text(
 type ToggleFn = std::rc::Rc<dyn Fn(usize, &mut Window, &mut App)>;
 type CopyFn = std::rc::Rc<dyn Fn(String, &mut App)>;
 type OpenFn = std::rc::Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
+type CodeCopyFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 
 struct TimelineRenderCtx<'a> {
     toggle: &'a ToggleFn,
     copy: &'a CopyFn,
     open: &'a OpenFn,
+    on_code_copied: &'a CodeCopyFn,
+    copied_code_key: Option<&'a str>,
     tokens: &'a ThemeTokens,
     gpui_theme: &'a Theme,
 }
 
 /// Renders the centered virtualized conversation stream.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     items: &[TimelineItem],
     state: Entity<MessageScrollerState>,
+    copied_code_key: Option<String>,
     on_toggle: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_copy: impl Fn(String, &mut App) + 'static,
+    on_code_copied: impl Fn(String, &mut App) + Send + Sync + 'static,
     on_open: impl Fn(String, Option<u32>, &mut Window, &mut App) + 'static,
     tokens: &ThemeTokens,
     gpui_theme: &Theme,
@@ -190,6 +227,7 @@ pub fn render(
     let toggle: ToggleFn = std::rc::Rc::new(on_toggle);
     let copy: CopyFn = std::rc::Rc::new(on_copy);
     let open: OpenFn = std::rc::Rc::new(on_open);
+    let code_copied: CodeCopyFn = Arc::new(on_code_copied);
     let tokens = tokens.clone();
     let gpui_theme = gpui_theme.clone();
 
@@ -215,6 +253,8 @@ pub fn render(
                     toggle: &toggle,
                     copy: &copy,
                     open: &open,
+                    on_code_copied: &code_copied,
+                    copied_code_key: copied_code_key.as_deref(),
                     tokens: &tokens,
                     gpui_theme: &gpui_theme,
                 };
@@ -222,7 +262,7 @@ pub fn render(
             })
             .scrollbar(true)
             .jump_button(true)
-            .with_jump_button_renderer(|button| button.label("↓ Jump to latest")),
+            .with_jump_button_renderer(|button| button.label("↓ Scroll to bottom")),
         )
         .into_any_element()
 }
@@ -237,6 +277,8 @@ fn render_item(
     let toggle = ctx.toggle.clone();
     let copy = ctx.copy.clone();
     let open = ctx.open.clone();
+    let on_code_copied = ctx.on_code_copied.clone();
+    let copied_code_key = ctx.copied_code_key.map(str::to_string);
     let tokens = ctx.tokens;
     let rich_style = text_view_style(tokens, ctx.gpui_theme);
 
@@ -256,7 +298,7 @@ fn render_item(
                 .child(
                     div()
                         .text_size(px(TEXT_BODY_PX))
-                        .line_height(rems(1.5))
+                        .line_height(rems(ASSISTANT_LINE_HEIGHT_REMS))
                         .text_color(tokens.text_primary)
                         .child(
                             TextView::markdown(ElementId::Name(format!("user-{id}").into()), text)
@@ -267,6 +309,7 @@ fn render_item(
                 .child(
                     div().flex().flex_row().justify_end().child(
                         Button::new(SharedString::from(format!("copy-user-{index}")))
+                            .icon(Icons::copy(12.0, tokens.text_muted))
                             .label("Copy")
                             .small()
                             .ghost()
@@ -292,8 +335,11 @@ fn render_item(
             let copy_msg = copy.clone();
             let surface_deep = tokens.surface_deep;
             let border = tokens.border;
+            let text_muted = tokens.text_muted;
             let text_secondary = tokens.text_secondary;
             let text_primary = tokens.text_primary;
+            let accent = tokens.accent;
+            let status_ok = tokens.status_ok;
 
             let mut view = TextView::markdown(
                 ElementId::Name(format!("assistant-{id}").into()),
@@ -307,33 +353,42 @@ fn render_item(
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| SharedString::from("code"));
                 let snippet = code_block.code().to_string();
+                let block_key = format!("code-{id}-{}", snippet.len());
+                let is_copied = copied_code_key.as_deref() == Some(block_key.as_str());
+                let notify_copy = on_code_copied.clone();
+
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .px(px(6.0))
-                    .py(px(2.0))
+                    .h(px(26.0))
+                    .px(px(8.0))
                     .rounded(px(ITEM_RADIUS))
-                    .bg(surface_deep.opacity(0.9))
+                    .bg(surface_deep.opacity(0.92))
                     .border_1()
-                    .border_color(border.opacity(0.55))
+                    .border_color(border)
                     .child(
                         Label::new(lang)
-                            .text_size(px(11.0))
-                            .text_color(text_secondary),
+                            .id(SharedString::from(format!("code-lang-{block_key}")))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(text_muted),
                     )
                     .child(
-                        Button::new(SharedString::from(format!(
-                            "copy-code-{id}-{}",
-                            snippet.len()
-                        )))
-                        .label("Copy")
-                        .small()
-                        .ghost()
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(snippet.clone()));
-                        }),
+                        Button::new(SharedString::from(format!("copy-{block_key}")))
+                            .icon(if is_copied {
+                                Icons::check(11.0, status_ok)
+                            } else {
+                                Icons::copy(11.0, text_secondary)
+                            })
+                            .label(if is_copied { "Copied" } else { "Copy" })
+                            .small()
+                            .ghost()
+                            .text_color(if is_copied { status_ok } else { text_secondary })
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(snippet.clone()));
+                                notify_copy(block_key.clone(), cx);
+                            }),
                     )
             });
 
@@ -353,16 +408,17 @@ fn render_item(
 
             if streaming {
                 body = body.child(
-                    div().flex().flex_row().items_center().gap_2().child(
+                    div().flex().flex_row().items_center().gap(px(6.0)).child(
                         Label::new("Streaming…")
                             .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.accent),
+                            .text_color(accent),
                     ),
                 );
             } else if !value.trim().is_empty() {
                 body = body.child(
                     div().flex().flex_row().justify_start().child(
                         Button::new(SharedString::from(format!("copy-assistant-{index}")))
+                            .icon(Icons::copy(12.0, text_muted))
                             .label("Copy")
                             .small()
                             .ghost()
@@ -382,29 +438,43 @@ fn render_item(
         }
         TimelineItem::SystemNotice { id, level, text } => {
             let color = match level {
-                NoticeLevel::Info => tokens.text_secondary,
+                NoticeLevel::Info => tokens.text_muted,
                 NoticeLevel::Warning => tokens.status_approval,
                 NoticeLevel::Error => tokens.status_error,
             };
             centered_row(
                 tokens,
                 index,
-                px(8.0),
-                px(8.0),
+                px(6.0),
+                px(6.0),
                 div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.surface)
-                    .border_1()
-                    .border_color(color.opacity(0.45))
-                    .text_size(px(TEXT_UI_PX))
-                    .text_color(tokens.text_primary)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .w_full()
+                    .child(div().flex_1().h(px(1.0)).bg(tokens.border.opacity(0.6)))
                     .child(
-                        TextView::markdown(ElementId::Name(format!("notice-{id}").into()), text)
-                            .style(rich_style)
-                            .selectable(true),
-                    ),
+                        div()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(PILL_RADIUS))
+                            .bg(tokens.surface)
+                            .border_1()
+                            .border_color(color.opacity(0.45))
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(color)
+                            .child(
+                                TextView::markdown(
+                                    ElementId::Name(format!("notice-{id}").into()),
+                                    text,
+                                )
+                                .style(rich_style)
+                                .selectable(true),
+                            ),
+                    )
+                    .child(div().flex_1().h(px(1.0)).bg(tokens.border.opacity(0.6))),
             )
             .into_any_element()
         }
@@ -423,10 +493,8 @@ fn render_item(
             command_output_truncated,
             ..
         } => {
-            let verb_title = tool_verb_summary(&tool_name, &summary);
+            let (verb, target) = tool_verb_and_target(&tool_name, &summary);
             let duration = format_duration(duration_ms);
-            let accent = status_color(status, tokens);
-            let glyph = tool_status_glyph(status);
             let open_target = file_path.clone().map(|path| (path, line));
             let card_id = call_id.clone();
             let hover_bg = tokens.hover;
@@ -437,11 +505,11 @@ fn render_item(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap(px(8.0))
                 .w_full()
                 .h(px(TOOL_ROW_HEIGHT))
-                .px(px(10.0))
-                .rounded(px(ITEM_RADIUS))
+                .px(px(8.0))
+                .rounded(px(STEP_RADIUS))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover_bg))
                 .on_click(move |_, window, cx| toggle(index, window, cx))
@@ -453,15 +521,18 @@ fn render_item(
                         .gap(px(8.0))
                         .flex_1()
                         .min_w(px(0.0))
+                        .child(tool_status_icon(status, tokens))
                         .child(
-                            Label::new(glyph)
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(accent),
+                            Label::new(verb)
+                                .id(SharedString::from(format!("tool-verb-{card_id}")))
+                                .text_size(px(TEXT_UI_PX))
+                                .text_color(tokens.text_primary),
                         )
                         .child(
                             div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                                Label::new(SharedString::from(verb_title))
-                                    .text_size(px(TEXT_UI_PX))
+                                Label::new(SharedString::from(target))
+                                    .id(SharedString::from(format!("tool-target-{card_id}")))
+                                    .text_size(px(TEXT_MONO_PX))
                                     .text_color(tokens.text_secondary),
                             ),
                         ),
@@ -477,7 +548,7 @@ fn render_item(
                             let open = open.clone();
                             let button_id = SharedString::from(format!("open-{card_id}"));
                             Button::new(button_id)
-                                .label("↗")
+                                .icon(Icons::external_link(12.0, tokens.text_secondary))
                                 .small()
                                 .ghost()
                                 .tooltip("Open in Editor")
@@ -485,22 +556,75 @@ fn render_item(
                         }))
                         .children((!duration.is_empty()).then(|| {
                             Label::new(SharedString::from(duration))
-                                .text_size(px(TEXT_SMALL_PX))
+                                .id(SharedString::from(format!("tool-dur-{card_id}")))
+                                .text_size(px(TEXT_MICRO_PX))
                                 .text_color(tokens.text_muted)
                         }))
-                        .child(
-                            Label::new(if expanded { "▾" } else { "▸" })
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(tokens.text_muted),
-                        ),
+                        .child(if expanded {
+                            Icons::chevron_down(12.0, tokens.text_muted)
+                        } else {
+                            Icons::chevron_right(12.0, tokens.text_muted)
+                        }),
                 );
+
+            let live_terminal = status == ToolCardStatus::Running
+                && tool_name == "run_command"
+                && !command_output.is_empty()
+                && !expanded;
 
             let mut container = div()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
                 .w_full()
+                .pl(px(10.0))
+                .border_l_1()
+                .border_color(if prev_is_tool || next_is_tool {
+                    tokens.border
+                } else {
+                    tokens.canvas
+                })
                 .child(step_bar);
+
+            if live_terminal {
+                let live_tail = tail_lines(&command_output, 12);
+                container = container.child(
+                    div()
+                        .ml(px(20.0))
+                        .p(px(10.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(tokens.surface_deep)
+                        .border_1()
+                        .border_color(tokens.border)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .pb(px(4.0))
+                                .child(Icons::terminal(12.0, tokens.accent))
+                                .child(
+                                    Label::new("Live output (last 12 lines)")
+                                        .text_size(px(TEXT_MICRO_PX))
+                                        .text_color(tokens.text_muted),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_MONO_PX))
+                                .line_height(rems(MONO_LINE_HEIGHT_REMS))
+                                .child(
+                                    TextView::markdown(
+                                        ElementId::Name(format!("live-term-{call_id}").into()),
+                                        format!("```text\n{live_tail}\n```"),
+                                    )
+                                    .style(rich_style.clone())
+                                    .selectable(true),
+                                ),
+                        ),
+                );
+            }
 
             if expanded {
                 let source = if arguments_pretty.trim().is_empty() {
@@ -508,20 +632,26 @@ fn render_item(
                 } else {
                     arguments_pretty.clone()
                 };
+                let drawer_border = if status == ToolCardStatus::Failed {
+                    tokens.status_error.opacity(0.65)
+                } else {
+                    tokens.border
+                };
                 let mut details = div()
                     .id(SharedString::from(format!("tool-detail-{call_id}")))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .w_full()
-                    .max_h(px(260.0))
+                    .ml(px(20.0))
+                    .max_h(px(TOOL_DRAWER_MAX_HEIGHT))
                     .overflow_y_scroll()
                     .p(px(10.0))
                     .rounded(px(ITEM_RADIUS))
                     .bg(tokens.surface_deep)
                     .border_1()
-                    .border_color(tokens.border.opacity(0.6))
+                    .border_color(drawer_border)
                     .text_size(px(TEXT_MONO_PX))
+                    .line_height(rems(MONO_LINE_HEIGHT_REMS))
                     .child(
                         div()
                             .flex()
@@ -529,7 +659,8 @@ fn render_item(
                             .gap(px(2.0))
                             .child(
                                 Label::new("Arguments")
-                                    .text_size(px(TEXT_SMALL_PX))
+                                    .id(SharedString::from(format!("tool-args-lbl-{card_id}")))
+                                    .text_size(px(TEXT_MICRO_PX))
                                     .text_color(tokens.text_muted),
                             )
                             .child(
@@ -554,7 +685,8 @@ fn render_item(
                             .gap(px(2.0))
                             .child(
                                 Label::new("Console")
-                                    .text_size(px(TEXT_SMALL_PX))
+                                    .id(SharedString::from(format!("tool-con-lbl-{card_id}")))
+                                    .text_size(px(TEXT_MICRO_PX))
                                     .text_color(tokens.text_muted),
                             )
                             .child(
@@ -576,7 +708,8 @@ fn render_item(
                             .gap(px(2.0))
                             .child(
                                 Label::new("Output")
-                                    .text_size(px(TEXT_SMALL_PX))
+                                    .id(SharedString::from(format!("tool-out-lbl-{card_id}")))
+                                    .text_size(px(TEXT_MICRO_PX))
                                     .text_color(tokens.text_muted),
                             )
                             .child(
@@ -612,10 +745,8 @@ fn render_item(
             summary_preview,
             expanded,
         } => {
-            let arrow = if expanded { "▾" } else { "▸" };
-            let pill_text = format!(
-                "Context compacted · {before_messages} → {after_messages} messages {arrow}"
-            );
+            let pill_text =
+                format!("Context compacted · {before_messages} → {after_messages} messages");
             let mut block = div()
                 .flex()
                 .flex_col()
@@ -636,6 +767,7 @@ fn render_item(
                                 .small()
                                 .ghost()
                                 .rounded(px(PILL_RADIUS))
+                                .text_color(tokens.text_muted)
                                 .aria_expanded(expanded)
                                 .on_click(move |_, window, cx| toggle(index, window, cx)),
                         )
@@ -650,7 +782,7 @@ fn render_item(
                         .rounded(px(ITEM_RADIUS))
                         .bg(tokens.surface)
                         .border_1()
-                        .border_color(tokens.border.opacity(0.6))
+                        .border_color(tokens.border)
                         .text_size(px(TEXT_UI_PX))
                         .child(
                             TextView::markdown(
