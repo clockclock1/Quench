@@ -72,6 +72,27 @@ pub enum BridgeCommand {
         /// Remove the worktree even when it has uncommitted changes.
         force_worktree: bool,
     },
+    /// Archive or unarchive a session.
+    SetSessionArchived {
+        /// Target session.
+        session_id: SessionId,
+        /// Desired archived flag.
+        archived: bool,
+    },
+    /// Copy a session's transcript into a new session and open it.
+    ForkSession {
+        /// Source session.
+        session_id: SessionId,
+        /// Title for the copy; `None` inherits the source title.
+        title: Option<String>,
+    },
+    /// Import an external transcript (Claude Code / Codex / generic JSONL) as a new session.
+    ImportTranscript {
+        /// Raw transcript text.
+        transcript: String,
+        /// Workspace the imported session runs in; `None` uses the launch directory.
+        workspace: Option<PathBuf>,
+    },
     /// Probe whether a workspace is a git repository.
     ProbeWorkspaceGit {
         /// Workspace to probe.
@@ -570,6 +591,17 @@ impl Worker {
                 session_id,
                 force_worktree,
             } => self.delete_session(session_id, force_worktree).await,
+            BridgeCommand::SetSessionArchived {
+                session_id,
+                archived,
+            } => self.set_session_archived(session_id, archived).await,
+            BridgeCommand::ForkSession { session_id, title } => {
+                self.fork_session(session_id, title).await;
+            }
+            BridgeCommand::ImportTranscript {
+                transcript,
+                workspace,
+            } => self.import_transcript(transcript, workspace).await,
             BridgeCommand::ProbeWorkspaceGit { workspace } => self.probe_git(workspace).await,
             BridgeCommand::QueryWorktreeDiff { session_id } => {
                 self.query_worktree_diff(session_id).await;
@@ -822,6 +854,58 @@ impl Worker {
         match store_call(store, move |store| store.delete_session(&id)).await {
             Ok(()) => self.emit(BridgeEvent::SessionDeleted { session_id }),
             Err(error) => self.report(Some(session_id), error.to_string()),
+        }
+    }
+
+    /// Archives or unarchives a session, leaving the transcript untouched.
+    async fn set_session_archived(&mut self, session_id: SessionId, archived: bool) {
+        let store = self.store.clone();
+        let id = session_id.clone();
+        match store_call(store, move |store| store.set_archived(&id, archived)).await {
+            Ok(meta) => self.emit(BridgeEvent::SessionUpdated { meta }),
+            Err(error) => self.report(Some(session_id), error.to_string()),
+        }
+    }
+
+    /// Copies a transcript into a new session and opens it.
+    ///
+    /// Forking is a *copy*: the source keeps its own record stream, so the two sessions can
+    /// diverge without touching each other's history.
+    async fn fork_session(&mut self, session_id: SessionId, title: Option<String>) {
+        let store = self.store.clone();
+        let id = session_id.clone();
+        let requested = title.unwrap_or_default();
+        let forked = store_call(store, move |store| store.fork_session(&id, &requested)).await;
+        match forked {
+            Ok(meta) => {
+                self.emit(BridgeEvent::SessionUpdated { meta: meta.clone() });
+                self.open_session(meta.id).await;
+            }
+            Err(error) => self.report(Some(session_id), error.to_string()),
+        }
+    }
+
+    /// Imports an external transcript as a new session and opens it.
+    async fn import_transcript(&mut self, transcript: String, workspace: Option<PathBuf>) {
+        let parsed = quench_core::parse_transcript(&transcript);
+        if parsed.is_empty() {
+            self.report(None, "the transcript contained no readable messages");
+            return;
+        }
+        let store = self.store.clone();
+        let target = workspace.unwrap_or_else(|| self.base.workspace.clone());
+        let model = self.base.model.clone();
+        let imported = tokio::task::spawn_blocking(move || {
+            quench_core::import_transcript(&*store, &target, &model, None, &parsed)
+        })
+        .await;
+        match imported {
+            Ok(Ok(meta)) => {
+                self.emit(BridgeEvent::SessionUpdated { meta: meta.clone() });
+                self.open_session(meta.id).await;
+            }
+            Ok(Err(error)) => self.report(None, error.to_string()),
+            Err(error) => self.report(None, format!("import failed: {error}")),
         }
     }
 

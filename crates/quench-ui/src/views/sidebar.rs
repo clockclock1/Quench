@@ -100,6 +100,10 @@ pub struct SidebarActions {
     pub force_delete: SessionCallback,
     /// Leave the dirty worktree alone and keep the session.
     pub cancel_delete: SidebarCallback,
+    /// Archive or unarchive a session (transcript is kept).
+    pub toggle_archive: SessionCallback,
+    /// Copy a session's transcript into a new session.
+    pub fork: SessionCallback,
     /// Bottom fixed `Settings` footer button.
     pub open_settings: SidebarCallback,
 }
@@ -500,6 +504,11 @@ fn session_row(
             let start_id = id.clone();
             let delete = actions.delete.clone();
             let delete_id = id.clone();
+            let archive_cb = actions.toggle_archive.clone();
+            let archive_id = id.clone();
+            let archived_now = meta.archived;
+            let fork_cb = actions.fork.clone();
+            let fork_id = id.clone();
             line = line
                 .child(
                     Button::new(SharedString::from(format!("pin-{}", meta.id.as_str())))
@@ -538,7 +547,38 @@ fn session_row(
                         .h(px(22.0))
                         .tooltip(t(locale, TextKey::DeleteChatTip))
                         .on_click(move |_, window, cx| delete(delete_id.clone(), window, cx)),
-                );
+                )
+                .child(
+                    Button::new(SharedString::from(format!("archive-{}", meta.id.as_str())))
+                        .icon(Icons::layers(
+                            12.0,
+                            if archived_now {
+                                tokens.accent
+                            } else {
+                                tokens.text_muted
+                            },
+                        ))
+                        .small()
+                        .ghost()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .tooltip(if archived_now {
+                            t(locale, TextKey::UnarchiveChatTip)
+                        } else {
+                            t(locale, TextKey::ArchiveChatTip)
+                        })
+                        .on_click(move |_, window, cx| archive_cb(archive_id.clone(), window, cx)),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("fork-{}", meta.id.as_str())))
+                        .icon(Icons::copy(12.0, tokens.text_muted))
+                        .small()
+                        .ghost()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .tooltip(t(locale, TextKey::ForkChatTip))
+                        .on_click(move |_, window, cx| fork_cb(fork_id.clone(), window, cx)),
+                )
         }
     }
 

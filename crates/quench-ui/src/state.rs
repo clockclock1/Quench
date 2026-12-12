@@ -2403,13 +2403,20 @@ impl WorkbenchState {
     }
 
     /// Returns `(pinned, recents)` matching [`Self::sidebar_filter`] (case-insensitive).
+    ///
+    /// Archived sessions are hidden unless they are the active one, so archiving the
+    /// conversation you are reading never makes it disappear from under you.
     pub fn filtered_ordered_sessions(&self) -> (Vec<&SessionMeta>, Vec<&SessionMeta>) {
         let (pinned, recents) = self.ordered_sessions();
         let needle = self.sidebar_filter.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            return (pinned, recents);
-        }
+        let active = self.active_session_id.as_ref();
         let matches = |meta: &&SessionMeta| -> bool {
+            if meta.archived && Some(&meta.id) != active {
+                return false;
+            }
+            if needle.is_empty() {
+                return true;
+            }
             meta.title.to_ascii_lowercase().contains(&needle)
                 || meta
                     .workspace
@@ -2426,6 +2433,11 @@ impl WorkbenchState {
             pinned.into_iter().filter(matches).collect(),
             recents.into_iter().filter(matches).collect(),
         )
+    }
+
+    /// Number of archived sessions, shown as a hint in the sidebar.
+    pub fn archived_session_count(&self) -> usize {
+        self.sessions.iter().filter(|meta| meta.archived).count()
     }
 
     /// Renders the active conversation timeline into clean Markdown for export.
@@ -5106,5 +5118,45 @@ mod workbench_tests {
             PathBuf::from("D:/quench-final"),
             "a new session must start from the repository root"
         );
+    }
+
+    #[test]
+    fn archived_sessions_hide_from_the_sidebar_unless_active() {
+        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
+        let mut alpha = meta("sess-alpha", "alpha");
+        let mut beta = meta("sess-beta", "beta");
+        alpha.archived = true;
+        beta.archived = true;
+        workbench.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![alpha.clone(), beta.clone()],
+        });
+        assert_eq!(
+            workbench.archived_session_count(),
+            2,
+            "both sessions start archived"
+        );
+
+        // Nothing is active yet, so every archived session is hidden.
+        let (_, recents) = workbench.filtered_ordered_sessions();
+        assert!(recents.is_empty(), "archived sessions hide when inactive");
+
+        // Opening alpha makes it the active session, which keeps it visible even
+        // though it is archived: archiving what you are reading must not make it
+        // disappear from under you.
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: alpha.clone(),
+            records: Vec::new(),
+        });
+        let (_, recents) = workbench.filtered_ordered_sessions();
+        let ids: Vec<&str> = recents.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["sess-alpha"]);
+
+        // Unarchiving beta brings it back into the list alongside the active one.
+        beta.archived = false;
+        workbench.apply_bridge_event(BridgeEvent::SessionUpdated { meta: beta });
+        let (_, recents) = workbench.filtered_ordered_sessions();
+        let ids: Vec<&str> = recents.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["sess-alpha", "sess-beta"]);
+        assert_eq!(workbench.archived_session_count(), 1);
     }
 }

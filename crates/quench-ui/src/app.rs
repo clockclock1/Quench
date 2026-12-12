@@ -1514,6 +1514,35 @@ impl QuenchApp {
         cx.notify();
     }
 
+    /// Archives or unarchives a session without touching its transcript.
+    fn set_session_archived(
+        &mut self,
+        session_id: SessionId,
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(
+            BridgeCommand::SetSessionArchived {
+                session_id,
+                archived,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Copies the session's transcript into a new session and opens the copy.
+    fn fork_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        self.dispatch(
+            BridgeCommand::ForkSession {
+                session_id,
+                title: None,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     /// Asks the bridge to open a file in the configured editor.
     fn open_in_editor(&mut self, raw_path: &str, line: Option<u32>, cx: &mut Context<Self>) {
         let path = self.workbench.resolve_editor_path(raw_path);
@@ -1896,6 +1925,19 @@ impl QuenchApp {
                 app.force_delete_session(id, cx);
             }),
             cancel_delete: plain(weak.clone(), |app, _window, cx| app.cancel_delete(cx)),
+            toggle_archive: with(weak.clone(), |app, id, _window, cx| {
+                let archived = app
+                    .workbench
+                    .sessions
+                    .iter()
+                    .find(|meta| meta.id == id)
+                    .map(|meta| !meta.archived)
+                    .unwrap_or(true);
+                app.set_session_archived(id, archived, cx);
+            }),
+            fork: with(weak.clone(), |app, id, _window, cx| {
+                app.fork_session(id, cx);
+            }),
             open_settings: plain(weak, |app, window, cx| app.toggle_settings(window, cx)),
         }
     }
