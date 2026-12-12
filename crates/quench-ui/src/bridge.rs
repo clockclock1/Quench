@@ -976,6 +976,17 @@ impl Worker {
         // tools inside it are shared `Arc`s, so one server process serves all sessions.
         let mut tools = quench_core::builtin_registry();
         self.mcp.extend_registry(&mut tools);
+        // Plugin skills are declarative data: the catalog is already in the system prompt, so
+        // the registry only needs the lazy loader behind the `skill` tool.
+        if config.plugins {
+            let plugins = config.plugin_set();
+            if !plugins.is_empty() {
+                let root = quench_core::WorkspaceRoot::new(&config.workspace).ok();
+                tools.register(std::sync::Arc::new(quench_core::SkillTool::new(
+                    &plugins, root,
+                )));
+            }
+        }
         // A sub-agent gets the same tool set minus `task` itself, so a job can never
         // recurse without bound.
         let subagent_tools = tools.clone();

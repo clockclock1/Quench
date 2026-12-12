@@ -8,6 +8,7 @@ description = "Workspace sandbox, Tool trait and built-in tools for Quench"
 
 [dependencies]
 async-trait.workspace = true
+directories.workspace = true
 dunce.workspace = true
 hex.workspace = true
 ignore.workspace = true

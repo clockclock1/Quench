@@ -94,7 +94,9 @@ pub struct AgentConfig {
     pub permission_mode: PermissionMode,
     /// Whether `AGENTS.md` / `CLAUDE.md` / `QUENCH.md` are appended to the system prompt.
     pub project_instructions: bool,
-    /// User-defined mode layered on top of [`Self::agent_mode`], when one is selected.
+    /// Whether declarative plugins (`~/.quench/plugins`, `.quench/plugins`) contribute their
+    /// skill catalog to the system prompt and expose the `skill` tool.
+    pub plugins: bool,
     pub custom_mode: Option<crate::modes::ModeDefinition>,
     /// Extra `(name, value)` headers attached to every request to this endpoint.
     pub headers: Vec<(String, String)>,
@@ -115,6 +117,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("custom_mode", &self.custom_mode)
             .field("permission_mode", &self.permission_mode)
             .field("project_instructions", &self.project_instructions)
+            .field("plugins", &self.plugins)
             .field(
                 "headers",
                 &self.headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
@@ -138,6 +141,7 @@ impl AgentConfig {
             agent_mode: AgentMode::default(),
             permission_mode: PermissionMode::default(),
             project_instructions: true,
+            plugins: true,
             custom_mode: None,
             headers: Vec::new(),
         }
@@ -243,6 +247,12 @@ impl AgentConfig {
         self
     }
 
+    /// Builder helper: enables or disables plugin-contributed skills.
+    pub fn with_plugins(mut self, enabled: bool) -> Self {
+        self.plugins = enabled;
+        self
+    }
+
     /// Builder helper: selects a user-defined mode from `~/.quench/modes` or `.quench/modes`.
     pub fn with_custom_mode(mut self, mode: Option<crate::modes::ModeDefinition>) -> Self {
         self.custom_mode = mode;
@@ -300,21 +310,43 @@ impl AgentConfig {
     }
 
     /// The complete system prompt for one turn: the mode-incremented prompt plus, when
-    /// [`Self::project_instructions`] is enabled, every instruction file the workspace ships.
+    /// [`Self::project_instructions`] is enabled, every instruction file the workspace ships,
+    /// plus, when [`Self::plugins`] is enabled, the catalog of plugin-contributed skills.
     ///
-    /// Reading instruction files touches the disk, so callers should invoke this **once per
-    /// turn** rather than once per tool step.
+    /// Reading instruction files and plugin manifests touches the disk, so callers should
+    /// invoke this **once per turn** rather than once per tool step.
     pub fn full_system_prompt(&self) -> String {
-        let base = self.effective_system_prompt();
-        if !self.project_instructions {
-            return base;
+        let mut prompt = self.effective_system_prompt();
+        if !self.project_instructions && !self.plugins {
+            return prompt;
         }
         let Ok(root) = quench_tools::WorkspaceRoot::new(&self.workspace) else {
-            return base;
+            return prompt;
         };
-        match crate::instructions::ProjectInstructions::load(&root).render() {
-            Some(block) => format!("{base}\n\n{block}"),
-            None => base,
+        if self.project_instructions
+            && let Some(block) = crate::instructions::ProjectInstructions::load(&root).render()
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(&block);
+        }
+        if self.plugins
+            && let Some(catalog) = quench_tools::PluginSet::load(Some(&root)).render_catalog()
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(&catalog);
+        }
+        prompt
+    }
+
+    /// Loads the plugin set for this workspace, or an empty set when the path is not a
+    /// directory.
+    ///
+    /// Both the system prompt and the tool registry use this, so the catalog and the `skill`
+    /// tool can never disagree about which skills exist.
+    pub fn plugin_set(&self) -> quench_tools::PluginSet {
+        match quench_tools::WorkspaceRoot::new(&self.workspace) {
+            Ok(root) => quench_tools::PluginSet::load(Some(&root)),
+            Err(_) => quench_tools::PluginSet::new(),
         }
     }
 

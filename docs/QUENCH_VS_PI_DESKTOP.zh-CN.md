@@ -30,11 +30,11 @@
 
 | 功能域 | Quench | PI-Desktop | 差距 |
 |---|---|---|---|
-| 内置工具集 | 10 个（`ask` / `read_file` / `edit_file` / `write_file` / `grep_search` / `glob` / `run_command` / `todo` / `web_fetch` / `task`）+ MCP 动态工具 `mcp_<server>_<tool>` | `Read` / `Glob` / `Grep` / `Write` / `Edit` / `Bash` / `Ask` / `Skill` / `Task` / `Todo` / `WebSearch` / `BrowserPreview` / `ComputerUse` + MCP + 插件工具 | 小（缺 `Skill` / `BrowserPreview` / `ComputerUse`） |
+| 内置工具集 | 11 个（`ask` / `read_file` / `edit_file` / `write_file` / `grep_search` / `glob` / `run_command` / `todo` / `web_fetch` / `skill` / `task`）+ MCP 动态工具 `mcp_<server>_<tool>` | `Read` / `Glob` / `Grep` / `Write` / `Edit` / `Bash` / `Ask` / `Skill` / `Task` / `Todo` / `WebSearch` / `BrowserPreview` / `ComputerUse` + MCP + 插件工具 | 小（缺 `WebSearch` / `BrowserPreview` / `ComputerUse`） |
 | 智能体模式 | Agent / Plan / Goal + `~/.quench/modes/*.md` 与 `<ws>/.quench/modes/*.md` 自定义模式（两级合并，`read-only` / `max-steps` front matter） | Agent / Plan / Goal（**用户可自定义 `~/.pi/modes/*.md` YAML 模式**，最多 32 个） | 小 |
 | 多智能体 | ✅ Subagent（`task` 工具，独立上下文 / 有界步数 / 超时 / 进度上报，不支持嵌套） | ✅ Subagent（`Task` 工具）+ Session Orchestrator（Worker 会话）+ 子代理间消息 / 可恢复委托 | 中 |
-| 插件系统 | ❌ 无 | ✅ 完整（Manifest / `.piplug` / 市场 / Skills / MCP / 主题 / 面板 / 后台服务 / 消息总线 / 权限矩阵） | **缺失** |
-| MCP | ✅ stdio MCP（JSON-RPC 2.0、`initialize` / `tools/list` / `tools/call`、按服务器隔离失败、每次调用强制审批） | ✅ 本地 + 远程 MCP、MCP Market、OAuth、非回环 HTTP | 中（缺远程 / OAuth / 市场） |
+| 插件系统 | ✅ **声明式插件**（`~/.quench/plugins` 与 `<ws>/.quench/plugins` 两级合并、`plugin.json` manifest、Skill 正文懒加载、目录注入预算 24 KiB、路径逃逸防护、坏 manifest 只跳过自身）；❌ 不执行 JS、无市场 / 主题 / 面板 / 后台服务 | ✅ 完整（Manifest / `.piplug` / 市场 / Skills / MCP / 主题 / 面板 / 后台服务 / 消息总线 / 权限矩阵） | 中（有意不做可执行插件：无 Electron 宿主，能跑的插件就是漏洞） |
+| MCP | ✅ stdio MCP（JSON-RPC 2.0、`initialize` / `tools/list` / `tools/call`、按服务器隔离失败、每次调用强制审批、**JSON 配置编辑 UI + 配置变更热重连**） | ✅ 本地 + 远程 MCP、MCP Market、OAuth、非回环 HTTP | 中（缺远程 / OAuth / 市场） |
 | 会话 | 多会话 + JSONL 持久化 + 并发 Turn + 归档 + Fork + 全文搜索 + 导入 Claude Code / Codex / OpenCode / Pi 历史 | SQLite（含 20+ 迁移）+ 项目分组 / 归档 / 置顶 / Fork / 分支归档 / 全文搜索 / 跨会话协作 | 中 |
 | Worktree | 创建 + diff + Squash/Merge 合并 + 冲突 abort | Session worktree + 注册表 + 生命周期 + 历史 + include + 委托 + repo lock + 会话检出上下文 | 中 |
 | Provider | OpenAI 兼容 SSE + 4 预设 + **自定义请求 Header + 能力元数据（vision / tools / reasoning）** | OpenAI / Anthropic OAuth / Responses / Gemini / **Ollama / LM Studio / 自定义网关 / models.dev 目录 / 客户端证书 / 自定义 Header / per-provider UA / 代理（SOCKS5、系统 CA）** | **大**（缺 Anthropic OAuth、Responses、目录、代理） |

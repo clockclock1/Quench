@@ -57,8 +57,10 @@ pub use plans::{
     sanitize_segment, save_plan,
 };
 pub use quench_tools::{
-    DiffPreview, McpServerConfig, OutputStream, TodoItem, TodoStatus, ToolRegistry,
-    builtin_registry, render_todo_list,
+    DiffPreview, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS, McpServerConfig,
+    OutputStream, Plugin, PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME, SkillTool,
+    TodoItem, TodoStatus, ToolRegistry, WorkspaceRoot, builtin_registry, default_plugins_dir,
+    render_todo_list,
 };
 pub use runtime::{AgentHandle, AgentRuntime, SessionPersistence};
 pub use session::{

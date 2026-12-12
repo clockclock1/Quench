@@ -6,6 +6,7 @@
 pub mod builtin;
 pub mod error;
 pub mod mcp;
+pub mod plugins;
 pub mod registry;
 pub mod sandbox;
 pub mod tool;
@@ -28,6 +29,12 @@ pub use mcp::{
     MAX_SERVER_NAME_LEN, MCP_HANDSHAKE_TIMEOUT, MCP_MAX_RESULT_CHARS, MCP_PROTOCOL_VERSION,
     MCP_REQUEST_TIMEOUT, McpCallResult, McpServer, McpServerConfig, McpTool, McpToolInfo,
     connect_all, is_valid_server_name, mcp_tool_name,
+};
+pub use plugins::{
+    MAX_PLUGINS, MAX_SKILL_BYTES, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS,
+    MAX_SKILLS_PER_PLUGIN, PLUGIN_MANIFEST, PLUGIN_SCHEMA_VERSION, PLUGINS_SUBDIR, Plugin,
+    PluginManifest, PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME, SKILLS_HEADER,
+    SkillTool, default_plugins_dir, load_plugin, load_plugins_in, read_skill_document,
 };
 pub use registry::ToolRegistry;
 pub use sandbox::{WorkspaceRoot, list_workspace_files};
