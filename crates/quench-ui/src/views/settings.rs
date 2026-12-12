@@ -6,6 +6,8 @@
 
 use std::rc::Rc;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -233,21 +235,35 @@ pub fn render(
     for tab in nav_tabs {
         let selected = tab == active_tab;
         let actions_ref = actions.clone();
+        let tab_bg = if selected {
+            tokens.hover
+        } else {
+            tokens.surface
+        };
+        let tab_fg = if selected {
+            tokens.text_primary
+        } else {
+            tokens.text_secondary
+        };
         let btn = Button::new(SharedString::from(format!("settings-tab-{:?}", tab)))
             .label(tab.label())
             .small()
+            .ghost()
             .w_full()
-            .rounded(px(ITEM_RADIUS));
-        let btn = if selected {
-            btn.secondary()
-        } else {
-            btn.ghost()
-        };
-        nav = nav.child(btn.on_click(move |_, window, cx| {
-            if let Some(action) = &actions_ref.select_tab {
-                action(tab, window, cx);
-            }
-        }));
+            .rounded(px(ITEM_RADIUS))
+            .text_color(tab_fg)
+            .on_click(move |_, window, cx| {
+                if let Some(action) = &actions_ref.select_tab {
+                    action(tab, window, cx);
+                }
+            });
+        nav = nav.child(
+            div()
+                .w_full()
+                .rounded(px(ITEM_RADIUS))
+                .bg(tab_bg)
+                .child(btn),
+        );
     }
 
     let body = match active_tab {
@@ -317,7 +333,11 @@ pub fn render(
                         .child({
                             let actions = actions.clone();
                             Button::new("settings-close")
-                                .label("×")
+                                .icon(
+                                    Icon::new(IconName::X)
+                                        .size(px(14.0))
+                                        .text_color(tokens.text_secondary),
+                                )
                                 .small()
                                 .ghost()
                                 .tooltip("Close (Esc)")
@@ -529,7 +549,12 @@ fn render_appearance_tab(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let modes = [UiThemeMode::WarmDark, UiThemeMode::WarmLight];
-    let mut cards = div().flex().flex_row().gap(px(12.0)).w_full();
+    let mut cards = div()
+        .flex()
+        .flex_row()
+        .gap(px(12.0))
+        .w_full()
+        .min_w(px(0.0));
     for mode in modes {
         let selected = mode == theme_mode;
         let preview = ThemeTokens::for_mode(mode);
@@ -542,6 +567,10 @@ fn render_appearance_tab(
         } else {
             tokens.border
         };
+        let caption = match mode {
+            UiThemeMode::WarmDark => "Charcoal #262624 · Terracotta",
+            UiThemeMode::WarmLight => "Parchment #FAF9F5 · Terracotta",
+        };
         let actions_ref = actions.clone();
 
         cards =
@@ -552,6 +581,8 @@ fn render_appearance_tab(
                     .flex_col()
                     .gap(px(10.0))
                     .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
                     .p(px(14.0))
                     .rounded(px(CARD_RADIUS))
                     .bg(tokens.surface_deep)
@@ -577,6 +608,7 @@ fn render_appearance_tab(
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w(px(0.0))
                                     .h_full()
                                     .p(px(8.0))
                                     .bg(swatch_bg)
@@ -601,6 +633,8 @@ fn render_appearance_tab(
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap(px(6.0))
+                            .min_w(px(0.0))
                             .child(
                                 Label::new(mode.label())
                                     .text_size(px(TEXT_BODY_PX))
@@ -613,9 +647,11 @@ fn render_appearance_tab(
                             })),
                     )
                     .child(
-                        Label::new(mode.description())
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_secondary),
+                        div().w_full().min_w(px(0.0)).overflow_hidden().child(
+                            Label::new(caption)
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary),
+                        ),
                     ),
             );
     }
@@ -624,6 +660,8 @@ fn render_appearance_tab(
         .flex()
         .flex_col()
         .gap(px(12.0))
+        .w_full()
+        .min_w(px(0.0))
         .child(
             Label::new("Theme palette")
                 .text_size(px(TEXT_UI_PX))

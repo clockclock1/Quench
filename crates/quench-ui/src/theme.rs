@@ -341,11 +341,19 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
         c.primary_hover = tokens.accent_hover;
         c.primary_active = tokens.accent_hover;
         c.primary_foreground = tokens.accent_fg;
+        c.button_primary = tokens.accent;
+        c.button_primary_hover = tokens.accent_hover;
+        c.button_primary_active = tokens.accent_hover;
+        c.button_primary_foreground = tokens.accent_fg;
 
         c.secondary = tokens.surface;
         c.secondary_hover = tokens.hover;
         c.secondary_active = tokens.hover;
         c.secondary_foreground = tokens.text_primary;
+        c.button_secondary = tokens.surface;
+        c.button_secondary_hover = tokens.hover;
+        c.button_secondary_active = tokens.hover;
+        c.button_secondary_foreground = tokens.text_primary;
 
         c.sidebar = tokens.sidebar;
         c.sidebar_foreground = tokens.text_primary;
@@ -365,6 +373,10 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
         c.danger_hover = tokens.status_error;
         c.danger_active = tokens.status_error;
         c.danger_foreground = tokens.accent_fg;
+        c.button_danger = tokens.status_error;
+        c.button_danger_hover = tokens.status_error;
+        c.button_danger_active = tokens.status_error;
+        c.button_danger_foreground = tokens.accent_fg;
         c.link = tokens.accent;
         c.link_hover = tokens.accent_hover;
         c.link_active = tokens.accent_hover;

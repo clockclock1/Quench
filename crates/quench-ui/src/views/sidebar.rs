@@ -204,11 +204,6 @@ pub fn render(
                         } else {
                             tokens.text_muted
                         })
-                        .hover({
-                            let fg = tokens.text_primary;
-                            let bg = tokens.hover;
-                            move |style| style.text_color(fg).bg(bg)
-                        })
                         .disabled(!worktree_available)
                         .tooltip(if worktree_available {
                             "New Worktree session"
