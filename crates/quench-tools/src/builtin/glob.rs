@@ -115,14 +115,16 @@ impl Tool for GlobTool {
             };
             if glob_match(&matcher, &candidate) {
                 matches.push(relative);
-                if matches.len() >= limit {
-                    truncated = true;
-                    break;
-                }
             }
         }
 
+        // Sort before truncating so `limit` keeps a deterministic, lexicographic prefix
+        // instead of whatever the platform directory walker happened to yield first.
         matches.sort();
+        if matches.len() > limit {
+            truncated = true;
+            matches.truncate(limit);
+        }
         let under = if root_display == "." {
             String::new()
         } else {
@@ -323,6 +325,18 @@ mod tests {
         assert!(capped.content.contains("[truncated:"));
     }
 
+    #[tokio::test]
+    async fn truncation_keeps_the_lexicographic_prefix() {
+        let dir = sample_tree();
+        // Two matches share the same directory; only the sort order decides which survives.
+        let capped = run(dir.path(), json!({ "pattern": "src/*.rs", "limit": 1 })).await;
+        assert_eq!(
+            capped.content.lines().next().unwrap(),
+            "src/lib.rs",
+            "limit must keep the sorted prefix, not the walker's first hit"
+        );
+        assert!(capped.content.contains("[truncated:"));
+    }
     #[tokio::test]
     async fn glob_reports_the_empty_result_explicitly() {
         let dir = sample_tree();
