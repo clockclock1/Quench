@@ -204,6 +204,7 @@ pub enum TextKey {
     AttachImageLimitReached,
     /// Chip text: how many images are attached.
     AttachImageCount,
+    AttachImageUnsupported,
     SaveTitleTip,
     CancelRenameTip,
     DirtyWorktreeTitle,
@@ -438,6 +439,7 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::AttachImageFailed,
     TextKey::AttachImageLimitReached,
     TextKey::AttachImageCount,
+    TextKey::AttachImageUnsupported,
     TextKey::SaveTitleTip,
     TextKey::CancelRenameTip,
     TextKey::DirtyWorktreeTitle,
@@ -854,6 +856,13 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "張圖片",
             Locale::Ja => "枚の画像",
             Locale::Ko => "개 이미지",
+        },
+        TextKey::AttachImageUnsupported => match locale {
+            Locale::En => "This model does not accept images",
+            Locale::ZhCn => "当前模型不支持图片输入",
+            Locale::ZhTw => "目前模型不支援圖片輸入",
+            Locale::Ja => "このモデルは画像入力に対応していません",
+            Locale::Ko => "이 모델은 이미지 입력을 지원하지 않습니다",
         },
         TextKey::ForkChatTip => match locale {
             Locale::En => "Fork session",

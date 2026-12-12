@@ -774,7 +774,14 @@ impl QuenchApp {
     }
 
     /// Attaches one image (`data:` URL) to the next message.
+    ///
+    /// Refuses images when the active provider cannot read them, so the composer never stages a
+    /// payload the model would ignore.
     pub(crate) fn attach_image(&mut self, data_url: String, cx: &mut Context<Self>) {
+        if !self.active_profile_accepts_images() {
+            self.notify_error(crate::i18n::TextKey::AttachImageUnsupported, cx);
+            return;
+        }
         if self.pending_images.len() >= MAX_PENDING_IMAGES {
             return;
         }
@@ -789,6 +796,17 @@ impl QuenchApp {
         }
         self.pending_images.clear();
         cx.notify();
+    }
+
+    /// Whether the active provider can consume image input.
+    ///
+    /// A profile that never declared `supports_vision` would silently drop the images, so the
+    /// UI refuses to stage them instead of sending a request the model cannot read.
+    pub(crate) fn active_profile_accepts_images(&self) -> bool {
+        self.workbench
+            .settings
+            .active_profile()
+            .is_none_or(|profile| profile.supports_vision)
     }
 
     /// Attaches an image already sitting on the clipboard, if there is one.
