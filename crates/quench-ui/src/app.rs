@@ -1125,6 +1125,7 @@ impl QuenchApp {
             "/theme" => self.run_command_action(CommandAction::ToggleTheme, window, cx),
             "/settings" => self.run_command_action(CommandAction::OpenSettings, window, cx),
             "/clear" => cx.notify(),
+            "/import" => self.import_transcript(window, cx),
             "/revoke" => match self.workbench.revoke_session_approvals() {
                 Some(command) => {
                     self.dispatch(command, cx);
@@ -1597,6 +1598,78 @@ impl QuenchApp {
                     app.on_workspace_picked(path, cx);
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Opens the native file picker and imports the chosen transcript as a new session.
+    ///
+    /// The file is read off the main thread; a failed read or an unparseable transcript
+    /// surfaces as a localised notice instead of an empty session.
+    fn import_transcript(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from(i18n::t(
+                self.workbench.locale,
+                TextKey::ImportTranscriptTitle,
+            ))),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match receiver.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "transcript picker failed");
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "transcript picker was dropped");
+                    None
+                }
+            };
+            let Some(path) = picked else {
+                return;
+            };
+            let read = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path)).await;
+            let read = match read {
+                Ok(inner) => inner,
+                Err(error) => Err(std::io::Error::other(error.to_string())),
+            };
+            let _ = this.update_in(cx, |app, _window, cx| {
+                let locale = app.workbench.locale;
+                match read {
+                    Ok(text) if !text.trim().is_empty() => {
+                        app.dispatch(
+                            BridgeCommand::ImportTranscript {
+                                transcript: text,
+                                workspace: None,
+                            },
+                            cx,
+                        );
+                    }
+                    Ok(_) => {
+                        if let Some(state) = app.workbench.active_state_mut() {
+                            state.push_notice(
+                                NoticeLevel::Warning,
+                                i18n::t(locale, TextKey::ImportTranscriptEmpty),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "reading the transcript failed");
+                        if let Some(state) = app.workbench.active_state_mut() {
+                            state.push_notice(
+                                NoticeLevel::Error,
+                                i18n::t(locale, TextKey::ImportTranscriptFailed),
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

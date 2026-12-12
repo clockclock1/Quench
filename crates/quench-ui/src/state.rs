@@ -1497,7 +1497,7 @@ impl ComposerCompletion {
 }
 
 /// Built-in workbench slash commands (English fallback for headless tests).
-pub const SLASH_COMMANDS: [SlashCommand; 9] = [
+pub const SLASH_COMMANDS: [SlashCommand; 10] = [
     SlashCommand {
         name: "/compact",
         description: "Summarize older turns to free context budget",
@@ -1534,10 +1534,14 @@ pub const SLASH_COMMANDS: [SlashCommand; 9] = [
         name: "/revoke",
         description: "Revoke approvals granted for this session",
     },
+    SlashCommand {
+        name: "/import",
+        description: "Import a transcript file as a new session",
+    },
 ];
 
 /// Localized built-in workbench slash commands.
-pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 9] {
+pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 10] {
     [
         SlashCommand {
             name: "/compact",
@@ -1574,6 +1578,10 @@ pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 9] {
         SlashCommand {
             name: "/revoke",
             description: t(locale, TextKey::SlashRevokeDesc),
+        },
+        SlashCommand {
+            name: "/import",
+            description: t(locale, TextKey::SlashImportDesc),
         },
     ]
 }
