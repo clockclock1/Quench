@@ -901,6 +901,41 @@ impl AgentRuntime {
         Ok((command_tx, event_rx, task))
     }
 
+    /// Starts a runtime that resumes `conversation`, records the session and uses `tools`
+    /// instead of the built-in registry.
+    ///
+    /// Returns the command sender, the event receiver and the runtime task handle.
+    #[allow(clippy::type_complexity)]
+    pub fn spawn_with_session_and_tools(
+        config: AgentConfig,
+        tools: ToolRegistry,
+        conversation: Conversation,
+        persistence: Option<SessionPersistence>,
+    ) -> Result<
+        (
+            mpsc::UnboundedSender<UserCommand>,
+            mpsc::UnboundedReceiver<AgentEvent>,
+            JoinHandle<Result<(), CoreError>>,
+        ),
+        CoreError,
+    > {
+        let provider = Arc::new(crate::llm::OpenAiCompatibleProvider::from(&config));
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let runtime = Self::assemble(
+            config,
+            tools,
+            provider,
+            command_rx,
+            event_tx,
+            conversation,
+            persistence,
+            false,
+        );
+        let task = tokio::spawn(runtime.run());
+        Ok((command_tx, event_rx, task))
+    }
+
     /// Starts the runtime and wraps the resulting channels in an [`AgentHandle`].
     ///
     /// This is the only entry point desktop shells should use: it keeps the command sender, the
@@ -922,6 +957,26 @@ impl AgentRuntime {
     ) -> Result<AgentHandle, CoreError> {
         let (cmd_tx, event_rx, runtime_task) =
             Self::spawn_with_session(config, conversation, persistence)?;
+        Ok(AgentHandle {
+            cmd_tx,
+            event_rx,
+            runtime_task,
+        })
+    }
+
+    /// Starts a runtime that resumes `conversation`, records the session and uses `tools`.
+    ///
+    /// The desktop shell uses this entry point instead of [`Self::spawn_handle_with_session`]
+    /// when the registry must also carry MCP tools: connecting a server is asynchronous and
+    /// therefore cannot happen inside [`AgentConfig`](crate::AgentConfig).
+    pub fn spawn_handle_with_session_and_tools(
+        config: AgentConfig,
+        tools: ToolRegistry,
+        conversation: Conversation,
+        persistence: Option<SessionPersistence>,
+    ) -> Result<AgentHandle, CoreError> {
+        let (cmd_tx, event_rx, runtime_task) =
+            Self::spawn_with_session_and_tools(config, tools, conversation, persistence)?;
         Ok(AgentHandle {
             cmd_tx,
             event_rx,

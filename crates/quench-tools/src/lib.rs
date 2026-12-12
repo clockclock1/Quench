@@ -5,6 +5,7 @@
 
 pub mod builtin;
 pub mod error;
+pub mod mcp;
 pub mod registry;
 pub mod sandbox;
 pub mod tool;
@@ -20,6 +21,11 @@ pub use builtin::{
     render_todo_list,
 };
 pub use error::ToolError;
+pub use mcp::{
+    MAX_SERVER_NAME_LEN, MCP_HANDSHAKE_TIMEOUT, MCP_MAX_RESULT_CHARS, MCP_PROTOCOL_VERSION,
+    MCP_REQUEST_TIMEOUT, McpCallResult, McpServer, McpServerConfig, McpTool, McpToolInfo,
+    connect_all, is_valid_server_name, mcp_tool_name,
+};
 pub use registry::ToolRegistry;
 pub use sandbox::{WorkspaceRoot, list_workspace_files};
 pub use tool::{

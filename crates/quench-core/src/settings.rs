@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use directories::ProjectDirs;
+use quench_tools::McpServerConfig;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -129,6 +130,9 @@ pub struct AppSettings {
     /// Default tool permission policy (`ask`, `accept-edits`, `auto`).
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    /// MCP servers started with every session.
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 impl fmt::Debug for AppSettings {
@@ -142,6 +146,7 @@ impl fmt::Debug for AppSettings {
             .field("font_scale", &self.font_scale)
             .field("agent_mode", &self.agent_mode)
             .field("permission_mode", &self.permission_mode)
+            .field("mcp_servers", &self.mcp_servers)
             .finish()
     }
 }
@@ -568,6 +573,7 @@ mod tests {
             font_scale: Some("default".to_string()),
             agent_mode: AgentMode::Plan,
             permission_mode: PermissionMode::AcceptEdits,
+            mcp_servers: vec![McpServerConfig::new("docs", "npx", ["-y", "docs-server"])],
         };
         store.save_settings(&settings).expect("save");
         assert!(store.path().exists());

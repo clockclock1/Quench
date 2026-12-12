@@ -17,9 +17,9 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::settings::{SettingsStore, test_provider_connection};
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, CoreError, FileSessionStore,
-    FileSettingsStore, PermissionMode, ProviderProfile, SessionId, SessionMeta, SessionPersistence,
-    SessionRecord, SessionStore, UserCommand, WorktreeDiffSummary, WorktreeMergeOptions,
-    WorktreeMergeResult, mask_api_key, rebuild_conversation, worktree,
+    FileSettingsStore, McpServerConfig, McpToolSet, PermissionMode, ProviderProfile, SessionId,
+    SessionMeta, SessionPersistence, SessionRecord, SessionStore, UserCommand, WorktreeDiffSummary,
+    WorktreeMergeOptions, WorktreeMergeResult, mask_api_key, rebuild_conversation, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -472,6 +472,7 @@ fn run_background_thread(
             editor_command: None,
             events: event_tx.clone(),
             sessions: HashMap::new(),
+            mcp: McpToolSet::default(),
         };
         let stop = async move {
             let _ = stop_rx.await;
@@ -531,6 +532,8 @@ struct Worker {
     editor_command: Option<String>,
     events: UnboundedSender<BridgeEvent>,
     sessions: HashMap<SessionId, RunningSession>,
+    /// MCP tools connected once for the whole app; shared by every session runtime.
+    mcp: McpToolSet,
 }
 
 impl Worker {
@@ -882,8 +885,16 @@ impl Worker {
 
         let conversation = rebuild_conversation(self.base.system_prompt.clone(), records);
         let persistence = SessionPersistence::new(meta.id.clone(), self.store.clone());
-        let handle =
-            AgentRuntime::spawn_handle_with_session(config, conversation, Some(persistence))?;
+        // Every session gets its own registry (the tool set is per-session state) but the MCP
+        // tools inside it are shared `Arc`s, so one server process serves all sessions.
+        let mut tools = quench_core::builtin_registry();
+        self.mcp.extend_registry(&mut tools);
+        let handle = AgentRuntime::spawn_handle_with_session_and_tools(
+            config,
+            tools,
+            conversation,
+            Some(persistence),
+        )?;
         let (cmd_tx, event_rx, runtime_task) = handle.into_parts();
         let relay = self.spawn_relay(meta.id.clone(), event_rx);
         self.sessions.insert(
@@ -948,11 +959,33 @@ impl Worker {
                 AppSettings::default()
             }
         };
+        self.connect_mcp_servers(&settings.mcp_servers).await;
         let needs_onboarding = self.apply_settings_to_base(&settings);
         self.emit(BridgeEvent::SettingsLoaded {
             settings,
             needs_onboarding,
         });
+    }
+
+    /// Connects the configured MCP servers, keeping any already-connected tools on failure.
+    ///
+    /// A server that fails to start is reported once to the UI and then skipped; the
+    /// built-in tools and the healthy servers keep working.
+    async fn connect_mcp_servers(&mut self, configs: &[McpServerConfig]) {
+        if configs.is_empty() {
+            return;
+        }
+        let (set, failures) = McpToolSet::connect(configs).await;
+        if !set.is_empty() {
+            tracing::debug!(tools = set.len(), "MCP tools available to sessions");
+        }
+        for (server, error) in failures {
+            self.report(
+                None,
+                format!("MCP server `{server}` did not start: {error}"),
+            );
+        }
+        self.mcp = set;
     }
 
     /// Persists an environment seeded default profile when nothing was stored yet.

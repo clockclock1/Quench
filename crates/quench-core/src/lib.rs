@@ -10,6 +10,7 @@ pub mod event;
 pub mod import;
 pub mod instructions;
 pub mod llm;
+pub mod mcp;
 pub mod modes;
 pub mod plans;
 pub mod runtime;
@@ -43,6 +44,7 @@ pub use llm::{
     LlmProvider, LlmRequest, LlmStreamEvent, OpenAiCompatibleProvider, OpenAiStreamParser,
     RetryPolicy, is_local_endpoint,
 };
+pub use mcp::{McpToolSet, register_mcp_tools, registry_with_mcp};
 pub use modes::{
     DEFAULT_MODES, ModeDefinition, ModeSource, default_modes_dir, load_modes, load_modes_in,
     parse_mode, workspace_modes_dir,
@@ -51,7 +53,10 @@ pub use plans::{
     MAX_PLAN_BYTES, PLAN_EXTENSION, PLANS_SUBDIR, PlanArtifact, plan_document, plan_filename,
     sanitize_segment, save_plan,
 };
-pub use quench_tools::{DiffPreview, OutputStream, TodoItem, TodoStatus, render_todo_list};
+pub use quench_tools::{
+    DiffPreview, McpServerConfig, OutputStream, TodoItem, TodoStatus, ToolRegistry,
+    builtin_registry, render_todo_list,
+};
 pub use runtime::{AgentHandle, AgentRuntime, SessionPersistence};
 pub use session::{
     FileSessionStore, SessionId, SessionMeta, SessionRecord, SessionStore, rebuild_conversation,
