@@ -312,6 +312,10 @@ fn render_item(
     render_item_inner(item, index, prev_is_tool, next_is_tool, ctx).into_any_element()
 }
 
+// Each match arm folds a deeply nested GPUI element tree; the frame is dominated by the concrete
+// element types rather than by self-reference, so further splitting only moves the cost. Rows are
+// built on the dedicated 32 MB workbench thread, so the large frame is the intended steady state.
+#[allow(clippy::large_stack_frames)]
 fn render_item_inner(
     item: &TimelineItem,
     index: usize,

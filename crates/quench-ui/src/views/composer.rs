@@ -291,6 +291,11 @@ pub fn render(
     render_capsule(props, actions, tokens).into_any_element()
 }
 
+// The body assembles a deeply nested GPUI element tree; its frame is dominated by the concrete
+// `Div`/`Button` types it folds together rather than by self-reference, so splitting it further only
+// moves the cost. This is a view builder, not a hot recursive path, and the app renders it on a
+// dedicated 32 MB workbench thread, so the large frame is the intended steady state.
+#[allow(clippy::large_stack_frames)]
 fn render_capsule(
     props: ComposerProps<'_>,
     actions: ComposerActions,
