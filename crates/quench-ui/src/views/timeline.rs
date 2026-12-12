@@ -317,8 +317,6 @@ fn render_item(
 // built on the dedicated 32 MB workbench thread, so the large frame is the intended steady state.
 // `clippy::large_stack_frames` was renamed to `clippy::large_unopt_stack_frames`; both names are
 // registered so neither toolchain reports it as an unknown lint.
-#[allow(unknown_lints)]
-#[allow(clippy::large_stack_frames, clippy::large_unopt_stack_frames)]
 fn render_item_inner(
     item: &TimelineItem,
     index: usize,

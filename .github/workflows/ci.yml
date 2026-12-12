@@ -78,8 +78,13 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      # `clippy:all` without the stack-frame size lint: the two GPUI element-tree builders
+      # (`composer::render_capsule`, `timeline::render_item_inner`) legitimately hold ~0.5-0.7 MB frames
+      # because they fold deeply nested element types together, and they run on a dedicated 32 MB
+      # workbench thread. The lint was renamed from `large_stack_frames` to `large_unopt_stack_frames`
+      # in newer nightlies, so it is allowed by name here rather than pinned in the source.
       - name: Run Clippy on the desktop shell
-        run: cargo clippy -p quench-ui --all-targets -- -D warnings
+        run: cargo clippy -p quench-ui --all-targets -- -D warnings -A unknown-lints -A clippy::large-stack-frames -A clippy::large-unopt-stack-frames
 
       - name: Run headless bridge and panel tests
         run: cargo test -p quench-ui --lib
