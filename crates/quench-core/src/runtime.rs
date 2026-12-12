@@ -751,7 +751,7 @@ pub struct AgentRuntime {
     commands: mpsc::UnboundedReceiver<UserCommand>,
     events: mpsc::UnboundedSender<AgentEvent>,
     active: Option<ActiveTurn>,
-    pending_messages: VecDeque<String>,
+    pending_messages: VecDeque<(String, Vec<String>)>,
     next_turn_id: TurnId,
     persistence: Option<SessionPersistence>,
     /// Latest provider-reported `(prompt_tokens, conversation length)` pair, used by the context
@@ -1030,8 +1030,8 @@ impl AgentRuntime {
 
     async fn handle_command(&mut self, command: UserCommand) {
         match command {
-            UserCommand::SendMessage { content } => {
-                if content.trim().is_empty() {
+            UserCommand::SendMessage { content, images } => {
+                if content.trim().is_empty() && images.is_empty() {
                     emit(
                         &self.events,
                         AgentEvent::Error {
@@ -1043,9 +1043,9 @@ impl AgentRuntime {
                 }
                 if self.active.is_some() {
                     tracing::debug!("queueing message behind the running turn");
-                    self.pending_messages.push_back(content);
+                    self.pending_messages.push_back((content, images));
                 } else {
-                    self.start_turn(content).await;
+                    self.start_turn(content, images).await;
                 }
             }
             UserCommand::RespondApproval { call_id, decision } => match &self.active {
@@ -1242,7 +1242,7 @@ impl AgentRuntime {
         );
     }
 
-    async fn start_turn(&mut self, content: String) {
+    async fn start_turn(&mut self, content: String, images: Vec<String>) {
         self.next_turn_id += 1;
         let turn_id = self.next_turn_id;
         persist(
@@ -1251,11 +1251,16 @@ impl AgentRuntime {
                 timestamp_ms: timestamp_ms(),
                 turn_id,
                 content: content.clone(),
+                images: images.clone(),
             },
         );
         let base_len = {
             let mut conversation = self.conversation.lock().await;
-            conversation.push(Message::user(content));
+            if images.is_empty() {
+                conversation.push(Message::user(content));
+            } else {
+                conversation.push(Message::user_with_images(content, images));
+            }
             conversation.len()
         };
 
@@ -1311,8 +1316,8 @@ impl AgentRuntime {
                 );
             }
         }
-        if let Some(next) = self.pending_messages.pop_front() {
-            self.start_turn(next).await;
+        if let Some((next, next_images)) = self.pending_messages.pop_front() {
+            self.start_turn(next, next_images).await;
         }
     }
 

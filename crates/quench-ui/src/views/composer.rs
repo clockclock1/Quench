@@ -40,6 +40,8 @@ pub enum ComposerIntent {
     Send(String),
     /// Cancel the running turn.
     Stop,
+    /// The user pasted: attach an image from the clipboard when there is one.
+    Paste,
     /// Ignore the event.
     None,
 }
@@ -170,6 +172,8 @@ pub struct ComposerActions {
     pub attach_files: Option<Handler>,
     /// Removes one staged attachment pill.
     pub remove_attachment: Option<StringHandler>,
+    /// Clears all staged vision images (`None` when none are staged).
+    pub clear_images: Option<Handler>,
     /// Opens / closes Agent Mode popover.
     pub toggle_mode_menu: Option<Handler>,
     /// Selects an Agent Mode (`Agent`, `Plan`, `Goal`).
@@ -221,7 +225,11 @@ pub struct ComposerProps<'a> {
     pub mode_menu_open: bool,
     pub permission_menu_open: bool,
     pub model_menu_open: bool,
+    /// Approximate decoded size of the staged images, shown in the chip tooltip.
+    pub image_bytes: usize,
     pub attachments: &'a [String],
+    /// Number of inline vision images staged for the next message.
+    pub image_count: usize,
     pub queued_prompts: &'a [QueuedPrompt],
     pub mention_query: Option<&'a str>,
     pub mention_candidates: &'a [String],
@@ -319,6 +327,8 @@ fn render_capsule(
         permission_menu_open,
         model_menu_open,
         attachments,
+        image_count,
+        image_bytes,
         queued_prompts,
         mention_query,
         mention_candidates,
@@ -1088,6 +1098,46 @@ fn render_capsule(
         strip
     });
 
+    // ── Image attachment chip ────────────────────────────────────────────
+    // Images travel to the model inline, so they never show up in the file strip; a count is the
+    // only affordance that tells the user the next message carries vision input.
+    let image_chip = (image_count > 0).then(|| {
+        let actions_ref = actions.clone();
+        Button::new("composer-image-chip")
+            .small()
+            .ghost()
+            .h(px(24.0))
+            .tooltip(SharedString::from(format!(
+                "{} · {}",
+                t(locale, TextKey::AttachImageTip),
+                crate::attachments::image_size_label(image_bytes)
+            )))
+            .px(px(7.0))
+            .rounded(px(PILL_RADIUS))
+            .on_click(move |_, window, cx| {
+                if let Some(cb) = &actions_ref.clear_images {
+                    cb(window, cx);
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(Icons::paperclip(11.0, tokens.accent))
+                    .child(
+                        Label::new(SharedString::from(format!(
+                            "{image_count} {}",
+                            t(locale, TextKey::AttachImageCount)
+                        )))
+                        .id("composer-image-count")
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.accent),
+                    ),
+            )
+    });
+
     // ── Context pill button inline in right toolbar ──────────────────────
     let ctx_pct_text = context_percent_label(context_ratio);
     let context_chip = show_context_pill.then(|| {
@@ -1146,6 +1196,7 @@ fn render_capsule(
         .border_1()
         .border_color(border_color)
         .children(attachment_strip)
+        .children(image_chip)
         .child(
             div().w_full().child(
                 Textarea::new(&textarea)

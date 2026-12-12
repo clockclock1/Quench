@@ -64,7 +64,11 @@ actions!(
         ToggleSidebar,
         NewChat,
         ToggleSettings,
-        ToggleDrawer
+        ToggleDrawer,
+        /// Ctrl+V inside the composer: attach a clipboard image when there is one.
+        PasteImage,
+        /// Ctrl+Shift+A: pick image files and attach them as vision input.
+        AttachImage
     ]
 );
 
@@ -82,6 +86,12 @@ const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const PLACEHOLDER_ROTATE_INTERVAL: Duration = Duration::from_millis(4000);
 /// Number of distinct idle placeholder hints.
 const PLACEHOLDER_HINTS: usize = 3;
+
+/// Maximum images a single message may carry.
+///
+/// Every image is base64-inlined into the request, so the cap keeps one paste from building a
+/// request that no provider will accept.
+pub(crate) const MAX_PENDING_IMAGES: usize = 6;
 
 /// The composer toolbar cannot shrink its buttons (`gpui-component` hard-codes
 /// `flex_shrink_0`), so it degrades to icon-only chips once the conversation
@@ -132,6 +142,32 @@ fn resolve_session_workspace(workspace: PathBuf, fallback: PathBuf) -> PathBuf {
         fallback
     }
 }
+
+/// MIME type of an image handed over by the OS clipboard.
+pub(crate) fn clipboard_image_mime(format: gpui_kit::ImageFormat) -> &'static str {
+    match format {
+        gpui_kit::ImageFormat::Png => "image/png",
+        gpui_kit::ImageFormat::Jpeg => "image/jpeg",
+        gpui_kit::ImageFormat::Webp => "image/webp",
+        gpui_kit::ImageFormat::Gif => "image/gif",
+        gpui_kit::ImageFormat::Bmp => "image/bmp",
+        gpui_kit::ImageFormat::Tiff => "image/tiff",
+        gpui_kit::ImageFormat::Svg => "image/svg+xml",
+        gpui_kit::ImageFormat::Ico => "image/x-icon",
+        gpui_kit::ImageFormat::Pnm => "image/x-portable-anymap",
+    }
+}
+
+/// Whether a picked file should be attached to the model as an image.
+fn is_image_path(path: &std::path::Path) -> bool {
+    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let extension = extension.to_ascii_lowercase();
+    crate::attachments::IMAGE_EXTENSIONS
+        .iter()
+        .any(|candidate| *candidate == extension)
+}
 /// A bridge call appended one row to the active timeline.
 const APPENDED: WorkbenchEffect = WorkbenchEffect {
     repaint: true,
@@ -158,6 +194,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-n", NewChat, None),
         KeyBinding::new("ctrl-,", ToggleSettings, None),
+        KeyBinding::new("ctrl-shift-a", AttachImage, Some("QuenchComposer")),
+        KeyBinding::new("ctrl-v", PasteImage, Some("QuenchComposer")),
     ]);
 }
 
@@ -255,6 +293,8 @@ pub struct QuenchApp {
     /// Deferred default commit message fill when opening the worktree panel.
     /// Deferred placeholder refresh once the persisted language has been applied.
     pending_placeholder_sync: bool,
+    /// Images the user attached to the composer with a paste, not sent yet.
+    pending_images: Vec<String>,
     pending_worktree_msg_sync: bool,
 }
 
@@ -383,6 +423,7 @@ impl QuenchApp {
             pending_placeholder_sync: false,
             placeholder_hint: 0,
             pending_worktree_msg_sync: false,
+            pending_images: Vec::new(),
         };
         if let Some(message) = app.startup_error.clone()
             && let Some(state) = app.workbench.active_state_mut()
@@ -499,6 +540,15 @@ impl QuenchApp {
             );
         }
         self.sync_scroller(APPENDED, cx);
+        cx.notify();
+    }
+
+    /// Pushes a localised error notice onto the active session, if there is one.
+    pub(crate) fn notify_error(&mut self, key: TextKey, cx: &mut Context<Self>) {
+        let locale = self.workbench.locale;
+        if let Some(state) = self.workbench.active_state_mut() {
+            state.push_notice(NoticeLevel::Error, i18n::t(locale, key));
+        }
         cx.notify();
     }
 
@@ -674,14 +724,21 @@ impl QuenchApp {
                 cx.notify();
             }
             ComposerIntent::Stop => self.request_cancel(cx),
+            ComposerIntent::Paste => {
+                // Text pastes fall through to the textarea; only an image is intercepted, so a
+                // copied snippet still lands where the caret is.
+                if self.attach_clipboard_image(cx) {
+                    cx.notify();
+                }
+            }
             ComposerIntent::None => {}
         }
     }
 
-    /// Sends the draft immediately, or queues it when the active turn is still running.
     fn submit_or_queue(&mut self, text: String, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
-        if text.is_empty() {
+        let images = std::mem::take(&mut self.pending_images);
+        if text.is_empty() && images.is_empty() {
             return;
         }
         // A new prompt dismisses any composer popover the user left open, so the conversation is
@@ -693,6 +750,9 @@ impl QuenchApp {
             .active_state()
             .is_some_and(|state| state.is_busy());
         if busy {
+            // Queued prompts replay through the kernel exactly like typed ones, but the queue
+            // only stores text, so images stay attached to the composer for the next send.
+            self.pending_images = images;
             let attachments = self.workbench.active_attachments().to_vec();
             if self
                 .workbench
@@ -704,10 +764,128 @@ impl QuenchApp {
             cx.notify();
             return;
         }
-        if let Some(command) = self.workbench.submit_user_message(&text) {
+        if let Some(command) = self
+            .workbench
+            .submit_user_message_with_images(&text, images)
+        {
             self.dispatch(command, cx);
             self.sync_scroller(APPENDED, cx);
         }
+    }
+
+    /// Attaches one image (`data:` URL) to the next message.
+    pub(crate) fn attach_image(&mut self, data_url: String, cx: &mut Context<Self>) {
+        if self.pending_images.len() >= MAX_PENDING_IMAGES {
+            return;
+        }
+        self.pending_images.push(data_url);
+        cx.notify();
+    }
+
+    /// Drops every pending image without sending.
+    pub(crate) fn clear_pending_images(&mut self, cx: &mut Context<Self>) {
+        if self.pending_images.is_empty() {
+            return;
+        }
+        self.pending_images.clear();
+        cx.notify();
+    }
+
+    /// Attaches an image already sitting on the clipboard, if there is one.
+    ///
+    /// Returns `true` when an image was consumed, so the composer can skip the normal text paste.
+    pub(crate) fn attach_clipboard_image(&mut self, cx: &mut Context<Self>) -> bool {
+        use gpui_kit::ClipboardEntry;
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let found = item.entries.into_iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => {
+                let mime = clipboard_image_mime(image.format);
+                crate::attachments::encode_image_data_url(mime, &image.bytes)
+            }
+            _ => None,
+        });
+        match found {
+            Some(data_url) => {
+                self.attach_image(data_url, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Opens a file dialog and attaches every picked image.
+    pub(crate) fn attach_image_from_dialog(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(
+                crate::i18n::t(
+                    self.workbench.locale,
+                    crate::i18n::TextKey::AttachImageTitle,
+                )
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let mut urls = Vec::new();
+            for path in paths {
+                let extension = path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("png")
+                    .to_string();
+                let read = tokio::task::spawn_blocking({
+                    let path = path.clone();
+                    move || std::fs::read(&path)
+                })
+                .await;
+                let Ok(Ok(bytes)) = read else {
+                    continue;
+                };
+                let mime = crate::attachments::mime_for_extension(&extension);
+                if let Some(url) = crate::attachments::encode_image_data_url(mime, &bytes) {
+                    urls.push(url);
+                }
+            }
+            if urls.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |app, cx| {
+                for url in urls {
+                    app.attach_image(url, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// How many images are waiting to be sent.
+    pub(crate) fn pending_image_count(&self) -> usize {
+        self.pending_images.len()
+    }
+
+    /// Approximate decoded payload size of every pending image, for the chip tooltip.
+    ///
+    /// Base64 inflates by 4/3, so the encoded length is scaled back down to give the user
+    /// the size they would recognise from the file listing.
+    pub(crate) fn pending_image_bytes(&self) -> usize {
+        self.pending_images
+            .iter()
+            .map(|url| {
+                let encoded = url
+                    .split_once(";base64,")
+                    .map(|(_, tail)| tail.len())
+                    .unwrap_or(0);
+                encoded / 4 * 3
+            })
+            .sum()
     }
 
     /// Keeps history cursors, `@mention` autocomplete and the saved draft in sync with the composer.
@@ -768,14 +946,38 @@ impl QuenchApp {
             }
             let _ = this.update_in(cx, |app, _window, cx| {
                 let workspace = app.workbench.active_workspace_path();
-                let staged = picked
-                    .into_iter()
-                    .map(|path| match path.strip_prefix(&workspace) {
+                let mut staged = Vec::new();
+                for path in picked {
+                    // An image is attached to the model rather than named as a text file: the
+                    // provider receives it inline, and naming it too would only burn context.
+                    if is_image_path(&path) {
+                        match std::fs::read(&path) {
+                            Ok(bytes) => {
+                                let mime = crate::attachments::mime_for_extension(
+                                    path.extension()
+                                        .and_then(|value| value.to_str())
+                                        .unwrap_or("png"),
+                                );
+                                match crate::attachments::encode_image_data_url(mime, &bytes) {
+                                    Some(url) => app.attach_image(url, cx),
+                                    None => app.notify_error(TextKey::AttachImageFailed, cx),
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "could not read image");
+                                app.notify_error(TextKey::AttachImageFailed, cx);
+                            }
+                        }
+                        continue;
+                    }
+                    staged.push(match path.strip_prefix(&workspace) {
                         Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
                         Err(_) => path.to_string_lossy().to_string(),
-                    })
-                    .collect::<Vec<_>>();
-                app.workbench.attach_files(staged);
+                    });
+                }
+                if !staged.is_empty() {
+                    app.workbench.attach_files(staged);
+                }
                 cx.notify();
             });
         })
@@ -899,6 +1101,9 @@ impl QuenchApp {
                 move |path: String, _window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| app.detach_file(path, cx));
                 }
+            })),
+            clear_images: Some(callback(weak.clone(), |app, _window, cx| {
+                app.clear_pending_images(cx)
             })),
             toggle_mode_menu: Some(callback(weak.clone(), |app, _window, cx| {
                 app.workbench.toggle_mode_menu();
@@ -2426,6 +2631,7 @@ impl Render for QuenchApp {
                     locale,
                     textarea: self.textarea.clone(),
                     draft_text: &draft_text,
+                    image_bytes: self.pending_image_bytes(),
                     busy,
                     focused: composer_focused,
                     centered_welcome: is_empty_welcome,
@@ -2439,6 +2645,7 @@ impl Render for QuenchApp {
                     permission_menu_open: self.workbench.permission_menu_open,
                     model_menu_open: self.workbench.model_menu_open,
                     attachments: self.workbench.active_attachments(),
+                    image_count: self.pending_image_count(),
                     queued_prompts: self.workbench.active_queued_prompts(),
                     mention_query: self.workbench.mention_query.as_deref(),
                     mention_candidates: &self.workbench.mention_candidates,
@@ -2690,7 +2897,9 @@ impl Render for QuenchApp {
         let sidebar_h = weak.clone();
         let new_chat_h = weak.clone();
         let settings_h = weak.clone();
-        let drawer_h = weak;
+        let drawer_h = weak.clone();
+        let paste_h = weak.clone();
+        let attach_h = weak;
         div()
             .id("quench-root")
             .key_context("Quench")
@@ -2715,6 +2924,16 @@ impl Render for QuenchApp {
             })
             .on_action(move |_: &ToggleDrawer, _window, cx| {
                 let _ = drawer_h.update(cx, |app, cx| app.toggle_drawer(cx));
+            })
+            .on_action(move |_: &PasteImage, _window, cx| {
+                let _ = paste_h.update(cx, |app, cx| {
+                    if app.attach_clipboard_image(cx) {
+                        cx.notify();
+                    }
+                });
+            })
+            .on_action(move |_: &AttachImage, _window, cx| {
+                let _ = attach_h.update(cx, |app, cx| app.attach_image_from_dialog(cx));
             })
             .relative()
             .flex()

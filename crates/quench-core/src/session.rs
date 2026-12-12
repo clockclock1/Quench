@@ -335,6 +335,9 @@ pub enum SessionRecord {
         turn_id: TurnId,
         /// Raw user text.
         content: String,
+        /// Inline images attached to the message, as `data:` URLs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<String>,
     },
     /// A complete assistant message (text and/or tool calls).
     AssistantMessage {
@@ -484,11 +487,18 @@ pub fn rebuild_conversation(
     for record in records {
         match record {
             SessionRecord::UserMessage {
-                turn_id, content, ..
+                turn_id,
+                content,
+                images,
+                ..
             } => {
                 turn_completed.remove(turn_id);
                 turn_base.insert(*turn_id, conversation.len());
-                conversation.push(Message::user(content.clone()));
+                if images.is_empty() {
+                    conversation.push(Message::user(content.clone()));
+                } else {
+                    conversation.push(Message::user_with_images(content.clone(), images.clone()));
+                }
             }
             SessionRecord::AssistantMessage {
                 turn_id,
@@ -979,6 +989,7 @@ mod tests {
                     timestamp_ms: 10,
                     turn_id: 1,
                     content: "Fix the failing build\nand keep it small".to_string(),
+                    images: Vec::new(),
                 },
             )
             .unwrap();
@@ -1090,6 +1101,7 @@ mod tests {
                 timestamp_ms: 1,
                 turn_id: 1,
                 content: "look".into(),
+                images: Vec::new(),
             },
             SessionRecord::AssistantMessage {
                 timestamp_ms: 2,
@@ -1117,6 +1129,7 @@ mod tests {
                 timestamp_ms: 5,
                 turn_id: 2,
                 content: "second".into(),
+                images: Vec::new(),
             },
             SessionRecord::AssistantMessage {
                 timestamp_ms: 6,
@@ -1129,6 +1142,7 @@ mod tests {
                 timestamp_ms: 7,
                 turn_id: 3,
                 content: "aborted".into(),
+                images: Vec::new(),
             },
             SessionRecord::AssistantMessage {
                 timestamp_ms: 8,
@@ -1145,6 +1159,7 @@ mod tests {
                 timestamp_ms: 10,
                 turn_id: 4,
                 content: "failed".into(),
+                images: Vec::new(),
             },
             SessionRecord::Error {
                 timestamp_ms: 11,
@@ -1176,6 +1191,7 @@ mod tests {
                 timestamp_ms: 1,
                 turn_id: 1,
                 content: "first question".into(),
+                images: Vec::new(),
             },
             SessionRecord::AssistantMessage {
                 timestamp_ms: 2,
@@ -1188,6 +1204,7 @@ mod tests {
                 timestamp_ms: 3,
                 turn_id: 2,
                 content: "second question".into(),
+                images: Vec::new(),
             },
             SessionRecord::AssistantMessage {
                 timestamp_ms: 4,
@@ -1208,6 +1225,7 @@ mod tests {
                 timestamp_ms: 6,
                 turn_id: 3,
                 content: "fourth question".into(),
+                images: Vec::new(),
             },
             SessionRecord::AssistantMessage {
                 timestamp_ms: 7,
@@ -1283,6 +1301,7 @@ mod tests {
                         timestamp_ms: 1,
                         turn_id: *turn_id,
                         content: (*content).to_string(),
+                        images: Vec::new(),
                     },
                 )
                 .unwrap();
@@ -1404,6 +1423,7 @@ mod tests {
             timestamp_ms: 1,
             turn_id: 1,
             content: "prose".to_string(),
+            images: Vec::new(),
         };
         assert_eq!(record_search_text(&message), Some("prose"));
         let usage = SessionRecord::UsageUpdated {

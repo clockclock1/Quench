@@ -30,29 +30,29 @@
 
 | 功能域 | Quench | PI-Desktop | 差距 |
 |---|---|---|---|
-| 内置工具集 | 5 个（`read_file` / `edit_file` / `write_file` / `grep_search` / `run_command`） | `Read` / `Glob` / `Grep` / `Write` / `Edit` / `Bash` / `Ask` / `Skill` / `Task` / `Todo` / `WebSearch` / `BrowserPreview` / `ComputerUse` + MCP + 插件工具 | **严重落后** |
-| 智能体模式 | Agent / Plan / Goal（硬编码 3 个 + 权限 3 档） | Agent / Plan / Goal（**用户可自定义 `~/.pi/modes/*.md` YAML 模式**，最多 32 个） | 大 |
-| 多智能体 | ❌ 无 | ✅ Subagent（`Task` 工具）+ Session Orchestrator（Worker 会话）+ 子代理间消息 / 可恢复委托 | **缺失** |
+| 内置工具集 | 10 个（`ask` / `read_file` / `edit_file` / `write_file` / `grep_search` / `glob` / `run_command` / `todo` / `web_fetch` / `task`）+ MCP 动态工具 `mcp_<server>_<tool>` | `Read` / `Glob` / `Grep` / `Write` / `Edit` / `Bash` / `Ask` / `Skill` / `Task` / `Todo` / `WebSearch` / `BrowserPreview` / `ComputerUse` + MCP + 插件工具 | 小（缺 `Skill` / `BrowserPreview` / `ComputerUse`） |
+| 智能体模式 | Agent / Plan / Goal + `~/.quench/modes/*.md` 与 `<ws>/.quench/modes/*.md` 自定义模式（两级合并，`read-only` / `max-steps` front matter） | Agent / Plan / Goal（**用户可自定义 `~/.pi/modes/*.md` YAML 模式**，最多 32 个） | 小 |
+| 多智能体 | ✅ Subagent（`task` 工具，独立上下文 / 有界步数 / 超时 / 进度上报，不支持嵌套） | ✅ Subagent（`Task` 工具）+ Session Orchestrator（Worker 会话）+ 子代理间消息 / 可恢复委托 | 中 |
 | 插件系统 | ❌ 无 | ✅ 完整（Manifest / `.piplug` / 市场 / Skills / MCP / 主题 / 面板 / 后台服务 / 消息总线 / 权限矩阵） | **缺失** |
-| MCP | ❌ 无 | ✅ 本地 + 远程 MCP、MCP Market、OAuth、非回环 HTTP | **缺失** |
-| 会话 | 多会话 + JSONL 持久化 + 并发 Turn | SQLite（含 20+ 迁移）+ 项目分组 / 归档 / 置顶 / Fork / 分支归档 / 全文搜索 / 跨会话协作 | 大 |
+| MCP | ✅ stdio MCP（JSON-RPC 2.0、`initialize` / `tools/list` / `tools/call`、按服务器隔离失败、每次调用强制审批） | ✅ 本地 + 远程 MCP、MCP Market、OAuth、非回环 HTTP | 中（缺远程 / OAuth / 市场） |
+| 会话 | 多会话 + JSONL 持久化 + 并发 Turn + 归档 + Fork + 全文搜索 + 导入 Claude Code / Codex / OpenCode / Pi 历史 | SQLite（含 20+ 迁移）+ 项目分组 / 归档 / 置顶 / Fork / 分支归档 / 全文搜索 / 跨会话协作 | 中 |
 | Worktree | 创建 + diff + Squash/Merge 合并 + 冲突 abort | Session worktree + 注册表 + 生命周期 + 历史 + include + 委托 + repo lock + 会话检出上下文 | 中 |
-| Provider | OpenAI 兼容 SSE + 4 预设（OpenAI / DeepSeek / OpenRouter / Ollama） | OpenAI / Anthropic OAuth / Responses / Gemini / **Ollama / LM Studio / 自定义网关 / models.dev 目录 / 客户端证书 / 自定义 Header / per-provider UA / 代理（SOCKS5、系统 CA）** | **大** |
-| 权限 | 3 档（Ask / AcceptEdits / Auto），两类审批 | Ask / AcceptEdits / Auto + `allow-once` / `allow-session`（按工具名）/ `deny` + Plan/Goal 审批边界 + 轮次权限上限 + 可信扩展 | 中 |
-| 上下文压缩 | ✅ 自动 + 手动，保护 tool_call 配对，JSONL checkpoint | ✅ 更精细：turn-boundary checkpoint、chunked summary、失败回退最近窗口、Codex 对齐、不可察觉后台压缩 | 中 |
-| 重试 | ✅ 指数退避 + 抖动，408/429/5xx，`Retry-After` | ✅ 10 次重试 + 同轮限流重试 + 传输层重建 + 进度状态 + idle watchdog | 中 |
-| i18n | 5 语言（EN / 简中 / 繁中 / 日 / 韩），200 键 | 8+ 语言（含 pt-BR、韩、繁体、**可用语言注册表与选择器**） | 小 |
+| Provider | OpenAI 兼容 SSE + 4 预设 + **自定义请求 Header + 能力元数据（vision / tools / reasoning）** | OpenAI / Anthropic OAuth / Responses / Gemini / **Ollama / LM Studio / 自定义网关 / models.dev 目录 / 客户端证书 / 自定义 Header / per-provider UA / 代理（SOCKS5、系统 CA）** | **大**（缺 Anthropic OAuth、Responses、目录、代理） |
+| 权限 | 3 档（Ask / AcceptEdits / Auto），三类决策含**本会话内允许**（按工具名）+ `/revoke` 撤销 | Ask / AcceptEdits / Auto + `allow-once` / `allow-session`（按工具名）/ `deny` + Plan/Goal 审批边界 + 轮次权限上限 + 可信扩展 | 小 |
+| 上下文压缩 | ✅ 自动 + 手动，保护 tool_call 配对，分块摘要（24 条/块），摘要失败回退硬裁剪，JSONL checkpoint | ✅ 更精细：turn-boundary checkpoint、chunked summary、失败回退最近窗口、Codex 对齐、不可察觉后台压缩 | 小 |
+| 重试 | ✅ 8 次指数退避 + 抖动，408/409/425/429/529/5xx，`Retry-After`（秒 + HTTP-date），120s 流空闲看门狗 | ✅ 10 次重试 + 同轮限流重试 + 传输层重建 + 进度状态 + idle watchdog | 小 |
+| i18n | 5 语言（EN / 简中 / 繁中 / 日 / 韩），214 键，**跟随系统自动检测**，`t()` 编译期穷尽 | 8+ 语言（含 pt-BR、韩、繁体、**可用语言注册表与选择器**） | 小（缺 pt-BR / es / fr 等） |
 | 桌面端平台 | Windows + Linux 发布；macOS 仅在 CI/README 声称 | macOS（ARM / Intel）+ Windows（含 **portable exe**）+ Linux（x64 / arm64）、**签名 + 公证 DMG、自动更新器、托盘常驻、单实例、窗口 snap、保留原生宽度** | 大 |
 | 远程 / 移动 | ❌ 无 | ✅ LAN WebUI（二维码配对 + 6 位码、权限对齐、附件）、Remote Host（SSH bootstrap / 密码认证 / 版本对齐）、RACP WS 传输 | **缺失** |
 | 语音 | ❌ 无 | ✅ Live Voice（实时语音、语音回答 AskTool、停靠小部件、Web Speech） | **缺失** |
 | 计算机使用 | ❌ 无 | ✅ OS Computer Use（整桌面授权、Windows 模式 + 物理回退、UIA） | **缺失** |
-| 图像 | ❌ 无（也无图像输入） | ✅ 图像生成、模型感知图像附件、无损图像存储、SVG 输入、剪贴板图片 | **缺失** |
+| 图像 | ✅ **图像输入**（Ctrl+V 粘贴 / Ctrl+Shift+A 选文件，`data:` URL 保真、6 张上限、5 MiB/张、能力门控）；❌ 图像生成 | ✅ 图像生成、模型感知图像附件、无损图像存储、SVG 输入、剪贴板图片 | 中（缺生成 / 无损存储 / SVG） |
 | 浏览器 / 工作面板 | ❌ 无 | ✅ 右侧 Work Panel（浏览器 / 文件管理器 / 插件视图 / 标签页拖拽）、gen-UI 内联可视化、Mermaid、LaTeX / Shiki | **缺失** |
 | 快捷键 / 搜索 | ✅ 命令面板（8 命令 + 会话搜索） | ✅ 全局搜索融合（34 条 ADR 涉及）、可自定义快捷键、径向菜单、插件启动器 | 中 |
-| 计划模式产物 | ✅ 有 Plan 模式（只读） | ✅ Plan 草稿**持久化为产物**、Plan 历史、执行 epoch、重新打开、审批偏好记忆 | 中 |
+| 计划模式产物 | ✅ Plan 模式只读 + 计划产物持久化到 `<ws>/.quench/plans/*.md`（`PlanArtifactSaved` 事件 + 空计划硬错误） | ✅ Plan 草稿**持久化为产物**、Plan 历史、执行 epoch、重新打开、审批偏好记忆 | 小 |
+| 会话导入 | ✅ 导入 Claude Code / Codex / OpenCode / Pi transcript（`/import`，格式嗅探 + 重放校验） | ✅ 导入 Claude Code / Codex / OpenCode / Pi 的历史会话 | 持平 |
 | 定时任务 | ❌ 无 | ✅ Scheduled automations（日历意图、每小时、退出取消、路径级） | **缺失** |
 | 配置同步 | ❌ 无 | ✅ 加密便携配置同步（S3 / WebDAV 追加模式 / 多设备） | **缺失** |
-| 会话导入 | ❌ 无 | ✅ 导入 Claude Code / Codex / OpenCode / Pi 的历史会话 | **缺失** |
 | 评测基准 | ✅ 10 任务端到端评测 + Markdown / JSON 评分卡 | ❌ 无同类（只有海量 e2e 脚本） | **Quench 领先** |
 
 ---

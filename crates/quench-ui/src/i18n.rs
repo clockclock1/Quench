@@ -194,6 +194,16 @@ pub enum TextKey {
     ArchiveChatTip,
     UnarchiveChatTip,
     ForkChatTip,
+    /// Tooltip and dialog title for attaching an image.
+    AttachImageTip,
+    /// Title of the image picker dialog.
+    AttachImageTitle,
+    /// Notice shown when the paste did not contain a usable image.
+    AttachImageFailed,
+    /// Notice shown when a message carries too many images.
+    AttachImageLimitReached,
+    /// Chip text: how many images are attached.
+    AttachImageCount,
     SaveTitleTip,
     CancelRenameTip,
     DirtyWorktreeTitle,
@@ -422,6 +432,11 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::ArchiveChatTip,
     TextKey::UnarchiveChatTip,
     TextKey::ForkChatTip,
+    TextKey::AttachImageTip,
+    TextKey::AttachImageTitle,
+    TextKey::AttachImageFailed,
+    TextKey::AttachImageLimitReached,
+    TextKey::AttachImageCount,
     TextKey::SaveTitleTip,
     TextKey::CancelRenameTip,
     TextKey::DirtyWorktreeTitle,
@@ -802,6 +817,41 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "取消封存",
             Locale::Ja => "アーカイブを解除",
             Locale::Ko => "보관 취소",
+        },
+        TextKey::AttachImageTip => match locale {
+            Locale::En => "Attach an image",
+            Locale::ZhCn => "附加图片",
+            Locale::ZhTw => "附加圖片",
+            Locale::Ja => "画像を添付",
+            Locale::Ko => "이미지 첨부",
+        },
+        TextKey::AttachImageTitle => match locale {
+            Locale::En => "Choose images",
+            Locale::ZhCn => "选择图片",
+            Locale::ZhTw => "選擇圖片",
+            Locale::Ja => "画像を選択",
+            Locale::Ko => "이미지 선택",
+        },
+        TextKey::AttachImageFailed => match locale {
+            Locale::En => "That image could not be attached (empty or too large)",
+            Locale::ZhCn => "无法附加该图片（为空或超出大小限制）",
+            Locale::ZhTw => "無法附加該圖片（為空或超出大小限制）",
+            Locale::Ja => "画像を添付できませんでした（空、またはサイズ超過）",
+            Locale::Ko => "이미지를 첨부할 수 없습니다(비었거나 너무 큼)",
+        },
+        TextKey::AttachImageLimitReached => match locale {
+            Locale::En => "Too many images in one message",
+            Locale::ZhCn => "单条消息的图片数量已达上限",
+            Locale::ZhTw => "單條訊息的圖片數量已達上限",
+            Locale::Ja => "1 通に添付できる画像の上限に達しました",
+            Locale::Ko => "한 메시지에 첨부할 수 있는 이미지 수를 초과했습니다",
+        },
+        TextKey::AttachImageCount => match locale {
+            Locale::En => "images",
+            Locale::ZhCn => "张图片",
+            Locale::ZhTw => "張圖片",
+            Locale::Ja => "枚の画像",
+            Locale::Ko => "개 이미지",
         },
         TextKey::ForkChatTip => match locale {
             Locale::En => "Fork session",

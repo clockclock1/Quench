@@ -536,6 +536,7 @@ fn entries_into_records(entries: Vec<Entry>) -> Vec<SessionRecord> {
                     timestamp_ms,
                     turn_id,
                     content: text,
+                    images: Vec::new(),
                 });
             }
             Entry::Assistant {
@@ -822,6 +823,7 @@ mod tests {
                 timestamp_ms: 10,
                 turn_id: 7,
                 content: "resume me".into(),
+                images: Vec::new(),
             },
             SessionRecord::AssistantMessage {
                 timestamp_ms: 11,
@@ -930,6 +932,7 @@ mod tests {
             timestamp_ms: 1,
             turn_id: 1,
             content: format!("\n\n   {long}   \nsecond line"),
+            images: Vec::new(),
         }];
         let title = transcript_title(&records).expect("title");
         assert!(!title.contains('\n'));

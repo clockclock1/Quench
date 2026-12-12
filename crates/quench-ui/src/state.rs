@@ -749,8 +749,19 @@ impl AppState {
     ///
     /// Rejects blank input and refuses to start a turn while one is running.
     pub fn submit_user_message(&mut self, text: &str) -> Option<UserCommand> {
+        self.submit_user_message_with_images(text, Vec::new())
+    }
+
+    /// Submits a user message together with inline `data:` image URLs.
+    ///
+    /// A message that carries images but no text is accepted; a message with neither is not.
+    pub fn submit_user_message_with_images(
+        &mut self,
+        text: &str,
+        images: Vec<String>,
+    ) -> Option<UserCommand> {
         let trimmed = text.trim();
-        if trimmed.is_empty() || self.is_busy() {
+        if (trimmed.is_empty() && images.is_empty()) || self.is_busy() {
             return None;
         }
         let id = self.alloc_id();
@@ -761,6 +772,7 @@ impl AppState {
         self.has_error = false;
         Some(UserCommand::SendMessage {
             content: text.to_string(),
+            images,
         })
     }
 
@@ -3153,11 +3165,20 @@ impl WorkbenchState {
 
     /// Records the prompt locally and returns the command for the active session.
     pub fn submit_user_message(&mut self, text: &str) -> Option<BridgeCommand> {
+        self.submit_user_message_with_images(text, Vec::new())
+    }
+
+    /// Records a prompt with inline images and returns the command for the active session.
+    pub fn submit_user_message_with_images(
+        &mut self,
+        text: &str,
+        images: Vec<String>,
+    ) -> Option<BridgeCommand> {
         let session_id = self.active_session_id.clone()?;
         let command = self
             .states
             .get_mut(&session_id)?
-            .submit_user_message(text)?;
+            .submit_user_message_with_images(text, images)?;
         self.refresh_title(&session_id, text);
         Some(BridgeCommand::SendAgentCommand {
             session_id,
@@ -3338,7 +3359,8 @@ mod tests {
         assert_eq!(
             command,
             UserCommand::SendMessage {
-                content: "hello".to_string()
+                content: "hello".to_string(),
+                images: Vec::new(),
             }
         );
         assert_eq!(state.items.len(), 1);
@@ -4135,6 +4157,7 @@ mod workbench_tests {
                 timestamp_ms: 1,
                 turn_id: 1,
                 content: "fix the build".to_string(),
+                images: Vec::new(),
             },
             SessionRecord::AssistantMessage {
                 timestamp_ms: 2,
@@ -4494,6 +4517,7 @@ mod workbench_tests {
                 timestamp_ms: 1,
                 turn_id: 1,
                 content: "one".to_string(),
+                images: Vec::new(),
             },
             SessionRecord::Compacted {
                 timestamp_ms: 2,

@@ -1543,6 +1543,7 @@ mod tests {
                 session_id: first.id.clone(),
                 command: UserCommand::SendMessage {
                     content: "hello".to_string(),
+                    images: Vec::new(),
                 },
             })
             .expect("send message");

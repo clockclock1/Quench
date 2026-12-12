@@ -168,6 +168,7 @@ where
     let deadline = tokio::time::Instant::now() + options.timeout;
     let send_error = cmd_tx.send(UserCommand::SendMessage {
         content: task.prompt.clone(),
+        images: Vec::new(),
     });
     if send_error.is_err() {
         bail!("runtime command channel closed before the prompt was sent");

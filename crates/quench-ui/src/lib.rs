@@ -10,6 +10,7 @@
 //! - every piece of view logic that can be unit-tested lives in [`state`], which is GPUI-free.
 
 pub mod app;
+pub mod attachments;
 pub mod bridge;
 pub mod i18n;
 pub mod icons;

@@ -260,6 +260,7 @@ async fn streams_text_usage_and_completes_the_turn() {
 
     harness.send(UserCommand::SendMessage {
         content: "say hello".to_string(),
+        images: Vec::new(),
     });
     let events = harness
         .until(Duration::from_secs(5), |event| {
@@ -325,6 +326,7 @@ async fn diff_approval_lands_on_disk_and_the_turn_finishes() {
 
     harness.send(UserCommand::SendMessage {
         content: "write the file".to_string(),
+        images: Vec::new(),
     });
     let events = harness
         .until(Duration::from_secs(5), |event| diff_of(event).is_some())
@@ -401,6 +403,7 @@ async fn rejected_diff_keeps_disk_untouched_and_reports_the_reason() {
 
     harness.send(UserCommand::SendMessage {
         content: "write the file".to_string(),
+        images: Vec::new(),
     });
     let events = harness
         .until(Duration::from_secs(5), |event| diff_of(event).is_some())
@@ -467,6 +470,7 @@ async fn cancelling_a_pending_approval_returns_to_idle_within_two_seconds() {
 
     harness.send(UserCommand::SendMessage {
         content: "write the file".to_string(),
+        images: Vec::new(),
     });
     harness
         .until(Duration::from_secs(5), |event| diff_of(event).is_some())
@@ -500,6 +504,7 @@ async fn cancelling_a_stalled_llm_stream_returns_to_idle_within_two_seconds() {
 
     harness.send(UserCommand::SendMessage {
         content: "think about it".to_string(),
+        images: Vec::new(),
     });
     harness.wait_for_state(AgentState::Thinking).await;
 
@@ -536,6 +541,7 @@ async fn max_steps_stops_a_runaway_tool_loop() {
 
     harness.send(UserCommand::SendMessage {
         content: "loop forever".to_string(),
+        images: Vec::new(),
     });
     let events = harness
         .until(Duration::from_secs(10), |event| {
@@ -584,6 +590,7 @@ async fn cancelling_a_long_running_tool_returns_to_idle_within_two_seconds() {
 
     harness.send(UserCommand::SendMessage {
         content: "run something slow".to_string(),
+        images: Vec::new(),
     });
     let events = harness
         .until(Duration::from_secs(5), |event| {
@@ -644,6 +651,7 @@ async fn retries_transient_empty_response_after_tool_call() {
 
     harness.send(UserCommand::SendMessage {
         content: "read the todo list".to_string(),
+        images: Vec::new(),
     });
     let events = harness
         .until(Duration::from_secs(5), |event| {
@@ -708,6 +716,7 @@ async fn retrying_events_are_forwarded_to_the_agent_event_stream() {
 
     harness.send(UserCommand::SendMessage {
         content: "say hello".to_string(),
+        images: Vec::new(),
     });
     let events = harness
         .until(Duration::from_secs(5), |event| {
@@ -748,6 +757,7 @@ async fn update_config_swaps_the_model_for_later_turns() {
 
     harness.send(UserCommand::SendMessage {
         content: "one".to_string(),
+        images: Vec::new(),
     });
     harness
         .until(Duration::from_secs(5), |event| {
@@ -766,6 +776,7 @@ async fn update_config_swaps_the_model_for_later_turns() {
 
     harness.send(UserCommand::SendMessage {
         content: "two".to_string(),
+        images: Vec::new(),
     });
     harness
         .until(Duration::from_secs(5), |event| {
@@ -797,6 +808,7 @@ async fn manual_compaction_summarizes_history_and_keeps_recent_turns() {
     for prompt in ["first", "second", "third", "fourth"] {
         harness.send(UserCommand::SendMessage {
             content: prompt.to_string(),
+            images: Vec::new(),
         });
         harness
             .until(Duration::from_secs(5), |event| {
@@ -843,6 +855,7 @@ async fn manual_compaction_summarizes_history_and_keeps_recent_turns() {
 
     harness.send(UserCommand::SendMessage {
         content: "fifth".to_string(),
+        images: Vec::new(),
     });
     harness
         .until(Duration::from_secs(5), |event| {
@@ -881,6 +894,7 @@ async fn auto_compaction_runs_when_the_budget_is_exceeded() {
     for prompt in ["first", "second", "third", "fourth"] {
         harness.send(UserCommand::SendMessage {
             content: prompt.to_string(),
+            images: Vec::new(),
         });
         let mut events = harness
             .until(Duration::from_secs(5), |event| {
@@ -974,6 +988,7 @@ async fn plan_mode_blocks_writes_without_approval_and_allows_reads() {
 
     harness.send(UserCommand::SendMessage {
         content: "plan a change".to_string(),
+        images: Vec::new(),
     });
     let events = harness
         .until(Duration::from_secs(5), |e| {
@@ -1037,6 +1052,7 @@ async fn accept_edits_auto_approves_diffs_while_asking_before_commands() {
 
     harness.send(UserCommand::SendMessage {
         content: "write file then run echo".to_string(),
+        images: Vec::new(),
     });
     let pre_cmd = harness
         .until(Duration::from_secs(5), |e| {
@@ -1103,6 +1119,7 @@ async fn auto_permission_executes_diffs_and_commands_without_prompt() {
 
     harness.send(UserCommand::SendMessage {
         content: "write and run".to_string(),
+        images: Vec::new(),
     });
     let events = harness
         .until(Duration::from_secs(5), |e| {

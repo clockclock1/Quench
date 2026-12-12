@@ -71,6 +71,12 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     /// For tool messages: the tool name.
     pub name: Option<String>,
+    /// Inline images attached by the user, as `data:` URLs.
+    ///
+    /// Only user messages ever carry images; every other role keeps this empty. They are
+    /// serialised as OpenAI `image_url` content parts alongside the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl Message {
@@ -83,10 +89,11 @@ impl Message {
             reasoning_content: None,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
         }
     }
 
-    /// User message.
+    /// Plain user message.
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: Role::User,
@@ -95,6 +102,20 @@ impl Message {
             reasoning_content: None,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
+        }
+    }
+
+    /// User message carrying inline images as `data:` URLs alongside its text.
+    pub fn user_with_images(content: impl Into<String>, images: Vec<String>) -> Self {
+        Self {
+            role: Role::User,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            reasoning_content: None,
+            tool_call_id: None,
+            name: None,
+            images,
         }
     }
 
@@ -107,6 +128,7 @@ impl Message {
             reasoning_content: None,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
         }
     }
 
@@ -126,6 +148,7 @@ impl Message {
             reasoning_content,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
         }
     }
 
@@ -138,6 +161,7 @@ impl Message {
             reasoning_content: None,
             tool_call_id: Some(call.id.clone()),
             name: Some(call.name.clone()),
+            images: Vec::new(),
         }
     }
 
@@ -145,7 +169,23 @@ impl Message {
     pub fn to_openai(&self) -> Value {
         match self.role {
             Role::System => json!({ "role": "system", "content": self.content }),
-            Role::User => json!({ "role": "user", "content": self.content }),
+            Role::User => {
+                if self.images.is_empty() {
+                    json!({ "role": "user", "content": self.content })
+                } else {
+                    let mut parts: Vec<Value> = Vec::with_capacity(self.images.len() + 1);
+                    if !self.content.is_empty() {
+                        parts.push(json!({ "type": "text", "text": self.content }));
+                    }
+                    for image in &self.images {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": image },
+                        }));
+                    }
+                    json!({ "role": "user", "content": parts })
+                }
+            }
             Role::Assistant => {
                 let mut value = json!({ "role": "assistant", "content": self.content });
                 if !self.tool_calls.is_empty() {
@@ -351,5 +391,50 @@ mod tests {
         assert_eq!(projected[0]["role"], json!("system"));
         assert_eq!(projected[1]["role"], json!("user"));
         assert_eq!(projected[2]["role"], json!("assistant"));
+    }
+
+    #[test]
+    fn user_images_project_as_content_parts() {
+        let message = Message::user_with_images(
+            "what is this",
+            vec!["data:image/png;base64,AAA".to_string()],
+        );
+        let value = message.to_openai();
+        assert_eq!(value["role"], json!("user"));
+        let parts = value["content"].as_array().expect("content must be parts");
+        assert_eq!(parts.len(), 2, "text part plus one image part");
+        assert_eq!(parts[0]["type"], json!("text"));
+        assert_eq!(parts[0]["text"], json!("what is this"));
+        assert_eq!(parts[1]["type"], json!("image_url"));
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            json!("data:image/png;base64,AAA")
+        );
+    }
+
+    #[test]
+    fn image_only_message_omits_the_empty_text_part() {
+        let message = Message::user_with_images("", vec!["data:image/png;base64,BBB".to_string()]);
+        let value = message.to_openai();
+        let parts = value["content"].as_array().expect("content must be parts");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["type"], json!("image_url"));
+    }
+
+    #[test]
+    fn text_only_user_message_stays_a_plain_string() {
+        let value = Message::user("just text").to_openai();
+        assert_eq!(value["content"], json!("just text"));
+    }
+
+    #[test]
+    fn images_are_skipped_when_empty_on_the_wire() {
+        let message = Message::user("hi");
+        assert!(message.images.is_empty());
+        let serialized = serde_json::to_value(&message).expect("serialize");
+        assert!(
+            serialized.get("images").is_none(),
+            "empty image list must not appear in the transcript"
+        );
     }
 }

@@ -153,6 +153,7 @@ impl Harness {
     fn send_message(&self, content: &str) {
         self.send(UserCommand::SendMessage {
             content: content.to_string(),
+            images: Vec::new(),
         });
     }
 

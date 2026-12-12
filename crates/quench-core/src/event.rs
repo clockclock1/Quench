@@ -212,6 +212,8 @@ pub enum UserCommand {
     SendMessage {
         /// Message text.
         content: String,
+        /// Inline images attached to the message as `data:` URLs.
+        images: Vec<String>,
     },
     /// Answer a pending [`ApprovalRequest`]; this is the only approval command.
     RespondApproval {

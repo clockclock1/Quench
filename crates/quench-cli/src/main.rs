@@ -328,7 +328,13 @@ async fn main() -> Result<()> {
                             mode = Mode::Busy;
                             continue;
                         }
-                        if command_tx.send(UserCommand::SendMessage { content: content.to_string() }).is_err() {
+                        if command_tx
+                            .send(UserCommand::SendMessage {
+                                content: content.to_string(),
+                                images: Vec::new(),
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                         mode = Mode::Busy;
@@ -337,7 +343,13 @@ async fn main() -> Result<()> {
                         let content = line.trim();
                         if !content.is_empty() {
                             // The runtime queues messages that arrive mid-turn.
-                            if command_tx.send(UserCommand::SendMessage { content: content.to_string() }).is_err() {
+                            if command_tx
+                                .send(UserCommand::SendMessage {
+                                    content: content.to_string(),
+                                    images: Vec::new(),
+                                })
+                                .is_err()
+                            {
                                 break;
                             }
                         }
