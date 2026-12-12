@@ -494,6 +494,7 @@ fn run_background_thread(
             events: event_tx.clone(),
             sessions: HashMap::new(),
             mcp: McpToolSet::default(),
+            mcp_configs: Vec::new(),
         };
         let stop = async move {
             let _ = stop_rx.await;
@@ -555,6 +556,8 @@ struct Worker {
     sessions: HashMap<SessionId, RunningSession>,
     /// MCP tools connected once for the whole app; shared by every session runtime.
     mcp: McpToolSet,
+    /// Configurations backing `mcp`, so a settings save can detect real changes.
+    mcp_configs: Vec<McpServerConfig>,
 }
 
 impl Worker {
@@ -1061,6 +1064,7 @@ impl Worker {
     /// A server that fails to start is reported once to the UI and then skipped; the
     /// built-in tools and the healthy servers keep working.
     async fn connect_mcp_servers(&mut self, configs: &[McpServerConfig]) {
+        self.mcp_configs = configs.to_vec();
         if configs.is_empty() {
             return;
         }
@@ -1130,6 +1134,13 @@ impl Worker {
                     config.workspace = workspace;
                     self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
                         .await;
+                }
+                // MCP tools are baked into each session's registry at spawn time, so a settings
+                // change only reaches sessions created afterwards if the shared tool set is
+                // refreshed. Clearing first keeps a renamed or removed server from lingering.
+                if settings.mcp_servers != self.mcp_configs {
+                    self.mcp = McpToolSet::default();
+                    self.connect_mcp_servers(&settings.mcp_servers).await;
                 }
                 self.emit(BridgeEvent::SettingsSaved { settings });
             }
