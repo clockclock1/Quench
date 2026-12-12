@@ -96,6 +96,8 @@ pub struct AgentConfig {
     pub project_instructions: bool,
     /// User-defined mode layered on top of [`Self::agent_mode`], when one is selected.
     pub custom_mode: Option<crate::modes::ModeDefinition>,
+    /// Extra `(name, value)` headers attached to every request to this endpoint.
+    pub headers: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -113,6 +115,10 @@ impl std::fmt::Debug for AgentConfig {
             .field("custom_mode", &self.custom_mode)
             .field("permission_mode", &self.permission_mode)
             .field("project_instructions", &self.project_instructions)
+            .field(
+                "headers",
+                &self.headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -133,7 +139,14 @@ impl AgentConfig {
             permission_mode: PermissionMode::default(),
             project_instructions: true,
             custom_mode: None,
+            headers: Vec::new(),
         }
+    }
+
+    /// Builder helper: attaches extra `(name, value)` request headers.
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
     }
 
     /// Builds a configuration for the current directory, applying environment overrides.

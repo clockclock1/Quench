@@ -761,6 +761,9 @@ pub struct AgentRuntime {
     session_approvals: Arc<StdMutex<HashSet<String>>>,
 }
 
+// `Command` carries the full `UserCommand`; this wake-up value crosses a select!
+// branch at most once per event, so the box is not worth the indirection.
+#[allow(clippy::large_enum_variant)]
 enum Wake {
     Command(UserCommand),
     TurnDone,

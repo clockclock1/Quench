@@ -61,6 +61,23 @@ pub struct ProviderProfile {
     /// Fraction of the context window that triggers auto-compaction.
     #[serde(default = "default_auto_compact_ratio")]
     pub auto_compact_ratio: f32,
+    /// Extra HTTP headers sent with every request (for gateways that need routing or
+    /// attribution headers). Never logged; empty by default.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Whether the endpoint accepts image parts in user messages.
+    #[serde(default = "default_true")]
+    pub supports_vision: bool,
+    /// Whether the endpoint accepts tool definitions and emits tool calls.
+    #[serde(default = "default_true")]
+    pub supports_tools: bool,
+    /// Whether the endpoint streams reasoning content alongside the answer.
+    #[serde(default)]
+    pub supports_reasoning: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_max_steps() -> usize {
@@ -86,6 +103,13 @@ impl fmt::Debug for ProviderProfile {
             .field("max_steps", &self.max_steps)
             .field("context_window_tokens", &self.context_window_tokens)
             .field("auto_compact_ratio", &self.auto_compact_ratio)
+            .field(
+                "headers",
+                &self.headers.keys().map(String::as_str).collect::<Vec<_>>(),
+            )
+            .field("supports_vision", &self.supports_vision)
+            .field("supports_tools", &self.supports_tools)
+            .field("supports_reasoning", &self.supports_reasoning)
             .finish()
     }
 }
@@ -100,6 +124,16 @@ impl ProviderProfile {
             .with_max_steps(self.max_steps)
             .with_context_window_tokens(self.context_window_tokens)
             .with_auto_compact_ratio(self.auto_compact_ratio)
+            .with_headers(self.header_pairs())
+    }
+
+    /// Returns the header list as `(name, value)` pairs, skipping blank entries.
+    pub fn header_pairs(&self) -> Vec<(String, String)> {
+        self.headers
+            .iter()
+            .filter(|(name, value)| !name.trim().is_empty() && !value.trim().is_empty())
+            .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+            .collect()
     }
 }
 
@@ -197,6 +231,10 @@ impl AppSettings {
             max_steps: config.max_steps,
             context_window_tokens: config.context_window_tokens,
             auto_compact_ratio: config.auto_compact_ratio,
+            headers: Default::default(),
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: false,
         };
         Some(Self {
             active_profile_id: Some(profile.id.clone()),
@@ -217,6 +255,10 @@ impl AppSettings {
                 max_steps: DEFAULT_MAX_STEPS,
                 context_window_tokens: 128_000,
                 auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
+                headers: Default::default(),
+                supports_vision: true,
+                supports_tools: true,
+                supports_reasoning: false,
             },
             ProviderProfile {
                 id: "deepseek".to_string(),
@@ -227,6 +269,10 @@ impl AppSettings {
                 max_steps: DEFAULT_MAX_STEPS,
                 context_window_tokens: 64_000,
                 auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
+                headers: Default::default(),
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: true,
             },
             ProviderProfile {
                 id: "openrouter".to_string(),
@@ -237,6 +283,10 @@ impl AppSettings {
                 max_steps: DEFAULT_MAX_STEPS,
                 context_window_tokens: 200_000,
                 auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
+                headers: Default::default(),
+                supports_vision: true,
+                supports_tools: true,
+                supports_reasoning: true,
             },
             ProviderProfile {
                 id: "ollama".to_string(),
@@ -247,6 +297,10 @@ impl AppSettings {
                 max_steps: DEFAULT_MAX_STEPS,
                 context_window_tokens: 32_768,
                 auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
+                headers: Default::default(),
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
             },
         ]
     }
@@ -505,6 +559,10 @@ mod tests {
             max_steps: 5,
             context_window_tokens: 8_192,
             auto_compact_ratio: 0.5,
+            headers: Default::default(),
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: false,
         }
     }
 

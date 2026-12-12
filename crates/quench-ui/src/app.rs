@@ -1714,6 +1714,10 @@ impl QuenchApp {
             max_steps: quench_core::DEFAULT_MAX_STEPS,
             context_window_tokens: quench_core::DEFAULT_CONTEXT_WINDOW_TOKENS,
             auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
+            headers: Default::default(),
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: false,
         });
         self.workbench.editing_profile_id = Some(profile.id.clone());
         self.settings_inputs.load(
@@ -1744,6 +1748,10 @@ impl QuenchApp {
             max_steps: quench_core::DEFAULT_MAX_STEPS,
             context_window_tokens: quench_core::DEFAULT_CONTEXT_WINDOW_TOKENS,
             auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
+            headers: Default::default(),
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: false,
         });
         let mut editor = self.workbench.settings.editor_command.clone();
         self.settings_inputs.apply(&mut profile, &mut editor, cx);

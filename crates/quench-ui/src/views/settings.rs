@@ -1086,6 +1086,10 @@ mod tests {
             max_steps: 8,
             context_window_tokens: 32_768,
             auto_compact_ratio: 0.6,
+            headers: Default::default(),
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: false,
         }
     }
 

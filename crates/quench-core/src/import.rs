@@ -817,7 +817,7 @@ mod tests {
 
     #[test]
     fn quench_transcripts_keep_their_own_turn_ids() {
-        let records = vec![
+        let records = [
             SessionRecord::UserMessage {
                 timestamp_ms: 10,
                 turn_id: 7,

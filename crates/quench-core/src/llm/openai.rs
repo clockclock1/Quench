@@ -299,6 +299,7 @@ pub struct OpenAiCompatibleProvider {
     chat_url: String,
     api_key: String,
     retry: RetryPolicy,
+    headers: Vec<(String, String)>,
 }
 
 impl fmt::Debug for OpenAiCompatibleProvider {
@@ -307,6 +308,10 @@ impl fmt::Debug for OpenAiCompatibleProvider {
             .field("chat_url", &self.chat_url)
             .field("api_key", &crate::settings::mask_api_key(&self.api_key))
             .field("retry", &self.retry)
+            .field(
+                "headers",
+                &self.headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -327,7 +332,14 @@ impl OpenAiCompatibleProvider {
             chat_url: chat_completions_url(&api_base),
             api_key: api_key.into(),
             retry: RetryPolicy::default(),
+            headers: Vec::new(),
         })
+    }
+
+    /// Builder helper: attaches extra `(name, value)` request headers.
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
     }
 
     /// Overrides the retry schedule used for transient request-setup failures.
@@ -353,13 +365,16 @@ impl OpenAiCompatibleProvider {
     ) -> Result<reqwest::Response, LlmError> {
         let mut attempt: u32 = 0;
         loop {
-            let send = self
+            let mut request = self
                 .client
                 .post(&self.chat_url)
                 .bearer_auth(&self.api_key)
-                .header("accept", "text/event-stream")
-                .json(body)
-                .send();
+                .header("accept", "text/event-stream");
+            // Extra headers come last so a profile can override the defaults above.
+            for (name, value) in &self.headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            let send = request.json(body).send();
 
             let exposure = tokio::select! {
                 biased;
@@ -422,12 +437,15 @@ impl OpenAiCompatibleProvider {
 
 impl From<&crate::config::AgentConfig> for OpenAiCompatibleProvider {
     fn from(config: &crate::config::AgentConfig) -> Self {
-        Self::new(config.api_base.clone(), config.api_key.clone()).unwrap_or_else(|_| Self {
-            client: reqwest::Client::new(),
-            chat_url: chat_completions_url(&config.api_base),
-            api_key: config.api_key.clone(),
-            retry: RetryPolicy::default(),
-        })
+        Self::new(config.api_base.clone(), config.api_key.clone())
+            .map(|provider| provider.with_headers(config.headers.clone()))
+            .unwrap_or_else(|_| Self {
+                client: reqwest::Client::new(),
+                chat_url: chat_completions_url(&config.api_base),
+                api_key: config.api_key.clone(),
+                retry: RetryPolicy::default(),
+                headers: config.headers.clone(),
+            })
     }
 }
 
@@ -883,6 +901,72 @@ mod tests {
             base_url: format!("http://{address}/v1"),
             hits,
         }
+    }
+
+    /// Server that captures the first request head and answers with a single SSE chunk.
+    async fn spawn_header_echo() -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind header echo");
+        let address = listener.local_addr().expect("header echo address");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = vec![0u8; 16384];
+            let read = socket.read(&mut buffer).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buffer[..read]).to_string();
+            let _ = tx.send(head);
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{address}/v1"), rx)
+    }
+
+    #[tokio::test]
+    async fn extra_profile_headers_reach_the_wire() {
+        let (base_url, captured) = spawn_header_echo().await;
+        let provider = OpenAiCompatibleProvider::new(base_url.clone(), "sk-test")
+            .expect("provider")
+            .with_headers(vec![
+                ("x-quench-route".to_string(), "fast".to_string()),
+                (
+                    "http-referer".to_string(),
+                    "https://quench.local".to_string(),
+                ),
+            ]);
+        let request = LlmRequest::new("test-model", vec![Message::user("hi")], Vec::new());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let result = provider.stream(request, cancel, tx).await;
+        assert!(result.is_ok(), "stream failed: {result:?}");
+        while rx.try_recv().is_ok() {}
+
+        let head = captured.await.expect("captured request head");
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            lower.contains("x-quench-route: fast"),
+            "custom header missing from request head:\n{head}"
+        );
+        assert!(
+            lower.contains("http-referer: https://quench.local"),
+            "second custom header missing:\n{head}"
+        );
+        assert!(
+            lower.contains("authorization: bearer sk-test"),
+            "the bearer token must still be sent:\n{head}"
+        );
     }
 
     fn collect(rx: &mut mpsc::UnboundedReceiver<LlmStreamEvent>) -> Vec<LlmStreamEvent> {

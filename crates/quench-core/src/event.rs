@@ -204,6 +204,9 @@ pub enum AgentEvent {
 
 /// Commands the front-end sends into the runtime.
 #[derive(Debug, Clone, PartialEq)]
+// The largest variant carries a whole `ModeDefinition`; boxing it would add an
+// allocation to a channel that is written once per user action.
+#[allow(clippy::large_enum_variant)]
 pub enum UserCommand {
     /// Start a new turn with a user message.
     SendMessage {
