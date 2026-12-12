@@ -315,7 +315,10 @@ fn render_item(
 // Each match arm folds a deeply nested GPUI element tree; the frame is dominated by the concrete
 // element types rather than by self-reference, so further splitting only moves the cost. Rows are
 // built on the dedicated 32 MB workbench thread, so the large frame is the intended steady state.
-#[allow(clippy::large_stack_frames)]
+// `clippy::large_stack_frames` was renamed to `clippy::large_unopt_stack_frames`; both names are
+// registered so neither toolchain reports it as an unknown lint.
+#[allow(unknown_lints)]
+#[allow(clippy::large_stack_frames, clippy::large_unopt_stack_frames)]
 fn render_item_inner(
     item: &TimelineItem,
     index: usize,

@@ -295,7 +295,10 @@ pub fn render(
 // `Div`/`Button` types it folds together rather than by self-reference, so splitting it further only
 // moves the cost. This is a view builder, not a hot recursive path, and the app renders it on a
 // dedicated 32 MB workbench thread, so the large frame is the intended steady state.
-#[allow(clippy::large_stack_frames)]
+// `clippy::large_stack_frames` was renamed to `clippy::large_unopt_stack_frames`; both names are
+// registered so neither toolchain reports it as an unknown lint.
+#[allow(unknown_lints)]
+#[allow(clippy::large_stack_frames, clippy::large_unopt_stack_frames)]
 fn render_capsule(
     props: ComposerProps<'_>,
     actions: ComposerActions,
