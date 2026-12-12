@@ -244,6 +244,7 @@ impl Tool for RunCommandTool {
 /// common trigger: cargo writes its progress to stderr, so a passing run was reported to the model
 /// as a failure. Re-exiting with `$LASTEXITCODE` restores the real status; when no native command
 /// ran, `$LASTEXITCODE` is unset and `$?` carries the cmdlet outcome instead.
+#[cfg(windows)]
 const EXIT_CODE_EPILOGUE: &str =
     "; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } elseif ($?) { exit 0 } else { exit 1 }";
 
