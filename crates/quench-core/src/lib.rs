@@ -45,7 +45,9 @@ pub use llm::{
     LlmProvider, LlmRequest, LlmStreamEvent, OpenAiCompatibleProvider, OpenAiStreamParser,
     RetryPolicy, is_local_endpoint,
 };
-pub use mcp::{McpToolSet, register_mcp_tools, registry_with_mcp};
+pub use mcp::{
+    McpToolSet, parse_server_configs, register_mcp_tools, registry_with_mcp, render_server_configs,
+};
 pub use modes::{
     DEFAULT_MODES, ModeDefinition, ModeSource, default_modes_dir, load_modes, load_modes_in,
     parse_mode, workspace_modes_dir,

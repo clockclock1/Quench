@@ -51,6 +51,37 @@ pub struct SettingsInputs {
     pub editor_command: Entity<InputState>,
     /// Extra request headers, one `Name: value` per line.
     pub headers: Entity<InputState>,
+    /// MCP servers as JSON, in the shape `parse_server_configs` accepts.
+    pub mcp_servers: Entity<InputState>,
+}
+
+impl SettingsInputs {
+    /// Fills only the global MCP server field, which is not part of a provider profile.
+    pub fn load_mcp_servers(&self, settings: &AppSettings, window: &mut Window, cx: &mut App) {
+        set(
+            &self.mcp_servers,
+            &quench_core::render_server_configs(&settings.mcp_servers),
+            window,
+            cx,
+        );
+    }
+
+    /// Reads the MCP server JSON back, reporting a parse failure instead of saving garbage.
+    pub fn apply_mcp_servers(&self, settings: &mut AppSettings, cx: &App) -> Result<(), String> {
+        let text = read(&self.mcp_servers, cx);
+        match quench_core::parse_server_configs(&text) {
+            Ok(configs) => {
+                settings.mcp_servers = configs;
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Whether the MCP field has been touched (used to skip work on unrelated saves).
+    pub fn mcp_servers_text(&self, cx: &App) -> String {
+        read(&self.mcp_servers, cx)
+    }
 }
 
 impl SettingsInputs {
@@ -66,6 +97,7 @@ impl SettingsInputs {
             compact_ratio: cx.new(|cx| InputState::new(window, cx)),
             editor_command: cx
                 .new(|cx| InputState::new(window, cx).placeholder("code -g {path}:{line}")),
+            mcp_servers: cx.new(|cx| InputState::new(window, cx)),
             headers: cx.new(|cx| InputState::new(window, cx)),
         }
     }
@@ -628,6 +660,12 @@ fn render_providers_tab(
             "provider_headers",
             t(locale, TextKey::ProviderHeadersLabel),
             &inputs.headers,
+            tokens,
+        ))
+        .child(field(
+            "mcp_servers",
+            t(locale, TextKey::McpServersLabel),
+            &inputs.mcp_servers,
             tokens,
         ))
         .child(

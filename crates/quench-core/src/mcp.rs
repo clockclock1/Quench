@@ -24,6 +24,42 @@ pub struct McpToolSet {
     tools: Vec<Arc<dyn Tool>>,
 }
 
+/// Parses the settings panel's JSON array into validated MCP server configs.
+///
+/// Accepts the shape the panel documents, one object per server:
+/// `[{"name": "docs", "command": "npx", "args": ["-y", "docs-server"], "env": {"K": "V"}}]`.
+/// An empty or whitespace-only document means "no servers". Every entry is validated before
+/// anything is spawned, so an invalid document fails without launching a single process.
+pub fn parse_server_configs(text: &str) -> Result<Vec<McpServerConfig>, ToolError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let configs: Vec<McpServerConfig> = serde_json::from_str(trimmed)
+        .map_err(|error| ToolError::InvalidInput(format!("invalid MCP server JSON: {error}")))?;
+    for config in &configs {
+        config.validate()?;
+    }
+    let mut names = std::collections::HashSet::new();
+    for config in &configs {
+        if !names.insert(config.name.as_str()) {
+            return Err(ToolError::InvalidInput(format!(
+                "duplicate MCP server name `{}`",
+                config.name
+            )));
+        }
+    }
+    Ok(configs)
+}
+
+/// Renders configs as the indented JSON the settings panel edits.
+pub fn render_server_configs(configs: &[McpServerConfig]) -> String {
+    if configs.is_empty() {
+        return String::new();
+    }
+    serde_json::to_string_pretty(configs).unwrap_or_default()
+}
+
 impl McpToolSet {
     /// Connects every configured server and collects the tools they announce.
     ///
@@ -125,6 +161,43 @@ mod tests {
         assert!(set.is_empty());
         assert_eq!(set.len(), 0);
         assert!(set.names().is_empty());
+    }
+    #[test]
+    fn server_config_json_round_trips_through_the_panel() {
+        let configs = vec![
+            McpServerConfig::new("docs", "npx", ["-y", "docs-server"]),
+            McpServerConfig::new("git", "uvx", ["mcp-server-git"]).with_env("GIT_DIR", "/repo"),
+        ];
+
+        let rendered = render_server_configs(&configs);
+        assert!(rendered.contains("\"docs\""));
+        assert_eq!(parse_server_configs(&rendered).unwrap(), configs);
+    }
+
+    #[test]
+    fn blank_server_json_means_no_servers() {
+        assert!(parse_server_configs("").unwrap().is_empty());
+        assert!(parse_server_configs("  \n\t ").unwrap().is_empty());
+        assert!(render_server_configs(&[]).is_empty());
+    }
+
+    #[test]
+    fn invalid_server_json_is_rejected_before_spawning() {
+        assert!(parse_server_configs("{not json}").is_err());
+        assert!(parse_server_configs("[{\"name\": \"a\"}]").is_err());
+        // Duplicate names would collide on the `mcp_<server>_<tool>` prefix.
+        let duplicate = r#"[
+            {"name": "dup", "command": "npx", "args": []},
+            {"name": "dup", "command": "uvx", "args": []}
+        ]"#;
+        let error = parse_server_configs(duplicate).unwrap_err().to_string();
+        assert!(error.contains("duplicate"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn an_invalid_server_name_is_rejected_not_silently_dropped() {
+        let bad = r#"[{"name": "bad name!", "command": "npx", "args": []}]"#;
+        assert!(parse_server_configs(bad).is_err());
     }
 
     #[tokio::test]

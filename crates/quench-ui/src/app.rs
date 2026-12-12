@@ -543,6 +543,14 @@ impl QuenchApp {
         cx.notify();
     }
 
+    /// Pushes an unlocalised (already formatted) error notice onto the active session.
+    pub(crate) fn notify_error_text(&mut self, message: String, cx: &mut Context<Self>) {
+        if let Some(state) = self.workbench.active_state_mut() {
+            state.push_notice(NoticeLevel::Error, message);
+        }
+        cx.notify();
+    }
+
     /// Pushes a localised error notice onto the active session, if there is one.
     pub(crate) fn notify_error(&mut self, key: TextKey, cx: &mut Context<Self>) {
         let locale = self.workbench.locale;
@@ -1949,6 +1957,8 @@ impl QuenchApp {
             window,
             cx,
         );
+        self.settings_inputs
+            .load_mcp_servers(&self.workbench.settings, window, cx);
         cx.notify();
     }
 
@@ -1991,6 +2001,12 @@ impl QuenchApp {
     ) {
         let mut settings = self.workbench.settings.clone();
         settings.editor_command = editor_command;
+        // MCP servers are edited as JSON next to the provider fields; a parse failure must not
+        // silently persist an empty server list over a working configuration.
+        if let Err(message) = self.settings_inputs.apply_mcp_servers(&mut settings, cx) {
+            self.notify_error_text(message, cx);
+            return;
+        }
         match settings
             .profiles
             .iter()
