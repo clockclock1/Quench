@@ -6,6 +6,19 @@ use quench_ui::QuenchApp;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
+    // GPUI's element trees are deeply nested and debug builds need well over the 1 MB default
+    // Windows main-thread stack, which otherwise aborts with "has overflowed its stack".
+    let worker = std::thread::Builder::new()
+        .name("quench-ui-main".to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(run_workbench)?;
+    match worker.join() {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!("quench-ui workbench thread panicked"),
+    }
+}
+
+fn run_workbench() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),

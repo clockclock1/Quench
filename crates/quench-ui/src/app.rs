@@ -1,15 +1,15 @@
 //! The Quench workbench window: a session sidebar next to a four-region conversation column.
 //!
 //! Layout:
-//! 1. `views::sidebar` — every session with its status light, create / rename / delete;
-//! 2. `views::top_bar` — sidebar toggle, workspace switch, worktree branch, model, runtime lamp,
+//! 1. `views::sidebar` 鈥?every session with its status light, create / rename / delete;
+//! 2. `views::top_bar` 鈥?sidebar toggle, workspace switch, worktree branch, model, runtime lamp,
 //!    context gauge, Compact and Settings;
-//! 3. `views::timeline` — a virtualised chat stream backed by `MessageScroller`;
-//! 4. `views::approval` — the human-in-the-loop dock, only while an approval is pending;
-//! 5. `views::composer` — the multiline input with an IME-safe Enter, Send / Stop and the amber
+//! 3. `views::timeline` 鈥?a virtualised chat stream backed by `MessageScroller`;
+//! 4. `views::approval` 鈥?the human-in-the-loop dock, only while an approval is pending;
+//! 5. `views::composer` 鈥?the multiline input with an IME-safe Enter, Send / Stop and the amber
 //!    retry bar;
-//! 6. `views::settings` — the provider / budget overlay;
-//! 7. `views::worktree_panel` — the worktree diff review and merge sheet.
+//! 6. `views::settings` 鈥?the provider / budget overlay;
+//! 7. `views::worktree_panel` 鈥?the worktree diff review and merge sheet.
 //!
 //! This module owns no agent logic and no filesystem access. Every intent is reduced by
 //! [`WorkbenchState`] into a [`BridgeCommand`] that leaves through [`TokioAgentBridge::send`],
@@ -27,28 +27,34 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::{
     App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, WeakEntity, Window,
-    WindowOptions, actions, div, px,
+    InteractiveElement as _, IntoElement, KeyBinding, KeystrokeEvent, ParentElement,
+    PathPromptOptions, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, WeakEntity, Window, WindowOptions, actions, div, px,
 };
 
 use crate::bridge::{BridgeCommand, BridgeEvent, TokioAgentBridge};
+use crate::i18n::{self, LanguageSetting, TextKey, t};
 use crate::icons::Icons;
 use crate::state::{
-    CommandAction, NoticeLevel, SettingsTab, UiThemeMode, WELCOME_SUGGESTIONS, WorkDrawerTab,
-    WorkbenchEffect, WorkbenchState, session_touched_files,
+    CommandAction, ComposerCompletion, NoticeLevel, SettingsTab, UiThemeMode, WorkDrawerTab,
+    WorkbenchEffect, WorkbenchState, apply_at_mention, extract_at_mention,
+    matching_slash_commands_for_locale, session_touched_files, welcome_suggestions_for_locale,
 };
 use crate::theme::{
-    PILL_RADIUS, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens, WELCOME_MAX_WIDTH, apply_to_gpui,
+    FontScale, PILL_RADIUS, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens, WELCOME_MAX_WIDTH,
+    apply_to_gpui,
 };
-use crate::views::composer::{ComposerActions, ComposerIntent};
+use crate::views::composer::{ComposerActions, ComposerIntent, ComposerProps};
 use crate::views::context_popover::ContextPopoverActions;
 use crate::views::search_modal::SearchModalActions;
 use crate::views::settings::{SettingsActions, SettingsInputs};
 use crate::views::sidebar::SidebarActions;
 use crate::views::top_bar::TokenUsage;
 use crate::views::worktree_drawer::{WorktreePanelActions, WorktreePanelView};
-use quench_core::{AgentConfig, AgentState, MergeStrategy, ProviderProfile, SessionId};
+use quench_core::{
+    AgentConfig, AgentEvent, AgentMode, AgentState, MergeStrategy, PermissionMode, ProviderProfile,
+    SessionId,
+};
 
 actions!(
     quench_ui,
@@ -72,6 +78,60 @@ pub const WINDOW_TITLE: &str = "Quench";
 /// How often the event pump polls the bridge receiver.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
+/// Idle composer placeholder rotates through three hints, matching pi-desktop's 4s cadence.
+const PLACEHOLDER_ROTATE_INTERVAL: Duration = Duration::from_millis(4000);
+/// Number of distinct idle placeholder hints.
+const PLACEHOLDER_HINTS: usize = 3;
+
+/// The composer toolbar cannot shrink its buttons (`gpui-component` hard-codes
+/// `flex_shrink_0`), so it degrades to icon-only chips once the conversation
+/// column falls below this width.
+const COMPOSER_COMPACT_WIDTH: f32 = 900.0;
+
+/// Width actually available to the conversation column: the viewport minus the
+/// sidebar and the work drawer when they are open.
+fn composer_column_width(window: &Window, workbench: &WorkbenchState) -> Pixels {
+    let mut width = window.viewport_size().width;
+    if !workbench.sidebar_collapsed {
+        width -= px(crate::theme::SIDEBAR_WIDTH);
+    }
+    if workbench.drawer_open {
+        width -= px(crate::theme::DRAWER_WIDTH);
+    }
+    width
+}
+
+/// `true` when a successful call of `tool_name` may have changed files inside the workspace, which
+/// invalidates the worktree diff the drawer is showing.
+fn tool_may_change_workspace_files(tool_name: &str) -> bool {
+    matches!(tool_name, "edit_file" | "write_file")
+}
+
+/// `true` when `event` reports the outcome of a merge attempt. Those events rewrite the base branch
+/// and can delete the worktree, so the cached diff summary must be refetched even though no tool
+/// ran.
+fn worktree_event_invalidates_diff(event: &BridgeEvent) -> bool {
+    matches!(
+        event,
+        BridgeEvent::WorktreeMerged { .. }
+            | BridgeEvent::WorktreeMergeConflict { .. }
+            | BridgeEvent::WorktreeMergeMainDirty { .. }
+            | BridgeEvent::WorktreeMergeSourceDirty { .. }
+    )
+}
+
+/// Returns `workspace` when it still exists on disk, otherwise `fallback`.
+///
+/// Session metadata outlives the directories it points at: a merged worktree is deleted, and an
+/// operator can move or remove a scratch repo. Handing a missing directory to the kernel produces a
+/// session whose every tool call fails, so the UI substitutes a directory it knows is present.
+fn resolve_session_workspace(workspace: PathBuf, fallback: PathBuf) -> PathBuf {
+    if workspace.is_dir() {
+        workspace
+    } else {
+        fallback
+    }
+}
 /// A bridge call appended one row to the active timeline.
 const APPENDED: WorkbenchEffect = WorkbenchEffect {
     repaint: true,
@@ -79,6 +139,16 @@ const APPENDED: WorkbenchEffect = WorkbenchEffect {
     active_appended: true,
     active_updated_last: false,
 };
+
+/// Idle composer placeholder text for one rotation slot.
+fn idle_placeholder(locale: crate::i18n::Locale, slot: usize) -> &'static str {
+    let key = match slot % PLACEHOLDER_HINTS {
+        1 => TextKey::ComposerPlaceholderHint,
+        2 => TextKey::ComposerPlaceholderShortcut,
+        _ => TextKey::ComposerPlaceholder,
+    };
+    t(locale, key)
+}
 
 /// Installs the global key bindings used by the workbench (`Esc`, `Ctrl+K`, `Ctrl+B`, `Ctrl+N`, `Ctrl+,`).
 pub fn init(cx: &mut App) {
@@ -91,7 +161,7 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// Window options for the workbench: 1160 × 780, titled `Quench`.
+/// Window options for the workbench: 1160 脳 780, titled `Quench`.
 pub fn window_options() -> WindowOptions {
     WindowOptions {
         window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
@@ -154,6 +224,8 @@ pub struct QuenchApp {
     rename_input: Entity<InputState>,
     /// `Ctrl+K` Search & Command Palette input.
     search_input: Entity<InputState>,
+    /// Sidebar session filter input.
+    filter_input: Entity<InputState>,
     /// Provider-profile fields bound by the settings panel.
     settings_inputs: SettingsInputs,
     /// Commit message used by the worktree merge panel.
@@ -164,6 +236,12 @@ pub struct QuenchApp {
     _composer_subscription: Subscription,
     /// Kept alive so search input edits filter live.
     _search_subscription: Subscription,
+    /// Kept alive so the sidebar filter narrows the session list live.
+    _filter_subscription: Subscription,
+    /// Kept alive so the composer autocomplete panel owns arrow/Tab/Enter/Esc keys.
+    _key_interceptor: Subscription,
+    /// Index of the idle composer placeholder hint currently shown.
+    placeholder_hint: usize,
     /// Background event pump.
     pump: Option<Task<()>>,
     /// Number of timeline items the scroller currently knows about.
@@ -175,6 +253,8 @@ pub struct QuenchApp {
     /// Deferred sync of settings inputs when settings arrive before a `Window` is in hand.
     pending_settings_sync: bool,
     /// Deferred default commit message fill when opening the worktree panel.
+    /// Deferred placeholder refresh once the persisted language has been applied.
+    pending_placeholder_sync: bool,
     pending_worktree_msg_sync: bool,
 }
 
@@ -199,21 +279,49 @@ impl QuenchApp {
             }
         };
 
+        let locale = workbench.locale;
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let textarea = cx.new(|cx| {
-            let mut state = TextareaState::new(window, cx)
-                .placeholder("Ask Quench to read, edit, or run commands…");
+            let mut state =
+                TextareaState::new(window, cx).placeholder(t(locale, TextKey::ComposerPlaceholder));
             state.set_submit_on_enter(true, cx);
             state
         });
-        let reason_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Reject with feedback (optional)…"));
+        let reason_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(locale, TextKey::RejectFeedbackPlaceholder))
+        });
         let rename_input = cx.new(|cx| InputState::new(window, cx));
-        let search_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Search conversations or commands…"));
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(locale, TextKey::SearchPlaceholder))
+        });
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(locale, TextKey::FilterChatsPlaceholder))
+        });
+        let filter_subscription = cx.subscribe_in(
+            &filter_input,
+            window,
+            |this: &mut Self, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = state.read(cx).value().to_string();
+                    this.workbench.set_sidebar_filter(query);
+                    cx.notify();
+                }
+            },
+        );
+        // Composer autocomplete owns Up/Down/Enter/Tab/Esc while it is open. GPUI dispatches
+        // keystroke interceptors before the keymap, so this wins over the input's own bindings.
+        let weak_app = cx.weak_entity();
+        let key_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            let consumed = weak_app
+                .update(cx, |app, cx| app.handle_completion_key(event, window, cx))
+                .unwrap_or(false);
+            if consumed {
+                cx.stop_propagation();
+            }
+        });
         let settings_inputs = SettingsInputs::new(window, cx);
         let commit_message_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Merge commit message"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(t(locale, TextKey::CommitMessage)));
         let focus_handle = cx.focus_handle();
         let composer_subscription =
             crate::views::composer::subscribe(&textarea, window, cx, |this, intent, cx| {
@@ -259,16 +367,21 @@ impl QuenchApp {
             reason_input,
             rename_input,
             search_input,
+            filter_input,
             settings_inputs,
             commit_message_input,
             focus_handle,
             _composer_subscription: composer_subscription,
             _search_subscription: search_subscription,
+            _filter_subscription: filter_subscription,
+            _key_interceptor: key_interceptor,
             pump: None,
             rendered_items: 0,
             startup_error,
             initial_sessions_loaded: false,
             pending_settings_sync: false,
+            pending_placeholder_sync: false,
+            placeholder_hint: 0,
             pending_worktree_msg_sync: false,
         };
         if let Some(message) = app.startup_error.clone()
@@ -277,6 +390,7 @@ impl QuenchApp {
             state.push_notice(NoticeLevel::Error, message);
         }
         app.spawn_pump(cx);
+        app.spawn_placeholder_rotation(window, cx);
         app
     }
 
@@ -289,6 +403,38 @@ impl QuenchApp {
         self.pump = Some(cx.spawn(async move |this, cx| {
             Self::pump_events(this, cx).await;
         }));
+    }
+    /// Rotates the idle composer placeholder hint every 4s while the draft is empty and no turn runs.
+    fn spawn_placeholder_rotation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                executor.timer(PLACEHOLDER_ROTATE_INTERVAL).await;
+                let applied = this.update_in(cx, |app, window, cx| {
+                    let busy = app
+                        .workbench
+                        .active_state()
+                        .is_some_and(|state| state.is_busy());
+                    let empty = app.textarea.read(cx).value().is_empty();
+                    if busy || !empty {
+                        return false;
+                    }
+                    app.placeholder_hint = (app.placeholder_hint + 1) % PLACEHOLDER_HINTS;
+                    let locale = app.workbench.locale;
+                    let text = idle_placeholder(locale, app.placeholder_hint);
+                    let textarea = app.textarea.clone();
+                    textarea.update(cx, |state, cx| {
+                        state.set_placeholder(text, window, cx);
+                    });
+                    cx.notify();
+                    true
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Drains the bridge receiver until the kernel goes away.
@@ -343,10 +489,14 @@ impl QuenchApp {
     fn on_runtime_closed(&mut self, cx: &mut Context<Self>) {
         self.events = None;
         self.pump = None;
+        let locale = self.workbench.locale;
         if self.startup_error.is_none()
             && let Some(state) = self.workbench.active_state_mut()
         {
-            state.push_notice(NoticeLevel::Warning, "agent runtime disconnected");
+            state.push_notice(
+                NoticeLevel::Warning,
+                i18n::t(locale, TextKey::RuntimeDisconnected),
+            );
         }
         self.sync_scroller(APPENDED, cx);
         cx.notify();
@@ -356,8 +506,40 @@ impl QuenchApp {
     pub fn apply_bridge_event(&mut self, event: BridgeEvent, cx: &mut Context<Self>) {
         let loaded = matches!(&event, BridgeEvent::SessionsLoaded { .. });
         let created = matches!(&event, BridgeEvent::SessionCreated { .. });
+        let opened = matches!(&event, BridgeEvent::SessionOpened { .. });
         let settings_loaded = matches!(&event, BridgeEvent::SettingsLoaded { .. });
+        // A successful file-writing tool changes the worktree diff, but the kernel emits no "diff
+        // changed" event. Without re-querying here the drawer keeps showing the summary it fetched
+        // when it was opened and the user has to press refresh by hand.
+        let wrote_files = matches!(
+            &event,
+            BridgeEvent::Agent {
+                event:
+                    AgentEvent::ToolCallFinished {
+                        tool_name,
+                        is_error: false,
+                        ..
+                    },
+                ..
+            } if tool_may_change_workspace_files(tool_name)
+        );
+        // A merge attempt rewrites the base branch and may delete the worktree, so the cached diff
+        // summary no longer describes anything. `WorktreeMerged` also clears it outright, which
+        // leaves the panel spinning on `DiffPending` unless the query is re-dispatched here.
+        let worktree_changed = worktree_event_invalidates_diff(&event);
+        let was_busy = self
+            .workbench
+            .active_state()
+            .is_some_and(|state| state.is_busy());
         let effect = self.workbench.apply_bridge_event(event);
+        if was_busy
+            && !self
+                .workbench
+                .active_state()
+                .is_some_and(|state| state.is_busy())
+        {
+            self.run_next_queued(cx);
+        }
         if loaded {
             self.open_initial_session(cx);
         }
@@ -366,8 +548,20 @@ impl QuenchApp {
         }
         if settings_loaded {
             self.pending_settings_sync = true;
+            self.pending_placeholder_sync = true;
         }
         self.sync_scroller(effect, cx);
+        // The drawer may already be showing the worktree tab for a session whose diff was never
+        // requested (freshly created or freshly opened), or one whose files a tool just changed.
+        // Without this the panel spins on `DiffPending` or shows a stale summary until the user
+        // clicks refresh by hand.
+        if (created || opened || wrote_files || worktree_changed)
+            && self.workbench.drawer_open
+            && self.workbench.drawer_tab == WorkDrawerTab::Worktree
+        {
+            self.pending_worktree_msg_sync = true;
+            self.refresh_worktree_diff(cx);
+        }
         if effect.repaint {
             cx.notify();
         }
@@ -387,7 +581,7 @@ impl QuenchApp {
                 self.sync_scroller(WorkbenchEffect::RESET, cx);
             }
             None => {
-                let workspace = self.workbench.primary_workspace.clone();
+                let workspace = self.workbench.active_base_workspace_path();
                 self.create_session(workspace, false, cx);
             }
         }
@@ -437,8 +631,12 @@ impl QuenchApp {
     /// Sends one bridge command, surfacing bridge failures as a timeline notice.
     fn dispatch(&mut self, command: BridgeCommand, _cx: &mut Context<Self>) {
         let Some(bridge) = self.bridge.as_ref() else {
+            let locale = self.workbench.locale;
             if let Some(state) = self.workbench.active_state_mut() {
-                state.push_notice(NoticeLevel::Error, "agent runtime is not running");
+                state.push_notice(
+                    NoticeLevel::Error,
+                    i18n::t(locale, TextKey::RuntimeNotRunning),
+                );
             }
             return;
         };
@@ -450,7 +648,14 @@ impl QuenchApp {
     }
 
     /// Creates a session in `workspace`, optionally isolated on a git worktree.
+    ///
+    /// `workspace` can be a directory that no longer exists — most commonly a worktree directory
+    /// left behind by a session whose worktree was merged and cleaned up. Creating a session there
+    /// would produce a session that cannot read or write anything, so fall back to the launch
+    /// directory instead of failing silently later.
     fn create_session(&mut self, workspace: PathBuf, use_worktree: bool, cx: &mut Context<Self>) {
+        let workspace =
+            resolve_session_workspace(workspace, self.workbench.primary_workspace.clone());
         self.dispatch(
             BridgeCommand::CreateSession {
                 workspace,
@@ -465,14 +670,322 @@ impl QuenchApp {
     fn handle_composer_intent(&mut self, intent: ComposerIntent, cx: &mut Context<Self>) {
         match intent {
             ComposerIntent::Send(text) => {
-                if let Some(command) = self.workbench.submit_user_message(&text) {
-                    self.dispatch(command, cx);
-                    self.sync_scroller(APPENDED, cx);
-                }
+                self.submit_or_queue(text, cx);
                 cx.notify();
             }
             ComposerIntent::Stop => self.request_cancel(cx),
             ComposerIntent::None => {}
+        }
+    }
+
+    /// Sends the draft immediately, or queues it when the active turn is still running.
+    fn submit_or_queue(&mut self, text: String, cx: &mut Context<Self>) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        // A new prompt dismisses any composer popover the user left open, so the conversation is
+        // not covered by a menu that no longer refers to what is happening.
+        self.workbench.close_all_composer_popovers();
+        self.workbench.record_history(&text);
+        let busy = self
+            .workbench
+            .active_state()
+            .is_some_and(|state| state.is_busy());
+        if busy {
+            let attachments = self.workbench.active_attachments().to_vec();
+            if self
+                .workbench
+                .enqueue_prompt(text.clone(), attachments)
+                .is_some()
+            {
+                self.workbench.clear_active_attachments();
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(command) = self.workbench.submit_user_message(&text) {
+            self.dispatch(command, cx);
+            self.sync_scroller(APPENDED, cx);
+        }
+    }
+
+    /// Keeps history cursors, `@mention` autocomplete and the saved draft in sync with the composer.
+    pub(crate) fn on_composer_text_changed(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.workbench.reset_history_cursor();
+        // Any edit re-arms a completion panel the user dismissed with `Esc`.
+        self.workbench.rearm_completion();
+        if let Some(session_id) = self.workbench.active_session_id.clone() {
+            self.workbench
+                .save_draft_text(&session_id, text.to_string());
+        }
+        let query = extract_at_mention(text).map(str::to_string);
+        let changed = query != self.workbench.mention_query;
+        self.workbench.set_mention_query(query.clone());
+        if let Some(query) = query.filter(|_| changed) {
+            let workspace = self.workbench.active_workspace_path();
+            self.dispatch(BridgeCommand::ListWorkspaceFiles { workspace, query }, cx);
+        }
+        cx.notify();
+    }
+
+    /// Replaces the in-progress `@` query with the picked workspace path.
+    fn pick_mention(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.textarea.read(cx).value().to_string();
+        let next = apply_at_mention(&draft, &path);
+        self.textarea.update(cx, |state, cx| {
+            state.set_value(next.clone(), window, cx);
+        });
+        self.workbench.clear_mentions();
+        self.on_composer_text_changed(&next, cx);
+    }
+
+    /// Opens the native file picker and stages the chosen files on the composer.
+    fn attach_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = t(self.workbench.locale, TextKey::AttachFilesTip);
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(SharedString::from(prompt)),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => Vec::new(),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "file picker failed");
+                    Vec::new()
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "file picker was dropped");
+                    Vec::new()
+                }
+            };
+            if picked.is_empty() {
+                return;
+            }
+            let _ = this.update_in(cx, |app, _window, cx| {
+                let workspace = app.workbench.active_workspace_path();
+                let staged = picked
+                    .into_iter()
+                    .map(|path| match path.strip_prefix(&workspace) {
+                        Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
+                        Err(_) => path.to_string_lossy().to_string(),
+                    })
+                    .collect::<Vec<_>>();
+                app.workbench.attach_files(staged);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Detaches one staged attachment chip from the composer.
+    fn detach_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.workbench.remove_attached_file(&path);
+        cx.notify();
+    }
+
+    /// Switches agent mode for the composer and the active session.
+    fn choose_agent_mode(&mut self, mode: AgentMode, cx: &mut Context<Self>) {
+        let command = self.workbench.set_agent_mode(mode);
+        self.workbench.close_all_composer_popovers();
+        if let Some(command) = command {
+            self.dispatch(command, cx);
+        }
+        cx.notify();
+    }
+
+    /// Switches permission mode for the composer and the active session.
+    fn choose_permission_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
+        let command = self.workbench.set_permission_mode(mode);
+        self.workbench.close_all_composer_popovers();
+        if let Some(command) = command {
+            self.dispatch(command, cx);
+        }
+        cx.notify();
+    }
+
+    /// Moves queued prompt `id` one slot closer to the front.
+    fn promote_queued(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.workbench.promote_queued_prompt(id) {
+            cx.notify();
+        }
+    }
+
+    /// Drops queued prompt `id`.
+    fn remove_queued(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.workbench.remove_queued_prompt(id) {
+            cx.notify();
+        }
+    }
+
+    /// Cancels the running turn and immediately sends queued prompt `id`.
+    fn send_queued_now(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(item) = self.workbench.take_queued_prompt_for_send(id) else {
+            return;
+        };
+        if let Some(command) = self.workbench.cancel_current_turn() {
+            self.dispatch(command, cx);
+        }
+        let mut text = item.text;
+        if !item.attachments.is_empty() {
+            text = crate::state::format_prompt_with_attachments(&text, &item.attachments);
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        self.workbench.record_history(&text);
+        if let Some(command) = self.workbench.submit_user_message(&text) {
+            self.dispatch(command, cx);
+            self.sync_scroller(APPENDED, cx);
+        }
+        cx.notify();
+    }
+
+    /// Pops queued prompt `id` back into the composer, restoring its attachments.
+    fn edit_queued(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.workbench.take_queued_prompt_for_edit(id) {
+            let text = item.text;
+            self.workbench.close_all_composer_popovers();
+            self.textarea.update(cx, |state, cx| {
+                state.set_value(text.clone(), window, cx);
+                state.focus(window, cx);
+            });
+            // `set_value` does not emit `InputEvent::Change`, so resync the draft state here.
+            self.on_composer_text_changed(&text, cx);
+            cx.notify();
+        }
+    }
+
+    /// Starts the next queued prompt once the previous turn has gone idle.
+    fn run_next_queued(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.workbench.active_session_id.clone() else {
+            return;
+        };
+        let Some(item) = self.workbench.pop_next_queued_prompt(&session_id) else {
+            return;
+        };
+        let mut text = item.text;
+        if !item.attachments.is_empty() {
+            text = crate::state::format_prompt_with_attachments(&text, &item.attachments);
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        if let Some(command) = self.workbench.submit_user_message(&text) {
+            self.dispatch(command, cx);
+            self.sync_scroller(APPENDED, cx);
+        }
+        cx.notify();
+    }
+
+    /// The floating composer capsule callbacks.
+    fn composer_actions(&self, weak: WeakEntity<Self>) -> ComposerActions {
+        ComposerActions {
+            primary: Some(callback(weak.clone(), |app, window, cx| {
+                app.primary_action(window, cx)
+            })),
+            stop: Some(callback(weak.clone(), |app, _window, cx| {
+                app.request_cancel(cx)
+            })),
+            attach_files: Some(callback(weak.clone(), |app, window, cx| {
+                app.attach_files(window, cx)
+            })),
+            remove_attachment: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |path: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.detach_file(path, cx));
+                }
+            })),
+            toggle_mode_menu: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.toggle_mode_menu();
+                cx.notify();
+            })),
+            select_agent_mode: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |mode: AgentMode, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.choose_agent_mode(mode, cx));
+                }
+            })),
+            toggle_permission_menu: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.toggle_permission_menu();
+                cx.notify();
+            })),
+            select_permission_mode: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |mode: PermissionMode, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.choose_permission_mode(mode, cx));
+                }
+            })),
+            switch_workspace: Some(callback(weak.clone(), |app, window, cx| {
+                app.switch_workspace(window, cx)
+            })),
+            toggle_context_inspector: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.toggle_context_inspector();
+                cx.notify();
+            })),
+            toggle_model_menu: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.toggle_model_menu();
+                cx.notify();
+            })),
+            activate_profile: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |profile_id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.activate_profile_by_id(profile_id, cx));
+                }
+            })),
+            open_settings: Some(callback(weak.clone(), |app, window, cx| {
+                app.toggle_settings(window, cx)
+            })),
+            run_slash_command: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |command: &'static str, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.run_slash_command(command, window, cx));
+                }
+            })),
+            pick_mention: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |path: String, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.pick_mention(path, window, cx));
+                }
+            })),
+            promote_queued: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: u64, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.promote_queued(id, cx));
+                }
+            })),
+            edit_queued: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: u64, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.edit_queued(id, window, cx));
+                }
+            })),
+            remove_queued: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: u64, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.remove_queued(id, cx));
+                }
+            })),
+            demote_queued: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: u64, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.workbench.demote_queued_prompt(id) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })),
+            send_queued_now: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: u64, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.send_queued_now(id, cx));
+                }
+            })),
         }
     }
 
@@ -502,8 +1015,11 @@ impl QuenchApp {
             cx.notify();
             return;
         }
-        if self.workbench.model_menu_open {
-            self.workbench.close_model_menu();
+        if self.workbench.mode_menu_open
+            || self.workbench.permission_menu_open
+            || self.workbench.model_menu_open
+        {
+            self.workbench.close_all_composer_popovers();
             cx.notify();
             return;
         }
@@ -561,18 +1077,25 @@ impl QuenchApp {
         self.workbench.close_search();
         match action {
             CommandAction::NewChat => {
-                let workspace = self.workbench.primary_workspace.clone();
+                let workspace = self.workbench.active_base_workspace_path();
                 self.create_session(workspace, false, cx);
             }
             CommandAction::NewWorktree => {
                 if self.workbench.worktree_available {
-                    let workspace = self.workbench.primary_workspace.clone();
+                    // Same rule as the sidebar: isolate the workspace the user is looking at, not the
+                    // process launch directory that `primary_workspace` still holds after a restart.
+                    let workspace = self.workbench.active_workspace_path();
                     self.create_session(workspace, true, cx);
                 }
             }
             CommandAction::ToggleSidebar => self.toggle_sidebar(cx),
             CommandAction::ToggleDrawer => self.toggle_drawer(cx),
             CommandAction::CompactContext => self.compact_active_session(cx),
+            CommandAction::ExportMarkdown => {
+                if let Some(md) = self.workbench.export_active_markdown() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(md));
+                }
+            }
             CommandAction::ToggleTheme => {
                 let next = match self.workbench.theme_mode {
                     UiThemeMode::WarmDark => UiThemeMode::WarmLight,
@@ -615,10 +1138,205 @@ impl QuenchApp {
         cx.notify();
     }
 
+    /// Accepts the highlighted autocomplete row, or closes the panel when there is nothing to pick.
+    fn accept_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.workbench.locale;
+        let busy = self
+            .workbench
+            .active_state()
+            .is_some_and(|state| state.is_busy());
+        let draft = self.textarea.read(cx).value().to_string();
+        match self.workbench.composer_completion(locale, &draft, busy) {
+            ComposerCompletion::Slash { .. } => {
+                let matches = matching_slash_commands_for_locale(locale, &draft);
+                if let Some(cmd) = matches
+                    .get(self.workbench.slash_selected.min(matches.len() - 1))
+                    .map(|cmd| cmd.name)
+                {
+                    self.run_slash_command(cmd, window, cx);
+                }
+            }
+            ComposerCompletion::Mention { .. } => {
+                if let Some(path) = self.workbench.selected_mention().map(str::to_string) {
+                    self.pick_mention(path, window, cx);
+                }
+            }
+            ComposerCompletion::None => {}
+        }
+    }
+
+    /// Moves the autocomplete highlight by `delta` rows, wrapping at both ends.
+    fn move_completion(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let locale = self.workbench.locale;
+        let busy = self
+            .workbench
+            .active_state()
+            .is_some_and(|state| state.is_busy());
+        let draft = self.textarea.read(cx).value().to_string();
+        match self.workbench.composer_completion(locale, &draft, busy) {
+            ComposerCompletion::Slash { rows } => {
+                self.workbench.move_slash_selection(delta, rows);
+                cx.notify();
+            }
+            ComposerCompletion::Mention { .. } => {
+                self.workbench.move_mention_selection(delta);
+                cx.notify();
+            }
+            ComposerCompletion::None => {}
+        }
+    }
+
+    /// Recalls sent prompts with `Up`/`Down`, starting only from an empty draft.
+    fn recall_history(&mut self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.textarea.read(cx).value().to_string();
+        // Only start recalling from an empty draft, but keep stepping once a recall is in progress.
+        let recalling = self.workbench.history_cursor.is_some();
+        if !recalling && !current.is_empty() {
+            return;
+        }
+        let recalled = if older {
+            self.workbench.history_prev().map(str::to_string)
+        } else {
+            self.workbench.history_next().map(str::to_string)
+        };
+        // `history_prev`/`history_next` already advanced the browse cursor; capture it
+        // so the draft resync below cannot reset it and force every step to restart.
+        let cursor_after = self.workbench.history_cursor;
+        if let Some(text) = recalled {
+            self.textarea.update(cx, |state, cx| {
+                state.set_value(text.clone(), window, cx);
+                state.focus(window, cx);
+            });
+            // `set_value` does not emit `InputEvent::Change`, so resync the draft state here.
+            self.on_composer_text_changed(&text, cx);
+            self.workbench.history_cursor = cursor_after;
+            cx.notify();
+        }
+    }
+
+    /// Routes `Up`/`Down`/`Enter`/`Tab`/`Esc` to the composer autocomplete before GPUI's keymap.
+    ///
+    /// Returns `true` when the keystroke was consumed.
+    fn handle_completion_key(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.textarea.read(cx).focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let keystroke = &event.keystroke;
+        let plain = !keystroke.modifiers.modified();
+        let locale = self.workbench.locale;
+        let busy = self
+            .workbench
+            .active_state()
+            .is_some_and(|state| state.is_busy());
+        let draft = self.textarea.read(cx).value().to_string();
+        let completion = self.workbench.composer_completion(locale, &draft, busy);
+
+        if completion.is_open() {
+            match (keystroke.key.as_str(), plain) {
+                ("up", true) => {
+                    self.move_completion(-1, cx);
+                    return true;
+                }
+                ("down", true) => {
+                    self.move_completion(1, cx);
+                    return true;
+                }
+                ("enter" | "tab", true) => {
+                    self.accept_completion(window, cx);
+                    return true;
+                }
+                ("escape", true) => {
+                    self.workbench.dismiss_completion();
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        // No panel open: `Up`/`Down` step through sent-prompt history, starting from an empty draft.
+        let recalling = self.workbench.history_cursor.is_some();
+        if plain {
+            match keystroke.key.as_str() {
+                "up" if recalling || draft.is_empty() => {
+                    self.recall_history(true, window, cx);
+                    return true;
+                }
+                "down" if recalling => {
+                    self.recall_history(false, window, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Switches between Warm Dark and Warm Light palettes immediately.
     fn set_theme_mode(&mut self, mode: UiThemeMode, cx: &mut Context<Self>) {
         self.workbench.set_theme_mode(mode);
         apply_to_gpui(mode, cx);
+        cx.notify();
+    }
+
+    /// Re-applies every input placeholder for the active locale.
+    ///
+    /// `InputState` freezes its placeholder at construction time, so the initial values are
+    /// seeded from the OS locale. Settings arrive asynchronously, which means a pinned language
+    /// would otherwise leave stale placeholders behind until the app restarted.
+    fn sync_input_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.workbench.locale;
+        let textarea = self.textarea.clone();
+        textarea.update(cx, |state, cx| {
+            state.set_placeholder(t(locale, TextKey::ComposerPlaceholder), window, cx);
+        });
+        let filter_input = self.filter_input.clone();
+        filter_input.update(cx, |state, cx| {
+            state.set_placeholder(t(locale, TextKey::FilterChatsPlaceholder), window, cx);
+        });
+        let search_input = self.search_input.clone();
+        search_input.update(cx, |state, cx| {
+            state.set_placeholder(t(locale, TextKey::SearchPlaceholder), window, cx);
+        });
+        let reason_input = self.reason_input.clone();
+        reason_input.update(cx, |state, cx| {
+            state.set_placeholder(t(locale, TextKey::RejectFeedbackPlaceholder), window, cx);
+        });
+        let commit_message_input = self.commit_message_input.clone();
+        commit_message_input.update(cx, |state, cx| {
+            state.set_placeholder(t(locale, TextKey::CommitMessage), window, cx);
+        });
+    }
+
+    /// Applies a UI language preference (Auto or explicit locale) and persists it.
+    fn set_language(
+        &mut self,
+        setting: LanguageSetting,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench.set_language_setting(setting);
+        self.sync_input_placeholders(window, cx);
+        let mut settings = self.workbench.settings.clone();
+        settings.language = Some(setting.as_str().to_string());
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    /// Applies the timeline reading scale and persists it.
+    fn set_reading_scale(&mut self, scale: FontScale, cx: &mut Context<Self>) {
+        self.workbench.set_font_scale(scale);
+        let mut settings = self.workbench.settings.clone();
+        settings.font_scale = Some(scale.as_str().to_string());
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
         cx.notify();
     }
 
@@ -642,28 +1360,14 @@ impl QuenchApp {
         cx.notify();
     }
 
-    /// The composer's primary button: Send while idle, Stop while a turn runs.
+    /// The composer's primary button: Send while idle, queue the draft while a turn runs.
     fn primary_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let busy = self
-            .workbench
-            .active_state()
-            .is_some_and(|state| state.is_busy());
-        if busy {
-            self.request_cancel(cx);
-            return;
-        }
         let text = self.textarea.read(cx).value().to_string();
-        if let ComposerIntent::Send(text) =
-            crate::views::composer::enter_intent(&text, false, false)
-        {
-            self.textarea.update(cx, |state, cx| {
-                state.set_value("", window, cx);
-            });
-            if let Some(command) = self.workbench.submit_user_message(&text) {
-                self.dispatch(command, cx);
-                self.sync_scroller(APPENDED, cx);
-            }
-        }
+        self.textarea.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.on_composer_text_changed("", cx);
+        self.submit_or_queue(text, cx);
         cx.notify();
     }
 
@@ -816,7 +1520,10 @@ impl QuenchApp {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(SharedString::from("Choose a workspace")),
+            prompt: Some(SharedString::from(i18n::t(
+                self.workbench.locale,
+                TextKey::ChooseWorkspaceTitle,
+            ))),
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1026,17 +1733,16 @@ impl QuenchApp {
     /// Flips the merge sheet, refreshing the worktree diff when it opens.
     fn toggle_worktree_panel(&mut self, cx: &mut Context<Self>) {
         self.workbench.toggle_worktree_panel();
-        if self.workbench.worktree_panel_open
-            && let Some(session_id) = self.workbench.active_session_id.clone()
-        {
+        if self.workbench.worktree_panel_open {
             self.pending_worktree_msg_sync = true;
-            self.dispatch(BridgeCommand::QueryWorktreeDiff { session_id }, cx);
+            self.refresh_worktree_diff(cx);
         }
         cx.notify();
     }
 
     /// Asks the bridge for a fresh diff summary of the active worktree.
     fn refresh_worktree_diff(&mut self, cx: &mut Context<Self>) {
+        self.workbench.worktree_diff_error = None;
         if let Some(session_id) = self.workbench.active_session_id.clone() {
             self.dispatch(BridgeCommand::QueryWorktreeDiff { session_id }, cx);
         }
@@ -1117,11 +1823,13 @@ impl QuenchApp {
         let hover_weak = weak.clone();
         SidebarActions {
             create_normal: plain(weak.clone(), |app, _window, cx| {
-                let workspace = app.workbench.primary_workspace.clone();
+                let workspace = app.workbench.active_base_workspace_path();
                 app.create_session(workspace, false, cx);
             }),
             create_worktree: plain(weak.clone(), |app, _window, cx| {
-                let workspace = app.workbench.primary_workspace.clone();
+                // Isolate the session the user is actually looking at, not the launch directory:
+                // `primary_workspace` stays at the process start dir until a workspace is picked.
+                let workspace = app.workbench.active_workspace_path();
                 app.create_session(workspace, true, cx);
             }),
             select: with(weak.clone(), |app, id, _window, cx| {
@@ -1184,6 +1892,18 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |mode: UiThemeMode, _window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| app.set_theme_mode(mode, cx));
+                }
+            })),
+            set_language: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |setting: LanguageSetting, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.set_language(setting, window, cx));
+                }
+            })),
+            set_font_scale: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |scale: FontScale, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.set_reading_scale(scale, cx));
                 }
             })),
             save: Some(callback(weak.clone(), |app, window, cx| {
@@ -1275,7 +1995,7 @@ impl QuenchApp {
                 app.copy_manual_merge_command(cx);
             })),
             create_worktree: Some(callback(weak.clone(), |app, _window, cx| {
-                let workspace = app.workbench.primary_workspace.clone();
+                let workspace = app.workbench.active_workspace_path();
                 app.create_session(workspace, true, cx);
             })),
             open_editor: Some(std::rc::Rc::new(
@@ -1338,11 +2058,14 @@ impl QuenchApp {
         }
         Some(
             crate::views::settings::render(
+                self.workbench.locale,
                 &self.workbench.settings,
                 self.workbench.editing_profile_id.as_deref(),
                 self.workbench.settings_onboarding,
                 self.workbench.settings_tab,
                 self.workbench.theme_mode,
+                self.workbench.language_setting,
+                self.workbench.font_scale,
                 &self.workbench.connection_test,
                 self.workbench.active_context_window_tokens,
                 self.workbench.active_auto_compact_ratio,
@@ -1377,6 +2100,7 @@ impl QuenchApp {
                 branch,
                 base_branch,
                 diff,
+                diff_error: self.workbench.worktree_diff_error.clone(),
                 strategy: self.workbench.worktree_merge_strategy.clone(),
                 auto_commit: self.workbench.worktree_auto_commit,
                 cleanup_after_merge: self.workbench.worktree_cleanup_after_merge,
@@ -1391,6 +2115,7 @@ impl QuenchApp {
             .unwrap_or_default();
         Some(
             crate::views::worktree_drawer::render(
+                self.workbench.locale,
                 self.workbench.drawer_tab,
                 self.workbench.worktree_available,
                 worktree_view,
@@ -1414,6 +2139,10 @@ enum DrainOutcome {
 
 impl Render for QuenchApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_placeholder_sync {
+            self.pending_placeholder_sync = false;
+            self.sync_input_placeholders(window, cx);
+        }
         if self.pending_settings_sync && self.workbench.settings_open {
             self.pending_settings_sync = false;
             self.load_settings_fields(window, cx);
@@ -1469,12 +2198,16 @@ impl Render for QuenchApp {
         let sidebar_visible = !self.workbench.sidebar_collapsed;
         let is_empty_welcome = items.is_empty() && pending.is_none();
 
+        let locale = self.workbench.locale;
         let retry_text = active_state
             .and_then(|state| state.retry_status.as_ref())
             .map(|notice| {
-                format!(
-                    "Retry {}/{} in {}ms · {}",
-                    notice.attempt, notice.max_attempts, notice.delay_ms, notice.reason
+                crate::i18n::fmt_retry_notice(
+                    locale,
+                    notice.attempt,
+                    notice.max_attempts,
+                    notice.delay_ms,
+                    &notice.reason,
                 )
             });
         let context_ratio = self.workbench.active_context_usage_ratio();
@@ -1495,6 +2228,7 @@ impl Render for QuenchApp {
             let search_handle = weak.clone();
             let drawer_handle = weak.clone();
             crate::views::top_bar::render(
+                locale,
                 &session_title,
                 !is_empty_welcome,
                 self.workbench.sidebar_collapsed,
@@ -1529,57 +2263,44 @@ impl Render for QuenchApp {
 
         let composer_focused = self.textarea.read(cx).focus_handle(cx).is_focused(window);
         let draft_text = self.textarea.read(cx).value().to_string();
+        let show_context_pill = crate::views::top_bar::should_show_context_pill(
+            !is_empty_welcome,
+            context_ratio,
+            usage,
+        );
         let composer = {
-            let primary_h = weak.clone();
-            let switch_h = weak.clone();
-            let model_h = weak.clone();
-            let activate_h = weak.clone();
-            let settings_h = weak.clone();
-            let slash_h = weak.clone();
+            let actions = self.composer_actions(weak.clone());
             crate::views::composer::render(
-                self.textarea.clone(),
-                &draft_text,
-                busy,
-                composer_focused,
-                is_empty_welcome,
-                &workspace_name,
-                &workspace_full_path,
-                &model,
-                &self.workbench.settings,
-                self.workbench.model_menu_open,
-                retry_text,
-                ComposerActions {
-                    primary: Some(std::rc::Rc::new(move |window, cx| {
-                        let _ = primary_h.update(cx, |app, cx| app.primary_action(window, cx));
-                    })),
-                    switch_workspace: Some(std::rc::Rc::new(move |window, cx| {
-                        let _ = switch_h.update(cx, |app, cx| app.switch_workspace(window, cx));
-                    })),
-                    toggle_model_menu: Some(std::rc::Rc::new(move |_, cx| {
-                        let _ = model_h.update(cx, |app, cx| {
-                            app.workbench.toggle_model_menu();
-                            cx.notify();
-                        });
-                    })),
-                    activate_profile: Some(std::rc::Rc::new(move |id, _, cx| {
-                        let _ = activate_h.update(cx, |app, cx| {
-                            app.activate_profile_by_id(id, cx);
-                        });
-                    })),
-                    open_settings: Some(std::rc::Rc::new(move |window, cx| {
-                        let _ = settings_h.update(cx, |app, cx| {
-                            app.workbench.close_model_menu();
-                            app.workbench.set_settings_tab(SettingsTab::Providers);
-                            app.workbench.settings_open = true;
-                            app.load_settings_fields(window, cx);
-                        });
-                    })),
-                    run_slash_command: Some(std::rc::Rc::new(move |cmd, window, cx| {
-                        let _ = slash_h.update(cx, |app, cx| {
-                            app.run_slash_command(cmd, window, cx);
-                        });
-                    })),
+                ComposerProps {
+                    locale,
+                    textarea: self.textarea.clone(),
+                    draft_text: &draft_text,
+                    busy,
+                    focused: composer_focused,
+                    centered_welcome: is_empty_welcome,
+                    workspace_name: &workspace_name,
+                    workspace_full_path: &workspace_full_path,
+                    model_name: &model,
+                    settings: &self.workbench.settings,
+                    agent_mode: self.workbench.agent_mode,
+                    permission_mode: self.workbench.permission_mode,
+                    mode_menu_open: self.workbench.mode_menu_open,
+                    permission_menu_open: self.workbench.permission_menu_open,
+                    model_menu_open: self.workbench.model_menu_open,
+                    attachments: self.workbench.active_attachments(),
+                    queued_prompts: self.workbench.active_queued_prompts(),
+                    mention_query: self.workbench.mention_query.as_deref(),
+                    mention_candidates: &self.workbench.mention_candidates,
+                    mention_selected: self.workbench.mention_selected,
+                    slash_selected: self.workbench.slash_selected,
+                    show_context_pill,
+                    context_ratio,
+                    retrying: retry_text,
+                    completion_dismissed: self.workbench.completion_dismissed,
+                    compact_toolbar: composer_column_width(window, &self.workbench)
+                        < px(COMPOSER_COMPACT_WIDTH),
                 },
+                actions,
                 &tokens,
             )
         };
@@ -1590,6 +2311,7 @@ impl Render for QuenchApp {
                 &self.workbench,
                 &model,
                 self.rename_input.clone(),
+                self.filter_input.clone(),
                 actions,
                 &tokens,
             )
@@ -1602,6 +2324,7 @@ impl Render for QuenchApp {
             let close_h = weak.clone();
             let compact_h = weak.clone();
             crate::views::context_popover::render(
+                locale,
                 usage,
                 context_tokens_used,
                 self.workbench.active_context_window_tokens,
@@ -1637,7 +2360,7 @@ impl Render for QuenchApp {
                 .gap(px(8.0))
                 .w_full()
                 .max_w(px(WELCOME_MAX_WIDTH));
-            for (idx, suggestion) in WELCOME_SUGGESTIONS.iter().enumerate() {
+            for (idx, suggestion) in welcome_suggestions_for_locale(locale).iter().enumerate() {
                 let fill_h = weak.clone();
                 let hover_bg = tokens.hover;
                 let prompt = *suggestion;
@@ -1693,7 +2416,7 @@ impl Render for QuenchApp {
                                 .child(Icons::sparkles(18.0, tokens.accent)),
                         )
                         .child(
-                            Label::new("What would you like to work on?")
+                            Label::new(t(locale, TextKey::WelcomeTitle))
                                 .text_size(px(TEXT_WELCOME_PX))
                                 .text_color(tokens.text_primary),
                         ),
@@ -1706,6 +2429,7 @@ impl Render for QuenchApp {
             let copy_code_handle = weak.clone();
             let open_timeline_handle = weak.clone();
             let timeline = crate::views::timeline::render(
+                self.workbench.locale,
                 &items,
                 self.scroller.clone(),
                 self.workbench.copied_code_key.clone(),
@@ -1744,6 +2468,7 @@ impl Render for QuenchApp {
                 let cancel_handle = weak.clone();
                 let open_handle = weak.clone();
                 crate::views::approval::render(
+                    self.workbench.locale,
                     request,
                     self.reason_input.clone(),
                     move |window: &mut Window, cx: &mut App| {
@@ -1824,7 +2549,7 @@ impl Render for QuenchApp {
             })
             .on_action(move |_: &NewChat, _window, cx| {
                 let _ = new_chat_h.update(cx, |app, cx| {
-                    let workspace = app.workbench.primary_workspace.clone();
+                    let workspace = app.workbench.active_base_workspace_path();
                     app.create_session(workspace, false, cx);
                 });
             })
@@ -1845,5 +2570,86 @@ impl Render for QuenchApp {
             .children(context_popover)
             .children(search_modal)
             .children(settings_panel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        resolve_session_workspace, tool_may_change_workspace_files, worktree_event_invalidates_diff,
+    };
+    use crate::bridge::BridgeEvent;
+    use quench_core::{SessionId, WorktreeMergeResult, worktree::MergeStrategy};
+
+    fn merge_result() -> WorktreeMergeResult {
+        WorktreeMergeResult {
+            base_branch: "main".to_string(),
+            source_branch: "quench/s-1".to_string(),
+            strategy: MergeStrategy::Squash,
+            merge_commit: "abc1234".to_string(),
+            changed_files: 1,
+            cleaned_up: true,
+        }
+    }
+
+    /// Merge results rewrite the base branch and can delete the worktree, so the drawer must refetch.
+    #[test]
+    fn merge_outcomes_trigger_a_worktree_diff_refresh() {
+        let events = [
+            BridgeEvent::WorktreeMerged {
+                session_id: SessionId("s-1".to_string()),
+                result: merge_result(),
+            },
+            BridgeEvent::WorktreeMergeMainDirty {
+                session_id: SessionId("s-1".to_string()),
+                path: std::path::PathBuf::from("/repo"),
+                status: " M a.rs".to_string(),
+            },
+            BridgeEvent::WorktreeMergeSourceDirty {
+                session_id: SessionId("s-1".to_string()),
+                path: std::path::PathBuf::from("/repo/wt"),
+                status: " M a.rs".to_string(),
+            },
+            BridgeEvent::WorktreeMergeConflict {
+                session_id: SessionId("s-1".to_string()),
+                base_branch: "main".to_string(),
+                branch: "quench/s-1".to_string(),
+                conflicts: vec!["a.rs".to_string()],
+            },
+        ];
+        for event in events {
+            assert!(worktree_event_invalidates_diff(&event));
+        }
+        assert!(!worktree_event_invalidates_diff(
+            &BridgeEvent::SessionsLoaded { sessions: vec![] }
+        ));
+    }
+
+    #[test]
+    fn only_file_writing_tools_invalidate_the_worktree_diff() {
+        assert!(tool_may_change_workspace_files("edit_file"));
+        assert!(tool_may_change_workspace_files("write_file"));
+        assert!(!tool_may_change_workspace_files("read_file"));
+        assert!(!tool_may_change_workspace_files("run_command"));
+        assert!(!tool_may_change_workspace_files("grep_search"));
+    }
+
+    #[test]
+    fn a_missing_workspace_falls_back_to_the_launch_dir() {
+        // Regression: a merged worktree is deleted, but the session metadata still names it. A new
+        // session created from that session inherited the dead path and every tool call failed.
+        let scratch = tempfile::tempdir().expect("temp dir");
+        let live = scratch.path().join("live");
+        std::fs::create_dir(&live).expect("create live dir");
+        let dead = scratch.path().join("merged-worktree");
+
+        assert_eq!(
+            resolve_session_workspace(live.clone(), scratch.path().to_path_buf()),
+            live
+        );
+        assert_eq!(
+            resolve_session_workspace(dead, scratch.path().to_path_buf()),
+            scratch.path()
+        );
     }
 }

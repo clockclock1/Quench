@@ -36,3 +36,49 @@ First `v0.1.0` desktop & CLI release covering Milestones 1–4.
   - **Safe Worktree Merge Back to Base**: `merge_worktree_to_base` (`Squash` / `MergeCommit`) enforcing `quench/` branch prefix and clean main checkout checks, optional worktree auto-commit, guaranteed `git merge --abort` + cleanup on conflict returning conflict file lists, optional post-merge cleanup, UI merge panel with two-step confirmation, and `manual_merge_command` clipboard fallback.
   - **Resilient LLM Request Retry**: Exponential backoff + jitter (default up to 3 retries) for `408`/`429`/`5xx` and transient network failures, honoring capped `Retry-After` headers, skipping retries on `400`/`401`/`403`/`404`/`422`, zero-delay `CancellationToken` cancellation, and `AgentEvent::Retrying` status indicators.
   - **Context Budget & Conversation Compaction**: Prompt-token + incremental character budget tracking, `UserCommand::CompactConversation`, automatic pre-turn compaction above `context_window_tokens * auto_compact_ratio`, `assistant(tool_calls)` <-> `tool` pairing safety, `SessionRecord::Compacted` JSONL checkpoints, `top_bar` context gauge + `Compact` trigger, and collapsible timeline divider cards.
+
+## [Unreleased]
+
+### Added
+
+- **Multi-Language Desktop UI (auto-detected)** — `crates/quench-ui/src/i18n.rs` now provides a
+  compile-time-exhaustive `TextKey` catalogue (**199 keys × 5 locales**: English, 简体中文, 繁體中文,
+  日本語, 한국어) covering every view: top bar, sidebar, timeline, approval dock, composer, settings,
+  search palette, context popover, and the worktree/file drawer. `Locale::Auto` resolves the host OS
+  language via `GetUserDefaultLocaleName` on Windows and `LC_ALL` / `LC_MESSAGES` / `LANG` on Unix.
+  A `t()` `match` makes a missing translation a compile error, and
+  `every_text_key_is_localized_in_every_locale` guards against dead keys.
+- **Project overview document** — `docs/PROJECT_OVERVIEW.zh-CN.md`, a Chinese end-to-end walkthrough of
+  the system prompt verbatim, tool contracts, runtime state machine, approval model, JSONL persistence,
+  worktree isolation, desktop threading model, and the i18n design.
+
+### Changed
+
+- Every localized view's `render` now takes `locale: Locale` as its first parameter, and all
+  parameterized strings go through `fmt_*` helpers (`fmt_run_command_summary`, `fmt_diff_summary`,
+  `fmt_source_dirty`, `fmt_turn_cancelled`, `fmt_retry_notice`, …) instead of string concatenation.
+- Language and reading-scale changes persist immediately (`BridgeCommand::SaveSettings`) and apply
+  without a restart.
+
+### Fixed
+
+- **Windows shell wrapper reported passing commands as failures** — PowerShell's `-Command` wrapper
+  maps its own `ErrorRecord` state to the exit code, so a green `cargo test 2>&1` that merely wrote to
+  stderr exited non-zero. `EXIT_CODE_EPILOGUE` now re-exits with `$LASTEXITCODE` when a native command
+  ran, falling back to `$?` otherwise; three regression tests cover it.
+- **Expanded `run_command` card rendered an empty 控制台输出 block** — the UI only read streamed
+  `command_output` events, which JSONL never persists, so replayed sessions stayed blank; `TextView::markdown`
+  also clipped inside the height-capped drawer. `console_text()` now falls back to the final
+  `ToolCallFinished.output`, and the block is a native scrollable mono pane.
+- **Worktrees were created from the launch directory instead of the open session's workspace**, so
+  `/worktree` could branch the wrong repository.
+- **`New chat` inherited the worktree directory** instead of starting from the repository root, and a
+  missing workspace directory was handed to the kernel unchanged.
+- **Worktree drawer could hang forever on 正在加载变更…** — diff queries had no failure state and were
+  not re-dispatched after a merge. Added `BridgeEvent::WorktreeDiffFailed` plus
+  `worktree_event_invalidates_diff` refresh triggers.
+- **Auto-commit reused the merge commit message**, producing two identical subjects in history.
+- **Approval header, tool-step verbs, cancellation notices and placeholder session titles leaked
+  English** in a Chinese shell; all now localize at event or render time.
+- **Composer overlays**: the permission menu ignored `Esc`, the toolbar hard-clipped in narrow layouts
+  (`COMPOSER_COMPACT_WIDTH`), and busy-time prompts now queue and auto-drain instead of being dropped.

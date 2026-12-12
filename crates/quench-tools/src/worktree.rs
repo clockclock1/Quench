@@ -689,7 +689,8 @@ pub fn merge_worktree_to_base(
             });
         }
         run_git_checked(worktree_path, ["add", "-A"])?;
-        run_git_checked(worktree_path, ["commit", "-m", commit_message])?;
+        let checkpoint = format!("{commit_message} (worktree checkpoint)");
+        run_git_checked(worktree_path, ["commit", "-m", &checkpoint])?;
     }
 
     let diff_arg = format!("{base_branch}..{branch}");
@@ -1125,6 +1126,16 @@ mod tests {
         assert_eq!(
             git_stdout(repo.path(), ["rev-list", "--count", "HEAD"]),
             "2"
+        );
+        // The auto-commit checkpoint must not reuse the merge message, otherwise
+        // the branch history shows two identical subjects.
+        let subjects = git_stdout(repo.path(), ["log", "--format=%s", "-2"]);
+        let mut subjects = subjects.lines();
+        assert_eq!(subjects.next().unwrap_or_default(), "squash: session");
+        assert_ne!(
+            subjects.next().unwrap_or_default(),
+            "squash: session",
+            "auto-commit checkpoint must differ from the merge commit subject"
         );
     }
 

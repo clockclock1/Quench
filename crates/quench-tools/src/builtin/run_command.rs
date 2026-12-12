@@ -237,6 +237,16 @@ impl Tool for RunCommandTool {
     }
 }
 
+/// Appended to every Windows command so the shell reports the *command's* status.
+///
+/// PowerShell turns a native program's stderr output into an `ErrorRecord`, and a non-empty error
+/// stream makes the process exit `1` even when the command succeeded. `cargo test 2>&1` is the
+/// common trigger: cargo writes its progress to stderr, so a passing run was reported to the model
+/// as a failure. Re-exiting with `$LASTEXITCODE` restores the real status; when no native command
+/// ran, `$LASTEXITCODE` is unset and `$?` carries the cmdlet outcome instead.
+const EXIT_CODE_EPILOGUE: &str =
+    "; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } elseif ($?) { exit 0 } else { exit 1 }";
+
 fn build_shell(command: &str) -> Command {
     #[cfg(windows)]
     {
@@ -246,7 +256,7 @@ fn build_shell(command: &str) -> Command {
             .arg("-Command")
             .arg(format!(
                 "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-                 $OutputEncoding = [Console]::OutputEncoding; {command}"
+                 $OutputEncoding = [Console]::OutputEncoding; {command}{EXIT_CODE_EPILOGUE}"
             ));
         cmd
     }
@@ -356,4 +366,51 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
         index -= 1;
     }
     index
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{EXIT_CODE_EPILOGUE, build_shell};
+
+    /// Runs `command` through the exact wrapper the tool uses and returns its exit code.
+    async fn run(command: &str) -> i32 {
+        let output = build_shell(command)
+            .output()
+            .await
+            .expect("the wrapper shell should start");
+        output
+            .status
+            .code()
+            .expect("the wrapper shell should report an exit code")
+    }
+
+    #[test]
+    fn epilogue_reports_the_native_exit_code() {
+        assert!(EXIT_CODE_EPILOGUE.contains("$LASTEXITCODE"));
+    }
+
+    #[tokio::test]
+    async fn a_passing_command_that_writes_stderr_is_not_a_failure() {
+        // Regression: PowerShell turns a native program's stderr into an `ErrorRecord`, and a
+        // non-empty error stream made the whole shell exit 1 even though the command succeeded.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = dir.path().join("warn.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\necho warn-message 1>&2\r\nexit /b 0\r\n",
+        )
+        .expect("write script");
+        let command = format!("& '{}' 2>&1", script.display());
+
+        assert_eq!(
+            run(&command).await,
+            0,
+            "a passing command that logs to stderr must not be reported as a failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_command_still_reports_its_own_exit_code() {
+        assert_eq!(run("cmd /c exit 3").await, 3);
+    }
 }

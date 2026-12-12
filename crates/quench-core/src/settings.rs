@@ -12,7 +12,9 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{AgentConfig, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_MAX_STEPS};
+use crate::config::{
+    AgentConfig, AgentMode, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_MAX_STEPS, PermissionMode,
+};
 use crate::error::{CoreError, LlmError};
 use crate::llm::chat_completions_url;
 use crate::llm::openai::is_local_endpoint;
@@ -100,7 +102,7 @@ impl ProviderProfile {
     }
 }
 
-/// Persisted user settings: provider profiles, the active profile and editor preference.
+/// Persisted user settings: provider profiles, UI preferences and agent defaults.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AppSettings {
     /// Identifier of the profile used for new sessions, if the user picked one.
@@ -112,6 +114,21 @@ pub struct AppSettings {
     /// Optional external editor command used by the desktop shell.
     #[serde(default)]
     pub editor_command: Option<String>,
+    /// UI language setting (`None` or `"auto"` follows OS locale; otherwise e.g. `"zh-CN"`, `"en"`).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Preferred color theme (`"dark"` or `"light"`).
+    #[serde(default)]
+    pub theme: Option<String>,
+    /// Preferred reading typography scale (`"compact"`, `"default"`, `"comfortable"`).
+    #[serde(default)]
+    pub font_scale: Option<String>,
+    /// Default agent operating mode (`agent`, `plan`, `goal`).
+    #[serde(default)]
+    pub agent_mode: AgentMode,
+    /// Default tool permission policy (`ask`, `accept-edits`, `auto`).
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
 }
 
 impl fmt::Debug for AppSettings {
@@ -120,6 +137,11 @@ impl fmt::Debug for AppSettings {
             .field("active_profile_id", &self.active_profile_id)
             .field("profiles", &self.profiles)
             .field("editor_command", &self.editor_command)
+            .field("language", &self.language)
+            .field("theme", &self.theme)
+            .field("font_scale", &self.font_scale)
+            .field("agent_mode", &self.agent_mode)
+            .field("permission_mode", &self.permission_mode)
             .finish()
     }
 }
@@ -174,7 +196,7 @@ impl AppSettings {
         Some(Self {
             active_profile_id: Some(profile.id.clone()),
             profiles: vec![profile],
-            editor_command: None,
+            ..Self::default()
         })
     }
 
@@ -504,6 +526,7 @@ mod tests {
             active_profile_id: Some(profile.id.clone()),
             profiles: vec![profile.clone()],
             editor_command: Some("code".to_string()),
+            ..AppSettings::default()
         };
         let settings_debug = format!("{settings:?}");
         assert!(
@@ -540,6 +563,11 @@ mod tests {
             active_profile_id: Some("openai".to_string()),
             profiles: AppSettings::preset_templates(),
             editor_command: Some("code --wait".to_string()),
+            language: Some("zh-CN".to_string()),
+            theme: Some("dark".to_string()),
+            font_scale: Some("default".to_string()),
+            agent_mode: AgentMode::Plan,
+            permission_mode: PermissionMode::AcceptEdits,
         };
         store.save_settings(&settings).expect("save");
         assert!(store.path().exists());
@@ -610,7 +638,7 @@ mod tests {
         let remote_without_key = AppSettings {
             active_profile_id: Some("test".to_string()),
             profiles: vec![profile_with_key("")],
-            editor_command: None,
+            ..AppSettings::default()
         };
         assert!(remote_without_key.active_profile().is_some());
         assert!(remote_without_key.needs_onboarding());
@@ -815,5 +843,19 @@ mod tests {
             .block_on(test_provider_connection(&profile, CancellationToken::new()))
             .expect_err("missing key rejected");
         assert!(matches!(error, LlmError::Config(_)), "{error:?}");
+    }
+
+    #[test]
+    fn legacy_settings_json_without_new_fields_deserializes() {
+        let raw = r#"{
+            "active_profile_id": "default",
+            "profiles": [],
+            "editor_command": "code"
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(raw).expect("parse legacy settings");
+        assert_eq!(parsed.active_profile_id.as_deref(), Some("default"));
+        assert_eq!(parsed.language, None);
+        assert_eq!(parsed.agent_mode, AgentMode::Agent);
+        assert_eq!(parsed.permission_mode, PermissionMode::Ask);
     }
 }

@@ -19,6 +19,7 @@ use gpui_kit::{
 };
 use quench_core::{ApprovalKind, ApprovalRequest};
 
+use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
 use crate::state::{DiffLine, DiffLineKind, parse_unified_diff};
 use crate::theme::{
@@ -205,6 +206,7 @@ fn render_diff_line(
 /// Renders the inline centered approval card above the composer.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
+    locale: Locale,
     request: &ApprovalRequest,
     reason_input: Entity<InputState>,
     on_approve: impl Fn(&mut Window, &mut App) + 'static,
@@ -239,9 +241,9 @@ pub fn render(
             if total > MAX_RENDERED_DIFF_LINES {
                 list = list.child(
                     div().px(px(10.0)).py(px(4.0)).child(
-                        Label::new(format!(
-                            "… {} more diff lines omitted",
-                            total - MAX_RENDERED_DIFF_LINES
+                        Label::new(i18n::fmt_diff_omitted(
+                            locale,
+                            total - MAX_RENDERED_DIFF_LINES,
                         ))
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_muted),
@@ -250,9 +252,9 @@ pub fn render(
             }
 
             let op_label = if tool_name == "write_file" {
-                "Create file"
+                i18n::t(locale, TextKey::CreateFileTitle)
             } else {
-                "Edit file"
+                i18n::t(locale, TextKey::EditFileTitle)
             };
             (
                 op_label,
@@ -276,13 +278,27 @@ pub fn render(
             let pretty =
                 serde_json::to_string_pretty(arguments).unwrap_or_else(|_| arguments.to_string());
             let op_label = if tool_name == "run_command" {
-                "Run command"
+                i18n::t(locale, TextKey::RunCommandTitle)
             } else {
-                "Execute tool"
+                i18n::t(locale, TextKey::ExecuteToolTitle)
+            };
+            // The tool layer builds an English `Run `cmd` in dir` summary; rebuild it
+            // here so the approval header follows the workbench language. `cwd` is
+            // optional in the tool schema, so a missing value means the workspace root.
+            let detail = if tool_name == "run_command" {
+                match arguments.get("command") {
+                    Some(serde_json::Value::String(command)) => {
+                        let cwd = arguments.get("cwd").and_then(serde_json::Value::as_str);
+                        i18n::fmt_run_command_summary(locale, command, cwd)
+                    }
+                    _ => summary.clone(),
+                }
+            } else {
+                summary.clone()
             };
             (
                 op_label,
-                summary.clone(),
+                detail,
                 None,
                 None,
                 div()
@@ -390,7 +406,7 @@ pub fn render(
                                 .children(open_target.map(|path| {
                                     Button::new("open-diff-editor")
                                         .icon(Icons::external_link(12.0, tokens.text_secondary))
-                                        .label("Open in Editor")
+                                        .label(i18n::t(locale, TextKey::OpenInEditor))
                                         .small()
                                         .ghost()
                                         .on_click(move |_, window, cx| {
@@ -402,7 +418,7 @@ pub fn render(
                                         .icon(Icons::stop(10.0, tokens.text_secondary))
                                         .small()
                                         .ghost()
-                                        .tooltip("Stop turn (Esc)")
+                                        .tooltip(i18n::t(locale, TextKey::StopTurnTip))
                                         .on_click(move |_, window, cx| on_cancel(window, cx)),
                                 ),
                         ),
@@ -434,14 +450,14 @@ pub fn render(
                         )
                         .child(
                             Button::new("reject")
-                                .label("Deny")
+                                .label(i18n::t(locale, TextKey::Deny))
                                 .small()
                                 .outline()
                                 .on_click(move |_, window, cx| on_reject(window, cx)),
                         )
                         .child(
                             Button::new("approve")
-                                .label("Allow")
+                                .label(i18n::t(locale, TextKey::Allow))
                                 .small()
                                 .primary()
                                 .on_click(move |_, window, cx| on_approve(window, cx)),

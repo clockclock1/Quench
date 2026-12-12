@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use quench_core::{
-    AgentConfig, AgentEvent, AgentRuntime, AgentState, ApprovalDecision, ApprovalKind, LlmError,
-    LlmProvider, LlmRequest, LlmStreamEvent, ToolCall, UserCommand,
+    AgentConfig, AgentEvent, AgentMode, AgentRuntime, AgentState, ApprovalDecision, ApprovalKind,
+    LlmError, LlmProvider, LlmRequest, LlmStreamEvent, PermissionMode, ToolCall, UserCommand,
 };
 use quench_tools::ToolRegistry;
 use serde_json::json;
@@ -935,6 +935,191 @@ async fn auto_compaction_runs_when_the_budget_is_exceeded() {
     assert!(
         !live_request.iter().any(|message| message == "first"),
         "the oldest turn must be dropped after compaction: {live_request:#?}"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn plan_mode_blocks_writes_without_approval_and_allows_reads() {
+    let write_call = ToolCall {
+        id: "call-write".to_string(),
+        name: "write_file".to_string(),
+        arguments: json!({
+            "path": "blocked.txt",
+            "content": "should not exist"
+        })
+        .to_string(),
+    };
+    let read_call = ToolCall {
+        id: "call-read".to_string(),
+        name: "read_file".to_string(),
+        arguments: json!({ "path": "seed.txt" }).to_string(),
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![LlmStreamEvent::ToolCall(read_call), LlmStreamEvent::Done],
+        vec![LlmStreamEvent::ToolCall(write_call), LlmStreamEvent::Done],
+        vec![
+            LlmStreamEvent::TextDelta("Plan complete.".to_string()),
+            LlmStreamEvent::Done,
+        ],
+    ]));
+
+    let mut harness = Harness::start_with(provider.clone(), |workspace| {
+        std::fs::write(workspace.join("seed.txt"), "hello plan").expect("seed");
+        AgentConfig::new(workspace)
+            .with_api_key("sk-test")
+            .with_model("mock-model")
+            .with_agent_mode(AgentMode::Plan)
+    });
+
+    harness.send(UserCommand::SendMessage {
+        content: "plan a change".to_string(),
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::TurnCompleted { .. })
+        })
+        .await;
+    harness.wait_for_state(AgentState::Idle).await;
+
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ApprovalPending { .. })),
+        "Plan mode must never prompt for write approval: {events:#?}"
+    );
+    assert!(!harness.temp.path().join("blocked.txt").exists());
+    let requests = provider.requests();
+    assert!(
+        requests[0][0].contains("Plan Mode"),
+        "system prompt must inform model of read-only Plan mode"
+    );
+    assert!(
+        requests[2]
+            .iter()
+            .any(|m| m.contains("Plan mode is active")),
+        "tool rejection must explain Plan mode to LLM"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn accept_edits_auto_approves_diffs_while_asking_before_commands() {
+    let write_call = ToolCall {
+        id: "call-write".to_string(),
+        name: "write_file".to_string(),
+        arguments: json!({
+            "path": "auto.txt",
+            "content": "written cleanly\n"
+        })
+        .to_string(),
+    };
+    let cmd_call = ToolCall {
+        id: "call-cmd".to_string(),
+        name: "run_command".to_string(),
+        arguments: json!({ "command": "echo ok" }).to_string(),
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![LlmStreamEvent::ToolCall(write_call), LlmStreamEvent::Done],
+        vec![LlmStreamEvent::ToolCall(cmd_call), LlmStreamEvent::Done],
+        vec![
+            LlmStreamEvent::TextDelta("Done.".to_string()),
+            LlmStreamEvent::Done,
+        ],
+    ]));
+
+    let mut harness = Harness::start_with(provider, |workspace| {
+        AgentConfig::new(workspace)
+            .with_api_key("sk-test")
+            .with_model("mock-model")
+            .with_permission_mode(PermissionMode::AcceptEdits)
+    });
+
+    harness.send(UserCommand::SendMessage {
+        content: "write file then run echo".to_string(),
+    });
+    let pre_cmd = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::ApprovalPending { .. })
+        })
+        .await;
+    assert_eq!(
+        std::fs::read_to_string(harness.temp.path().join("auto.txt")).expect("auto.txt written"),
+        "written cleanly\n"
+    );
+    let pending = pre_cmd
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::ApprovalPending { request } => Some(request.clone()),
+            _ => None,
+        })
+        .expect("command approval pending");
+    assert!(matches!(pending.kind, ApprovalKind::ToolExecution { .. }));
+
+    harness.send(UserCommand::RespondApproval {
+        call_id: pending.call_id,
+        decision: ApprovalDecision::Approve,
+    });
+    harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::TurnCompleted { .. })
+        })
+        .await;
+    harness.wait_for_state(AgentState::Idle).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_permission_executes_diffs_and_commands_without_prompt() {
+    let write_call = ToolCall {
+        id: "call-write".to_string(),
+        name: "write_file".to_string(),
+        arguments: json!({
+            "path": "full_auto.txt",
+            "content": "all auto\n"
+        })
+        .to_string(),
+    };
+    let cmd_call = ToolCall {
+        id: "call-cmd".to_string(),
+        name: "run_command".to_string(),
+        arguments: json!({ "command": "echo hi" }).to_string(),
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![LlmStreamEvent::ToolCall(write_call), LlmStreamEvent::Done],
+        vec![LlmStreamEvent::ToolCall(cmd_call), LlmStreamEvent::Done],
+        vec![
+            LlmStreamEvent::TextDelta("Completed.".to_string()),
+            LlmStreamEvent::Done,
+        ],
+    ]));
+
+    let mut harness = Harness::start_with(provider, |workspace| {
+        AgentConfig::new(workspace)
+            .with_api_key("sk-test")
+            .with_model("mock-model")
+            .with_permission_mode(PermissionMode::Auto)
+    });
+
+    harness.send(UserCommand::SendMessage {
+        content: "write and run".to_string(),
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::TurnCompleted { .. })
+        })
+        .await;
+    harness.wait_for_state(AgentState::Idle).await;
+
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ApprovalPending { .. })),
+        "Auto permission must not emit ApprovalPending: {events:#?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(harness.temp.path().join("full_auto.txt")).expect("full_auto"),
+        "all auto\n"
     );
     harness.shutdown().await;
 }

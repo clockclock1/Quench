@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 use quench_core::{SessionId, SessionMeta};
 
+use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::state::{CommandAction, CommandItem, WorkbenchState};
 use crate::theme::{
@@ -42,6 +43,7 @@ pub fn render(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let actions = Rc::new(actions);
+    let locale = workbench.locale;
     let query = &workbench.search_query;
     let sessions: Vec<SessionMeta> = workbench
         .filter_sessions(query)
@@ -50,7 +52,7 @@ pub fn render(
         .cloned()
         .collect();
     let commands: Vec<CommandItem> =
-        WorkbenchState::filter_commands(query, workbench.worktree_available);
+        WorkbenchState::filter_commands_for_locale(locale, query, workbench.worktree_available);
 
     let mut body = div()
         .id("search-modal-list")
@@ -61,7 +63,11 @@ pub fn render(
         .overflow_y_scroll();
 
     if !commands.is_empty() {
-        body = body.child(section_label("Commands", tokens));
+        body = body.child(section_label(
+            "commands",
+            t(locale, TextKey::CommandsSection),
+            tokens,
+        ));
         for cmd in commands {
             let actions_ref = actions.clone();
             let action = cmd.action;
@@ -137,7 +143,11 @@ pub fn render(
     }
 
     if !sessions.is_empty() {
-        body = body.child(section_label("Conversations", tokens));
+        body = body.child(section_label(
+            "conversations",
+            t(locale, TextKey::ConversationsSection),
+            tokens,
+        ));
         for meta in sessions {
             let actions_ref = actions.clone();
             let session_id = meta.id.clone();
@@ -180,16 +190,18 @@ pub fn render(
                             })
                             .child(
                                 div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                                    Label::new(meta.title.clone())
-                                        .id(SharedString::from(format!(
-                                            "palette-session-title-{}",
-                                            meta.id.as_str()
-                                        )))
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .text_size(px(TEXT_UI_PX))
-                                        .text_color(tokens.text_primary),
+                                    Label::new(SharedString::from(
+                                        i18n::session_title(locale, &meta.title).to_string(),
+                                    ))
+                                    .id(SharedString::from(format!(
+                                        "palette-session-title-{}",
+                                        meta.id.as_str()
+                                    )))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(TEXT_UI_PX))
+                                    .text_color(tokens.text_primary),
                                 ),
                             ),
                     )
@@ -211,10 +223,11 @@ pub fn render(
         }
     }
 
-    if body_is_empty(workbench, query) {
+    if body_is_empty(locale, workbench, query) {
         body = body.child(
             div().px(px(10.0)).py(px(18.0)).child(
-                Label::new("No matching conversations or commands")
+                Label::new(t(locale, TextKey::NoMatchingResults))
+                    .id("search-empty-label")
                     .text_size(px(TEXT_SMALL_PX))
                     .text_color(tokens.text_muted),
             ),
@@ -286,15 +299,16 @@ pub fn render(
         )
 }
 
-fn body_is_empty(workbench: &WorkbenchState, query: &str) -> bool {
+fn body_is_empty(locale: Locale, workbench: &WorkbenchState, query: &str) -> bool {
     workbench.filter_sessions(query).is_empty()
-        && WorkbenchState::filter_commands(query, workbench.worktree_available).is_empty()
+        && WorkbenchState::filter_commands_for_locale(locale, query, workbench.worktree_available)
+            .is_empty()
 }
 
-fn section_label(title: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
+fn section_label(key: &'static str, title: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
     div().px(px(10.0)).pt(px(6.0)).pb(px(2.0)).child(
         Label::new(title)
-            .id(SharedString::from(format!("search-sec-{title}")))
+            .id(SharedString::from(format!("search-sec-{key}")))
             .text_size(px(TEXT_MICRO_PX))
             .text_color(tokens.text_muted),
     )

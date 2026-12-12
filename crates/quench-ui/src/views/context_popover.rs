@@ -14,6 +14,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 
+use crate::i18n::{Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::theme::{
     CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, TOP_BAR_HEIGHT, ThemeTokens,
@@ -32,6 +33,7 @@ pub struct ContextPopoverActions {
 /// Renders the floating top-right 300px Context Usage Inspector card.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
+    locale: Locale,
     usage: TokenUsage,
     context_tokens_used: u64,
     context_window_tokens: u32,
@@ -88,7 +90,8 @@ pub fn render(
                         .items_center()
                         .justify_between()
                         .child(
-                            Label::new("Context Window")
+                            Label::new(t(locale, TextKey::ContextWindowTitle))
+                                .id("ctx-window-title")
                                 .text_size(px(TEXT_UI_PX))
                                 .text_color(tokens.text_primary),
                         )
@@ -116,9 +119,13 @@ pub fn render(
                                 .items_center()
                                 .justify_between()
                                 .child(
-                                    Label::new(SharedString::from(format!("{pct}% used")))
-                                        .text_size(px(TEXT_SMALL_PX))
-                                        .text_color(tokens.text_primary),
+                                    Label::new(SharedString::from(format!(
+                                        "{pct}% {}",
+                                        t(locale, TextKey::ContextUsedSuffix)
+                                    )))
+                                    .id("ctx-used-pct")
+                                    .text_size(px(TEXT_SMALL_PX))
+                                    .text_color(tokens.text_primary),
                                 )
                                 .child(
                                     Label::new(SharedString::from(format!(
@@ -147,22 +154,26 @@ pub fn render(
                         .rounded(px(ITEM_RADIUS))
                         .bg(tokens.surface_deep)
                         .child(metric_row(
-                            "Prompt tokens",
+                            "prompt",
+                            t(locale, TextKey::ContextPromptTokens),
                             usage.prompt.to_string(),
                             tokens,
                         ))
                         .child(metric_row(
-                            "Completion tokens",
+                            "completion",
+                            t(locale, TextKey::ContextCompletionTokens),
                             usage.completion.to_string(),
                             tokens,
                         ))
                         .child(metric_row(
-                            "Total turn usage",
+                            "total",
+                            t(locale, TextKey::ContextTotalTurnUsage),
                             usage.total().to_string(),
                             tokens,
                         ))
                         .child(metric_row(
-                            "Auto-compact trigger",
+                            "trigger",
+                            t(locale, TextKey::ContextAutoCompactTrigger),
                             format!("{compact_pct}%"),
                             tokens,
                         )),
@@ -170,9 +181,9 @@ pub fn render(
                 .child(
                     Button::new("ctx-popover-compact")
                         .label(if busy {
-                            "Wait for current turn to finish…"
+                            t(locale, TextKey::ComposerPlaceholderBusy)
                         } else {
-                            "Compact conversation now"
+                            t(locale, TextKey::ContextCompactNow)
                         })
                         .small()
                         .primary()
@@ -187,7 +198,12 @@ pub fn render(
         )
 }
 
-fn metric_row(label: &'static str, value: String, tokens: &ThemeTokens) -> impl IntoElement {
+fn metric_row(
+    key: &'static str,
+    label: &'static str,
+    value: String,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_row()
@@ -195,13 +211,13 @@ fn metric_row(label: &'static str, value: String, tokens: &ThemeTokens) -> impl 
         .justify_between()
         .child(
             Label::new(label)
-                .id(SharedString::from(format!("ctx-metric-label-{label}")))
+                .id(SharedString::from(format!("ctx-metric-label-{key}")))
                 .text_size(px(TEXT_SMALL_PX))
                 .text_color(tokens.text_secondary),
         )
         .child(
             Label::new(SharedString::from(value))
-                .id(SharedString::from(format!("ctx-metric-val-{label}")))
+                .id(SharedString::from(format!("ctx-metric-val-{key}")))
                 .text_size(px(TEXT_SMALL_PX))
                 .text_color(tokens.text_primary),
         )

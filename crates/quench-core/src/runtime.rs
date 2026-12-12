@@ -18,8 +18,8 @@ use quench_tools::{
 };
 
 use crate::compaction::{DEFAULT_KEEP_RECENT_TURNS, compact_conversation, estimate_context_budget};
-use crate::config::AgentConfig;
-use crate::conversation::{Conversation, Message, ToolCall};
+use crate::config::{AgentConfig, AgentMode, PermissionMode};
+use crate::conversation::{Conversation, Message, Role, ToolCall};
 use crate::error::CoreError;
 use crate::event::{
     AgentEvent, AgentState, ApprovalDecision, ApprovalKind, ApprovalRequest, TurnId, UserCommand,
@@ -205,7 +205,7 @@ impl TurnRunner {
             TurnOutcome::StepsExceeded => {
                 let message = format!(
                     "maximum of {} steps reached without a final answer; turn aborted",
-                    self.config.max_steps
+                    self.config.effective_max_steps()
                 );
                 persist(
                     &self.persistence,
@@ -249,7 +249,8 @@ impl TurnRunner {
             return TurnOutcome::Cancelled;
         }
         let mut empty_retries: usize = 0;
-        for step in 0..self.config.max_steps {
+        let max_steps = self.config.effective_max_steps();
+        for step in 0..max_steps {
             if self.cancel.is_cancelled() {
                 return TurnOutcome::Cancelled;
             }
@@ -260,7 +261,12 @@ impl TurnRunner {
                 },
             );
 
-            let messages = { self.conversation.lock().await.snapshot() };
+            let mut messages = { self.conversation.lock().await.snapshot() };
+            if let Some(first) = messages.first_mut()
+                && first.role == Role::System
+            {
+                first.content = self.config.effective_system_prompt();
+            }
             let request = LlmRequest::new(self.config.model.clone(), messages, self.tools.specs());
             let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
             let provider = self.llm.clone();
@@ -332,7 +338,7 @@ impl TurnRunner {
             }
 
             if tool_calls.is_empty() && text.trim().is_empty() {
-                if empty_retries < MAX_EMPTY_RETRIES && step + 1 < self.config.max_steps {
+                if empty_retries < MAX_EMPTY_RETRIES && step + 1 < max_steps {
                     empty_retries += 1;
                     tracing::warn!(
                         turn_id = self.turn_id,
@@ -527,16 +533,47 @@ impl TurnRunner {
         let approval = match &preparation {
             ToolPreparation::Ready => None,
             ToolPreparation::NeedsExecutionApproval { summary, .. } => {
-                Some(ApprovalKind::ToolExecution {
-                    tool_name: call.name.clone(),
-                    summary: summary.clone(),
-                    arguments: input.clone(),
-                })
+                if self.config.agent_mode == AgentMode::Plan {
+                    return ToolOutcome::Output(ToolOutput {
+                        content: "Plan mode is active (read-only): do not modify files or run commands. Inspect with `read_file`/`grep_search` and present a concrete plan.".to_string(),
+                        is_error: true,
+                        metadata: None,
+                    });
+                }
+                let auto_exec = self.config.agent_mode == AgentMode::Goal
+                    || self.config.permission_mode == PermissionMode::Auto;
+                if auto_exec {
+                    None
+                } else {
+                    Some(ApprovalKind::ToolExecution {
+                        tool_name: call.name.clone(),
+                        summary: summary.clone(),
+                        arguments: input.clone(),
+                    })
+                }
             }
-            ToolPreparation::NeedsDiffApproval { preview, .. } => Some(ApprovalKind::Diff {
-                tool_name: call.name.clone(),
-                preview: preview.clone(),
-            }),
+            ToolPreparation::NeedsDiffApproval { preview, .. } => {
+                if self.config.agent_mode == AgentMode::Plan {
+                    return ToolOutcome::Output(ToolOutput {
+                        content: "Plan mode is active (read-only): do not modify files or run commands. Inspect with `read_file`/`grep_search` and present a concrete plan.".to_string(),
+                        is_error: true,
+                        metadata: None,
+                    });
+                }
+                let auto_edit = self.config.agent_mode == AgentMode::Goal
+                    || matches!(
+                        self.config.permission_mode,
+                        PermissionMode::AcceptEdits | PermissionMode::Auto
+                    );
+                if auto_edit {
+                    None
+                } else {
+                    Some(ApprovalKind::Diff {
+                        tool_name: call.name.clone(),
+                        preview: preview.clone(),
+                    })
+                }
+            }
         };
 
         if let Some(kind) = approval {
@@ -931,7 +968,7 @@ impl AgentRuntime {
         }
         {
             let mut conversation = self.conversation.lock().await;
-            conversation.set_system_prompt(self.config.system_prompt.clone());
+            conversation.set_system_prompt(self.config.effective_system_prompt());
         }
         tracing::debug!(
             workspace = %workspace.display(),

@@ -19,10 +19,14 @@ use quench_core::{
     ProviderProfile,
 };
 
+use crate::i18n::{
+    ALL_LOCALES, LanguageSetting, Locale, TextKey, detect_system_locale, fmt_active_budget,
+    fmt_follow_system, t,
+};
 use crate::icons::Icons;
 use crate::state::{ConnectionTestState, SettingsTab, UiThemeMode};
 use crate::theme::{
-    CARD_RADIUS, ITEM_RADIUS, MODAL_RADIUS, PILL_RADIUS, TEXT_BODY_PX, TEXT_MICRO_PX,
+    CARD_RADIUS, FontScale, ITEM_RADIUS, MODAL_RADIUS, PILL_RADIUS, TEXT_BODY_PX, TEXT_MICRO_PX,
     TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
 };
 
@@ -147,6 +151,8 @@ type ProfileHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type TemplateHandler = Rc<dyn Fn(ProviderProfile, &mut Window, &mut App)>;
 type TabHandler = Rc<dyn Fn(SettingsTab, &mut Window, &mut App)>;
 type ThemeHandler = Rc<dyn Fn(UiThemeMode, &mut Window, &mut App)>;
+type LanguageHandler = Rc<dyn Fn(LanguageSetting, &mut Window, &mut App)>;
+type FontScaleHandler = Rc<dyn Fn(FontScale, &mut Window, &mut App)>;
 
 /// Intents emitted by the Settings modal.
 #[derive(Clone, Default)]
@@ -157,6 +163,10 @@ pub struct SettingsActions {
     pub select_tab: Option<TabHandler>,
     /// Switches theme mode (`WarmDark` / `WarmLight`) immediately.
     pub set_theme: Option<ThemeHandler>,
+    /// Switches UI display language (`Auto` or explicit locale).
+    pub set_language: Option<LanguageHandler>,
+    /// Switches timeline reading text scale (`Compact` / `Default` / `Comfortable`).
+    pub set_font_scale: Option<FontScaleHandler>,
     /// Saves the edited settings through the bridge.
     pub save: Option<Handler>,
     /// Probes the profile on screen.
@@ -187,10 +197,26 @@ pub fn editing_profile(settings: &AppSettings, id: Option<&str>) -> Option<Provi
     settings.active_profile().cloned()
 }
 
-fn connection_line(connection: &ConnectionTestState, tokens: &ThemeTokens) -> (String, Hsla) {
+fn tab_label(locale: Locale, tab: SettingsTab) -> &'static str {
+    match tab {
+        SettingsTab::Providers => t(locale, TextKey::TabProviders),
+        SettingsTab::Appearance => t(locale, TextKey::TabAppearance),
+        SettingsTab::Editor => t(locale, TextKey::TabEditor),
+        SettingsTab::Shortcuts => t(locale, TextKey::TabShortcuts),
+    }
+}
+
+fn connection_line(
+    locale: Locale,
+    connection: &ConnectionTestState,
+    tokens: &ThemeTokens,
+) -> (String, Hsla) {
     match connection {
         ConnectionTestState::Idle => (String::new(), tokens.text_muted),
-        ConnectionTestState::Testing => ("Testing connection…".to_string(), tokens.status_approval),
+        ConnectionTestState::Testing => (
+            t(locale, TextKey::TestingConnection).to_string(),
+            tokens.status_approval,
+        ),
         ConnectionTestState::Succeeded {
             message,
             latency_ms,
@@ -209,11 +235,14 @@ fn connection_line(connection: &ConnectionTestState, tokens: &ThemeTokens) -> (S
 /// Renders the centered Settings modal overlay.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
+    locale: Locale,
     settings: &AppSettings,
     editing_profile_id: Option<&str>,
     onboarding: bool,
     active_tab: SettingsTab,
     theme_mode: UiThemeMode,
+    language_setting: LanguageSetting,
+    font_scale: FontScale,
     connection: &ConnectionTestState,
     context_window_tokens: u32,
     auto_compact_ratio: f32,
@@ -223,9 +252,9 @@ pub fn render(
 ) -> impl IntoElement {
     let actions = Rc::new(actions);
     let title = if onboarding {
-        "Welcome to Quench — configure a provider"
+        t(locale, TextKey::WelcomeConfigureProvider)
     } else {
-        "Settings"
+        t(locale, TextKey::Settings)
     };
 
     let nav_tabs = [
@@ -238,7 +267,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .w(px(140.0))
+        .w(px(148.0))
         .flex_none();
     for tab in nav_tabs {
         let selected = tab == active_tab;
@@ -254,7 +283,7 @@ pub fn render(
             tokens.text_secondary
         };
         let btn = Button::new(SharedString::from(format!("settings-tab-{:?}", tab)))
-            .label(tab.label())
+            .label(tab_label(locale, tab))
             .small()
             .ghost()
             .w_full()
@@ -276,6 +305,7 @@ pub fn render(
 
     let body = match active_tab {
         SettingsTab::Providers => render_providers_tab(
+            locale,
             settings,
             editing_profile_id,
             connection,
@@ -286,11 +316,19 @@ pub fn render(
             tokens,
         )
         .into_any_element(),
-        SettingsTab::Appearance => {
-            render_appearance_tab(theme_mode, &actions, tokens).into_any_element()
+        SettingsTab::Appearance => render_appearance_tab(
+            locale,
+            theme_mode,
+            language_setting,
+            font_scale,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
+        SettingsTab::Editor => {
+            render_editor_tab(locale, &inputs, &actions, tokens).into_any_element()
         }
-        SettingsTab::Editor => render_editor_tab(&inputs, &actions, tokens).into_any_element(),
-        SettingsTab::Shortcuts => render_shortcuts_tab(tokens).into_any_element(),
+        SettingsTab::Shortcuts => render_shortcuts_tab(locale, tokens).into_any_element(),
     };
 
     div()
@@ -345,7 +383,7 @@ pub fn render(
                                 .icon(Icons::close(14.0, tokens.text_secondary))
                                 .small()
                                 .ghost()
-                                .tooltip("Close (Esc)")
+                                .tooltip(t(locale, TextKey::CloseTip))
                                 .on_click(move |_, window, cx| call(&actions.close, window, cx))
                         }),
                 )
@@ -374,6 +412,7 @@ pub fn render(
 
 #[allow(clippy::too_many_arguments)]
 fn render_providers_tab(
+    locale: Locale,
     settings: &AppSettings,
     editing_profile_id: Option<&str>,
     connection: &ConnectionTestState,
@@ -383,7 +422,7 @@ fn render_providers_tab(
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let (connection_text, connection_color) = connection_line(connection, tokens);
+    let (connection_text, connection_color) = connection_line(locale, connection, tokens);
     let active_id = settings.active_profile_id.clone();
 
     let mut profile_chips = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
@@ -431,7 +470,7 @@ fn render_providers_tab(
         );
     }
 
-    let compact_percent = format!("{:.0}", auto_compact_ratio * 100.0);
+    let compact_percent = (auto_compact_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
     let can_delete = settings.profiles.len() > 1 && editing_profile_id.is_some();
 
     div()
@@ -447,16 +486,20 @@ fn render_providers_tab(
                 .flex_col()
                 .gap(px(6.0))
                 .child(
-                    Label::new("Saved profiles")
+                    Label::new(t(locale, TextKey::SavedProfiles))
+                        .id("settings-saved-profiles")
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_secondary),
                 )
                 .child(profile_chips)
                 .child(presets)
                 .child(
-                    Label::new(SharedString::from(format!(
-                        "Active budget: auto-compact at {compact_percent}% of {context_window_tokens} tokens"
+                    Label::new(SharedString::from(fmt_active_budget(
+                        locale,
+                        compact_percent,
+                        context_window_tokens,
                     )))
+                    .id("settings-active-budget")
                     .text_size(px(11.0))
                     .text_color(tokens.text_muted),
                 ),
@@ -466,23 +509,33 @@ fn render_providers_tab(
                 .flex()
                 .flex_row()
                 .gap(px(10.0))
-                .child(field("Display name", &inputs.name, tokens))
-                .child(field("Model", &inputs.model, tokens)),
+                .child(field(
+                    "display_name",
+                    t(locale, TextKey::DisplayName),
+                    &inputs.name,
+                    tokens,
+                ))
+                .child(field(
+                    "model",
+                    t(locale, TextKey::ModelLabel),
+                    &inputs.model,
+                    tokens,
+                )),
         )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .w_full()
-                .child(field("OpenAI-compatible API base URL", &inputs.api_base, tokens)),
-        )
+        .child(div().flex().flex_row().w_full().child(field(
+            "api_base",
+            t(locale, TextKey::ApiBaseUrlLabel),
+            &inputs.api_base,
+            tokens,
+        )))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
                 .child(
-                    Label::new("API key")
+                    Label::new(t(locale, TextKey::ApiKeyLabel))
+                        .id("settings-api-key-label")
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_secondary),
                 )
@@ -501,7 +554,7 @@ fn render_providers_tab(
                         .child({
                             let actions = actions.clone();
                             Button::new("settings-test")
-                                .label("Test Connection")
+                                .label(t(locale, TextKey::TestConnection))
                                 .small()
                                 .outline()
                                 .on_click(move |_, window, cx| call(&actions.test, window, cx))
@@ -509,6 +562,7 @@ fn render_providers_tab(
                 )
                 .children((!connection_text.is_empty()).then(|| {
                     Label::new(SharedString::from(connection_text))
+                        .id("settings-connection-status")
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(connection_color)
                 })),
@@ -518,9 +572,24 @@ fn render_providers_tab(
                 .flex()
                 .flex_row()
                 .gap(px(10.0))
-                .child(field("Max steps", &inputs.max_steps, tokens))
-                .child(field("Context window", &inputs.context_window, tokens))
-                .child(field("Auto-compact %", &inputs.compact_ratio, tokens)),
+                .child(field(
+                    "max_steps",
+                    t(locale, TextKey::MaxStepsLabel),
+                    &inputs.max_steps,
+                    tokens,
+                ))
+                .child(field(
+                    "context_window",
+                    t(locale, TextKey::ContextWindowLabel),
+                    &inputs.context_window,
+                    tokens,
+                ))
+                .child(field(
+                    "compact_ratio",
+                    t(locale, TextKey::AutoCompactPctLabel),
+                    &inputs.compact_ratio,
+                    tokens,
+                )),
         )
         .child(
             div()
@@ -532,7 +601,7 @@ fn render_providers_tab(
                 .children(can_delete.then(|| {
                     let actions = actions.clone();
                     Button::new("settings-delete")
-                        .label("Delete")
+                        .label(t(locale, TextKey::Delete))
                         .small()
                         .ghost()
                         .on_click(move |_, window, cx| call(&actions.delete_profile, window, cx))
@@ -540,7 +609,7 @@ fn render_providers_tab(
                 .child({
                     let actions = actions.clone();
                     Button::new("settings-activate")
-                        .label("Use this profile")
+                        .label(t(locale, TextKey::UseThisProfile))
                         .small()
                         .outline()
                         .on_click(move |_, window, cx| call(&actions.activate, window, cx))
@@ -548,7 +617,7 @@ fn render_providers_tab(
                 .child({
                     let actions = actions.clone();
                     Button::new("settings-save")
-                        .label("Save & Apply")
+                        .label(t(locale, TextKey::SaveAndApply))
                         .small()
                         .primary()
                         .on_click(move |_, window, cx| call(&actions.save, window, cx))
@@ -557,10 +626,115 @@ fn render_providers_tab(
 }
 
 fn render_appearance_tab(
+    locale: Locale,
     theme_mode: UiThemeMode,
+    language_setting: LanguageSetting,
+    font_scale: FontScale,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let detected = detect_system_locale();
+    let auto_selected = language_setting == LanguageSetting::Auto;
+    let mut lang_chips = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
+    {
+        let actions_ref = actions.clone();
+        let hover_bg = tokens.hover;
+        let bg = if auto_selected {
+            tokens.active
+        } else {
+            tokens.surface_deep
+        };
+        let border = if auto_selected {
+            tokens.accent
+        } else {
+            tokens.border
+        };
+        lang_chips = lang_chips.child(
+            div()
+                .id("settings-lang-auto")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded(px(PILL_RADIUS))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &actions_ref.set_language {
+                        cb(LanguageSetting::Auto, window, cx);
+                    }
+                })
+                .child(Icons::globe(
+                    12.0,
+                    if auto_selected {
+                        tokens.accent
+                    } else {
+                        tokens.text_secondary
+                    },
+                ))
+                .child(
+                    Label::new(SharedString::from(fmt_follow_system(locale, detected)))
+                        .id("settings-lang-auto-label")
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary),
+                ),
+        );
+    }
+
+    for loc in ALL_LOCALES {
+        let selected = language_setting == LanguageSetting::Fixed(loc);
+        let actions_ref = actions.clone();
+        let hover_bg = tokens.hover;
+        let bg = if selected {
+            tokens.active
+        } else {
+            tokens.surface_deep
+        };
+        let border = if selected {
+            tokens.accent
+        } else {
+            tokens.border
+        };
+        lang_chips = lang_chips.child(
+            div()
+                .id(SharedString::from(format!("settings-lang-{}", loc.code())))
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded(px(PILL_RADIUS))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &actions_ref.set_language {
+                        cb(LanguageSetting::Fixed(loc), window, cx);
+                    }
+                })
+                .child(
+                    Label::new(loc.native_name())
+                        .id(SharedString::from(format!(
+                            "settings-lang-label-{}",
+                            loc.code()
+                        )))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(if selected {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        }),
+                ),
+        );
+    }
+
     let modes = [UiThemeMode::WarmDark, UiThemeMode::WarmLight];
     let mut cards = div()
         .flex()
@@ -579,6 +753,10 @@ fn render_appearance_tab(
             tokens.accent
         } else {
             tokens.border
+        };
+        let title_label = match mode {
+            UiThemeMode::WarmDark => t(locale, TextKey::WarmDarkName),
+            UiThemeMode::WarmLight => t(locale, TextKey::WarmLightName),
         };
         let caption = match mode {
             UiThemeMode::WarmDark => "Charcoal #262624 · Terracotta",
@@ -649,13 +827,13 @@ fn render_appearance_tab(
                             .gap(px(6.0))
                             .min_w(px(0.0))
                             .child(
-                                Label::new(mode.label())
+                                Label::new(title_label)
                                     .id(SharedString::from(format!("theme-mode-title-{mode:?}")))
                                     .text_size(px(TEXT_BODY_PX))
                                     .text_color(tokens.text_primary),
                             )
                             .children(selected.then(|| {
-                                Label::new("Active")
+                                Label::new(t(locale, TextKey::ActiveBadge))
                                     .id(SharedString::from(format!("theme-mode-active-{mode:?}")))
                                     .text_size(px(TEXT_SMALL_PX))
                                     .text_color(tokens.accent)
@@ -672,21 +850,112 @@ fn render_appearance_tab(
             );
     }
 
+    let font_options = [
+        (FontScale::Compact, TextKey::FontCompact),
+        (FontScale::Default, TextKey::FontDefault),
+        (FontScale::Comfortable, TextKey::FontComfortable),
+    ];
+    let mut font_chips = div().flex().flex_row().gap(px(8.0)).w_full();
+    for (scale, label_key) in font_options {
+        let selected = font_scale == scale;
+        let actions_ref = actions.clone();
+        let hover_bg = tokens.hover;
+        let bg = if selected {
+            tokens.active
+        } else {
+            tokens.surface_deep
+        };
+        let border = if selected {
+            tokens.accent
+        } else {
+            tokens.border
+        };
+        font_chips = font_chips.child(
+            div()
+                .id(SharedString::from(format!("settings-font-{scale:?}")))
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded(px(ITEM_RADIUS))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &actions_ref.set_font_scale {
+                        cb(scale, window, cx);
+                    }
+                })
+                .child(
+                    Label::new(SharedString::from(format!(
+                        "{} ({:.0}px)",
+                        t(locale, label_key),
+                        scale.body_px()
+                    )))
+                    .id(SharedString::from(format!("settings-font-lbl-{scale:?}")))
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(if selected {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    }),
+                ),
+        );
+    }
+
     div()
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(16.0))
         .w_full()
         .min_w(px(0.0))
         .child(
-            Label::new("Theme palette")
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    Label::new(t(locale, TextKey::LanguageSection))
+                        .id("settings-lang-heading")
+                        .text_size(px(TEXT_UI_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(lang_chips),
         )
-        .child(cards)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    Label::new(t(locale, TextKey::ThemePaletteSection))
+                        .id("settings-theme-heading")
+                        .text_size(px(TEXT_UI_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(cards),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    Label::new(t(locale, TextKey::FontSizeSection))
+                        .id("settings-font-heading")
+                        .text_size(px(TEXT_UI_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(font_chips),
+        )
 }
 
 fn render_editor_tab(
+    locale: Locale,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
@@ -696,39 +965,38 @@ fn render_editor_tab(
         .flex_col()
         .gap(px(12.0))
         .child(field(
-            "External editor command (used by Open in Editor)",
+            "editor_command",
+            t(locale, TextKey::EditorCommandLabel),
             &inputs.editor_command,
             tokens,
         ))
         .child(
-            Label::new(
-                "Supports `{path}` and `{line}` placeholders (for example `hx {path}:{line}`). Leave blank to try VS Code (`code -g`) and fall back to your OS opener.",
-            )
-            .text_size(px(TEXT_SMALL_PX))
-            .text_color(tokens.text_muted),
+            Label::new(t(locale, TextKey::EditorHint))
+                .id("settings-editor-hint")
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
         )
-        .child(
-            div().flex().flex_row().justify_end().pt(px(6.0)).child({
-                let actions = actions.clone();
-                Button::new("settings-editor-save")
-                    .label("Save Editor Setting")
-                    .small()
-                    .primary()
-                    .on_click(move |_, window, cx| call(&actions.save, window, cx))
-            }),
-        )
+        .child(div().flex().flex_row().justify_end().pt(px(6.0)).child({
+            let actions = actions.clone();
+            Button::new("settings-editor-save")
+                .label(t(locale, TextKey::SaveEditor))
+                .small()
+                .primary()
+                .on_click(move |_, window, cx| call(&actions.save, window, cx))
+        }))
 }
 
-fn render_shortcuts_tab(tokens: &ThemeTokens) -> impl IntoElement {
+fn render_shortcuts_tab(locale: Locale, tokens: &ThemeTokens) -> impl IntoElement {
     let items = [
-        ("Send message", "Enter"),
-        ("Insert newline", "Shift+Enter"),
-        ("Search & Command Palette", "Ctrl+K"),
-        ("New chat", "Ctrl+N"),
-        ("Toggle sidebar", "Ctrl+B"),
-        ("Open Settings", "Ctrl+,"),
-        ("Stop active turn / Dismiss modal", "Esc"),
-        ("Slash commands in composer", "/"),
+        (t(locale, TextKey::ShortcutSend), "Enter"),
+        (t(locale, TextKey::ShortcutNewline), "Shift+Enter"),
+        (t(locale, TextKey::ShortcutSearch), "Ctrl+K"),
+        (t(locale, TextKey::ShortcutNewChat), "Ctrl+N"),
+        (t(locale, TextKey::ShortcutSidebar), "Ctrl+B"),
+        (t(locale, TextKey::ShortcutSettings), "Ctrl+,"),
+        (t(locale, TextKey::ShortcutStop), "Esc"),
+        (t(locale, TextKey::ShortcutSlash), "/"),
+        (t(locale, TextKey::ShortcutMention), "@"),
     ];
 
     let mut list = div()
@@ -775,7 +1043,8 @@ fn render_shortcuts_tab(tokens: &ThemeTokens) -> impl IntoElement {
         .flex_col()
         .gap(px(12.0))
         .child(
-            Label::new("Keyboard shortcuts & slash commands")
+            Label::new(t(locale, TextKey::ShortcutsTitle))
+                .id("settings-shortcuts-heading")
                 .text_size(px(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
         )
@@ -783,6 +1052,7 @@ fn render_shortcuts_tab(tokens: &ThemeTokens) -> impl IntoElement {
 }
 
 fn field(
+    key: &'static str,
     label: &'static str,
     input: &Entity<InputState>,
     tokens: &ThemeTokens,
@@ -795,7 +1065,7 @@ fn field(
         .min_w(px(0.0))
         .child(
             Label::new(label)
-                .id(SharedString::from(format!("settings-field-{label}")))
+                .id(SharedString::from(format!("settings-field-{key}")))
                 .text_size(px(TEXT_SMALL_PX))
                 .text_color(tokens.text_secondary),
         )
@@ -825,6 +1095,7 @@ mod tests {
             active_profile_id: Some("a".to_string()),
             profiles: vec![profile("a"), profile("b")],
             editor_command: None,
+            ..AppSettings::default()
         };
         assert_eq!(
             editing_profile(&settings, Some("b")).map(|profile| profile.id),
@@ -843,13 +1114,14 @@ mod tests {
     #[test]
     fn connection_line_reflects_state() {
         let tokens = ThemeTokens::for_mode(UiThemeMode::WarmDark);
-        let (text, _) = connection_line(&ConnectionTestState::Idle, &tokens);
+        let (text, _) = connection_line(Locale::En, &ConnectionTestState::Idle, &tokens);
         assert!(text.is_empty());
 
-        let (text, _) = connection_line(&ConnectionTestState::Testing, &tokens);
+        let (text, _) = connection_line(Locale::En, &ConnectionTestState::Testing, &tokens);
         assert!(text.contains("Testing"));
 
         let (text, _) = connection_line(
+            Locale::En,
             &ConnectionTestState::Succeeded {
                 message: "ok".to_string(),
                 latency_ms: 42,
@@ -860,11 +1132,18 @@ mod tests {
         assert!(text.contains("42 ms"));
 
         let (text, _) = connection_line(
+            Locale::En,
             &ConnectionTestState::Failed {
                 message: "bad key".to_string(),
             },
             &tokens,
         );
         assert_eq!(text, "bad key");
+
+        // The probing line follows the UI language.
+        let (en, _) = connection_line(Locale::En, &ConnectionTestState::Testing, &tokens);
+        let (zh, _) = connection_line(Locale::ZhCn, &ConnectionTestState::Testing, &tokens);
+        assert_ne!(en, zh);
+        assert_eq!(zh, t(Locale::ZhCn, TextKey::TestingConnection));
     }
 }

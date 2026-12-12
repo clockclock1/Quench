@@ -17,7 +17,7 @@ pub use worktree::{
 
 pub use error::ToolError;
 pub use registry::ToolRegistry;
-pub use sandbox::WorkspaceRoot;
+pub use sandbox::{WorkspaceRoot, list_workspace_files};
 pub use tool::{
     CommandOutputChunk, DiffPreview, OutputStream, StagedWrite, Tool, ToolContext, ToolOutput,
     ToolPreparation, ToolSpec,

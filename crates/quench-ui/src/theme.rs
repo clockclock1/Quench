@@ -44,9 +44,12 @@ pub const SEND_BUTTON_SIZE: f32 = 30.0;
 pub const APPROVAL_ACCENT_BAR_WIDTH: f32 = 3.0;
 /// Maximum scroll height for expanded inline approval diffs / previews.
 pub const APPROVAL_MAX_BODY_HEIGHT: f32 = 300.0;
-/// Maximum height for an expanded tool-call drawer.
-pub const TOOL_DRAWER_MAX_HEIGHT: f32 = 240.0;
+/// Maximum height for an expanded tool-call drawer. Tall enough that the arguments block and
+/// the console block behind it are both readable before the drawer itself has to scroll.
+pub const TOOL_DRAWER_MAX_HEIGHT: f32 = 420.0;
 
+/// Height cap for the scrollable console block inside an expanded `run_command` step row.
+pub const TOOL_CONSOLE_MAX_HEIGHT: f32 = 260.0;
 /// Corner radii.
 pub const COMPOSER_RADIUS: f32 = 18.0;
 pub const MODAL_RADIUS: f32 = 16.0;
@@ -66,6 +69,53 @@ pub const TEXT_MICRO_PX: f32 = 11.0;
 pub const TEXT_MONO_PX: f32 = 12.5;
 pub const ASSISTANT_LINE_HEIGHT_REMS: f32 = 1.65;
 pub const MONO_LINE_HEIGHT_REMS: f32 = 1.55;
+
+/// Reading text scale preference applied to timeline & code blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FontScale {
+    Compact,
+    #[default]
+    Default,
+    Comfortable,
+}
+
+impl FontScale {
+    /// Parses a stored font scale setting (`"compact"`, `"default"`, `"comfortable"`).
+    pub fn from_setting(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("compact") => Self::Compact,
+            Some(s) if s.eq_ignore_ascii_case("comfortable") => Self::Comfortable,
+            _ => Self::Default,
+        }
+    }
+
+    /// Persisted string key for `settings.json`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Default => "default",
+            Self::Comfortable => "comfortable",
+        }
+    }
+
+    /// Conversation body text size in px.
+    pub const fn body_px(self) -> f32 {
+        match self {
+            Self::Compact => 13.0,
+            Self::Default => TEXT_BODY_PX,
+            Self::Comfortable => 15.0,
+        }
+    }
+
+    /// Code block & diff text size in px.
+    pub const fn mono_px(self) -> f32 {
+        match self {
+            Self::Compact => 11.5,
+            Self::Default => TEXT_MONO_PX,
+            Self::Comfortable => 13.5,
+        }
+    }
+}
 
 /// Semantic palette hex codes (kept in `u32` so pure-Rust tests can assert exact contrast & values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,10 +356,15 @@ pub const fn palette_hex(mode: UiThemeMode) -> PaletteHex {
 
 /// Rich-text / Markdown [`TextViewStyle`] tuned for the warm Claude reading column.
 pub fn text_view_style(tokens: &ThemeTokens, gpui_theme: &Theme) -> TextViewStyle {
+    // `gpui-base` reserves 28px of top padding only when it draws its own
+    // language badge; supplying `code_block_actions` suppresses that badge and
+    // drops the inset to 14px, which lets the action chip overlap the first
+    // code line. Reserve the taller inset ourselves to keep the line clear.
     let code_block = StyleRefinement::default()
         .bg(tokens.surface_deep)
         .border_1()
         .border_color(tokens.border)
+        .pt(px(28.0))
         .rounded(px(CODE_BLOCK_RADIUS));
 
     TextViewStyle {

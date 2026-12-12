@@ -5185,7 +5185,7 @@ dependencies = [
 
 [[package]]
 name = "quench-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "quench-core",
@@ -5199,7 +5199,7 @@ dependencies = [
 
 [[package]]
 name = "quench-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5218,7 +5218,7 @@ dependencies = [
 
 [[package]]
 name = "quench-eval"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5235,7 +5235,7 @@ dependencies = [
 
 [[package]]
 name = "quench-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "dunce",
@@ -5256,7 +5256,7 @@ dependencies = [
 
 [[package]]
 name = "quench-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gpui-kit",

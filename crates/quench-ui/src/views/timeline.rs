@@ -25,26 +25,39 @@ use gpui_kit::{
     SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div, px, rems,
 };
 
+use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
 use crate::state::{NoticeLevel, TimelineItem, ToolCardStatus, tail_lines};
 use crate::theme::{
     ASSISTANT_LINE_HEIGHT_REMS, CONTENT_MAX_WIDTH, CONTENT_PX, ITEM_RADIUS, MESSAGE_GAP,
     MONO_LINE_HEIGHT_REMS, PILL_RADIUS, STEP_RADIUS, TEXT_BODY_PX, TEXT_MICRO_PX, TEXT_MONO_PX,
-    TEXT_SMALL_PX, TEXT_UI_PX, TOOL_DRAWER_MAX_HEIGHT, TOOL_ROW_HEIGHT, TOOL_STACK_GAP,
-    ThemeTokens, USER_BUBBLE_RADIUS, text_view_style,
+    TEXT_SMALL_PX, TEXT_UI_PX, TOOL_CONSOLE_MAX_HEIGHT, TOOL_DRAWER_MAX_HEIGHT, TOOL_ROW_HEIGHT,
+    TOOL_STACK_GAP, ThemeTokens, USER_BUBBLE_RADIUS, text_view_style,
 };
 use crate::views::status_color;
 
 /// Longest tool output rendered inside an expanded step row before display clamping.
 pub const MAX_RENDERED_OUTPUT_CHARS: usize = 16 * 1024;
 
+/// Picks the console text to show in an expanded `run_command` step row.
+///
+/// Live streaming fills `command_output`; a replayed session only carries the final
+/// `output`. Falling back keeps a restored conversation from rendering an empty console.
+pub fn console_text<'a>(command_output: &'a str, output: &'a str) -> &'a str {
+    if command_output.is_empty() {
+        output
+    } else {
+        command_output
+    }
+}
+
 /// Clamps a tool payload for display, appending a marker when it had to shrink.
-pub fn clamp_for_display(text: &str) -> String {
+pub fn clamp_for_display(text: &str, locale: Locale) -> String {
     if text.chars().count() <= MAX_RENDERED_OUTPUT_CHARS {
         return text.to_string();
     }
     let kept: String = text.chars().take(MAX_RENDERED_OUTPUT_CHARS).collect();
-    format!("{kept}\n… [display truncated]")
+    format!("{kept}\n… {}", i18n::t(locale, TextKey::DisplayTruncated))
 }
 
 /// Status pill text for a tool call.
@@ -75,11 +88,18 @@ fn tool_status_icon(status: ToolCardStatus, tokens: &ThemeTokens) -> impl IntoEl
 }
 
 /// Splits a tool invocation into `(Verb, target_summary)` for Claude Code style step rows.
-pub fn tool_verb_and_target(tool_name: &str, summary: &str) -> (&'static str, String) {
+///
+/// The verb follows the workbench language; the target stays verbatim (paths and
+/// commands are not translated).
+pub fn tool_verb_and_target(
+    locale: Locale,
+    tool_name: &str,
+    summary: &str,
+) -> (&'static str, String) {
     let clean = summary.trim();
     match tool_name {
         "read_file" => (
-            "Read",
+            i18n::t(locale, TextKey::TouchRead),
             if clean.is_empty() {
                 "file".to_string()
             } else {
@@ -87,7 +107,7 @@ pub fn tool_verb_and_target(tool_name: &str, summary: &str) -> (&'static str, St
             },
         ),
         "edit_file" => (
-            "Edit",
+            i18n::t(locale, TextKey::TouchEdit),
             if clean.is_empty() {
                 "file".to_string()
             } else {
@@ -95,7 +115,7 @@ pub fn tool_verb_and_target(tool_name: &str, summary: &str) -> (&'static str, St
             },
         ),
         "write_file" => (
-            "Write",
+            i18n::t(locale, TextKey::TouchWrite),
             if clean.is_empty() {
                 "file".to_string()
             } else {
@@ -103,7 +123,7 @@ pub fn tool_verb_and_target(tool_name: &str, summary: &str) -> (&'static str, St
             },
         ),
         "grep_search" => (
-            "Search",
+            i18n::t(locale, TextKey::TouchSearch),
             if clean.is_empty() {
                 "workspace".to_string()
             } else {
@@ -111,20 +131,23 @@ pub fn tool_verb_and_target(tool_name: &str, summary: &str) -> (&'static str, St
             },
         ),
         "run_command" => (
-            "Run",
+            i18n::t(locale, TextKey::TouchRun),
             if clean.is_empty() {
                 "command".to_string()
             } else {
                 truncate_chars(clean, 60)
             },
         ),
-        _ => ("Tool", truncate_chars(clean, 56)),
+        _ => (
+            i18n::t(locale, TextKey::TouchTool),
+            truncate_chars(clean, 56),
+        ),
     }
 }
 
-/// Formats a tool invocation as a concise Claude Code verb phrase (`Read runtime.rs`, `Run cargo test`).
-pub fn tool_verb_summary(tool_name: &str, summary: &str) -> String {
-    let (verb, target) = tool_verb_and_target(tool_name, summary);
+/// Formats a tool invocation as a concise verb phrase (`Read runtime.rs`, `运行 cargo test`).
+pub fn tool_verb_summary(locale: Locale, tool_name: &str, summary: &str) -> String {
+    let (verb, target) = tool_verb_and_target(locale, tool_name, summary);
     if matches!(
         tool_name,
         "read_file" | "edit_file" | "write_file" | "grep_search" | "run_command"
@@ -133,7 +156,7 @@ pub fn tool_verb_summary(tool_name: &str, summary: &str) -> String {
     } else if target.is_empty() {
         tool_name.to_string()
     } else {
-        format!("{tool_name} {target}")
+        format!("{verb} {target}")
     }
 }
 
@@ -201,6 +224,7 @@ type OpenFn = std::rc::Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
 type CodeCopyFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 
 struct TimelineRenderCtx<'a> {
+    locale: Locale,
     toggle: &'a ToggleFn,
     copy: &'a CopyFn,
     open: &'a OpenFn,
@@ -213,6 +237,7 @@ struct TimelineRenderCtx<'a> {
 /// Renders the centered virtualized conversation stream.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
+    locale: Locale,
     items: &[TimelineItem],
     state: Entity<MessageScrollerState>,
     copied_code_key: Option<String>,
@@ -252,6 +277,7 @@ pub fn render(
                     Some(TimelineItem::ToolCallCard { .. })
                 );
                 let ctx = TimelineRenderCtx {
+                    locale,
                     toggle: &toggle,
                     copy: &copy,
                     open: &open,
@@ -264,7 +290,9 @@ pub fn render(
             })
             .scrollbar(true)
             .jump_button(true)
-            .with_jump_button_renderer(|button| button.label("Scroll to bottom")),
+            .with_jump_button_renderer(move |button| {
+                button.label(i18n::t(locale, TextKey::ScrollToBottom))
+            }),
         )
         .into_any_element()
 }
@@ -276,6 +304,7 @@ fn render_item(
     next_is_tool: bool,
     ctx: &TimelineRenderCtx<'_>,
 ) -> gpui_kit::AnyElement {
+    let locale = ctx.locale;
     let toggle = ctx.toggle.clone();
     let copy = ctx.copy.clone();
     let open = ctx.open.clone();
@@ -312,7 +341,7 @@ fn render_item(
                     div().flex().flex_row().justify_end().child(
                         Button::new(SharedString::from(format!("copy-user-{index}")))
                             .icon(Icons::copy(12.0, tokens.text_muted))
-                            .label("Copy")
+                            .label(i18n::t(locale, TextKey::Copy))
                             .small()
                             .ghost()
                             .on_click(move |_, _, cx| copy_action(value.clone(), cx)),
@@ -383,7 +412,11 @@ fn render_item(
                             } else {
                                 Icons::copy(11.0, text_secondary)
                             })
-                            .label(if is_copied { "Copied" } else { "Copy" })
+                            .label(if is_copied {
+                                i18n::t(locale, TextKey::Copied)
+                            } else {
+                                i18n::t(locale, TextKey::Copy)
+                            })
                             .small()
                             .ghost()
                             .text_color(if is_copied { status_ok } else { text_secondary })
@@ -411,7 +444,7 @@ fn render_item(
             if streaming {
                 body = body.child(
                     div().flex().flex_row().items_center().gap(px(6.0)).child(
-                        Label::new("Streaming…")
+                        Label::new(SharedString::from(i18n::t(locale, TextKey::StreamingLabel)))
                             .text_size(px(TEXT_SMALL_PX))
                             .text_color(accent),
                     ),
@@ -421,7 +454,7 @@ fn render_item(
                     div().flex().flex_row().justify_start().child(
                         Button::new(SharedString::from(format!("copy-assistant-{index}")))
                             .icon(Icons::copy(12.0, text_muted))
-                            .label("Copy")
+                            .label(i18n::t(locale, TextKey::Copy))
                             .small()
                             .ghost()
                             .on_click(move |_, _, cx| copy_msg(value.clone(), cx)),
@@ -492,10 +525,9 @@ fn render_item(
             duration_ms,
             output,
             command_output,
-            command_output_truncated,
             ..
         } => {
-            let (verb, target) = tool_verb_and_target(&tool_name, &summary);
+            let (verb, target) = tool_verb_and_target(locale, &tool_name, &summary);
             let duration = format_duration(duration_ms);
             let open_target = file_path.clone().map(|path| (path, line));
             let card_id = call_id.clone();
@@ -556,7 +588,7 @@ fn render_item(
                                 .icon(Icons::external_link(12.0, tokens.text_secondary))
                                 .small()
                                 .ghost()
-                                .tooltip("Open in Editor")
+                                .tooltip(i18n::t(locale, TextKey::OpenInEditor))
                                 .on_click(move |_, window, cx| open(path.clone(), line, window, cx))
                         }))
                         .children((!duration.is_empty()).then(|| {
@@ -610,9 +642,12 @@ fn render_item(
                                 .pb(px(4.0))
                                 .child(Icons::terminal(12.0, tokens.accent))
                                 .child(
-                                    Label::new("Live output (last 12 lines)")
-                                        .text_size(px(TEXT_MICRO_PX))
-                                        .text_color(tokens.text_muted),
+                                    Label::new(SharedString::from(i18n::t(
+                                        locale,
+                                        TextKey::LiveOutputLabel,
+                                    )))
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted),
                                 ),
                         )
                         .child(
@@ -663,10 +698,13 @@ fn render_item(
                             .flex_col()
                             .gap(px(2.0))
                             .child(
-                                Label::new("Arguments")
-                                    .id(SharedString::from(format!("tool-args-lbl-{card_id}")))
-                                    .text_size(px(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted),
+                                Label::new(SharedString::from(i18n::t(
+                                    locale,
+                                    TextKey::ArgumentsLabel,
+                                )))
+                                .id(SharedString::from(format!("tool-args-lbl-{card_id}")))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted),
                             )
                             .child(
                                 TextView::markdown(
@@ -678,49 +716,59 @@ fn render_item(
                             ),
                     );
 
-                if !command_output.is_empty() {
-                    let mut streamed = clamp_for_display(&command_output);
-                    if command_output_truncated {
-                        streamed.push_str("\n… [console output limit reached]");
-                    }
+                let streamed = clamp_for_display(console_text(&command_output, &output), locale);
+                if !streamed.trim().is_empty() {
                     details = details.child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
                             .child(
-                                Label::new("Console")
-                                    .id(SharedString::from(format!("tool-con-lbl-{card_id}")))
-                                    .text_size(px(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted),
+                                Label::new(SharedString::from(i18n::t(
+                                    locale,
+                                    TextKey::ConsoleLabel,
+                                )))
+                                .id(SharedString::from(format!("tool-con-lbl-{card_id}")))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted),
                             )
                             .child(
-                                TextView::markdown(
-                                    ElementId::Name(format!("console-{call_id}").into()),
-                                    format!("```text\n{streamed}\n```"),
-                                )
-                                .style(rich_style.clone())
-                                .selectable(true),
+                                div()
+                                    .id(SharedString::from(format!("console-{call_id}")))
+                                    .w_full()
+                                    .max_h(px(TOOL_CONSOLE_MAX_HEIGHT))
+                                    .overflow_y_scroll()
+                                    .p(px(8.0))
+                                    .rounded(px(ITEM_RADIUS))
+                                    .bg(tokens.canvas)
+                                    .text_size(px(TEXT_MONO_PX))
+                                    .line_height(rems(MONO_LINE_HEIGHT_REMS))
+                                    .text_color(tokens.text_muted)
+                                    .whitespace_normal()
+                                    .child(SharedString::from(streamed)),
                             ),
                     );
                 }
 
-                if !output.trim().is_empty() {
+                if !command_output.is_empty() && !output.trim().is_empty() {
                     details = details.child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
                             .child(
-                                Label::new("Output")
-                                    .id(SharedString::from(format!("tool-out-lbl-{card_id}")))
-                                    .text_size(px(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted),
+                                Label::new(SharedString::from(i18n::t(
+                                    locale,
+                                    TextKey::OutputLabel,
+                                )))
+                                .id(SharedString::from(format!("tool-out-lbl-{card_id}")))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted),
                             )
                             .child(
                                 TextView::markdown(
                                     ElementId::Name(format!("result-{call_id}").into()),
-                                    format!("```text\n{}\n```", clamp_for_display(&output)),
+                                    format!("```text\n{}\n```", clamp_for_display(&output, locale)),
                                 )
                                 .style(rich_style)
                                 .selectable(true),
@@ -750,8 +798,7 @@ fn render_item(
             summary_preview,
             expanded,
         } => {
-            let pill_text =
-                format!("Context compacted · {before_messages} → {after_messages} messages");
+            let pill_text = i18n::fmt_compacted_pill(locale, before_messages, after_messages);
             let mut block = div()
                 .flex()
                 .flex_col()
@@ -838,16 +885,30 @@ mod tests {
 
     #[test]
     fn clamp_keeps_short_payloads_untouched() {
-        assert_eq!(clamp_for_display("hello"), "hello");
+        assert_eq!(clamp_for_display("hello", Locale::En), "hello");
     }
 
     #[test]
     fn clamp_truncates_long_payloads_with_a_marker() {
         let long = "x".repeat(MAX_RENDERED_OUTPUT_CHARS + 10);
-        let clamped = clamp_for_display(&long);
+        let clamped = clamp_for_display(&long, Locale::En);
         assert!(clamped.ends_with("[display truncated]"));
         assert!(clamped.chars().count() < long.chars().count() + 40);
         assert!(clamped.starts_with(&"x".repeat(MAX_RENDERED_OUTPUT_CHARS)));
+    }
+
+    #[test]
+    fn console_falls_back_to_the_finished_output_when_nothing_streamed() {
+        // A restored session has no streamed chunks, only the final tool output.
+        assert_eq!(console_text("", "5 passed"), "5 passed");
+    }
+
+    #[test]
+    fn console_prefers_the_live_stream_over_the_final_output() {
+        assert_eq!(
+            console_text("running 5 tests", "5 passed"),
+            "running 5 tests"
+        );
     }
 
     #[test]
@@ -858,23 +919,60 @@ mod tests {
     }
 
     #[test]
-    fn tool_verb_summary_renders_natural_claude_step_phrases() {
+    fn tool_verb_summary_renders_natural_step_phrases() {
         assert_eq!(
-            tool_verb_summary("read_file", "crates/quench-core/src/runtime.rs:1-40"),
+            tool_verb_summary(
+                Locale::En,
+                "read_file",
+                "crates/quench-core/src/runtime.rs:1-40"
+            ),
             "Read runtime.rs:1-40"
         );
         assert_eq!(
-            tool_verb_summary("edit_file", "Cargo.toml"),
+            tool_verb_summary(Locale::En, "edit_file", "Cargo.toml"),
             "Edit Cargo.toml"
         );
         assert_eq!(
-            tool_verb_summary("grep_search", "AgentEvent"),
+            tool_verb_summary(Locale::En, "grep_search", "AgentEvent"),
             "Search \"AgentEvent\""
         );
         assert_eq!(
-            tool_verb_summary("run_command", "cargo test --workspace"),
+            tool_verb_summary(Locale::En, "run_command", "cargo test --workspace"),
             "Run cargo test --workspace"
         );
+    }
+
+    #[test]
+    fn tool_step_verbs_follow_the_workbench_language() {
+        // The verb is localized; the command and path stay verbatim.
+        assert_eq!(
+            tool_verb_summary(Locale::ZhCn, "run_command", "cargo test"),
+            "运行 cargo test"
+        );
+        assert_eq!(
+            tool_verb_summary(Locale::ZhCn, "read_file", "src/lib.rs"),
+            "读取 lib.rs"
+        );
+        assert_eq!(
+            tool_verb_summary(Locale::ZhCn, "grep_search", "AgentEvent"),
+            "搜索 \"AgentEvent\""
+        );
+        assert_eq!(
+            tool_verb_summary(Locale::Ja, "run_command", "cargo test"),
+            "実行 cargo test"
+        );
+        // Every non-English locale must avoid the English verb.
+        for locale in crate::i18n::ALL_LOCALES {
+            if locale == Locale::En {
+                continue;
+            }
+            let text = tool_verb_summary(locale, "run_command", "cargo test");
+            assert!(
+                !text.starts_with("Run "),
+                "{locale:?} must not use the English verb: {text}"
+            );
+            assert!(text.contains("cargo test"), "{locale:?}: {text}");
+        }
     }
 
     #[test]

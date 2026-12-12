@@ -11,6 +11,7 @@
 
 pub mod app;
 pub mod bridge;
+pub mod i18n;
 pub mod icons;
 pub mod state;
 pub mod theme;
@@ -21,11 +22,13 @@ pub use app::{
     WINDOW_HEIGHT, WINDOW_TITLE, WINDOW_WIDTH, init, window_options,
 };
 pub use bridge::{BridgeCommand, BridgeEvent, RUNTIME_THREAD_NAME, TokioAgentBridge};
+pub use i18n::{LanguageSetting, Locale, TextKey, detect_system_locale, t};
 pub use icons::Icons;
 pub use state::{
     AppState, CommandAction, CommandItem, ConnectionTestState, DirtyDeletePrompt, FileTouchKind,
-    NoticeLevel, ReduceEffect, RetryNotice, SettingsTab, SidebarStatus, SlashCommand, TimelineItem,
-    ToolCardStatus, TouchedFile, UiThemeMode, WorkDrawerTab, WorkbenchEffect, WorkbenchState,
-    WorktreeMergeFeedback,
+    NoticeLevel, QueuedPrompt, ReduceEffect, RetryNotice, SettingsTab, SidebarStatus, SlashCommand,
+    TimelineItem, ToolCardStatus, TouchedFile, UiThemeMode, WorkDrawerTab, WorkbenchEffect,
+    WorkbenchState, WorktreeMergeFeedback, apply_at_mention, extract_at_mention,
+    format_prompt_with_attachments,
 };
-pub use theme::{ThemeTokens, apply_to_gpui, palette_hex};
+pub use theme::{FontScale, ThemeTokens, apply_to_gpui, palette_hex};

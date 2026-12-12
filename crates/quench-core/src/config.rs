@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::CoreError;
 
 /// Environment variable holding the OpenAI-compatible API base URL.
@@ -39,6 +41,32 @@ commands have been run successfully.\n\
 - Read before you write, prefer small precise edits, and prefer `grep_search` over guessing paths.\n\
 - When the work is genuinely complete, reply with a short summary of what changed and how it was verified.";
 
+/// High-level operating mode for an [`AgentRuntime`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentMode {
+    /// Normal read/write/execute coding loop respecting [`PermissionMode`].
+    #[default]
+    Agent,
+    /// Read-only planning mode: forbids file edits and shell execution.
+    Plan,
+    /// Autonomous multi-step goal mode with elevated step budget and auto execution.
+    Goal,
+}
+
+/// Approval policy applied to write and command tools outside [`AgentMode::Plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    /// Prompt the user before every file modification or shell command.
+    #[default]
+    Ask,
+    /// Auto-approve file writes/edits (`edit_file`, `write_file`), still ask before commands.
+    AcceptEdits,
+    /// Auto-approve both file modifications and shell commands.
+    Auto,
+}
+
 /// Configuration of one [`crate::runtime::AgentRuntime`].
 ///
 /// `Debug` redacts the API key so configurations can be logged safely.
@@ -60,6 +88,10 @@ pub struct AgentConfig {
     pub auto_compact_ratio: f32,
     /// System prompt prepended to every conversation.
     pub system_prompt: String,
+    /// Operating mode (`agent`, `plan`, or `goal`).
+    pub agent_mode: AgentMode,
+    /// Tool approval policy (`ask`, `accept-edits`, or `auto`).
+    pub permission_mode: PermissionMode,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -73,6 +105,8 @@ impl std::fmt::Debug for AgentConfig {
             .field("context_window_tokens", &self.context_window_tokens)
             .field("auto_compact_ratio", &self.auto_compact_ratio)
             .field("system_prompt", &self.system_prompt)
+            .field("agent_mode", &self.agent_mode)
+            .field("permission_mode", &self.permission_mode)
             .finish()
     }
 }
@@ -89,6 +123,8 @@ impl AgentConfig {
             context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
             auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            agent_mode: AgentMode::default(),
+            permission_mode: PermissionMode::default(),
         }
     }
 
@@ -166,6 +202,45 @@ impl AgentConfig {
     pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = prompt.into();
         self
+    }
+
+    /// Builder helper: overrides the operating mode.
+    pub fn with_agent_mode(mut self, mode: AgentMode) -> Self {
+        self.agent_mode = mode;
+        self
+    }
+
+    /// Builder helper: overrides the permission approval policy.
+    pub fn with_permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.permission_mode = mode;
+        self
+    }
+
+    /// Effective per-turn step ceiling after applying [`Self::agent_mode`].
+    pub fn effective_max_steps(&self) -> usize {
+        match self.agent_mode {
+            AgentMode::Goal => self.max_steps.max(40),
+            AgentMode::Agent | AgentMode::Plan => self.max_steps,
+        }
+    }
+
+    /// Effective system prompt sent to the LLM for [`Self::agent_mode`].
+    pub fn effective_system_prompt(&self) -> String {
+        match self.agent_mode {
+            AgentMode::Agent => self.system_prompt.clone(),
+            AgentMode::Plan => format!(
+                "{}\n\n[Plan Mode — Read-Only]\nYou are operating in read-only Plan mode. \
+                 Use `read_file` and `grep_search` to inspect the workspace and deliver a \
+                 concrete, step-by-step implementation plan. Do not call `edit_file`, \
+                 `write_file`, or `run_command`.",
+                self.system_prompt
+            ),
+            AgentMode::Goal => format!(
+                "{}\n\n[Goal Mode — Autonomous Execution]\nWork autonomously end-to-end \
+                 until the requested goal is implemented and verified with real tests or checks.",
+                self.system_prompt
+            ),
+        }
     }
 
     /// Returns the API key, or a [`CoreError::Config`] when it is empty.

@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 use quench_core::AgentState;
 
+use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::state::AppState;
 use crate::theme::{
@@ -25,15 +26,9 @@ use crate::theme::{
     ThemeTokens,
 };
 
-/// Human-readable label of a runtime state.
-pub fn state_label(state: AgentState) -> &'static str {
-    match state {
-        AgentState::Idle => "Idle",
-        AgentState::Thinking => "Thinking",
-        AgentState::AwaitingApproval => "Awaiting approval",
-        AgentState::ExecutingTool => "Executing tool",
-        AgentState::Cancelling => "Cancelling",
-    }
+/// Localized label of a runtime state.
+pub fn state_label(locale: Locale, state: AgentState) -> &'static str {
+    i18n::state_label(locale, state)
 }
 
 /// Low-saturation status colour for `state`.
@@ -138,6 +133,7 @@ fn short_tokens(tokens: u64) -> String {
 /// Renders the minimal 40px split integrated title/header bar.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
+    locale: Locale,
     session_title: &str,
     has_messages: bool,
     sidebar_collapsed: bool,
@@ -160,9 +156,10 @@ pub fn render(
     let show_context = should_show_context_pill(has_messages, context_ratio, usage);
     let visible_title = display_session_title(session_title, has_messages).map(str::to_string);
     let ctx_tip = format!(
-        "{context_tooltip} · {} · {} · Inspect & compact",
-        state_label(state),
-        usage.summary()
+        "{context_tooltip} · {} · {} · {}",
+        state_label(locale, state),
+        usage.summary(),
+        t(locale, TextKey::ContextWindowTitle)
     );
 
     let brand_group = div()
@@ -175,7 +172,7 @@ pub fn render(
                 .icon(Icons::sidebar(15.0, tokens.text_secondary))
                 .small()
                 .ghost()
-                .tooltip("Toggle sidebar (Ctrl+B)")
+                .tooltip(t(locale, TextKey::ToggleSidebarTip))
                 .on_click(move |_, window, cx| on_toggle_sidebar(window, cx)),
         )
         .child(
@@ -305,7 +302,7 @@ pub fn render(
                 .small()
                 .ghost()
                 .rounded(px(ITEM_RADIUS))
-                .tooltip("Search & Commands (Ctrl+K)")
+                .tooltip(t(locale, TextKey::SearchCommandsTip))
                 .on_click(move |_, window, cx| on_open_search(window, cx)),
         )
         .child(
@@ -322,7 +319,7 @@ pub fn render(
                         .small()
                         .ghost()
                         .rounded(px(ITEM_RADIUS))
-                        .tooltip("Toggle Worktree & Files drawer")
+                        .tooltip(t(locale, TextKey::ToggleDrawerTip))
                         .on_click(move |_, window, cx| on_toggle_drawer(window, cx)),
                 ),
         );
@@ -374,7 +371,7 @@ mod tests {
         ];
         let mut labels = Vec::new();
         for state in states {
-            let label = state_label(state);
+            let label = state_label(Locale::En, state);
             assert!(!label.is_empty());
             labels.push(label);
             let _ = state_color(state, &tokens);

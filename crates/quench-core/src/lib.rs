@@ -18,8 +18,9 @@ pub use compaction::{
     estimate_context_budget, estimate_message_tokens, find_safe_compaction_split,
 };
 pub use config::{
-    AgentConfig, DEFAULT_API_BASE, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS,
-    DEFAULT_MAX_STEPS, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT, ENV_API_BASE, ENV_API_KEY, ENV_MODEL,
+    AgentConfig, AgentMode, DEFAULT_API_BASE, DEFAULT_AUTO_COMPACT_RATIO,
+    DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_STEPS, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT,
+    ENV_API_BASE, ENV_API_KEY, ENV_MODEL, PermissionMode,
 };
 pub use conversation::{Conversation, Message, Role, ToolCall};
 pub use error::{CoreError, LlmError};
@@ -43,3 +44,13 @@ pub use worktree::{
     MergeStrategy, WorktreeDiffSummary, WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions,
     WorktreeMergeResult,
 };
+
+/// Lists workspace-relative paths inside `workspace`, respecting `.gitignore` and skipping `.git`.
+///
+/// Invalid or inaccessible directories return an empty list.
+pub fn list_workspace_files(workspace: &std::path::Path, query: &str, limit: usize) -> Vec<String> {
+    let Ok(root) = quench_tools::WorkspaceRoot::new(workspace) else {
+        return Vec::new();
+    };
+    quench_tools::list_workspace_files(&root, query, limit)
+}

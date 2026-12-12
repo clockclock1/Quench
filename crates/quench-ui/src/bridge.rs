@@ -16,10 +16,10 @@ use std::time::Duration;
 use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::settings::{SettingsStore, test_provider_connection};
 use quench_core::{
-    AgentConfig, AgentEvent, AgentRuntime, AppSettings, CoreError, FileSessionStore,
-    FileSettingsStore, ProviderProfile, SessionId, SessionMeta, SessionPersistence, SessionRecord,
-    SessionStore, UserCommand, WorktreeDiffSummary, WorktreeMergeOptions, WorktreeMergeResult,
-    mask_api_key, rebuild_conversation, worktree,
+    AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, CoreError, FileSessionStore,
+    FileSettingsStore, PermissionMode, ProviderProfile, SessionId, SessionMeta, SessionPersistence,
+    SessionRecord, SessionStore, UserCommand, WorktreeDiffSummary, WorktreeMergeOptions,
+    WorktreeMergeResult, mask_api_key, rebuild_conversation, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -105,6 +105,22 @@ pub enum BridgeCommand {
         /// Target session.
         session_id: SessionId,
     },
+    /// Update `agent_mode` and `permission_mode` on a live session without blocking UI.
+    UpdateSessionModes {
+        /// Target session.
+        session_id: SessionId,
+        /// Desired operating mode.
+        agent_mode: AgentMode,
+        /// Desired permission policy.
+        permission_mode: PermissionMode,
+    },
+    /// List sandboxed workspace files matching `query` for `@` mention autocomplete.
+    ListWorkspaceFiles {
+        /// Workspace to scan.
+        workspace: PathBuf,
+        /// Substring query typed after `@`.
+        query: String,
+    },
     /// Open a file in the user's editor; never blocks the UI.
     OpenInEditor {
         /// File to open.
@@ -169,6 +185,14 @@ pub enum BridgeEvent {
         /// Computed summary.
         summary: WorktreeDiffSummary,
     },
+    /// A [`BridgeCommand::QueryWorktreeDiff`] failed; the drawer shows the reason instead of
+    /// spinning on `DiffPending` forever.
+    WorktreeDiffFailed {
+        /// Session the failed query belongs to.
+        session_id: SessionId,
+        /// Human-readable failure reason.
+        message: String,
+    },
     /// Result of [`BridgeCommand::LoadSettings`].
     SettingsLoaded {
         /// Persisted (or environment seeded) settings.
@@ -208,6 +232,15 @@ pub enum BridgeEvent {
         /// Short `git status` output.
         status: String,
     },
+    /// The worktree being merged has uncommitted changes and auto-commit is off.
+    WorktreeMergeSourceDirty {
+        /// Session whose worktree was about to be merged.
+        session_id: SessionId,
+        /// Worktree path.
+        path: PathBuf,
+        /// Short `git status` output.
+        status: String,
+    },
     /// The merge aborted because of conflicting files.
     WorktreeMergeConflict {
         /// Session whose worktree was about to be merged.
@@ -225,6 +258,15 @@ pub enum BridgeEvent {
         session_id: SessionId,
         /// Forwarded event.
         event: AgentEvent,
+    },
+    /// Result of [`BridgeCommand::ListWorkspaceFiles`].
+    WorkspaceFilesListed {
+        /// Workspace that was scanned.
+        workspace: PathBuf,
+        /// Query string sent with the request.
+        query: String,
+        /// Matching relative paths inside `workspace`.
+        files: Vec<String>,
     },
     /// A background failure that is not tied to an agent turn.
     Error {
@@ -541,6 +583,34 @@ impl Worker {
                 self.send_agent_command(session_id, UserCommand::CompactConversation)
                     .await;
             }
+            BridgeCommand::UpdateSessionModes {
+                session_id,
+                agent_mode,
+                permission_mode,
+            } => {
+                self.base.agent_mode = agent_mode;
+                self.base.permission_mode = permission_mode;
+                if let Some(session) = self.sessions.get(&session_id) {
+                    let mut config = self.base.clone();
+                    config.workspace = session.workspace.clone();
+                    self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
+                        .await;
+                }
+            }
+            BridgeCommand::ListWorkspaceFiles { workspace, query } => {
+                let ws = workspace.clone();
+                let q = query.clone();
+                let files = tokio::task::spawn_blocking(move || {
+                    quench_core::list_workspace_files(&ws, &q, 12)
+                })
+                .await
+                .unwrap_or_default();
+                self.emit(BridgeEvent::WorkspaceFilesListed {
+                    workspace,
+                    query,
+                    files,
+                });
+            }
             BridgeCommand::Shutdown => return ControlFlow::Stop,
         }
         ControlFlow::Continue
@@ -758,20 +828,17 @@ impl Worker {
         let meta = match store_call(store, move |store| store.load_meta(&id)).await {
             Ok(Some(meta)) => meta,
             Ok(None) => {
-                self.report(Some(session_id), "session metadata is missing");
+                self.fail_worktree_diff(session_id, "session metadata is missing");
                 return;
             }
             Err(error) => {
-                self.report(Some(session_id), error.to_string());
+                self.fail_worktree_diff(session_id, error.to_string());
                 return;
             }
         };
         let (Some(path), Some(base_branch)) = (meta.worktree_path, meta.worktree_base_branch)
         else {
-            self.report(
-                Some(session_id),
-                "this session is not isolated in a worktree",
-            );
+            self.fail_worktree_diff(session_id, "this session is not isolated in a worktree");
             return;
         };
         match worktree_call(move || worktree::worktree_diff_summary(&path, &base_branch)).await {
@@ -779,8 +846,16 @@ impl Worker {
                 session_id,
                 summary,
             }),
-            Err(error) => self.report(Some(session_id), error.to_string()),
+            Err(error) => self.fail_worktree_diff(session_id, error.to_string()),
         }
+    }
+
+    /// Emits [`BridgeEvent::WorktreeDiffFailed`] so the drawer can stop showing `DiffPending`.
+    fn fail_worktree_diff(&self, session_id: SessionId, message: impl Into<String>) {
+        self.emit(BridgeEvent::WorktreeDiffFailed {
+            session_id,
+            message: message.into(),
+        });
     }
 
     async fn open_in_editor(&mut self, path: PathBuf, line: Option<u32>) {
@@ -911,6 +986,8 @@ impl Worker {
                 .with_context_window_tokens(profile.context_window_tokens)
                 .with_auto_compact_ratio(profile.auto_compact_ratio);
         }
+        self.base.agent_mode = settings.agent_mode;
+        self.base.permission_mode = settings.permission_mode;
         settings.needs_onboarding()
     }
 
@@ -1046,6 +1123,16 @@ impl Worker {
                     base_branch,
                     branch,
                     conflicts,
+                });
+            }
+            // `WorktreeDirty` means *this* worktree still has uncommitted changes. It gets a
+            // dedicated, localized branch instead of falling through to the English `Display` text
+            // of the tool error.
+            Err(CoreError::WorktreeDirty { path, status }) => {
+                self.emit(BridgeEvent::WorktreeMergeSourceDirty {
+                    session_id,
+                    path: PathBuf::from(path),
+                    status,
                 });
             }
             Err(error) => self.report(Some(session_id), error.to_string()),
@@ -1565,6 +1652,7 @@ mod tests {
                 auto_compact_ratio: 0.75,
             }],
             editor_command: Some("hx {path}:{line}".to_string()),
+            ..AppSettings::default()
         };
         bridge
             .send(BridgeCommand::SaveSettings {

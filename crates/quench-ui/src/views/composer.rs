@@ -1,12 +1,15 @@
 //! Floating 18px rounded input capsule centered at max-width 760px (740px on welcome).
 //!
-//! Upper layer: transparent, borderless multiline [`Textarea`] growing dynamically from 44px up
-//! to 180px (native IME candidate protection, `Enter` sends, `Shift+Enter` inserts a newline, `/`
-//! opens the inline slash-command menu).
-//! Lower 32px toolbar:
-//! - Left: lightweight workspace pill + model/profile pill (`gap-1.5`);
-//! - Right: strict 30×30 circular icon-only Send button (`Icons::send`) or rounded Stop square
-//!   (`Icons::stop`) with zero overflow text and clean bottom breathing room.
+//! Aligned with PI-Desktop & Claude Code Desktop:
+//! - Above capsule: queued follow-up prompts strip (Move-Up / Edit / Remove) + anchored popovers
+//!   (`/` slash commands, `@` workspace file mentions, Agent Mode, Permission Policy, Model);
+//! - Inside upper shell: removable attached-file pills + transparent auto-growing [`Textarea`]
+//!   (`44..=180` px) with native IME guard;
+//! - Lower 32px toolbar:
+//!   - Left: `[+]` attach files + Mode chip (`Agent` / `Plan` / `Goal`) + Permission chip
+//!     (`Ask` / `Accept Edits` / `Auto`) + Workspace directory pill;
+//!   - Right: inline Context `%` inspector pill (when non-zero) + Model chip + circular `Send` /
+//!     `Queue` (`↑`) and `Stop` (`■`) buttons.
 
 use std::rc::Rc;
 
@@ -15,23 +18,25 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::{
-    App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, SharedString,
+    App, Context, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
 };
-use quench_core::AppSettings;
+use quench_core::{AgentMode, AppSettings, PermissionMode};
 
+use crate::i18n::{Locale, TextKey, t};
 use crate::icons::Icons;
-use crate::state::{SlashCommand, matching_slash_commands};
+use crate::state::{QueuedPrompt, SlashCommand, matching_slash_commands_for_locale};
 use crate::theme::{
     CARD_RADIUS, COMPOSER_BOTTOM_MARGIN, COMPOSER_RADIUS, COMPOSER_TOOLBAR_HEIGHT,
     CONTENT_MAX_WIDTH, CONTENT_PX, ITEM_RADIUS, PILL_RADIUS, SEND_BUTTON_SIZE, TEXT_MICRO_PX,
     TEXT_MONO_PX, TEXT_SMALL_PX, ThemeTokens, WELCOME_MAX_WIDTH,
 };
+use crate::views::top_bar::context_percent_label;
 
 /// What the composer asks the app to do after one key or click.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerIntent {
-    /// Send the trimmed text.
+    /// Send (or queue while busy) the trimmed text.
     Send(String),
     /// Cancel the running turn.
     Stop,
@@ -69,7 +74,35 @@ pub fn dynamic_textarea_height(text: &str) -> f32 {
     ((total_lines as f32) * 22.0).clamp(44.0, 180.0)
 }
 
-/// Subscribes to the textarea and translates its events into [`ComposerIntent`]s.
+/// Localized label for an [`AgentMode`].
+pub fn agent_mode_label(locale: Locale, mode: AgentMode) -> &'static str {
+    match mode {
+        AgentMode::Agent => t(locale, TextKey::ModeAgent),
+        AgentMode::Plan => t(locale, TextKey::ModePlan),
+        AgentMode::Goal => t(locale, TextKey::ModeGoal),
+    }
+}
+
+/// Localized label for a [`PermissionMode`].
+pub fn permission_mode_label(locale: Locale, mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask => t(locale, TextKey::PermAsk),
+        PermissionMode::AcceptEdits => t(locale, TextKey::PermAcceptEdits),
+        PermissionMode::Auto => t(locale, TextKey::PermAuto),
+    }
+}
+
+/// Shortens a model identifier for the compact composer toolbar.
+///
+/// Provider prefixes such as `group/` carry no signal once the toolbar is tight, so the
+/// segment after the last `/` is kept. Very long ids are still ellipsized by the caller.
+pub fn compact_model_name(model: &str) -> &str {
+    match model.rsplit_once('/') {
+        Some((_, tail)) if !tail.is_empty() => tail,
+        _ => model,
+    }
+}
+/// Subscribes to the textarea and translates its events into [`ComposerIntent`]s and draft updates.
 pub fn subscribe(
     textarea: &Entity<TextareaState>,
     window: &Window,
@@ -87,15 +120,31 @@ pub fn subscribe(
                     gpui_kit::EntityInputHandler::marked_text_range(state, window, cx).is_some()
                 });
                 let text = state.read(cx).value().to_string();
-                let intent = enter_intent(&text, *secondary || *shift, ime_composing);
+                let blocked_mod = *secondary || *shift;
+                let has_attachments = !this.workbench().active_attachments().is_empty();
+                let intent = if !blocked_mod
+                    && !ime_composing
+                    && text.trim().is_empty()
+                    && has_attachments
+                {
+                    ComposerIntent::Send(String::new())
+                } else {
+                    enter_intent(&text, blocked_mod, ime_composing)
+                };
                 if matches!(intent, ComposerIntent::Send(_)) {
                     state.update(cx, |state, cx| {
                         state.set_value("", window, cx);
                     });
+                    this.on_composer_text_changed("", cx);
                 }
                 on_intent(this, intent, cx);
             }
-            InputEvent::Change | InputEvent::Focus | InputEvent::Blur => {
+            InputEvent::Change => {
+                let text = state.read(cx).value().to_string();
+                this.on_composer_text_changed(&text, cx);
+                cx.notify();
+            }
+            InputEvent::Focus | InputEvent::Blur => {
                 cx.notify();
             }
         },
@@ -105,14 +154,34 @@ pub fn subscribe(
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 type ProfileHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type SlashHandler = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
+type StringHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type AgentModeHandler = Rc<dyn Fn(AgentMode, &mut Window, &mut App)>;
+type PermissionModeHandler = Rc<dyn Fn(PermissionMode, &mut Window, &mut App)>;
+type QueueHandler = Rc<dyn Fn(u64, &mut Window, &mut App)>;
 
 /// Actions emitted by the floating composer capsule.
 #[derive(Clone, Default)]
 pub struct ComposerActions {
-    /// Primary Send / Stop button click.
+    /// Primary Send (idle) / Queue (busy) button click.
     pub primary: Option<Handler>,
+    /// Stop button click while busy.
+    pub stop: Option<Handler>,
+    /// `[+]` file attachment picker button.
+    pub attach_files: Option<Handler>,
+    /// Removes one staged attachment pill.
+    pub remove_attachment: Option<StringHandler>,
+    /// Opens / closes Agent Mode popover.
+    pub toggle_mode_menu: Option<Handler>,
+    /// Selects an Agent Mode (`Agent`, `Plan`, `Goal`).
+    pub select_agent_mode: Option<AgentModeHandler>,
+    /// Opens / closes Permission Policy popover.
+    pub toggle_permission_menu: Option<Handler>,
+    /// Selects a Permission Policy (`Ask`, `AcceptEdits`, `Auto`).
+    pub select_permission_mode: Option<PermissionModeHandler>,
     /// Workspace capsule click (opens directory picker).
     pub switch_workspace: Option<Handler>,
+    /// Context `%` inline pill click (toggles Context Inspector).
+    pub toggle_context_inspector: Option<Handler>,
     /// Model capsule click (toggles quick profile switcher).
     pub toggle_model_menu: Option<Handler>,
     /// Quick-selects a saved provider profile from the popover.
@@ -121,6 +190,53 @@ pub struct ComposerActions {
     pub open_settings: Option<Handler>,
     /// Runs a slash command chosen from the `/` autocomplete popup.
     pub run_slash_command: Option<SlashHandler>,
+    /// Inserts one `@path` picked from the file mention popup.
+    pub pick_mention: Option<StringHandler>,
+    /// Promotes a queued prompt one position closer to the front.
+    pub promote_queued: Option<QueueHandler>,
+    /// Restores a queued prompt back into the draft textarea.
+    pub edit_queued: Option<QueueHandler>,
+    /// Discards a queued prompt.
+    pub remove_queued: Option<QueueHandler>,
+    /// Moves a queued prompt one position further back.
+    pub demote_queued: Option<QueueHandler>,
+    /// Sends a queued prompt immediately, pre-empting the current turn.
+    pub send_queued_now: Option<QueueHandler>,
+}
+
+/// Snapshot of state rendered inside [`render`].
+pub struct ComposerProps<'a> {
+    pub locale: Locale,
+    pub textarea: Entity<TextareaState>,
+    pub draft_text: &'a str,
+    pub busy: bool,
+    pub focused: bool,
+    pub centered_welcome: bool,
+    pub workspace_name: &'a str,
+    pub workspace_full_path: &'a str,
+    pub model_name: &'a str,
+    pub settings: &'a AppSettings,
+    pub agent_mode: AgentMode,
+    pub permission_mode: PermissionMode,
+    pub mode_menu_open: bool,
+    pub permission_menu_open: bool,
+    pub model_menu_open: bool,
+    pub attachments: &'a [String],
+    pub queued_prompts: &'a [QueuedPrompt],
+    pub mention_query: Option<&'a str>,
+    pub mention_candidates: &'a [String],
+    /// Highlighted row in the `@` mention popover.
+    pub mention_selected: usize,
+    /// Highlighted row in the `/` slash command popover.
+    pub slash_selected: usize,
+    pub show_context_pill: bool,
+    pub context_ratio: f32,
+    pub retrying: Option<String>,
+    /// Set when the user dismissed the autocomplete panel with `Esc`.
+    pub completion_dismissed: bool,
+    /// True when the composer is too narrow for the full toolbar; the workspace
+    /// and model chips then collapse to icons so nothing is clipped.
+    pub compact_toolbar: bool,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -129,33 +245,92 @@ fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Renders the floating 760px composer capsule.
-///
-/// When `centered_welcome` is `true`, bottom margin is omitted and max width narrows to `740px`
-/// so the empty-state screen centers the capsule cleanly inside the canvas.
-#[allow(clippy::too_many_arguments)]
+fn mode_icon(mode: AgentMode, color: Hsla) -> gpui_kit::component::Icon {
+    match mode {
+        AgentMode::Agent => Icons::bot(13.0, color),
+        AgentMode::Plan => Icons::compass(13.0, color),
+        AgentMode::Goal => Icons::target(13.0, color),
+    }
+}
+
+fn permission_icon(perm: PermissionMode, color: Hsla) -> gpui_kit::component::Icon {
+    match perm {
+        PermissionMode::Ask => Icons::shield(13.0, color),
+        PermissionMode::AcceptEdits => Icons::shield_check(13.0, color),
+        PermissionMode::Auto => Icons::zap(13.0, color),
+    }
+}
+
+/// Footer hint shown under an open autocomplete panel: `Tab to accept · Esc to ignore`.
+fn completion_hint(locale: Locale, tokens: &ThemeTokens) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .px(px(8.0))
+        .pt(px(4.0))
+        .child(
+            Label::new(t(locale, TextKey::SuggestionHint))
+                .id("completion-hint-label")
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(tokens.text_muted),
+        )
+}
+
+/// Renders the floating 760px composer capsule with PI-Desktop toolbar, queue, and popovers.
 pub fn render(
-    textarea: Entity<TextareaState>,
-    draft_text: &str,
-    busy: bool,
-    focused: bool,
-    centered_welcome: bool,
-    workspace_name: &str,
-    workspace_full_path: &str,
-    model_name: &str,
-    settings: &AppSettings,
-    model_menu_open: bool,
-    retrying: Option<String>,
+    props: ComposerProps<'_>,
     actions: ComposerActions,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let ComposerProps {
+        locale,
+        textarea,
+        draft_text,
+        busy,
+        focused,
+        centered_welcome,
+        workspace_name,
+        workspace_full_path,
+        model_name,
+        settings,
+        agent_mode,
+        permission_mode,
+        mode_menu_open,
+        permission_menu_open,
+        model_menu_open,
+        attachments,
+        queued_prompts,
+        mention_query,
+        mention_candidates,
+        mention_selected,
+        slash_selected,
+        show_context_pill,
+        context_ratio,
+        retrying,
+        completion_dismissed,
+        compact_toolbar,
+    } = props;
+
     let actions = Rc::new(actions);
-    let has_text = !draft_text.trim().is_empty();
+    let has_payload = !draft_text.trim().is_empty() || !attachments.is_empty();
     let textarea_h = dynamic_textarea_height(draft_text);
-    let slash_matches: Vec<SlashCommand> = if !busy && !model_menu_open {
-        matching_slash_commands(draft_text)
+    let any_picker_open = model_menu_open || mode_menu_open || permission_menu_open;
+    let slash_matches: Vec<SlashCommand> = if !busy && !any_picker_open && !completion_dismissed {
+        matching_slash_commands_for_locale(locale, draft_text)
     } else {
         Vec::new()
+    };
+    let show_mention_popover = mention_query.is_some()
+        && !completion_dismissed
+        && !any_picker_open
+        && slash_matches.is_empty();
+
+    let effective_perm = if agent_mode == AgentMode::Goal {
+        PermissionMode::Auto
+    } else {
+        permission_mode
     };
 
     let border_color = if focused {
@@ -164,95 +339,527 @@ pub fn render(
         tokens.border
     };
 
-    let primary_btn = if busy {
-        let actions = actions.clone();
-        Button::new("stop")
-            .secondary()
-            .outline()
-            .icon(Icons::stop(11.0, tokens.stop_fg))
-            .rounded(px(ITEM_RADIUS))
-            .w(px(SEND_BUTTON_SIZE))
-            .h(px(SEND_BUTTON_SIZE))
-            .tooltip("Stop (Esc)")
-            .accessibility_label("Stop")
-            .on_click(move |_, window, cx| call(&actions.primary, window, cx))
-            .into_any_element()
-    } else if has_text {
-        let actions = actions.clone();
-        Button::new("send")
-            .primary()
-            .icon(Icons::send(14.0, tokens.accent_fg))
-            .rounded(px(SEND_BUTTON_SIZE / 2.0))
-            .w(px(SEND_BUTTON_SIZE))
-            .h(px(SEND_BUTTON_SIZE))
-            .tooltip("Send (Enter)")
-            .accessibility_label("Send")
-            .on_click(move |_, window, cx| call(&actions.primary, window, cx))
-            .into_any_element()
-    } else {
-        div()
-            .id("send-idle")
-            .flex_none()
+    // ── Queued prompts strip above popovers/capsule ──────────────────────
+    let queued_strip = (!queued_prompts.is_empty()).then(|| {
+        let mut strip = div()
+            .id("composer-queued-strip")
             .flex()
-            .items_center()
-            .justify_center()
-            .size(px(SEND_BUTTON_SIZE))
-            .rounded_full()
-            .bg(tokens.accent.opacity(0.32))
-            .child(Icons::send(14.0, tokens.accent_fg.opacity(0.65)))
-            .into_any_element()
-    };
+            .flex_col()
+            .gap(px(4.0))
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(CARD_RADIUS))
+            .bg(tokens.surface_deep)
+            .border_1()
+            .border_color(tokens.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(4.0))
+                    .child(Icons::layers(12.0, tokens.accent))
+                    .child(
+                        Label::new(SharedString::from(format!(
+                            "{} ({})",
+                            t(locale, TextKey::QueuedPromptsLabel),
+                            queued_prompts.len()
+                        )))
+                        .id("queued-header-label")
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_secondary),
+                    ),
+            );
 
+        for (idx, item) in queued_prompts.iter().enumerate() {
+            let item_id = item.id;
+            let mut summary = if item.text.trim().is_empty() {
+                t(locale, TextKey::EmptyDraftAttachmentLabel).to_string()
+            } else {
+                item.text.replace('\n', " ")
+            };
+            if !item.attachments.is_empty() {
+                summary.push_str(&format!("  [+{}]", item.attachments.len()));
+            }
+            let promote_ref = actions.clone();
+            let demote_ref = actions.clone();
+            let send_ref = actions.clone();
+            let edit_ref = actions.clone();
+            let remove_ref = actions.clone();
+            strip = strip.child(
+                div()
+                    .id(SharedString::from(format!("queued-row-{item_id}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(tokens.surface)
+                    .child(
+                        div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                            Label::new(SharedString::from(summary))
+                                .id(SharedString::from(format!("queued-text-{item_id}")))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_primary),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .children((idx > 0).then(|| {
+                                Button::new(SharedString::from(format!("queued-up-{item_id}")))
+                                    .icon(Icons::arrow_up(11.0, tokens.text_secondary))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(t(locale, TextKey::MoveQueuedUpTip))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &promote_ref.promote_queued {
+                                            cb(item_id, window, cx);
+                                        }
+                                    })
+                            }))
+                            .children((idx + 1 < queued_prompts.len()).then(|| {
+                                Button::new(SharedString::from(format!("queued-down-{item_id}")))
+                                    .icon(Icons::arrow_down(11.0, tokens.text_secondary))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(t(locale, TextKey::MoveQueuedDownTip))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &demote_ref.demote_queued {
+                                            cb(item_id, window, cx);
+                                        }
+                                    })
+                            }))
+                            .child(
+                                Button::new(SharedString::from(format!("queued-send-{item_id}")))
+                                    .icon(Icons::send(11.0, tokens.accent))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(t(locale, TextKey::SendQueuedNowTip))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &send_ref.send_queued_now {
+                                            cb(item_id, window, cx);
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("queued-edit-{item_id}")))
+                                    .icon(Icons::pencil(11.0, tokens.text_secondary))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(t(locale, TextKey::EditQueuedTip))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &edit_ref.edit_queued {
+                                            cb(item_id, window, cx);
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("queued-del-{item_id}")))
+                                    .icon(Icons::close(11.0, tokens.text_muted))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(t(locale, TextKey::RemoveQueuedTip))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &remove_ref.remove_queued {
+                                            cb(item_id, window, cx);
+                                        }
+                                    }),
+                            ),
+                    ),
+            );
+        }
+
+        strip
+    });
+
+    // ── Anchored popovers above shell ────────────────────────────────────
     let slash_popover = (!slash_matches.is_empty()).then(|| {
+        let rows = slash_matches.len();
+        let highlighted = slash_selected.min(rows - 1);
         let mut menu = div()
             .id("composer-slash-popover")
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .w(px(380.0))
+            .w_full()
             .p(px(6.0))
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
             .border_1()
             .border_color(tokens.border);
 
-        for cmd in slash_matches {
+        for (idx, cmd) in slash_matches.into_iter().enumerate() {
             let actions_ref = actions.clone();
             let hover_bg = tokens.hover;
+            let active_bg = tokens.active;
+            let row_bg = (idx == highlighted).then_some(active_bg);
             let cmd_name = cmd.name;
+            let mut row = div()
+                .id(SharedString::from(format!("slash-{cmd_name}")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(ITEM_RADIUS))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &actions_ref.run_slash_command {
+                        cb(cmd_name, window, cx);
+                    }
+                });
+            row = match row_bg {
+                Some(bg) => row.bg(bg),
+                None => row.hover(move |s| s.bg(hover_bg)),
+            };
+            menu = menu.child(
+                row.child(
+                    Label::new(cmd.name)
+                        .id(SharedString::from(format!("slash-name-{cmd_name}")))
+                        .text_size(px(TEXT_MONO_PX))
+                        .text_color(tokens.accent),
+                )
+                .child(
+                    div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                        Label::new(cmd.description)
+                            .id(SharedString::from(format!("slash-desc-{cmd_name}")))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_muted),
+                    ),
+                ),
+            );
+        }
+
+        menu = menu.child(completion_hint(locale, tokens));
+        div().flex().flex_row().justify_start().w_full().child(menu)
+    });
+
+    let mention_popover = show_mention_popover.then(|| {
+        let query_label = mention_query.unwrap_or_default();
+        let mut menu = div()
+            .id("composer-mention-popover")
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .w_full()
+            .max_h(px(230.0))
+            .overflow_y_scroll()
+            .p(px(6.0))
+            .rounded(px(CARD_RADIUS))
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border)
+            .child(
+                div().px(px(8.0)).py(px(4.0)).child(
+                    Label::new(SharedString::from(format!(
+                        "{} @{}",
+                        t(locale, TextKey::MentionFilesHeader),
+                        query_label
+                    )))
+                    .id("mention-header-label")
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted),
+                ),
+            );
+
+        if mention_candidates.is_empty() {
+            menu = menu.child(
+                div().px(px(8.0)).py(px(6.0)).child(
+                    Label::new(t(locale, TextKey::MentionNoMatches))
+                        .id("mention-empty-label")
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_muted),
+                ),
+            );
+        } else {
+            let rows = mention_candidates.len().min(12);
+            let highlighted = mention_selected.min(rows - 1);
+            for (idx, rel_path) in mention_candidates.iter().take(12).enumerate() {
+                let actions_ref = actions.clone();
+                let picked = rel_path.clone();
+                let hover_bg = tokens.hover;
+                let active_bg = tokens.active;
+                let row_bg = (idx == highlighted).then_some(active_bg);
+                let mut row = div()
+                    .id(SharedString::from(format!("mention-row-{idx}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &actions_ref.pick_mention {
+                            cb(picked.clone(), window, cx);
+                        }
+                    });
+                row = match row_bg {
+                    Some(bg) => row.bg(bg),
+                    None => row.hover(move |s| s.bg(hover_bg)),
+                };
+                menu = menu.child(
+                    row.child(Icons::file(12.0, tokens.text_secondary)).child(
+                        div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                            Label::new(SharedString::from(rel_path.clone()))
+                                .id(SharedString::from(format!("mention-path-{idx}")))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_MONO_PX))
+                                .text_color(tokens.text_primary),
+                        ),
+                    ),
+                );
+            }
+        }
+
+        menu = menu.child(completion_hint(locale, tokens));
+        div().flex().flex_row().justify_start().w_full().child(menu)
+    });
+
+    let mode_popover = mode_menu_open.then(|| {
+        let modes = [
+            (AgentMode::Agent, TextKey::ModeAgent, TextKey::ModeAgentDesc),
+            (AgentMode::Plan, TextKey::ModePlan, TextKey::ModePlanDesc),
+            (AgentMode::Goal, TextKey::ModeGoal, TextKey::ModeGoalDesc),
+        ];
+        let mut menu = div()
+            .id("composer-mode-popover")
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .w(px(300.0))
+            .p(px(6.0))
+            .rounded(px(CARD_RADIUS))
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border)
+            .child(
+                div().px(px(8.0)).py(px(3.0)).child(
+                    Label::new(t(locale, TextKey::ModeLabel))
+                        .id("mode-popover-title")
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted),
+                ),
+            );
+        for (idx, (mode, name_key, desc_key)) in modes.into_iter().enumerate() {
+            let selected = agent_mode == mode;
+            let hover_bg = tokens.hover;
+            let row_bg = if selected {
+                tokens.active
+            } else {
+                tokens.surface
+            };
+            let actions_ref = actions.clone();
             menu = menu.child(
                 div()
-                    .id(SharedString::from(format!("slash-{cmd_name}")))
+                    .id(SharedString::from(format!("mode-opt-{idx}")))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
-                    .h(px(30.0))
+                    .gap(px(8.0))
                     .px(px(8.0))
+                    .py(px(6.0))
                     .rounded(px(ITEM_RADIUS))
+                    .bg(row_bg)
                     .hover(move |s| s.bg(hover_bg))
                     .cursor_pointer()
                     .on_click(move |_, window, cx| {
-                        if let Some(cb) = &actions_ref.run_slash_command {
-                            cb(cmd_name, window, cx);
+                        if let Some(cb) = &actions_ref.select_agent_mode {
+                            cb(mode, window, cx);
                         }
                     })
                     .child(
-                        Label::new(cmd.name)
-                            .id(SharedString::from(format!("slash-name-{cmd_name}")))
-                            .text_size(px(TEXT_MONO_PX))
-                            .text_color(tokens.accent),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(mode_icon(
+                                mode,
+                                if selected {
+                                    tokens.accent
+                                } else {
+                                    tokens.text_secondary
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        Label::new(t(locale, name_key))
+                                            .id(SharedString::from(format!("mode-name-{idx}")))
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_color(tokens.text_primary),
+                                    )
+                                    .child(
+                                        Label::new(t(locale, desc_key))
+                                            .id(SharedString::from(format!("mode-desc-{idx}")))
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .text_size(px(TEXT_MICRO_PX))
+                                            .text_color(tokens.text_muted),
+                                    ),
+                            ),
                     )
-                    .child(
-                        Label::new(cmd.description)
-                            .id(SharedString::from(format!("slash-desc-{cmd_name}")))
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_muted),
-                    ),
+                    .children(selected.then(|| Icons::check(13.0, tokens.accent))),
             );
         }
+        div().flex().flex_row().justify_start().w_full().child(menu)
+    });
 
+    let permission_popover = permission_menu_open.then(|| {
+        let locked = agent_mode == AgentMode::Goal;
+        let perms = [
+            (PermissionMode::Ask, TextKey::PermAsk, TextKey::PermAskDesc),
+            (
+                PermissionMode::AcceptEdits,
+                TextKey::PermAcceptEdits,
+                TextKey::PermAcceptEditsDesc,
+            ),
+            (
+                PermissionMode::Auto,
+                TextKey::PermAuto,
+                TextKey::PermAutoDesc,
+            ),
+        ];
+        let mut menu = div()
+            .id("composer-permission-popover")
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .w(px(310.0))
+            .p(px(6.0))
+            .rounded(px(CARD_RADIUS))
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border)
+            .child(
+                div().px(px(8.0)).py(px(3.0)).child(
+                    Label::new(t(locale, TextKey::PermissionLabel))
+                        .id("perm-popover-title")
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted),
+                ),
+            );
+        if locked {
+            menu = menu.child(
+                div().px(px(8.0)).py(px(4.0)).child(
+                    Label::new(t(locale, TextKey::PermLockedInGoal))
+                        .id("perm-locked-banner")
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.status_approval),
+                ),
+            );
+        }
+        for (idx, (perm, name_key, desc_key)) in perms.into_iter().enumerate() {
+            let selected = effective_perm == perm;
+            let hover_bg = tokens.hover;
+            let row_bg = if selected {
+                tokens.active
+            } else {
+                tokens.surface
+            };
+            let actions_ref = actions.clone();
+            let mut row = div()
+                .id(SharedString::from(format!("perm-opt-{idx}")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(ITEM_RADIUS))
+                .bg(row_bg)
+                .opacity(if locked { 0.55 } else { 1.0 });
+            if !locked {
+                row = row
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &actions_ref.select_permission_mode {
+                            cb(perm, window, cx);
+                        }
+                    });
+            }
+            menu = menu.child(
+                row.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(permission_icon(
+                            perm,
+                            if selected {
+                                tokens.accent
+                            } else {
+                                tokens.text_secondary
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    Label::new(t(locale, name_key))
+                                        .id(SharedString::from(format!("perm-name-{idx}")))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .text_size(px(TEXT_SMALL_PX))
+                                        .text_color(tokens.text_primary),
+                                )
+                                .child(
+                                    Label::new(t(locale, desc_key))
+                                        .id(SharedString::from(format!("perm-desc-{idx}")))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .text_size(px(TEXT_MICRO_PX))
+                                        .text_color(tokens.text_muted),
+                                ),
+                        ),
+                )
+                .children(selected.then(|| Icons::check(13.0, tokens.accent))),
+            );
+        }
         div().flex().flex_row().justify_start().w_full().child(menu)
     });
 
@@ -262,7 +869,7 @@ pub fn render(
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .w(px(268.0))
+            .w(px(280.0))
             .p(px(6.0))
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
@@ -300,19 +907,21 @@ pub fn render(
                         }
                     })
                     .child(
-                        Label::new(SharedString::from(format!(
-                            "{} · {}",
-                            profile.name, profile.model
-                        )))
-                        .id(SharedString::from(format!(
-                            "quick-profile-label-{}",
-                            profile.id
-                        )))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_primary),
+                        div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                            Label::new(SharedString::from(format!(
+                                "{} · {}",
+                                profile.name, profile.model
+                            )))
+                            .id(SharedString::from(format!(
+                                "quick-profile-label-{}",
+                                profile.id
+                            )))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_primary),
+                        ),
                     )
                     .children(selected.then(|| Icons::check(13.0, tokens.accent))),
             );
@@ -321,7 +930,8 @@ pub fn render(
         if settings.profiles.is_empty() {
             menu = menu.child(
                 div().px(px(8.0)).py(px(4.0)).child(
-                    Label::new("No saved profiles yet")
+                    Label::new(t(locale, TextKey::NoSavedProfilesYet))
+                        .id("quick-profile-empty")
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_muted),
                 ),
@@ -333,15 +943,177 @@ pub fn render(
             .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(tokens.border))
             .child(
                 Button::new("quick-open-settings")
-                    .label("Manage providers…")
+                    .label(t(locale, TextKey::ManageModelsInSettings))
                     .small()
                     .ghost()
                     .w_full()
                     .on_click(move |_, window, cx| call(&actions_ref.open_settings, window, cx)),
             );
 
-        div().flex().flex_row().justify_start().w_full().child(menu)
+        div().flex().flex_row().justify_end().w_full().child(menu)
     });
+
+    // ── Primary right-side action button(s) ──────────────────────────────
+    let right_actions = if busy {
+        let stop_actions = actions.clone();
+        let stop_btn = Button::new("stop")
+            .secondary()
+            .outline()
+            .icon(Icons::stop(11.0, tokens.stop_fg))
+            .rounded(px(ITEM_RADIUS))
+            .w(px(SEND_BUTTON_SIZE))
+            .h(px(SEND_BUTTON_SIZE))
+            .tooltip(t(locale, TextKey::StopTip))
+            .accessibility_label("Stop")
+            .on_click(move |_, window, cx| call(&stop_actions.stop, window, cx));
+
+        let mut group = div().flex().flex_row().items_center().gap(px(4.0));
+        if has_payload {
+            let queue_actions = actions.clone();
+            group = group.child(
+                Button::new("queue-prompt")
+                    .primary()
+                    .icon(Icons::send(14.0, tokens.accent_fg))
+                    .rounded(px(SEND_BUTTON_SIZE / 2.0))
+                    .w(px(SEND_BUTTON_SIZE))
+                    .h(px(SEND_BUTTON_SIZE))
+                    .tooltip(t(locale, TextKey::QueuePromptTip))
+                    .accessibility_label("Queue")
+                    .on_click(move |_, window, cx| call(&queue_actions.primary, window, cx)),
+            );
+        }
+        group.child(stop_btn).into_any_element()
+    } else if has_payload {
+        let actions_ref = actions.clone();
+        Button::new("send")
+            .primary()
+            .icon(Icons::send(14.0, tokens.accent_fg))
+            .rounded(px(SEND_BUTTON_SIZE / 2.0))
+            .w(px(SEND_BUTTON_SIZE))
+            .h(px(SEND_BUTTON_SIZE))
+            .tooltip(t(locale, TextKey::SendTip))
+            .accessibility_label("Send")
+            .on_click(move |_, window, cx| call(&actions_ref.primary, window, cx))
+            .into_any_element()
+    } else {
+        div()
+            .id("send-idle")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(SEND_BUTTON_SIZE))
+            .rounded_full()
+            .bg(tokens.accent.opacity(0.32))
+            .child(Icons::send(14.0, tokens.accent_fg.opacity(0.65)))
+            .into_any_element()
+    };
+
+    // ── Attachment pills inside shell ────────────────────────────────────
+    let attachment_strip = (!attachments.is_empty()).then(|| {
+        let mut strip = div()
+            .id("composer-attachment-strip")
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .w_full();
+
+        for (idx, path) in attachments.iter().enumerate() {
+            let actions_ref = actions.clone();
+            let path_owned = path.clone();
+            let short = std::path::Path::new(path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| path.clone());
+            strip = strip.child(
+                div()
+                    .id(SharedString::from(format!("att-pill-{idx}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(24.0))
+                    .pl(px(8.0))
+                    .pr(px(4.0))
+                    .rounded(px(PILL_RADIUS))
+                    .bg(tokens.surface_deep)
+                    .border_1()
+                    .border_color(tokens.border)
+                    .child(Icons::file(11.0, tokens.text_secondary))
+                    .child(
+                        Label::new(SharedString::from(short))
+                            .id(SharedString::from(format!("att-name-{idx}")))
+                            .max_w(px(180.0))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_primary),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("att-remove-{idx}")))
+                            .icon(Icons::close(10.0, tokens.text_muted))
+                            .xsmall()
+                            .ghost()
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &actions_ref.remove_attachment {
+                                    cb(path_owned.clone(), window, cx);
+                                }
+                            }),
+                    ),
+            );
+        }
+
+        strip
+    });
+
+    // ── Context pill button inline in right toolbar ──────────────────────
+    let ctx_pct_text = context_percent_label(context_ratio);
+    let context_chip = show_context_pill.then(|| {
+        let actions_ref = actions.clone();
+        let dot_color = if context_ratio >= 0.8 {
+            tokens.status_approval
+        } else {
+            tokens.accent
+        };
+        Button::new("composer-context-chip")
+            .small()
+            .ghost()
+            .h(px(26.0))
+            .px(px(7.0))
+            .rounded(px(ITEM_RADIUS))
+            .tooltip(t(locale, TextKey::ContextWindowTitle))
+            .on_click(move |_, window, cx| call(&actions_ref.toggle_context_inspector, window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot_color))
+                    .child(
+                        Label::new(SharedString::from(ctx_pct_text))
+                            .id("composer-ctx-pct-label")
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_secondary),
+                    ),
+            )
+    });
+
+    // ── Main composer capsule ────────────────────────────────────────────
+    let mode_color = if agent_mode == AgentMode::Agent {
+        tokens.text_secondary
+    } else {
+        tokens.accent
+    };
+    let perm_color = match effective_perm {
+        PermissionMode::Ask => tokens.text_secondary,
+        PermissionMode::AcceptEdits => tokens.accent,
+        PermissionMode::Auto => tokens.status_approval,
+    };
 
     let capsule = div()
         .flex()
@@ -355,6 +1127,7 @@ pub fn render(
         .bg(tokens.surface)
         .border_1()
         .border_color(border_color)
+        .children(attachment_strip)
         .child(
             div().w_full().child(
                 Textarea::new(&textarea)
@@ -369,7 +1142,7 @@ pub fn render(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap(px(6.0))
                 .w_full()
                 .h(px(COMPOSER_TOOLBAR_HEIGHT))
                 .child(
@@ -377,49 +1150,35 @@ pub fn render(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(4.0))
+                        .flex_1()
                         .min_w(px(0.0))
+                        .overflow_hidden()
                         .child({
-                            let actions = actions.clone();
-                            Button::new("composer-switch-workspace")
+                            let actions_ref = actions.clone();
+                            Button::new("composer-attach-files")
                                 .small()
                                 .ghost()
+                                .w(px(26.0))
                                 .h(px(26.0))
-                                .px(px(8.0))
                                 .rounded(px(ITEM_RADIUS))
-                                .tooltip(SharedString::from(format!(
-                                    "Workspace: {workspace_full_path} (click to switch)"
-                                )))
+                                .icon(Icons::plus(13.0, tokens.text_secondary))
+                                .tooltip(t(locale, TextKey::AttachFilesTip))
                                 .on_click(move |_, window, cx| {
-                                    call(&actions.switch_workspace, window, cx)
+                                    call(&actions_ref.attach_files, window, cx)
                                 })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(Icons::folder(13.0, tokens.text_secondary))
-                                        .child(
-                                            Label::new(SharedString::from(
-                                                workspace_name.to_string(),
-                                            ))
-                                            .text_size(px(TEXT_MONO_PX))
-                                            .text_color(tokens.text_secondary),
-                                        ),
-                                )
                         })
                         .child({
-                            let actions = actions.clone();
-                            Button::new("composer-model-picker")
+                            let actions_ref = actions.clone();
+                            Button::new("composer-mode-picker")
                                 .small()
                                 .ghost()
                                 .h(px(26.0))
-                                .px(px(8.0))
+                                .px(px(7.0))
                                 .rounded(px(ITEM_RADIUS))
-                                .tooltip("Switch provider profile or open Settings")
+                                .tooltip(t(locale, TextKey::ModeLabel))
                                 .on_click(move |_, window, cx| {
-                                    call(&actions.toggle_model_menu, window, cx)
+                                    call(&actions_ref.toggle_mode_menu, window, cx)
                                 })
                                 .child(
                                     div()
@@ -427,16 +1186,148 @@ pub fn render(
                                         .flex_row()
                                         .items_center()
                                         .gap(px(5.0))
+                                        .child(mode_icon(agent_mode, mode_color))
                                         .child(
-                                            Label::new(SharedString::from(model_name.to_string()))
-                                                .text_size(px(TEXT_MONO_PX))
+                                            Label::new(agent_mode_label(locale, agent_mode))
+                                                .id("composer-mode-chip-label")
+                                                .whitespace_nowrap()
+                                                .text_size(px(TEXT_SMALL_PX))
                                                 .text_color(tokens.text_secondary),
                                         )
-                                        .child(Icons::chevron_down(12.0, tokens.text_muted)),
+                                        .child(Icons::chevron_down(11.0, tokens.text_muted)),
+                                )
+                        })
+                        .child({
+                            let actions_ref = actions.clone();
+                            Button::new("composer-permission-picker")
+                                .small()
+                                .ghost()
+                                .h(px(26.0))
+                                .px(px(7.0))
+                                .rounded(px(ITEM_RADIUS))
+                                .tooltip(t(locale, TextKey::PermissionLabel))
+                                .on_click(move |_, window, cx| {
+                                    call(&actions_ref.toggle_permission_menu, window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(permission_icon(effective_perm, perm_color))
+                                        .child(
+                                            Label::new(permission_mode_label(
+                                                locale,
+                                                effective_perm,
+                                            ))
+                                            .id("composer-perm-chip-label")
+                                            .whitespace_nowrap()
+                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_color(tokens.text_secondary),
+                                        )
+                                        .child(Icons::chevron_down(11.0, tokens.text_muted)),
+                                )
+                        })
+                        .child({
+                            let actions_ref = actions.clone();
+                            Button::new("composer-switch-workspace")
+                                .small()
+                                .ghost()
+                                .h(px(26.0))
+                                .px(px(7.0))
+                                .rounded(px(ITEM_RADIUS))
+                                .tooltip(SharedString::from(format!(
+                                    "{} ({workspace_full_path})",
+                                    t(locale, TextKey::SwitchWorkspaceTip)
+                                )))
+                                .on_click(move |_, window, cx| {
+                                    call(&actions_ref.switch_workspace, window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(Icons::folder(13.0, tokens.text_secondary))
+                                        // At compact widths the label is dropped entirely rather
+                                        // than clipped: `Button` is `flex_shrink_0` and the
+                                        // surrounding group clips, so a `max_w` label would be cut
+                                        // mid-glyph instead of ellipsized. The tooltip and the
+                                        // sidebar still name the workspace.
+                                        .children((!compact_toolbar).then(|| {
+                                            div().max_w(px(140.0)).overflow_hidden().child(
+                                                Label::new(SharedString::from(
+                                                    workspace_name.to_string(),
+                                                ))
+                                                .id("composer-workspace-label")
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .text_size(px(TEXT_MONO_PX))
+                                                .text_color(tokens.text_secondary),
+                                            )
+                                        })),
                                 )
                         }),
                 )
-                .child(primary_btn),
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .children(context_chip)
+                        .child({
+                            let actions_ref = actions.clone();
+                            Button::new("composer-model-picker")
+                                .small()
+                                .ghost()
+                                .h(px(26.0))
+                                .px(px(7.0))
+                                .rounded(px(ITEM_RADIUS))
+                                .tooltip(t(locale, TextKey::SelectModelTip))
+                                .on_click(move |_, window, cx| {
+                                    call(&actions_ref.toggle_model_menu, window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .max_w(px(if compact_toolbar {
+                                                    92.0
+                                                } else {
+                                                    150.0
+                                                }))
+                                                .overflow_hidden()
+                                                .child(
+                                                    Label::new(SharedString::from(
+                                                        if compact_toolbar {
+                                                            compact_model_name(model_name)
+                                                                .to_string()
+                                                        } else {
+                                                            model_name.to_string()
+                                                        },
+                                                    ))
+                                                    .id("composer-model-label")
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .text_size(px(TEXT_MONO_PX))
+                                                    .text_color(tokens.text_secondary),
+                                                ),
+                                        )
+                                        .child(Icons::chevron_down(11.0, tokens.text_muted)),
+                                )
+                        })
+                        .child(right_actions),
+                ),
         );
 
     let bottom_pad = if centered_welcome {
@@ -488,17 +1379,23 @@ pub fn render(
                                 .child(Icons::refresh(12.0, tokens.status_approval))
                                 .child(
                                     Label::new(SharedString::from(notice))
+                                        .id("composer-retrying-label")
                                         .text_size(px(TEXT_SMALL_PX))
                                         .text_color(tokens.text_secondary),
                                 ),
                         )
                 }))
+                .children(queued_strip)
                 .children(slash_popover)
+                .children(mention_popover)
+                .children(mode_popover)
+                .children(permission_popover)
                 .children(model_popover)
                 .child(capsule)
                 .children(busy.then(|| {
                     div().flex().flex_row().justify_center().px(px(4.0)).child(
-                        Label::new("Esc to stop")
+                        Label::new(t(locale, TextKey::EscToStop))
+                            .id("composer-esc-hint")
                             .text_size(px(TEXT_MICRO_PX))
                             .text_color(tokens.text_muted),
                     )
@@ -563,5 +1460,28 @@ mod tests {
         );
         let cleared: Option<String> = None;
         assert!(cleared.is_none());
+    }
+
+    #[test]
+    fn mode_and_permission_labels_localize_across_languages() {
+        assert_eq!(agent_mode_label(Locale::En, AgentMode::Plan), "Plan");
+        assert_eq!(agent_mode_label(Locale::ZhCn, AgentMode::Plan), "规划");
+        assert_eq!(
+            permission_mode_label(Locale::ZhCn, PermissionMode::AcceptEdits),
+            "自动编辑"
+        );
+    }
+
+    #[test]
+    fn compact_toolbar_keeps_a_recognizable_model_name() {
+        assert_eq!(
+            compact_model_name("group/fast-deepseek-flash"),
+            "fast-deepseek-flash"
+        );
+        // No provider prefix: the id is already the shortest useful form.
+        assert_eq!(compact_model_name("gpt-4o"), "gpt-4o");
+        // Degenerate inputs must not panic or yield an empty label.
+        assert_eq!(compact_model_name("group/"), "group/");
+        assert_eq!(compact_model_name(""), "");
     }
 }

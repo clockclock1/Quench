@@ -164,4 +164,59 @@ impl Icons {
     pub fn arrow_down(size: f32, color: Hsla) -> Icon {
         Self::build(IconName::ArrowDown, size, color)
     }
+
+    /// Queue "move up" arrow icon.
+    pub fn arrow_up(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::ArrowUp, size, color)
+    }
+
+    /// Agent mode bot icon.
+    pub fn bot(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Bot, size, color)
+    }
+
+    /// Plan mode compass icon.
+    pub fn compass(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Compass, size, color)
+    }
+
+    /// Goal mode target icon.
+    pub fn target(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Target, size, color)
+    }
+
+    /// Permission shield icon.
+    pub fn shield(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Shield, size, color)
+    }
+
+    /// Auto-approved shield checkmark icon.
+    pub fn shield_check(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::ShieldCheck, size, color)
+    }
+
+    /// Fast / auto mode lightning icon.
+    pub fn zap(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Zap, size, color)
+    }
+
+    /// Language / globe icon.
+    pub fn globe(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Globe, size, color)
+    }
+
+    /// Export / download icon.
+    pub fn download(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Download, size, color)
+    }
+
+    /// Attachment paperclip icon.
+    pub fn paperclip(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Paperclip, size, color)
+    }
+
+    /// Queue / layers stack icon.
+    pub fn layers(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Layers, size, color)
+    }
 }

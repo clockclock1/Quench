@@ -21,6 +21,7 @@ use gpui_kit::{
 };
 use quench_core::{SessionId, SessionMeta};
 
+use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::state::{DirtyDeletePrompt, SidebarStatus, WorkbenchState};
 use crate::theme::{
@@ -34,13 +35,13 @@ pub const SIDEBAR_WIDTH_PX: f32 = SIDEBAR_WIDTH;
 /// Longest branch label rendered in auxiliary helpers before ellipsis.
 pub const MAX_BRANCH_CHARS: usize = 18;
 
-/// Human-readable label of a sidebar status light.
-pub fn sidebar_status_label(status: SidebarStatus) -> &'static str {
+/// Localized label of a sidebar status light.
+pub fn sidebar_status_label(locale: Locale, status: SidebarStatus) -> &'static str {
     match status {
-        SidebarStatus::Idle => "idle",
-        SidebarStatus::Running => "running",
-        SidebarStatus::AwaitingApproval => "awaiting approval",
-        SidebarStatus::Error => "error",
+        SidebarStatus::Idle => i18n::t(locale, TextKey::StatusIdle),
+        SidebarStatus::Running => i18n::t(locale, TextKey::StatusRunning),
+        SidebarStatus::AwaitingApproval => i18n::t(locale, TextKey::StateAwaitingApproval),
+        SidebarStatus::Error => i18n::t(locale, TextKey::StatusError),
     }
 }
 
@@ -126,14 +127,16 @@ pub fn render(
     workbench: &WorkbenchState,
     active_model: &str,
     rename_input: Entity<InputState>,
+    filter_input: Entity<InputState>,
     actions: SidebarActions,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let locale = workbench.locale;
     let active = workbench.active_session_id.clone();
     let hovered = workbench.hovered_session.clone();
     let renaming = workbench.renaming_session.clone();
     let dirty = workbench.dirty_delete_prompt.clone();
-    let (pinned, recents) = workbench.ordered_sessions();
+    let (pinned, recents) = workbench.filtered_ordered_sessions();
 
     let mut list = div()
         .id("session-list")
@@ -144,8 +147,8 @@ pub fn render(
         .overflow_y_scroll();
 
     if !pinned.is_empty() {
-        list = list.child(section_header("Pinned", tokens));
-        for meta in pinned {
+        list = list.child(section_header(t(locale, TextKey::Pinned), tokens));
+        for meta in &pinned {
             let row_view = RowView {
                 active: active.as_ref() == Some(&meta.id),
                 hovered: hovered.as_ref() == Some(&meta.id),
@@ -158,6 +161,7 @@ pub fn render(
                     .cloned(),
             };
             list = list.child(session_row(
+                locale,
                 meta,
                 row_view,
                 rename_input.clone(),
@@ -168,8 +172,8 @@ pub fn render(
     }
 
     if !recents.is_empty() {
-        list = list.child(section_header("Recents", tokens));
-        for meta in recents {
+        list = list.child(section_header(t(locale, TextKey::Recents), tokens));
+        for meta in &recents {
             let row_view = RowView {
                 active: active.as_ref() == Some(&meta.id),
                 hovered: hovered.as_ref() == Some(&meta.id),
@@ -182,6 +186,7 @@ pub fn render(
                     .cloned(),
             };
             list = list.child(session_row(
+                locale,
                 meta,
                 row_view,
                 rename_input.clone(),
@@ -194,7 +199,17 @@ pub fn render(
     if workbench.sessions.is_empty() {
         list = list.child(
             div().px(px(10.0)).py(px(12.0)).child(
-                Label::new("No conversations yet")
+                Label::new(t(locale, TextKey::NoConversationsYet))
+                    .id("sidebar-empty-chats")
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.text_muted),
+            ),
+        );
+    } else if pinned.is_empty() && recents.is_empty() {
+        list = list.child(
+            div().px(px(10.0)).py(px(12.0)).child(
+                Label::new(t(locale, TextKey::NoMatchingChats))
+                    .id("sidebar-no-matches")
                     .text_size(px(TEXT_SMALL_PX))
                     .text_color(tokens.text_muted),
             ),
@@ -231,14 +246,14 @@ pub fn render(
                     div().flex_1().min_w(px(0.0)).child(
                         Button::new("new-session")
                             .icon(Icons::plus(14.0, tokens.text_primary))
-                            .label("New chat")
+                            .label(t(locale, TextKey::NewChat))
                             .small()
                             .secondary()
                             .w_full()
                             .h(px(36.0))
                             .rounded(px(ITEM_RADIUS))
                             .text_color(tokens.text_primary)
-                            .tooltip("New chat (Ctrl+N)")
+                            .tooltip(t(locale, TextKey::CmdNewChat))
                             .on_click(move |_, window, cx| create_normal(window, cx)),
                     ),
                 )
@@ -254,11 +269,39 @@ pub fn render(
                         .opacity(if worktree_available { 1.0 } else { 0.38 })
                         .disabled(!worktree_available)
                         .tooltip(if worktree_available {
-                            "New isolated git worktree session"
+                            t(locale, TextKey::NewWorktreeTip)
                         } else {
-                            "Worktree unavailable (not a Git repository)"
+                            t(locale, TextKey::WorktreeRequiresGit)
                         })
                         .on_click(move |_, window, cx| create_worktree(window, cx)),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w_full()
+                .px(px(SIDEBAR_PX))
+                .pt(px(4.0))
+                .pb(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(tokens.surface_deep)
+                        .border_1()
+                        .border_color(tokens.border)
+                        .child(Icons::search(12.0, tokens.text_muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(Input::new(&filter_input).small().appearance(false)),
+                        ),
                 ),
         )
         .child(
@@ -301,7 +344,8 @@ pub fn render(
                                 .gap(px(8.0))
                                 .child(Icons::settings(14.0, tokens.text_secondary))
                                 .child(
-                                    Label::new("Settings")
+                                    Label::new(t(locale, TextKey::Settings))
+                                        .id("sidebar-settings-label")
                                         .text_size(px(TEXT_UI_PX))
                                         .text_color(tokens.text_primary),
                                 ),
@@ -334,6 +378,7 @@ struct RowView {
 }
 
 fn session_row(
+    locale: Locale,
     meta: &SessionMeta,
     row_view: RowView,
     rename_input: Entity<InputState>,
@@ -407,7 +452,7 @@ fn session_row(
                     .primary()
                     .w(px(24.0))
                     .h(px(24.0))
-                    .tooltip("Save title")
+                    .tooltip(t(locale, TextKey::SaveTitleTip))
                     .on_click(move |_, window, cx| commit(commit_id.clone(), window, cx)),
             )
             .child(
@@ -417,7 +462,7 @@ fn session_row(
                     .ghost()
                     .w(px(22.0))
                     .h(px(22.0))
-                    .tooltip("Cancel rename")
+                    .tooltip(t(locale, TextKey::CancelRenameTip))
                     .on_click(move |_, window, cx| cancel(window, cx)),
             );
     } else {
@@ -428,16 +473,19 @@ fn session_row(
         };
         line = line.child(
             div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                Label::new(meta.title.clone())
-                    .id(SharedString::from(format!(
-                        "sidebar-title-{}",
-                        meta.id.as_str()
-                    )))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .text_size(px(TEXT_UI_PX))
-                    .text_color(title_color),
+                Label::new(SharedString::from(crate::i18n::session_title(
+                    locale,
+                    &meta.title,
+                )))
+                .id(SharedString::from(format!(
+                    "sidebar-title-{}",
+                    meta.id.as_str()
+                )))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_size(px(TEXT_UI_PX))
+                .text_color(title_color),
             ),
         );
 
@@ -464,7 +512,11 @@ fn session_row(
                         .ghost()
                         .w(px(22.0))
                         .h(px(22.0))
-                        .tooltip(if pinned { "Unpin" } else { "Pin to top" })
+                        .tooltip(if pinned {
+                            t(locale, TextKey::UnpinChatTip)
+                        } else {
+                            t(locale, TextKey::PinChatTip)
+                        })
                         .on_click(move |_, window, cx| pin_cb(pin_id.clone(), window, cx)),
                 )
                 .child(
@@ -474,7 +526,7 @@ fn session_row(
                         .ghost()
                         .w(px(22.0))
                         .h(px(22.0))
-                        .tooltip("Rename")
+                        .tooltip(t(locale, TextKey::RenameChatTip))
                         .on_click(move |_, window, cx| start(start_id.clone(), window, cx)),
                 )
                 .child(
@@ -484,7 +536,7 @@ fn session_row(
                         .ghost()
                         .w(px(22.0))
                         .h(px(22.0))
-                        .tooltip("Delete")
+                        .tooltip(t(locale, TextKey::DeleteChatTip))
                         .on_click(move |_, window, cx| delete(delete_id.clone(), window, cx)),
                 );
         }
@@ -508,7 +560,7 @@ fn session_row(
                 .border_1()
                 .border_color(tokens.status_error.opacity(0.6))
                 .child(
-                    Label::new("Uncommitted worktree changes")
+                    Label::new(t(locale, TextKey::DirtyWorktreeTitle))
                         .id(SharedString::from(format!(
                             "sidebar-dirty-title-{}",
                             meta.id.as_str()
@@ -532,14 +584,14 @@ fn session_row(
                         .gap_2()
                         .child(
                             Button::new("force-delete")
-                                .label("Force delete")
+                                .label(t(locale, TextKey::ForceDelete))
                                 .small()
                                 .danger()
                                 .on_click(move |_, window, cx| force(force_id.clone(), window, cx)),
                         )
                         .child(
                             Button::new("cancel-delete")
-                                .label("Cancel")
+                                .label(t(locale, TextKey::Cancel))
                                 .small()
                                 .ghost()
                                 .on_click(move |_, window, cx| cancel(window, cx)),
@@ -570,13 +622,18 @@ mod tests {
 
     #[test]
     fn sidebar_status_label_names_every_state() {
-        assert_eq!(sidebar_status_label(SidebarStatus::Idle), "idle");
-        assert_eq!(sidebar_status_label(SidebarStatus::Running), "running");
+        let en = Locale::En;
+        assert_eq!(sidebar_status_label(en, SidebarStatus::Idle), "idle");
+        assert_eq!(sidebar_status_label(en, SidebarStatus::Running), "running");
         assert_eq!(
-            sidebar_status_label(SidebarStatus::AwaitingApproval),
-            "awaiting approval"
+            sidebar_status_label(en, SidebarStatus::AwaitingApproval),
+            "Awaiting approval"
         );
-        assert_eq!(sidebar_status_label(SidebarStatus::Error), "error");
+        assert_eq!(sidebar_status_label(en, SidebarStatus::Error), "error");
+        assert_eq!(
+            sidebar_status_label(Locale::ZhCn, SidebarStatus::Running),
+            "运行中"
+        );
     }
 
     #[test]

@@ -15,14 +15,16 @@ use std::time::{Duration, Instant};
 use quench_core::session::DEFAULT_SESSION_TITLE;
 
 use quench_core::{
-    AgentEvent, AgentState, AppSettings, ApprovalDecision, ApprovalRequest,
-    DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, MergeStrategy, SessionId,
-    SessionMeta, SessionRecord, TurnId, UserCommand, WorktreeDiffSummary, WorktreeMergeOptions,
-    WorktreeMergeResult,
+    AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest,
+    DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, MergeStrategy, PermissionMode,
+    SessionId, SessionMeta, SessionRecord, TurnId, UserCommand, WorktreeDiffSummary,
+    WorktreeMergeOptions, WorktreeMergeResult,
 };
 use serde_json::Value;
 
 use crate::bridge::{BridgeCommand, BridgeEvent};
+use crate::i18n::{LanguageSetting, Locale, TextKey, t};
+use crate::theme::FontScale;
 
 /// Character ceiling for one tool's streamed command output, so a chatty command cannot grow the
 /// session without bound. Applied to the retained text, the rest is dropped and reported.
@@ -127,6 +129,13 @@ pub enum WorktreeMergeFeedback {
     /// The main worktree has uncommitted changes.
     MainDirty {
         /// Path that is dirty.
+        path: String,
+        /// Porcelain status lines.
+        status: String,
+    },
+    /// The worktree being merged has uncommitted changes and auto-commit is off.
+    SourceDirty {
+        /// Worktree path.
         path: String,
         /// Porcelain status lines.
         status: String,
@@ -508,6 +517,8 @@ pub struct AppState {
     pub estimated_context_chars: usize,
     /// Whether the last turn failed; shown as an error badge in the sidebar.
     pub has_error: bool,
+    /// UI locale used for timeline notices owned by this session.
+    pub locale: Locale,
     next_id: ItemId,
 }
 
@@ -530,6 +541,7 @@ impl AppState {
             auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
             estimated_context_chars: 0,
             has_error: false,
+            locale: LanguageSetting::Auto.resolve(),
             next_id: 1,
         }
     }
@@ -654,7 +666,10 @@ impl AppState {
                             *status = ToolCardStatus::Cancelled;
                         }
                     }
-                    state.push_notice(NoticeLevel::Warning, format!("turn {turn_id}: cancelled"));
+                    state.push_notice(
+                        NoticeLevel::Warning,
+                        crate::i18n::fmt_turn_cancelled(state.locale, *turn_id),
+                    );
                 }
                 SessionRecord::Compacted {
                     summary,
@@ -676,7 +691,9 @@ impl AppState {
                 } => {
                     state.has_error = true;
                     let text = match turn_id {
-                        Some(turn_id) => format!("turn {turn_id}: {message}"),
+                        Some(turn_id) => {
+                            crate::i18n::fmt_turn_error(state.locale, *turn_id, message)
+                        }
                         None => message.clone(),
                     };
                     state.push_notice(NoticeLevel::Error, text);
@@ -986,9 +1003,10 @@ impl AppState {
                 if self.agent_state == AgentState::Cancelling {
                     self.agent_state = AgentState::Idle;
                 }
-                effect.merge(
-                    self.push_notice(NoticeLevel::Warning, format!("turn {turn_id} cancelled")),
-                )
+                effect.merge(self.push_notice(
+                    NoticeLevel::Warning,
+                    crate::i18n::fmt_turn_cancelled(self.locale, turn_id),
+                ))
             }
             AgentEvent::Error { turn_id, message } => {
                 self.retry_status = None;
@@ -1001,7 +1019,7 @@ impl AppState {
                     effect = ReduceEffect::UPDATED;
                 }
                 let text = match turn_id {
-                    Some(turn_id) => format!("turn {turn_id}: {message}"),
+                    Some(turn_id) => crate::i18n::fmt_turn_error(self.locale, turn_id, &message),
                     None => message,
                 };
                 effect.merge(self.push_notice(NoticeLevel::Error, text))
@@ -1370,6 +1388,15 @@ pub const WELCOME_SUGGESTIONS: [&str; 3] = [
     "Review git diff",
 ];
 
+/// Localized welcome screen quick-start prompt chips.
+pub fn welcome_suggestions_for_locale(locale: Locale) -> [&'static str; 3] {
+    [
+        t(locale, TextKey::ChipExplain),
+        t(locale, TextKey::ChipTests),
+        t(locale, TextKey::ChipGitDiff),
+    ]
+}
+
 /// Action triggered by an item in the Search & Command Palette modal (`Ctrl+K`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandAction {
@@ -1378,6 +1405,7 @@ pub enum CommandAction {
     ToggleSidebar,
     ToggleDrawer,
     CompactContext,
+    ExportMarkdown,
     ToggleTheme,
     OpenSettings,
 }
@@ -1398,8 +1426,34 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-/// Built-in workbench slash commands.
-pub const SLASH_COMMANDS: [SlashCommand; 7] = [
+/// Which composer autocomplete panel is currently open above the capsule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerCompletion {
+    /// No autocomplete panel is open.
+    None,
+    /// The `/` slash command list is open with `rows` matches.
+    Slash { rows: usize },
+    /// The `@` workspace file list is open with `rows` candidates.
+    Mention { rows: usize },
+}
+
+impl ComposerCompletion {
+    /// Number of selectable rows in the open panel, `0` when none is open.
+    pub fn rows(self) -> usize {
+        match self {
+            ComposerCompletion::None => 0,
+            ComposerCompletion::Slash { rows } | ComposerCompletion::Mention { rows } => rows,
+        }
+    }
+
+    /// Whether any autocomplete panel is open.
+    pub fn is_open(self) -> bool {
+        !matches!(self, ComposerCompletion::None)
+    }
+}
+
+/// Built-in workbench slash commands (English fallback for headless tests).
+pub const SLASH_COMMANDS: [SlashCommand; 8] = [
     SlashCommand {
         name: "/compact",
         description: "Summarize older turns to free context budget",
@@ -1417,6 +1471,10 @@ pub const SLASH_COMMANDS: [SlashCommand; 7] = [
         description: "Toggle the right Worktree & Files drawer",
     },
     SlashCommand {
+        name: "/export",
+        description: "Copy active session transcript as Markdown",
+    },
+    SlashCommand {
         name: "/theme",
         description: "Switch between Warm Dark and Warm Light",
     },
@@ -1430,18 +1488,157 @@ pub const SLASH_COMMANDS: [SlashCommand; 7] = [
     },
 ];
 
+/// Localized built-in workbench slash commands.
+pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 8] {
+    [
+        SlashCommand {
+            name: "/compact",
+            description: t(locale, TextKey::SlashCompactDesc),
+        },
+        SlashCommand {
+            name: "/new",
+            description: t(locale, TextKey::SlashNewDesc),
+        },
+        SlashCommand {
+            name: "/worktree",
+            description: t(locale, TextKey::SlashWorktreeDesc),
+        },
+        SlashCommand {
+            name: "/drawer",
+            description: t(locale, TextKey::SlashDrawerDesc),
+        },
+        SlashCommand {
+            name: "/export",
+            description: t(locale, TextKey::SlashExportDesc),
+        },
+        SlashCommand {
+            name: "/theme",
+            description: t(locale, TextKey::SlashThemeDesc),
+        },
+        SlashCommand {
+            name: "/settings",
+            description: t(locale, TextKey::SlashSettingsDesc),
+        },
+        SlashCommand {
+            name: "/clear",
+            description: t(locale, TextKey::SlashClearDesc),
+        },
+    ]
+}
+
 /// Returns matching built-in slash commands while the first line starts with `/`.
 pub fn matching_slash_commands(draft: &str) -> Vec<SlashCommand> {
+    matching_slash_commands_for_locale(Locale::En, draft)
+}
+
+/// Returns localized matching built-in slash commands while the first line starts with `/`.
+pub fn matching_slash_commands_for_locale(locale: Locale, draft: &str) -> Vec<SlashCommand> {
     let trimmed = draft.trim_start();
     if !trimmed.starts_with('/') || trimmed.contains('\n') || trimmed.contains(' ') {
         return Vec::new();
     }
     let query = trimmed.to_ascii_lowercase();
-    SLASH_COMMANDS
-        .iter()
-        .copied()
+    slash_commands_for_locale(locale)
+        .into_iter()
         .filter(|cmd| cmd.name.starts_with(&query))
         .collect()
+}
+
+/// Follow-up prompt queued in the composer while a session is currently running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    pub id: u64,
+    pub text: String,
+    pub attachments: Vec<String>,
+}
+
+/// Extracts the active `@query` token at the trailing end of `draft`, if any.
+///
+/// Only triggers when `@` sits at position 0 or immediately follows whitespace.
+/// The unquoted form stops at the first whitespace; the quoted form `@"…"` (used
+/// for paths containing spaces) runs until its closing quote and is reported
+/// without the quotes while the user is still typing it. A complete quoted
+/// mention yields `None`, because there is nothing left to complete.
+pub fn extract_at_mention(draft: &str) -> Option<&str> {
+    let at_idx = draft.rfind('@')?;
+    if at_idx > 0 {
+        let prev = draft[..at_idx].chars().next_back()?;
+        if !prev.is_whitespace() {
+            return None;
+        }
+    }
+    let rest = &draft[at_idx + 1..];
+    if let Some(quoted) = rest.strip_prefix('"') {
+        if quoted.contains('"') {
+            return None;
+        }
+        return Some(quoted);
+    }
+    if rest.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Renders a mention token, quoting paths that contain whitespace.
+fn render_at_mention(path: &str) -> String {
+    if path.chars().any(char::is_whitespace) {
+        format!("@\"{path}\" ")
+    } else {
+        format!("@{path} ")
+    }
+}
+
+/// Replaces the active trailing `@query` token in `draft` with the picked path.
+pub fn apply_at_mention(draft: &str, path: &str) -> String {
+    let rendered = render_at_mention(path);
+    let Some(at_idx) = draft.rfind('@') else {
+        let mut out = draft.to_string();
+        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        out.push_str(&rendered);
+        return out;
+    };
+    let valid_prefix = at_idx == 0
+        || draft[..at_idx]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace);
+    // The trailing token must still be an in-progress mention: either unquoted
+    // with no whitespace, or a quoted form that has not been closed yet.
+    let rest = &draft[at_idx + 1..];
+    let in_progress = match rest.strip_prefix('"') {
+        Some(quoted) => !quoted.contains('"'),
+        None => !rest.chars().any(char::is_whitespace),
+    };
+    if !valid_prefix || !in_progress {
+        return draft.to_string();
+    }
+    let mut out = String::with_capacity(at_idx + rendered.len());
+    out.push_str(&draft[..at_idx]);
+    out.push_str(&rendered);
+    out
+}
+
+/// Formats a user prompt together with attached relative file paths.
+pub fn format_prompt_with_attachments(text: &str, attachments: &[String]) -> String {
+    let trimmed = text.trim();
+    if attachments.is_empty() {
+        return trimmed.to_string();
+    }
+    let mut out = String::new();
+    if !trimmed.is_empty() {
+        out.push_str(trimmed);
+        out.push_str("\n\n");
+    }
+    out.push_str("[Attached files]\n");
+    for path in attachments {
+        out.push_str("- ");
+        out.push_str(path);
+        out.push('\n');
+    }
+    out.trim_end().to_string()
 }
 
 /// Kind of file touch observed inside a session's timeline.
@@ -1574,6 +1771,8 @@ pub struct WorkbenchState {
     pub worktree_merge_confirm_pending: bool,
     /// Result of the latest merge request.
     pub worktree_merge_feedback: Option<WorktreeMergeFeedback>,
+    /// Reason the last worktree diff query failed, shown in the drawer instead of `DiffPending`.
+    pub worktree_diff_error: Option<String>,
     /// Session whose title is being edited inline.
     pub renaming_session: Option<SessionId>,
     /// Session row currently under the pointer (reveals subtle rename/delete actions).
@@ -1584,6 +1783,20 @@ pub struct WorkbenchState {
     pub dirty_delete_prompt: Option<DirtyDeletePrompt>,
     /// Current UI palette mode (Warm Dark by default).
     pub theme_mode: UiThemeMode,
+    /// Language preference persisted in `settings.json` (`Auto` by default).
+    pub language_setting: LanguageSetting,
+    /// Active resolved UI locale derived from `language_setting`.
+    pub locale: Locale,
+    /// Reading text scale applied to timeline prose & mono blocks.
+    pub font_scale: FontScale,
+    /// Active agent execution mode (`Agent`, `Plan`, or `Goal`).
+    pub agent_mode: AgentMode,
+    /// Active approval permission policy (`Ask`, `AcceptEdits`, or `Auto`).
+    pub permission_mode: PermissionMode,
+    /// Whether the composer's agent mode picker popover is open.
+    pub mode_menu_open: bool,
+    /// Whether the composer's permission policy picker popover is open.
+    pub permission_menu_open: bool,
     /// Active tab inside the Settings modal.
     pub settings_tab: SettingsTab,
     /// Whether the inline composer profile quick-switcher popover is open.
@@ -1596,11 +1809,36 @@ pub struct WorkbenchState {
     pub context_inspector_open: bool,
     /// Code block key currently showing a transient `Copied` badge.
     pub copied_code_key: Option<String>,
+    /// Per-session file attachments staged inside the composer pill strip.
+    pub attached_files: HashMap<SessionId, Vec<String>>,
+    /// Per-session unsent composer draft text preserved across session switching.
+    pub draft_texts: HashMap<SessionId, String>,
+    /// Per-session FIFO queue of follow-up prompts waiting for `Idle`.
+    pub queued_prompts: HashMap<SessionId, Vec<QueuedPrompt>>,
+    /// Monotonic id generator for queued prompts.
+    pub next_queue_id: u64,
+    /// Sent prompt history for Up/Down recall in the composer.
+    pub input_history: Vec<String>,
+    /// Current recall offset inside `input_history`, if browsing history.
+    pub history_cursor: Option<usize>,
+    /// Active `@query` token being autocompleted in the composer, if any.
+    pub mention_query: Option<String>,
+    /// Workspace relative file paths matching `mention_query`.
+    pub mention_candidates: Vec<String>,
+    /// Highlighted row inside the `@` mention popover.
+    pub mention_selected: usize,
+    /// Highlighted row inside the `/` slash command popover.
+    pub slash_selected: usize,
+    /// Set when the user dismissed the open autocomplete panel with `Esc`; cleared on the next edit.
+    pub completion_dismissed: bool,
+    pub sidebar_filter: String,
 }
 
 impl WorkbenchState {
     /// Creates an empty workbench bound to `primary_workspace`.
     pub fn new(primary_workspace: impl Into<PathBuf>, default_model: impl Into<String>) -> Self {
+        let language_setting = LanguageSetting::Auto;
+        let locale = language_setting.resolve();
         Self {
             sessions: Vec::new(),
             active_session_id: None,
@@ -1624,17 +1862,37 @@ impl WorkbenchState {
             worktree_cleanup_after_merge: true,
             worktree_merge_confirm_pending: false,
             worktree_merge_feedback: None,
+            worktree_diff_error: None,
             renaming_session: None,
             hovered_session: None,
             pinned_sessions: Vec::new(),
             dirty_delete_prompt: None,
             theme_mode: UiThemeMode::default(),
+            language_setting,
+            locale,
+            font_scale: FontScale::default(),
+            agent_mode: AgentMode::default(),
+            permission_mode: PermissionMode::default(),
+            mode_menu_open: false,
+            permission_menu_open: false,
             settings_tab: SettingsTab::default(),
             model_menu_open: false,
             search_open: false,
             search_query: String::new(),
             context_inspector_open: false,
             copied_code_key: None,
+            attached_files: HashMap::new(),
+            draft_texts: HashMap::new(),
+            queued_prompts: HashMap::new(),
+            next_queue_id: 1,
+            input_history: Vec::new(),
+            history_cursor: None,
+            mention_query: None,
+            mention_candidates: Vec::new(),
+            mention_selected: 0,
+            slash_selected: 0,
+            completion_dismissed: false,
+            sidebar_filter: String::new(),
         }
     }
 
@@ -1676,12 +1934,505 @@ impl WorkbenchState {
 
     /// Toggles the composer's quick profile switcher menu.
     pub fn toggle_model_menu(&mut self) {
-        self.model_menu_open = !self.model_menu_open;
+        let next = !self.model_menu_open;
+        self.close_all_composer_popovers();
+        self.model_menu_open = next;
     }
 
     /// Closes the composer's quick profile switcher menu.
     pub fn close_model_menu(&mut self) {
         self.model_menu_open = false;
+    }
+
+    /// Toggles the composer's agent execution mode popover (`Agent` / `Plan` / `Goal`).
+    pub fn toggle_mode_menu(&mut self) {
+        let next = !self.mode_menu_open;
+        self.close_all_composer_popovers();
+        self.mode_menu_open = next;
+    }
+
+    /// Toggles the composer's permission policy popover (`Ask` / `Accept Edits` / `Auto`).
+    pub fn toggle_permission_menu(&mut self) {
+        let next = !self.permission_menu_open;
+        self.close_all_composer_popovers();
+        self.permission_menu_open = next;
+    }
+
+    /// Updates the language setting and re-resolves [`Self::locale`] immediately.
+    /// Every live session mirrors it so timeline notices are localized too.
+    pub fn set_language_setting(&mut self, setting: LanguageSetting) {
+        self.language_setting = setting;
+        self.locale = setting.resolve();
+        for state in self.states.values_mut() {
+            state.locale = self.locale;
+        }
+    }
+
+    /// Closes every composer-anchored popover (mode, permission, model, context inspector).
+    pub fn close_all_composer_popovers(&mut self) {
+        self.mode_menu_open = false;
+        self.permission_menu_open = false;
+        self.model_menu_open = false;
+        self.context_inspector_open = false;
+    }
+
+    /// Updates the reading text scale used in the conversation timeline.
+    pub fn set_font_scale(&mut self, scale: FontScale) {
+        self.font_scale = scale;
+    }
+
+    /// Selects a new agent mode and emits [`BridgeCommand::UpdateSessionModes`] for the active session.
+    pub fn set_agent_mode(&mut self, mode: AgentMode) -> Option<BridgeCommand> {
+        self.agent_mode = mode;
+        self.mode_menu_open = false;
+        self.sync_active_session_modes()
+    }
+
+    /// Selects a new permission policy unless locked by [`AgentMode::Goal`].
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) -> Option<BridgeCommand> {
+        self.permission_menu_open = false;
+        if self.agent_mode == AgentMode::Goal {
+            return None;
+        }
+        self.permission_mode = mode;
+        self.sync_active_session_modes()
+    }
+
+    /// Emits the current UI `agent_mode` and `permission_mode` for the active session.
+    pub fn sync_active_session_modes(&self) -> Option<BridgeCommand> {
+        let session_id = self.active_session_id.clone()?;
+        Some(BridgeCommand::UpdateSessionModes {
+            session_id,
+            agent_mode: self.agent_mode,
+            permission_mode: self.permission_mode,
+        })
+    }
+
+    /// Returns the workspace directory of the active session (or primary workspace).
+    pub fn active_workspace_path(&self) -> PathBuf {
+        self.active_state()
+            .map(|state| state.workspace.clone())
+            .or_else(|| self.active_meta().map(|meta| meta.workspace.clone()))
+            .unwrap_or_else(|| self.primary_workspace.clone())
+    }
+
+    /// Returns the repository root a *new* session should inherit.
+    ///
+    /// [`Self::active_workspace_path`] answers "where does the active session live", which for an
+    /// isolated session is the worktree directory. Spawning a new session there would nest one
+    /// worktree inside another and, once the worktree is merged and cleaned up, leave the new
+    /// session pointing at a directory that no longer exists.
+    pub fn active_base_workspace_path(&self) -> PathBuf {
+        self.active_meta()
+            .map(|meta| meta.primary_workspace.clone())
+            .unwrap_or_else(|| self.active_workspace_path())
+    }
+
+    /// Staged attachments for the active session.
+    pub fn active_attachments(&self) -> &[String] {
+        self.active_session_id
+            .as_ref()
+            .and_then(|id| self.attached_files.get(id))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Adds unique non-empty relative paths to the active session's staged attachments.
+    pub fn attach_files(&mut self, paths: impl IntoIterator<Item = String>) {
+        let Some(session_id) = self.active_session_id.clone() else {
+            return;
+        };
+        let list = self.attached_files.entry(session_id).or_default();
+        for path in paths {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !list.iter().any(|known| known == trimmed) {
+                list.push(trimmed.to_string());
+            }
+        }
+    }
+
+    /// Removes one staged attachment path from the active session.
+    pub fn remove_attached_file(&mut self, path: &str) {
+        let Some(session_id) = self.active_session_id.as_ref() else {
+            return;
+        };
+        if let Some(list) = self.attached_files.get_mut(session_id) {
+            list.retain(|entry| entry != path);
+        }
+    }
+
+    /// Clears staged attachments on the active session.
+    pub fn clear_active_attachments(&mut self) {
+        if let Some(session_id) = self.active_session_id.as_ref() {
+            self.attached_files.remove(session_id);
+        }
+    }
+
+    /// Saves the unsent draft text of `session_id` before switching sessions.
+    pub fn save_draft_text(&mut self, session_id: &SessionId, text: String) {
+        if text.is_empty() {
+            self.draft_texts.remove(session_id);
+        } else {
+            self.draft_texts.insert(session_id.clone(), text);
+        }
+    }
+
+    /// Returns the stored unsent draft text for `session_id`, if any.
+    pub fn draft_text_for(&self, session_id: &SessionId) -> &str {
+        self.draft_texts.get(session_id).map_or("", String::as_str)
+    }
+
+    /// Queued prompts waiting on the active session.
+    pub fn active_queued_prompts(&self) -> &[QueuedPrompt] {
+        self.active_session_id
+            .as_ref()
+            .and_then(|id| self.queued_prompts.get(id))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Appends a follow-up prompt to the active session's FIFO queue.
+    pub fn enqueue_prompt(&mut self, text: String, attachments: Vec<String>) -> Option<u64> {
+        let session_id = self.active_session_id.clone()?;
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() && attachments.is_empty() {
+            return None;
+        }
+        let id = self.next_queue_id;
+        self.next_queue_id = self.next_queue_id.saturating_add(1);
+        self.queued_prompts
+            .entry(session_id)
+            .or_default()
+            .push(QueuedPrompt {
+                id,
+                text: trimmed,
+                attachments,
+            });
+        Some(id)
+    }
+
+    /// Removes queued prompt `id` from the active session.
+    pub fn remove_queued_prompt(&mut self, id: u64) -> bool {
+        let Some(session_id) = self.active_session_id.as_ref() else {
+            return false;
+        };
+        let Some(queue) = self.queued_prompts.get_mut(session_id) else {
+            return false;
+        };
+        let before = queue.len();
+        queue.retain(|item| item.id != id);
+        queue.len() != before
+    }
+
+    /// Moves queued prompt `id` one slot closer to the front of the active session's queue.
+    pub fn promote_queued_prompt(&mut self, id: u64) -> bool {
+        let Some(session_id) = self.active_session_id.as_ref() else {
+            return false;
+        };
+        let Some(queue) = self.queued_prompts.get_mut(session_id) else {
+            return false;
+        };
+        let Some(pos) = queue.iter().position(|item| item.id == id) else {
+            return false;
+        };
+        if pos == 0 {
+            return false;
+        }
+        queue.swap(pos, pos - 1);
+        true
+    }
+
+    /// Moves queued prompt `id` one slot further back in the active session's queue.
+    pub fn demote_queued_prompt(&mut self, id: u64) -> bool {
+        let Some(session_id) = self.active_session_id.as_ref() else {
+            return false;
+        };
+        let Some(queue) = self.queued_prompts.get_mut(session_id) else {
+            return false;
+        };
+        let Some(pos) = queue.iter().position(|item| item.id == id) else {
+            return false;
+        };
+        if pos + 1 >= queue.len() {
+            return false;
+        }
+        queue.swap(pos, pos + 1);
+        true
+    }
+
+    /// Removes queued prompt `id` and hands it back so the caller can run it immediately.
+    pub fn take_queued_prompt_for_send(&mut self, id: u64) -> Option<QueuedPrompt> {
+        let session_id = self.active_session_id.clone()?;
+        let queue = self.queued_prompts.get_mut(&session_id)?;
+        let pos = queue.iter().position(|item| item.id == id)?;
+        Some(queue.remove(pos))
+    }
+
+    /// Pops queued prompt `id` back into the active composer (restoring its attachments).
+    pub fn take_queued_prompt_for_edit(&mut self, id: u64) -> Option<QueuedPrompt> {
+        let session_id = self.active_session_id.clone()?;
+        let queue = self.queued_prompts.get_mut(&session_id)?;
+        let pos = queue.iter().position(|item| item.id == id)?;
+        let item = queue.remove(pos);
+        if !item.attachments.is_empty() {
+            self.attach_files(item.attachments.clone());
+        }
+        Some(item)
+    }
+
+    /// Dequeues the next waiting prompt for `session_id`, if any.
+    pub fn pop_next_queued_prompt(&mut self, session_id: &SessionId) -> Option<QueuedPrompt> {
+        let queue = self.queued_prompts.get_mut(session_id)?;
+        if queue.is_empty() {
+            return None;
+        }
+        Some(queue.remove(0))
+    }
+
+    /// Records a sent prompt into input history (deduplicating adjacent entries).
+    pub fn record_history(&mut self, prompt: &str) {
+        let trimmed = prompt.trim();
+        self.history_cursor = None;
+        if trimmed.is_empty() {
+            return;
+        }
+        if self
+            .input_history
+            .last()
+            .is_some_and(|last| last == trimmed)
+        {
+            return;
+        }
+        self.input_history.push(trimmed.to_string());
+        if self.input_history.len() > 100 {
+            let drain = self.input_history.len() - 100;
+            self.input_history.drain(..drain);
+        }
+    }
+
+    /// Steps backward in sent prompt history.
+    pub fn history_prev(&mut self) -> Option<&str> {
+        if self.input_history.is_empty() {
+            return None;
+        }
+        let next_idx = match self.history_cursor {
+            None => self.input_history.len() - 1,
+            Some(0) => 0,
+            Some(idx) => idx - 1,
+        };
+        self.history_cursor = Some(next_idx);
+        self.input_history.get(next_idx).map(String::as_str)
+    }
+
+    /// Steps forward in sent prompt history (`""` clears once past the newest entry).
+    pub fn history_next(&mut self) -> Option<&str> {
+        let idx = self.history_cursor?;
+        if idx + 1 >= self.input_history.len() {
+            self.history_cursor = None;
+            return Some("");
+        }
+        let next_idx = idx + 1;
+        self.history_cursor = Some(next_idx);
+        self.input_history.get(next_idx).map(String::as_str)
+    }
+
+    /// Resets the history recall cursor when the user manually edits the draft.
+    pub fn reset_history_cursor(&mut self) {
+        self.history_cursor = None;
+    }
+
+    /// Updates `@query` tracking; clears candidate cache and the highlight when `None`.
+    pub fn set_mention_query(&mut self, query: Option<String>) {
+        if query != self.mention_query {
+            self.mention_selected = 0;
+        }
+        if query.is_none() {
+            self.mention_candidates.clear();
+        }
+        self.mention_query = query;
+    }
+
+    /// Clears active `@` mention autocomplete state.
+    pub fn clear_mentions(&mut self) {
+        self.mention_query = None;
+        self.mention_candidates.clear();
+    }
+
+    /// Number of `@` mention rows the composer popover renders at once.
+    pub const MENTION_ROWS: usize = 12;
+
+    /// Wraps `current` by `delta` within `0..rows`, returning `0` when `rows` is empty.
+    pub fn wrap_row(current: usize, delta: isize, rows: usize) -> usize {
+        if rows == 0 {
+            return 0;
+        }
+        let current = current.min(rows - 1) as isize;
+        (current + delta).rem_euclid(rows as isize) as usize
+    }
+
+    /// Number of selectable rows in the `@` mention popover right now.
+    pub fn mention_row_count(&self) -> usize {
+        self.mention_candidates.len().min(Self::MENTION_ROWS)
+    }
+
+    /// Which composer autocomplete panel is showing right now, if any.
+    pub fn composer_completion(
+        &self,
+        locale: Locale,
+        draft: &str,
+        busy: bool,
+    ) -> ComposerCompletion {
+        if self.completion_dismissed {
+            return ComposerCompletion::None;
+        }
+        let picker_open = self.model_menu_open || self.mode_menu_open || self.permission_menu_open;
+        if picker_open || busy {
+            return ComposerCompletion::None;
+        }
+        let slash_rows = matching_slash_commands_for_locale(locale, draft).len();
+        if slash_rows > 0 {
+            return ComposerCompletion::Slash { rows: slash_rows };
+        }
+        if self.mention_query.is_some() {
+            return ComposerCompletion::Mention {
+                rows: self.mention_row_count(),
+            };
+        }
+        ComposerCompletion::None
+    }
+
+    /// Hides the open autocomplete panel until the next composer edit.
+    pub fn dismiss_completion(&mut self) {
+        self.completion_dismissed = true;
+        self.clear_mentions();
+    }
+
+    /// Re-arms autocomplete after an edit and resets both highlight rows.
+    pub fn rearm_completion(&mut self) {
+        self.completion_dismissed = false;
+        self.reset_completion_selection();
+    }
+
+    /// Moves the highlighted `@` mention row by `delta`, wrapping at both ends.
+    pub fn move_mention_selection(&mut self, delta: isize) {
+        self.mention_selected =
+            Self::wrap_row(self.mention_selected, delta, self.mention_row_count());
+    }
+
+    /// Moves the highlighted `/` slash row by `delta` across `rows` matches, wrapping at both ends.
+    pub fn move_slash_selection(&mut self, delta: isize, rows: usize) {
+        self.slash_selected = Self::wrap_row(self.slash_selected, delta, rows);
+    }
+
+    /// Resets both autocomplete highlights after the draft or the candidate list changes.
+    pub fn reset_completion_selection(&mut self) {
+        self.mention_selected = 0;
+        self.slash_selected = 0;
+    }
+
+    /// The `@` path under the highlight, when the popover has rows.
+    pub fn selected_mention(&self) -> Option<&str> {
+        self.mention_candidates
+            .get(self.mention_selected)
+            .map(String::as_str)
+    }
+
+    /// Updates the sidebar session filter query.
+    pub fn set_sidebar_filter(&mut self, query: impl Into<String>) {
+        self.sidebar_filter = query.into();
+    }
+
+    /// Returns `(pinned, recents)` matching [`Self::sidebar_filter`] (case-insensitive).
+    pub fn filtered_ordered_sessions(&self) -> (Vec<&SessionMeta>, Vec<&SessionMeta>) {
+        let (pinned, recents) = self.ordered_sessions();
+        let needle = self.sidebar_filter.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return (pinned, recents);
+        }
+        let matches = |meta: &&SessionMeta| -> bool {
+            meta.title.to_ascii_lowercase().contains(&needle)
+                || meta
+                    .workspace
+                    .display()
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+                || meta
+                    .worktree_branch
+                    .as_deref()
+                    .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
+        };
+        (
+            pinned.into_iter().filter(matches).collect(),
+            recents.into_iter().filter(matches).collect(),
+        )
+    }
+
+    /// Renders the active conversation timeline into clean Markdown for export.
+    pub fn export_active_markdown(&self) -> Option<String> {
+        let meta = self.active_meta()?;
+        let state = self.active_state()?;
+        let mut out = String::new();
+        out.push_str("# ");
+        out.push_str(&meta.title);
+        out.push_str("\n\n");
+        out.push_str("- Workspace: `");
+        out.push_str(&meta.workspace.display().to_string());
+        out.push_str("`\n");
+        if let Some(branch) = &meta.worktree_branch {
+            out.push_str("- Worktree branch: `");
+            out.push_str(branch);
+            out.push_str("`\n");
+        }
+        out.push_str("- Model: `");
+        out.push_str(&state.model);
+        out.push_str("`\n\n---\n\n");
+
+        for item in &state.items {
+            match item {
+                TimelineItem::UserMessage { text, .. } => {
+                    out.push_str("## User\n\n");
+                    out.push_str(text);
+                    out.push_str("\n\n");
+                }
+                TimelineItem::AssistantMessage { text, .. } => {
+                    out.push_str("## Assistant\n\n");
+                    out.push_str(text);
+                    out.push_str("\n\n");
+                }
+                TimelineItem::ToolCallCard {
+                    tool_name,
+                    summary,
+                    status,
+                    output,
+                    ..
+                } => {
+                    out.push_str(&format!(
+                        "- **Tool `{tool_name}`** (`{status:?}`): `{summary}`\n"
+                    ));
+                    if !output.trim().is_empty() {
+                        out.push_str("\n```text\n");
+                        out.push_str(output.trim_end());
+                        out.push_str("\n```\n\n");
+                    }
+                }
+                TimelineItem::ContextCompacted {
+                    before_messages,
+                    after_messages,
+                    summary_preview,
+                    ..
+                } => {
+                    out.push_str(&format!(
+                        "> [Compacted {before_messages} -> {after_messages} messages] {summary_preview}\n\n"
+                    ));
+                }
+                TimelineItem::SystemNotice { level, text, .. } => {
+                    out.push_str(&format!("> [{level:?}] {text}\n\n"));
+                }
+            }
+        }
+        Some(out.trim_end().to_string())
     }
 
     /// Tracks which sidebar row currently has pointer hover.
@@ -1715,9 +2466,8 @@ impl WorkbenchState {
     pub fn toggle_settings(&mut self) {
         self.settings_open = !self.settings_open;
         if self.settings_open {
-            self.model_menu_open = false;
+            self.close_all_composer_popovers();
             self.search_open = false;
-            self.context_inspector_open = false;
         }
     }
 
@@ -1816,8 +2566,7 @@ impl WorkbenchState {
         self.search_open = !self.search_open;
         if self.search_open {
             self.search_query.clear();
-            self.model_menu_open = false;
-            self.context_inspector_open = false;
+            self.close_all_composer_popovers();
             self.settings_open = false;
         }
     }
@@ -1850,49 +2599,64 @@ impl WorkbenchState {
             .collect()
     }
 
-    /// Filters built-in palette commands matching `query`.
+    /// Filters built-in palette commands matching `query` (English fallback).
     pub fn filter_commands(query: &str, worktree_available: bool) -> Vec<CommandItem> {
+        Self::filter_commands_for_locale(Locale::En, query, worktree_available)
+    }
+
+    /// Filters localized built-in palette commands matching `query`.
+    pub fn filter_commands_for_locale(
+        locale: Locale,
+        query: &str,
+        worktree_available: bool,
+    ) -> Vec<CommandItem> {
         let needle = query.trim().to_ascii_lowercase();
         let all = [
             CommandItem {
                 action: CommandAction::NewChat,
-                label: "New chat",
+                label: t(locale, TextKey::CmdNewChat),
                 shortcut: "Ctrl+N",
                 enabled: true,
             },
             CommandItem {
                 action: CommandAction::NewWorktree,
-                label: "New isolated Worktree session",
+                label: t(locale, TextKey::CmdNewWorktree),
                 shortcut: "",
                 enabled: worktree_available,
             },
             CommandItem {
                 action: CommandAction::ToggleSidebar,
-                label: "Toggle left sidebar",
+                label: t(locale, TextKey::CmdToggleSidebar),
                 shortcut: "Ctrl+B",
                 enabled: true,
             },
             CommandItem {
                 action: CommandAction::ToggleDrawer,
-                label: "Toggle Worktree & Files drawer",
+                label: t(locale, TextKey::CmdToggleDrawer),
                 shortcut: "",
                 enabled: true,
             },
             CommandItem {
                 action: CommandAction::CompactContext,
-                label: "Compact conversation context",
+                label: t(locale, TextKey::CmdCompact),
+                shortcut: "",
+                enabled: true,
+            },
+            CommandItem {
+                action: CommandAction::ExportMarkdown,
+                label: t(locale, TextKey::CmdExportMarkdown),
                 shortcut: "",
                 enabled: true,
             },
             CommandItem {
                 action: CommandAction::ToggleTheme,
-                label: "Switch Warm Dark / Warm Light theme",
+                label: t(locale, TextKey::CmdToggleTheme),
                 shortcut: "",
                 enabled: true,
             },
             CommandItem {
                 action: CommandAction::OpenSettings,
-                label: "Open Settings",
+                label: t(locale, TextKey::CmdOpenSettings),
                 shortcut: "Ctrl+,",
                 enabled: true,
             },
@@ -1904,9 +2668,10 @@ impl WorkbenchState {
 
     /// Toggles the top-right Context Usage Inspector popover.
     pub fn toggle_context_inspector(&mut self) {
-        self.context_inspector_open = !self.context_inspector_open;
+        let next = !self.context_inspector_open;
+        self.close_all_composer_popovers();
+        self.context_inspector_open = next;
         if self.context_inspector_open {
-            self.model_menu_open = false;
             self.search_open = false;
         }
     }
@@ -1994,6 +2759,23 @@ impl WorkbenchState {
             .map_or(0.0, AppState::context_usage_ratio)
     }
 
+    /// Applies persisted appearance & operating mode preferences from `self.settings`.
+    fn apply_settings_preferences(&mut self) {
+        if let Some(theme) = self.settings.theme.as_deref() {
+            self.theme_mode = if theme.eq_ignore_ascii_case("light") {
+                UiThemeMode::WarmLight
+            } else {
+                UiThemeMode::WarmDark
+            };
+        }
+        let language_setting = LanguageSetting::from_setting(self.settings.language.as_deref());
+        self.language_setting = language_setting;
+        self.locale = language_setting.resolve();
+        self.font_scale = FontScale::from_setting(self.settings.font_scale.as_deref());
+        self.agent_mode = self.settings.agent_mode;
+        self.permission_mode = self.settings.permission_mode;
+    }
+
     /// Applies the active profile's model and context budget to every hydrated session.
     fn apply_settings_budget(&mut self) {
         let Some(profile) = self.settings.active_profile().cloned() else {
@@ -2006,6 +2788,7 @@ impl WorkbenchState {
             state.model = profile.model.clone();
             state.context_window_tokens = profile.context_window_tokens;
             state.auto_compact_ratio = profile.auto_compact_ratio;
+            state.locale = self.locale;
         }
     }
 
@@ -2037,6 +2820,9 @@ impl WorkbenchState {
         self.active_session_id = Some(id.clone());
         self.renaming_session = None;
         self.dirty_delete_prompt = None;
+        self.history_cursor = None;
+        self.clear_mentions();
+        self.close_all_composer_popovers();
         Some(BridgeCommand::OpenSession {
             session_id: id.clone(),
         })
@@ -2081,6 +2867,9 @@ impl WorkbenchState {
             BridgeEvent::SessionDeleted { session_id } => {
                 self.sessions.retain(|meta| meta.id != session_id);
                 self.states.remove(&session_id);
+                self.attached_files.remove(&session_id);
+                self.draft_texts.remove(&session_id);
+                self.queued_prompts.remove(&session_id);
                 self.pinned_sessions.retain(|id| id != &session_id);
                 if self
                     .dirty_delete_prompt
@@ -2129,6 +2918,19 @@ impl WorkbenchState {
             } => {
                 if let Some(state) = self.states.get_mut(&session_id) {
                     state.worktree_diff = Some(summary);
+                    self.worktree_diff_error = None;
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::WorktreeDiffFailed {
+                session_id,
+                message,
+            } => {
+                if let Some(state) = self.states.get_mut(&session_id) {
+                    state.worktree_diff = None;
+                }
+                if self.states.contains_key(&session_id) {
+                    self.worktree_diff_error = Some(message);
                 }
                 WorkbenchEffect::REPAINT
             }
@@ -2139,12 +2941,14 @@ impl WorkbenchState {
                 self.settings = settings;
                 self.settings_onboarding = needs_onboarding;
                 self.settings_open = needs_onboarding;
+                self.apply_settings_preferences();
                 self.apply_settings_budget();
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::SettingsSaved { settings } => {
                 self.settings = settings;
                 self.settings_onboarding = self.settings.needs_onboarding();
+                self.apply_settings_preferences();
                 self.apply_settings_budget();
                 WorkbenchEffect::REPAINT
             }
@@ -2190,6 +2994,14 @@ impl WorkbenchState {
                 });
                 WorkbenchEffect::REPAINT
             }
+            BridgeEvent::WorktreeMergeSourceDirty { path, status, .. } => {
+                self.worktree_merge_confirm_pending = false;
+                self.worktree_merge_feedback = Some(WorktreeMergeFeedback::SourceDirty {
+                    path: path.display().to_string(),
+                    status,
+                });
+                WorkbenchEffect::REPAINT
+            }
             BridgeEvent::WorktreeMergeConflict {
                 base_branch,
                 branch,
@@ -2220,6 +3032,21 @@ impl WorkbenchState {
                     meta.completion_tokens = state.completion_tokens;
                 }
                 session_effect(active, effect)
+            }
+            BridgeEvent::WorkspaceFilesListed {
+                workspace,
+                query,
+                files,
+            } => {
+                if workspace == self.active_workspace_path()
+                    && self.mention_query.as_deref() == Some(query.as_str())
+                {
+                    self.mention_candidates = files;
+                    self.mention_selected = 0;
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
             }
             BridgeEvent::Error {
                 session_id,
@@ -2318,7 +3145,12 @@ impl WorkbenchState {
         }
         let state = match self.sessions.iter().find(|meta| &meta.id == id) {
             Some(meta) => AppState::from_meta_and_records(meta, &[]),
-            None => AppState::new(self.primary_workspace.clone(), self.default_model.clone()),
+            None => {
+                let mut state =
+                    AppState::new(self.primary_workspace.clone(), self.default_model.clone());
+                state.locale = self.locale;
+                state
+            }
         };
         self.states.insert(id.clone(), state);
     }
@@ -2848,9 +3680,40 @@ mod tests {
         assert!(matches!(
             state.items.last(),
             Some(TimelineItem::SystemNotice { level: NoticeLevel::Warning, text, .. })
-                if text.contains("cancelled")
+                if *text == crate::i18n::fmt_turn_cancelled(state.locale, 1)
         ));
         assert_eq!(state.agent_state, AgentState::Idle);
+    }
+
+    #[test]
+    fn cancel_notice_follows_the_workbench_language() {
+        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
+        let a = SessionMeta::new(
+            SessionId::new("sess-locale").expect("valid session id"),
+            "Locale probe",
+            PathBuf::from("C:/work"),
+            "deepseek-chat",
+        );
+        workbench.apply_bridge_event(BridgeEvent::SessionCreated { meta: a.clone() });
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: a.clone(),
+            records: Vec::new(),
+        });
+        workbench.select_session(&a.id);
+        workbench.set_language_setting(LanguageSetting::Fixed(Locale::ZhCn));
+
+        let state = workbench.active_state_mut().expect("active state");
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+        state.apply_event(AgentEvent::TurnCancelled { turn_id: 4 });
+        assert!(
+            matches!(
+                state.items.last(),
+                Some(TimelineItem::SystemNotice { text, .. }) if text == "第 4 轮已取消"
+            ),
+            "the cancellation notice is localized for the active session"
+        );
     }
 
     #[test]
@@ -2908,7 +3771,7 @@ mod tests {
         assert!(matches!(
             state.items.last(),
             Some(TimelineItem::SystemNotice { level: NoticeLevel::Error, text, .. })
-                if text == "turn 1: provider unreachable"
+                if *text == crate::i18n::fmt_turn_error(state.locale, 1, "provider unreachable")
         ));
     }
 
@@ -3405,6 +4268,37 @@ mod workbench_tests {
             .and_then(|state| state.worktree_diff.as_ref())
             .expect("diff summary");
         assert_eq!(summary.total_insertions, 3);
+
+        workbench.apply_bridge_event(BridgeEvent::WorktreeDiffFailed {
+            session_id: created.id.clone(),
+            message: "git exited with status 128".to_string(),
+        });
+        assert!(
+            workbench
+                .active_state()
+                .expect("active state")
+                .worktree_diff
+                .is_none(),
+            "a failed query clears the stale summary"
+        );
+        assert_eq!(
+            workbench.worktree_diff_error.as_deref(),
+            Some("git exited with status 128"),
+            "the drawer can explain why the diff is missing"
+        );
+        workbench.apply_bridge_event(BridgeEvent::WorktreeDiffLoaded {
+            session_id: created.id.clone(),
+            summary: WorktreeDiffSummary {
+                base_branch: "main".to_string(),
+                files: Vec::new(),
+                total_insertions: 5,
+                total_deletions: 0,
+            },
+        });
+        assert!(
+            workbench.worktree_diff_error.is_none(),
+            "a successful reload clears the error"
+        );
 
         let effect = workbench.apply_bridge_event(BridgeEvent::DeleteNeedsForce {
             session_id: created.id.clone(),
@@ -3939,5 +4833,209 @@ mod workbench_tests {
         assert_eq!(touched[0].path, "src/lib.rs");
 
         assert_eq!(tail_lines("a\nb\nc\nd", 2), "c\nd");
+    }
+
+    #[test]
+    fn prompt_queue_fifo_promote_and_edit_restore_attachments() {
+        let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
+        let a = meta("sess-q", "Queue test");
+        workbench.apply_bridge_event(BridgeEvent::SessionCreated { meta: a.clone() });
+
+        assert_eq!(workbench.enqueue_prompt("  ".into(), Vec::new()), None);
+        let q1 = workbench
+            .enqueue_prompt("First".into(), vec!["a.rs".into()])
+            .unwrap();
+        let q2 = workbench
+            .enqueue_prompt("Second".into(), vec!["b.rs".into()])
+            .unwrap();
+        assert_eq!(workbench.active_queued_prompts().len(), 2);
+
+        assert!(!workbench.promote_queued_prompt(q1));
+        assert!(workbench.promote_queued_prompt(q2));
+        assert_eq!(workbench.active_queued_prompts()[0].id, q2);
+
+        let edited = workbench.take_queued_prompt_for_edit(q2).unwrap();
+        assert_eq!(edited.text, "Second");
+        assert_eq!(workbench.active_attachments(), &["b.rs".to_string()]);
+
+        let popped = workbench.pop_next_queued_prompt(&a.id).unwrap();
+        assert_eq!(popped.id, q1);
+        assert!(workbench.active_queued_prompts().is_empty());
+    }
+
+    #[test]
+    fn at_mention_extraction_and_application_respect_word_boundaries() {
+        assert_eq!(extract_at_mention("@src/lib"), Some("src/lib"));
+        assert_eq!(extract_at_mention("inspect @Cargo"), Some("Cargo"));
+        assert_eq!(extract_at_mention("email@domain.com"), None);
+        assert_eq!(extract_at_mention("check @foo bar"), None);
+
+        assert_eq!(
+            apply_at_mention("inspect @Car", "Cargo.toml"),
+            "inspect @Cargo.toml "
+        );
+        assert_eq!(apply_at_mention("@", "README.md"), "@README.md ");
+    }
+
+    #[test]
+    fn at_mention_supports_quoted_paths_with_spaces() {
+        // A quoted mention in progress reports the inner text without the quote.
+        assert_eq!(extract_at_mention("@\"my dir\""), None);
+        assert_eq!(extract_at_mention("@\"my dir"), Some("my dir"));
+        assert_eq!(extract_at_mention("see @\"docs/a b"), Some("docs/a b"));
+        // The quote only opens a mention at a word boundary.
+        assert_eq!(extract_at_mention("x@\"a b"), None);
+
+        // Picking a path with a space quotes it so the token stays a single mention.
+        assert_eq!(
+            apply_at_mention("@\"my d", "my dir/notes.md"),
+            "@\"my dir/notes.md\" "
+        );
+        // Picking a path without a space stays unquoted.
+        assert_eq!(apply_at_mention("@src", "src/lib.rs"), "@src/lib.rs ");
+        // A closed mention is no longer in progress, so applying is a no-op.
+        assert_eq!(
+            apply_at_mention("keep @\"done\" tail", "src/lib.rs"),
+            "keep @\"done\" tail"
+        );
+    }
+
+    #[test]
+    fn attachments_format_cleanly_and_deduplicate() {
+        let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
+        workbench.apply_bridge_event(BridgeEvent::SessionCreated {
+            meta: meta("sess-att", "Attach"),
+        });
+        workbench.attach_files([
+            "src/lib.rs".to_string(),
+            "src/lib.rs".to_string(),
+            "  ".to_string(),
+            "README.md".to_string(),
+        ]);
+        assert_eq!(workbench.active_attachments().len(), 2);
+
+        let formatted =
+            format_prompt_with_attachments("Review these", workbench.active_attachments());
+        assert!(formatted.contains("Review these"));
+        assert!(formatted.contains("[Attached files]"));
+        assert!(formatted.contains("- src/lib.rs"));
+        assert!(formatted.contains("- README.md"));
+
+        let attachments_only = format_prompt_with_attachments("", workbench.active_attachments());
+        assert!(attachments_only.starts_with("[Attached files]"));
+    }
+
+    #[test]
+    fn input_history_and_popover_mutual_exclusion() {
+        let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
+        workbench.record_history("first");
+        workbench.record_history("first");
+        workbench.record_history("second");
+        assert_eq!(workbench.history_prev(), Some("second"));
+        assert_eq!(workbench.history_prev(), Some("first"));
+        assert_eq!(workbench.history_prev(), Some("first"));
+        assert_eq!(workbench.history_next(), Some("second"));
+        assert_eq!(workbench.history_next(), Some(""));
+        assert_eq!(workbench.history_next(), None);
+
+        workbench.toggle_mode_menu();
+        assert!(workbench.mode_menu_open);
+        workbench.toggle_permission_menu();
+        assert!(!workbench.mode_menu_open);
+        assert!(workbench.permission_menu_open);
+        workbench.toggle_model_menu();
+        assert!(!workbench.permission_menu_open);
+        assert!(workbench.model_menu_open);
+
+        assert!(workbench.set_agent_mode(AgentMode::Goal).is_none());
+        assert!(workbench.set_permission_mode(PermissionMode::Ask).is_none());
+    }
+
+    #[test]
+    fn sidebar_filter_language_and_markdown_export() {
+        let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
+        let a = meta("sess-1", "Fix parser bug");
+        let b = meta("sess-2", "Design token refresh");
+        workbench.apply_bridge_event(BridgeEvent::SessionCreated { meta: a.clone() });
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: a.clone(),
+            records: Vec::new(),
+        });
+        workbench.apply_bridge_event(BridgeEvent::SessionCreated { meta: b });
+        workbench.select_session(&a.id);
+
+        workbench.set_sidebar_filter("parser");
+        let (pinned, recents) = workbench.filtered_ordered_sessions();
+        assert!(pinned.is_empty());
+        assert_eq!(recents.len(), 1);
+        assert_eq!(recents[0].id, a.id);
+
+        workbench.set_language_setting(LanguageSetting::Fixed(Locale::ZhCn));
+        assert_eq!(workbench.locale, Locale::ZhCn);
+        assert_eq!(
+            matching_slash_commands_for_locale(Locale::ZhCn, "/exp").len(),
+            1
+        );
+
+        let _ = workbench.submit_user_message("Explain main");
+        let md = workbench.export_active_markdown().unwrap();
+        assert!(md.contains("# Fix parser bug"));
+        assert!(md.contains("## User"));
+        assert!(md.contains("Explain main"));
+    }
+
+    #[test]
+    fn active_workspace_path_prefers_the_open_session_over_the_launch_dir() {
+        // Regression: creating a worktree session used the process launch directory instead of
+        // the workspace the user is looking at, so `git worktree add` ran in the wrong repo
+        // whenever the app was started from a different folder.
+        let mut workbench = WorkbenchState::new("C:/launch-dir", "deepseek-chat");
+        assert_eq!(
+            workbench.active_workspace_path(),
+            PathBuf::from("C:/launch-dir")
+        );
+
+        let mut session = meta("sess-workspace", "workspace");
+        session.workspace = PathBuf::from("D:/quench-e2e");
+        session.primary_workspace = PathBuf::from("D:/quench-e2e");
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: session,
+            records: Vec::new(),
+        });
+
+        assert_eq!(
+            workbench.active_workspace_path(),
+            PathBuf::from("D:/quench-e2e")
+        );
+    }
+
+    #[test]
+    fn new_sessions_inherit_the_repo_root_not_the_worktree_dir() {
+        // Regression: "new chat" inherited the *active session's* directory. In an isolated
+        // worktree session that is the worktree itself, so the fresh session pointed at a
+        // directory that disappears once the worktree is merged and cleaned up.
+        let mut workbench = WorkbenchState::new("D:/quench-final", "deepseek-chat");
+
+        let mut session = meta("sess-worktree", "worktree session");
+        session.workspace = PathBuf::from("D:/.quench-worktrees/quench-final/s-abc");
+        session.primary_workspace = PathBuf::from("D:/quench-final");
+        session.worktree_branch = Some("quench/s-abc".to_string());
+        session.worktree_path = Some(PathBuf::from("D:/.quench-worktrees/quench-final/s-abc"));
+        session.worktree_base_branch = Some("main".to_string());
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: session,
+            records: Vec::new(),
+        });
+
+        assert_eq!(
+            workbench.active_workspace_path(),
+            PathBuf::from("D:/.quench-worktrees/quench-final/s-abc"),
+            "the active session still lives in its worktree"
+        );
+        assert_eq!(
+            workbench.active_base_workspace_path(),
+            PathBuf::from("D:/quench-final"),
+            "a new session must start from the repository root"
+        );
     }
 }

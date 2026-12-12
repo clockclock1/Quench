@@ -21,6 +21,7 @@ use gpui_kit::{
 };
 use quench_core::{MergeStrategy, WorktreeDiffSummary};
 
+use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
 use crate::state::{FileTouchKind, TouchedFile, WorkDrawerTab, WorktreeMergeFeedback};
 use crate::theme::{
@@ -37,6 +38,8 @@ pub struct WorktreePanelView {
     pub base_branch: String,
     /// File-level diff statistics, once loaded.
     pub diff: Option<WorktreeDiffSummary>,
+    /// Reason the last diff query failed, shown instead of the pending placeholder.
+    pub diff_error: Option<String>,
     /// Strategy selected in the panel.
     pub strategy: MergeStrategy,
     /// Whether dirty worktree changes are committed first.
@@ -50,20 +53,29 @@ pub struct WorktreePanelView {
 }
 
 /// Human-readable name of a merge strategy.
-pub fn strategy_label(strategy: &MergeStrategy) -> &'static str {
+pub fn strategy_label(locale: Locale, strategy: &MergeStrategy) -> &'static str {
     match strategy {
-        MergeStrategy::Squash => "Squash into one commit",
-        MergeStrategy::MergeCommit => "Keep merge commit",
+        MergeStrategy::Squash => i18n::t(locale, TextKey::SquashIntoOneCommit),
+        MergeStrategy::MergeCommit => i18n::t(locale, TextKey::CreateMergeCommit),
     }
 }
 
-/// One-line summary of a diff, e.g. `2 file(s) · +41 −7`.
-pub fn diff_summary(diff: &WorktreeDiffSummary) -> String {
-    format!(
-        "{} file(s) · +{} −{}",
+/// Localized pill tag for a touched-file kind.
+pub fn touch_kind_label(locale: Locale, kind: FileTouchKind) -> &'static str {
+    match kind {
+        FileTouchKind::Read => i18n::t(locale, TextKey::TouchRead),
+        FileTouchKind::Edit => i18n::t(locale, TextKey::TouchEdit),
+        FileTouchKind::Write => i18n::t(locale, TextKey::TouchWrite),
+    }
+}
+
+/// One-line summary of a diff, e.g. `2 个文件 · +41 −7`.
+pub fn diff_summary(locale: Locale, diff: &WorktreeDiffSummary) -> String {
+    i18n::fmt_diff_summary(
+        locale,
         diff.files.len(),
         diff.total_insertions,
-        diff.total_deletions
+        diff.total_deletions,
     )
 }
 
@@ -73,9 +85,13 @@ pub fn default_commit_message(branch: &str, base_branch: &str) -> String {
 }
 
 /// Feedback text independent of any theme.
-pub fn feedback_text(feedback: &Option<WorktreeMergeFeedback>, confirm_pending: bool) -> String {
+pub fn feedback_text(
+    locale: Locale,
+    feedback: &Option<WorktreeMergeFeedback>,
+    confirm_pending: bool,
+) -> String {
     match feedback {
-        None if confirm_pending => "Click Confirm to merge back into base branch.".to_string(),
+        None if confirm_pending => i18n::t(locale, TextKey::ConfirmMergeHint).to_string(),
         None => String::new(),
         Some(WorktreeMergeFeedback::Merged(result)) => {
             let commit = result.merge_commit.as_str();
@@ -84,28 +100,37 @@ pub fn feedback_text(feedback: &Option<WorktreeMergeFeedback>, confirm_pending: 
             } else {
                 commit
             };
+            let cleaned = if result.cleaned_up {
+                i18n::t(locale, TextKey::MergedWorktreeRemoved)
+            } else {
+                ""
+            };
             format!(
-                "Merged {} into {}: {} file(s), commit {short}{}",
-                result.source_branch,
-                result.base_branch,
-                result.changed_files,
-                if result.cleaned_up {
-                    " (worktree removed)"
-                } else {
-                    ""
-                }
+                "{}{short}{cleaned}",
+                i18n::fmt_merged_into(
+                    locale,
+                    &result.source_branch,
+                    &result.base_branch,
+                    result.changed_files,
+                )
             )
         }
         Some(WorktreeMergeFeedback::MainDirty { path, status }) => {
-            format!("{path} has uncommitted changes — commit or stash them first:\n{status}")
+            format!("{}\n{status}", i18n::fmt_main_dirty(locale, path.as_str()))
+        }
+        Some(WorktreeMergeFeedback::SourceDirty { path, status }) => {
+            format!(
+                "{}\n{status}",
+                i18n::fmt_source_dirty(locale, path.as_str())
+            )
         }
         Some(WorktreeMergeFeedback::Conflict {
             base_branch,
             branch,
             conflicts,
         }) => format!(
-            "Conflict merging {branch} into {base_branch} (aborted cleanly): {} file(s)\n{}",
-            conflicts.len(),
+            "{}\n{}",
+            i18n::fmt_merge_conflict(locale, branch, base_branch, conflicts.len()),
             conflicts.join("\n")
         ),
         Some(WorktreeMergeFeedback::Failed(message)) => message.clone(),
@@ -122,7 +147,8 @@ pub fn feedback_color(
         None if confirm_pending => tokens.status_approval,
         None => tokens.text_muted,
         Some(WorktreeMergeFeedback::Merged(_)) => tokens.status_ok,
-        Some(WorktreeMergeFeedback::MainDirty { .. }) => tokens.status_approval,
+        Some(WorktreeMergeFeedback::MainDirty { .. })
+        | Some(WorktreeMergeFeedback::SourceDirty { .. }) => tokens.status_approval,
         Some(WorktreeMergeFeedback::Conflict { .. }) | Some(WorktreeMergeFeedback::Failed(_)) => {
             tokens.status_error
         }
@@ -159,6 +185,7 @@ fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
 /// Renders the collapsible 360px right Worktree & Files drawer.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
+    locale: Locale,
     active_tab: WorkDrawerTab,
     worktree_available: bool,
     worktree_view: Option<WorktreePanelView>,
@@ -194,10 +221,13 @@ pub fn render(
                 .bg(tokens.surface_deep)
                 .child(drawer_tab_button(
                     WorkDrawerTab::Worktree,
-                    if wt_count > 0 {
-                        format!("Worktree ({wt_count})")
-                    } else {
-                        "Worktree".to_string()
+                    {
+                        let base = i18n::t(locale, TextKey::WorktreeTab);
+                        if wt_count > 0 {
+                            format!("{base} ({wt_count})")
+                        } else {
+                            base.to_string()
+                        }
                     },
                     active_tab == WorkDrawerTab::Worktree,
                     &actions,
@@ -205,10 +235,13 @@ pub fn render(
                 ))
                 .child(drawer_tab_button(
                     WorkDrawerTab::Files,
-                    if files_count > 0 {
-                        format!("Files ({files_count})")
-                    } else {
-                        "Files".to_string()
+                    {
+                        let base = i18n::t(locale, TextKey::FilesTab);
+                        if files_count > 0 {
+                            format!("{base} ({files_count})")
+                        } else {
+                            base.to_string()
+                        }
                     },
                     active_tab == WorkDrawerTab::Files,
                     &actions,
@@ -221,21 +254,19 @@ pub fn render(
                 .icon(Icons::close(14.0, tokens.text_secondary))
                 .small()
                 .ghost()
-                .tooltip("Close drawer")
+                .tooltip(i18n::t(locale, TextKey::CloseDrawer))
                 .on_click(move |_, window, cx| call(&actions.close, window, cx))
         });
 
     let body = match active_tab {
         WorkDrawerTab::Worktree => match worktree_view {
-            Some(view) => {
-                render_worktree_tab(view, commit_message, &actions, tokens).into_any_element()
-            }
-            None => {
-                render_no_worktree_state(worktree_available, &actions, tokens).into_any_element()
-            }
+            Some(view) => render_worktree_tab(locale, view, commit_message, &actions, tokens)
+                .into_any_element(),
+            None => render_no_worktree_state(locale, worktree_available, &actions, tokens)
+                .into_any_element(),
         },
         WorkDrawerTab::Files => {
-            render_files_tab(touched_files, &actions, tokens).into_any_element()
+            render_files_tab(locale, touched_files, &actions, tokens).into_any_element()
         }
     };
 
@@ -304,6 +335,7 @@ fn drawer_tab_button(
 }
 
 fn render_no_worktree_state(
+    locale: Locale,
     worktree_available: bool,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
@@ -319,15 +351,15 @@ fn render_no_worktree_state(
         .border_1()
         .border_color(tokens.border)
         .child(
-            Label::new("Primary workspace session")
+            Label::new(i18n::t(locale, TextKey::PrimaryWorkspaceSession))
                 .text_size(px(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
         )
         .child(
             Label::new(if worktree_available {
-                "This chat runs directly in your workspace. Start a Worktree session to isolate edits on a temporary branch and merge safely back."
+                i18n::t(locale, TextKey::WorktreeCreateReady)
             } else {
-                "Worktree isolation requires a Git repository."
+                i18n::t(locale, TextKey::WorktreeRequiresGit)
             })
             .text_size(px(TEXT_SMALL_PX))
             .text_color(tokens.text_secondary),
@@ -335,7 +367,7 @@ fn render_no_worktree_state(
         .child(
             Button::new("drawer-create-worktree")
                 .icon(Icons::branch_plus(14.0, tokens.accent_fg))
-                .label("Create Worktree session")
+                .label(i18n::t(locale, TextKey::CreateWorktreeSession))
                 .small()
                 .primary()
                 .disabled(!worktree_available)
@@ -344,6 +376,7 @@ fn render_no_worktree_state(
 }
 
 fn render_files_tab(
+    locale: Locale,
     touched_files: &[TouchedFile],
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
@@ -356,7 +389,7 @@ fn render_files_tab(
             .border_1()
             .border_color(tokens.border)
             .child(
-                Label::new("Files read or edited in this session will appear here.")
+                Label::new(i18n::t(locale, TextKey::NoFilesTouchedYet))
                     .text_size(px(TEXT_SMALL_PX))
                     .text_color(tokens.text_muted),
             )
@@ -429,7 +462,7 @@ fn render_files_tab(
                         .items_center()
                         .gap(px(6.0))
                         .child(
-                            Label::new(file.kind.label())
+                            Label::new(touch_kind_label(locale, file.kind))
                                 .id(SharedString::from(format!("drawer-touched-kind-{idx}")))
                                 .text_size(px(TEXT_MICRO_PX))
                                 .text_color(badge_color),
@@ -443,19 +476,20 @@ fn render_files_tab(
 }
 
 fn render_worktree_tab(
+    locale: Locale,
     view: WorktreePanelView,
     commit_message: Entity<InputState>,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let message = feedback_text(&view.feedback, view.confirm_pending);
+    let message = feedback_text(locale, &view.feedback, view.confirm_pending);
     let message_color = feedback_color(&view.feedback, view.confirm_pending, tokens);
 
     let mut files = div().flex().flex_col().gap(px(4.0)).w_full();
     if let Some(diff) = &view.diff {
         if diff.files.is_empty() {
             files = files.child(
-                Label::new("No file changes ahead of base branch")
+                Label::new(i18n::t(locale, TextKey::NoFileChangesAhead))
                     .text_size(px(TEXT_SMALL_PX))
                     .text_color(tokens.text_muted),
             );
@@ -520,25 +554,37 @@ fn render_worktree_tab(
         }
     } else {
         files = files.child(
-            Label::new("Loading diff…")
+            Label::new(i18n::t(locale, TextKey::LoadingDiff))
                 .text_size(px(TEXT_SMALL_PX))
                 .text_color(tokens.text_muted),
         );
     }
 
-    let strategy_button_label = strategy_label(&view.strategy);
+    let strategy_button_label = strategy_label(locale, &view.strategy);
     let other_strategy = match view.strategy {
         MergeStrategy::Squash => MergeStrategy::MergeCommit,
         MergeStrategy::MergeCommit => MergeStrategy::Squash,
     };
     let merge_label = if view.confirm_pending {
-        format!("Confirm merge → {}", view.base_branch)
+        format!(
+            "{} → {}",
+            i18n::t(locale, TextKey::ConfirmMergePrefix),
+            view.base_branch
+        )
     } else {
-        format!("Merge to Base ({})", view.base_branch)
+        format!(
+            "{} ({})",
+            i18n::t(locale, TextKey::MergeToBasePrefix),
+            view.base_branch
+        )
     };
-    let summary = match &view.diff {
-        Some(diff) => diff_summary(diff),
-        None => "Diff pending".to_string(),
+    let (summary, summary_color) = match (&view.diff, &view.diff_error) {
+        (Some(diff), _) => (diff_summary(locale, diff), tokens.text_secondary),
+        (None, Some(error)) => (i18n::fmt_diff_failed(locale, error), tokens.status_error),
+        (None, None) => (
+            i18n::t(locale, TextKey::DiffPending).to_string(),
+            tokens.text_secondary,
+        ),
     };
 
     div()
@@ -567,7 +613,7 @@ fn render_worktree_tab(
         .child(
             Label::new(SharedString::from(summary))
                 .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_secondary),
+                .text_color(summary_color),
         )
         .child(
             div()
@@ -593,7 +639,7 @@ fn render_worktree_tab(
                 .child({
                     let actions = actions.clone();
                     Button::new("worktree-refresh")
-                        .label("Refresh")
+                        .label(i18n::t(locale, TextKey::Refresh))
                         .small()
                         .outline()
                         .on_click(move |_, window, cx| call(&actions.refresh, window, cx))
@@ -605,7 +651,7 @@ fn render_worktree_tab(
                         .label(SharedString::from(strategy_button_label))
                         .small()
                         .outline()
-                        .tooltip("Switch merge strategy")
+                        .tooltip(i18n::t(locale, TextKey::SwitchMergeStrategy))
                         .on_click(move |_, window, cx| {
                             if let Some(action) = &actions.set_strategy {
                                 action(strategy.clone(), window, cx);
@@ -621,7 +667,7 @@ fn render_worktree_tab(
                 .justify_between()
                 .gap_2()
                 .child(
-                    Label::new("Auto-commit dirty worktree")
+                    Label::new(i18n::t(locale, TextKey::AutoCommitDirtyWorktree))
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_secondary),
                 )
@@ -642,7 +688,7 @@ fn render_worktree_tab(
                 .justify_between()
                 .gap_2()
                 .child(
-                    Label::new("Clean up worktree after merge")
+                    Label::new(i18n::t(locale, TextKey::CleanUpAfterMerge))
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_secondary),
                 )
@@ -659,7 +705,7 @@ fn render_worktree_tab(
                 .flex_col()
                 .gap(px(4.0))
                 .child(
-                    Label::new("Commit message")
+                    Label::new(i18n::t(locale, TextKey::CommitMessage))
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_secondary),
                 )
@@ -683,7 +729,7 @@ fn render_worktree_tab(
                 .children(view.confirm_pending.then(|| {
                     let actions = actions.clone();
                     Button::new("worktree-merge-cancel")
-                        .label("Cancel")
+                        .label(i18n::t(locale, TextKey::Cancel))
                         .small()
                         .ghost()
                         .on_click(move |_, window, cx| call(&actions.cancel_merge, window, cx))
@@ -691,7 +737,7 @@ fn render_worktree_tab(
                 .child({
                     let actions = actions.clone();
                     Button::new("worktree-copy-git")
-                        .label("Copy git command")
+                        .label(i18n::t(locale, TextKey::CopyGitCommand))
                         .small()
                         .outline()
                         .on_click(move |_, window, cx| call(&actions.copy_git_command, window, cx))
@@ -742,14 +788,25 @@ mod tests {
 
     #[test]
     fn summary_counts_files_and_lines() {
-        assert_eq!(diff_summary(&diff()), "2 file(s) · +41 −7");
+        assert_eq!(
+            diff_summary(Locale::En, &diff()),
+            "2 file(s) · +41 −7".to_string()
+        );
+        assert_eq!(
+            diff_summary(Locale::ZhCn, &diff()),
+            "2 个文件 · +41 −7".to_string()
+        );
     }
 
     #[test]
     fn strategies_are_labelled_distinctly() {
         assert_ne!(
-            strategy_label(&MergeStrategy::Squash),
-            strategy_label(&MergeStrategy::MergeCommit)
+            strategy_label(Locale::En, &MergeStrategy::Squash),
+            strategy_label(Locale::En, &MergeStrategy::MergeCommit)
+        );
+        assert_eq!(
+            strategy_label(Locale::ZhCn, &MergeStrategy::Squash),
+            "压缩为单次提交 (Squash)"
         );
     }
 
@@ -763,8 +820,8 @@ mod tests {
     #[test]
     fn feedback_text_covers_every_outcome() {
         let tokens = ThemeTokens::for_mode(UiThemeMode::WarmDark);
-        assert!(feedback_text(&None, false).is_empty());
-        assert!(feedback_text(&None, true).contains("Confirm"));
+        assert!(feedback_text(Locale::En, &None, false).is_empty());
+        assert!(feedback_text(Locale::En, &None, true).contains("Confirm"));
 
         let merged = WorktreeMergeFeedback::Merged(WorktreeMergeResult {
             base_branch: "main".to_string(),
@@ -774,7 +831,7 @@ mod tests {
             changed_files: 3,
             cleaned_up: true,
         });
-        let text = feedback_text(&Some(merged.clone()), false);
+        let text = feedback_text(Locale::En, &Some(merged.clone()), false);
         assert!(text.contains("0123456789ab"), "{text}");
         assert!(!text.contains("0123456789abcdef"), "{text}");
         assert!(text.contains("worktree removed"), "{text}");
@@ -787,16 +844,28 @@ mod tests {
             path: "/repo".to_string(),
             status: " M src/main.rs".to_string(),
         };
-        assert!(feedback_text(&Some(dirty), false).contains("uncommitted"));
+        assert!(feedback_text(Locale::En, &Some(dirty), false).contains("uncommitted"));
+
+        let source_dirty = WorktreeMergeFeedback::SourceDirty {
+            path: "/repo/wt".to_string(),
+            status: " M src/lib.rs".to_string(),
+        };
+        let text = feedback_text(Locale::ZhCn, &Some(source_dirty.clone()), false);
+        assert!(text.contains("有未提交的更改"), "{text}");
+        assert!(text.contains(" M src/lib.rs"), "{text}");
+        assert_eq!(
+            feedback_color(&Some(source_dirty), false, &tokens),
+            tokens.status_approval
+        );
 
         let conflict = WorktreeMergeFeedback::Conflict {
             base_branch: "main".to_string(),
             branch: "quench/abc".to_string(),
             conflicts: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
         };
-        assert!(feedback_text(&Some(conflict), false).contains("src/b.rs"));
+        assert!(feedback_text(Locale::En, &Some(conflict), false).contains("src/b.rs"));
 
         let failed = WorktreeMergeFeedback::Failed("boom".to_string());
-        assert_eq!(feedback_text(&Some(failed), false), "boom");
+        assert_eq!(feedback_text(Locale::En, &Some(failed), false), "boom");
     }
 }

@@ -144,6 +144,62 @@ impl WorkspaceRoot {
     }
 }
 
+/// Lists workspace-relative file paths inside `workspace`, respecting `.gitignore` and skipping
+/// `.git`, filtered by `query` (case-insensitive substring) and capped at `limit`.
+pub fn list_workspace_files(workspace: &WorkspaceRoot, query: &str, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let needle = query.trim().to_ascii_lowercase();
+    let mut matches: Vec<String> = Vec::new();
+    let walk = ignore::WalkBuilder::new(workspace.root())
+        .hidden(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .build();
+
+    for entry in walk.flatten() {
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let rel = workspace.display_path(entry.path());
+        if rel == "." {
+            continue;
+        }
+        if needle.is_empty() || rel.to_ascii_lowercase().contains(&needle) {
+            matches.push(rel);
+        }
+        // Collect enough candidates for stable ranking before stopping huge walks.
+        if matches.len() >= limit.saturating_mul(24).max(200) {
+            break;
+        }
+    }
+
+    matches.sort_by(|a, b| rank_path(&needle, a).cmp(&rank_path(&needle, b)));
+    matches.truncate(limit);
+    matches
+}
+
+fn rank_path<'a>(needle: &str, path: &'a str) -> (u8, usize, &'a str) {
+    if needle.is_empty() {
+        return (0, path.len(), path);
+    }
+    let lower = path.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    let tier = if file_name.starts_with(needle) {
+        0
+    } else if lower.starts_with(needle) {
+        1
+    } else if file_name.contains(needle) {
+        2
+    } else {
+        3
+    };
+    (tier, path.len(), path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +223,33 @@ mod tests {
             root.resolve_for_write(bad),
             Err(ToolError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn list_workspace_files_respects_gitignore_filters_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignored_dir/\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("ignored_dir")).unwrap();
+        std::fs::write(dir.path().join("ignored_dir/secret.rs"), "").unwrap();
+        std::fs::create_dir_all(dir.path().join("src/nested")).unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/nested/mod.rs"), "").unwrap();
+
+        let root = WorkspaceRoot::new(dir.path()).unwrap();
+        let all = list_workspace_files(&root, "", 20);
+        assert!(all.contains(&"Cargo.toml".to_string()));
+        assert!(all.contains(&"src/lib.rs".to_string()));
+        assert!(all.contains(&"src/nested/mod.rs".to_string()));
+        assert!(!all.iter().any(|p| p == ".git" || p.starts_with(".git/")));
+        assert!(!all.iter().any(|p| p.contains("ignored_dir")));
+
+        let rs_only = list_workspace_files(&root, "lib", 20);
+        assert_eq!(rs_only, vec!["src/lib.rs".to_string()]);
+
+        let capped = list_workspace_files(&root, "", 2);
+        assert_eq!(capped.len(), 2);
     }
 }
