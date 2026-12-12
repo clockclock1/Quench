@@ -49,6 +49,8 @@ pub struct SettingsInputs {
     pub compact_ratio: Entity<InputState>,
     /// Optional external editor command (`code -g`, `hx {path}:{line}`, etc.).
     pub editor_command: Entity<InputState>,
+    /// Extra request headers, one `Name: value` per line.
+    pub headers: Entity<InputState>,
 }
 
 impl SettingsInputs {
@@ -64,6 +66,7 @@ impl SettingsInputs {
             compact_ratio: cx.new(|cx| InputState::new(window, cx)),
             editor_command: cx
                 .new(|cx| InputState::new(window, cx).placeholder("code -g {path}:{line}")),
+            headers: cx.new(|cx| InputState::new(window, cx)),
         }
     }
 
@@ -100,6 +103,7 @@ impl SettingsInputs {
         );
         self.api_key
             .update(cx, |state, cx| state.set_masked(true, window, cx));
+        set(&self.headers, &render_headers(&profile.headers), window, cx);
     }
 
     /// Reads the panel fields back into `profile` and `editor_command`.
@@ -135,6 +139,7 @@ impl SettingsInputs {
         } else {
             Some(editor)
         };
+        profile.headers = parse_headers(&read(&self.headers, cx));
     }
 }
 
@@ -146,6 +151,34 @@ fn read(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().to_string()
 }
 
+/// Renders profile headers as one `Name: value` line each, for the settings textarea.
+pub fn render_headers(headers: &std::collections::BTreeMap<String, String>) -> String {
+    headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Parses `Name: value` lines into a header map.
+///
+/// Blank lines and lines without a colon are skipped; names are trimmed and the value keeps
+/// everything after the first colon so `Authorization: Bearer a:b` survives intact.
+pub fn parse_headers(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut headers = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        headers.insert(name.to_string(), value.to_string());
+    }
+    headers
+}
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 type ProfileHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type TemplateHandler = Rc<dyn Fn(ProviderProfile, &mut Window, &mut App)>;
@@ -591,6 +624,12 @@ fn render_providers_tab(
                     tokens,
                 )),
         )
+        .child(field(
+            "provider_headers",
+            t(locale, TextKey::ProviderHeadersLabel),
+            &inputs.headers,
+            tokens,
+        ))
         .child(
             div()
                 .flex()
@@ -1091,6 +1130,34 @@ mod tests {
             supports_tools: true,
             supports_reasoning: false,
         }
+    }
+
+    #[test]
+    fn header_text_round_trips_through_the_panel_format() {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("X-Team".to_string(), "core".to_string());
+        headers.insert("Authorization".to_string(), "Bearer a:b".to_string());
+
+        let text = render_headers(&headers);
+        assert_eq!(parse_headers(&text), headers);
+    }
+
+    #[test]
+    fn header_parsing_skips_blank_and_malformed_lines() {
+        let parsed =
+            parse_headers("\n   \nX-A: 1\nno-colon-here\n: orphan\nX-B:\nX-C:  spaced  \n");
+
+        let mut expected = std::collections::BTreeMap::new();
+        expected.insert("X-A".to_string(), "1".to_string());
+        expected.insert("X-C".to_string(), "spaced".to_string());
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn empty_header_text_clears_every_header() {
+        assert!(parse_headers("").is_empty());
+        assert!(parse_headers("   \n\n").is_empty());
+        assert!(render_headers(&std::collections::BTreeMap::new()).is_empty());
     }
 
     #[test]
