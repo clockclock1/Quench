@@ -4,9 +4,11 @@
 //! tools) stages the write, `execute` performs the effect after approval.
 
 mod edit_file;
+mod glob;
 mod grep_search;
 mod read_file;
 mod run_command;
+mod todo;
 mod write_file;
 
 use std::sync::Arc;
@@ -15,9 +17,13 @@ use serde_json::{Map, Value};
 use similar::{ChangeTag, TextDiff};
 
 pub use edit_file::EditFileTool;
+pub use glob::GlobTool;
 pub use grep_search::GrepSearchTool;
 pub use read_file::ReadFileTool;
 pub use run_command::RunCommandTool;
+pub use todo::{
+    MAX_TODO_ITEMS, TodoItem, TodoStatus, TodoTool, parse_todo_items, render_todo_list,
+};
 pub use write_file::WriteFileTool;
 
 use crate::error::ToolError;
@@ -30,7 +36,9 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(EditFileTool),
         Arc::new(WriteFileTool),
         Arc::new(GrepSearchTool),
+        Arc::new(GlobTool),
         Arc::new(RunCommandTool),
+        Arc::new(TodoTool),
     ]
 }
 

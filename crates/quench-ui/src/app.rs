@@ -1125,6 +1125,21 @@ impl QuenchApp {
             "/theme" => self.run_command_action(CommandAction::ToggleTheme, window, cx),
             "/settings" => self.run_command_action(CommandAction::OpenSettings, window, cx),
             "/clear" => cx.notify(),
+            "/revoke" => match self.workbench.revoke_session_approvals() {
+                Some(command) => {
+                    self.dispatch(command, cx);
+                }
+                None => {
+                    let locale = self.workbench.locale;
+                    if let Some(state) = self.workbench.active_state_mut() {
+                        state.push_notice(
+                            NoticeLevel::Info,
+                            i18n::t(locale, TextKey::SlashRevokeNone),
+                        );
+                    }
+                    cx.notify();
+                }
+            },
             _ => {}
         }
     }
@@ -1374,6 +1389,15 @@ impl QuenchApp {
     /// Approves the active session's pending request.
     fn approve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(command) = self.workbench.approve_pending() {
+            self.dispatch(command, cx);
+            self.sync_scroller(APPENDED, cx);
+        }
+        self.clear_reason_input(window, cx);
+    }
+
+    /// Approves the active session's pending request for the rest of the session.
+    fn approve_for_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(command) = self.workbench.approve_pending_for_session() {
             self.dispatch(command, cx);
             self.sync_scroller(APPENDED, cx);
         }
@@ -2466,6 +2490,7 @@ impl Render for QuenchApp {
                 let approve_handle = weak.clone();
                 let reject_handle = weak.clone();
                 let cancel_handle = weak.clone();
+                let session_handle = weak.clone();
                 let open_handle = weak.clone();
                 crate::views::approval::render(
                     self.workbench.locale,
@@ -2476,6 +2501,10 @@ impl Render for QuenchApp {
                     },
                     move |window: &mut Window, cx: &mut App| {
                         let _ = reject_handle.update(cx, |app, cx| app.reject(window, cx));
+                    },
+                    move |window: &mut Window, cx: &mut App| {
+                        let _ = session_handle
+                            .update(cx, |app, cx| app.approve_for_session(window, cx));
                     },
                     move |_window: &mut Window, cx: &mut App| {
                         let _ = cancel_handle.update(cx, |app, cx| app.request_cancel(cx));

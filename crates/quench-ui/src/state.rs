@@ -519,6 +519,13 @@ pub struct AppState {
     pub has_error: bool,
     /// UI locale used for timeline notices owned by this session.
     pub locale: Locale,
+    /// Number of tool names the user approved for the rest of this session.
+    pub session_approvals: u32,
+    /// Latest checklist the agent published through the `todo` tool.
+    ///
+    /// Replaced wholesale on every [`quench_core::AgentEvent::TodosUpdated`]: the tool
+    /// never patches, so the newest list is always the truth.
+    pub todos: Vec<quench_core::TodoItem>,
     next_id: ItemId,
 }
 
@@ -542,6 +549,8 @@ impl AppState {
             estimated_context_chars: 0,
             has_error: false,
             locale: LanguageSetting::Auto.resolve(),
+            session_approvals: 0,
+            todos: Vec::new(),
             next_id: 1,
         }
     }
@@ -616,7 +625,9 @@ impl AppState {
                     call_id, decision, ..
                 } => {
                     let status = match decision {
-                        ApprovalDecision::Approve => ToolCardStatus::Running,
+                        ApprovalDecision::Approve | ApprovalDecision::ApproveForSession => {
+                            ToolCardStatus::Running
+                        }
                         ApprovalDecision::Reject { .. } => ToolCardStatus::Rejected,
                     };
                     state.set_card_status(call_id, status);
@@ -1057,6 +1068,17 @@ impl AppState {
                     expanded: false,
                 })
             }
+            AgentEvent::PlanArtifactSaved {
+                display, truncated, ..
+            } => {
+                let text = crate::i18n::fmt_plan_artifact(self.locale, &display, truncated);
+                self.push_notice(NoticeLevel::Info, text)
+            }
+            AgentEvent::TodosUpdated { items, .. } => {
+                // The tool always submits the complete list, so replace rather than merge.
+                self.todos = items;
+                ReduceEffect::NONE
+            }
         }
     }
 
@@ -1128,24 +1150,46 @@ impl AppState {
 
     /// Approves the pending request and returns the command to send.
     pub fn approve_pending(&mut self) -> Option<UserCommand> {
-        let request = self.pending_approval.take()?;
-        self.set_card_status(&request.call_id, ToolCardStatus::Running);
-        Some(UserCommand::RespondApproval {
-            call_id: request.call_id,
-            decision: ApprovalDecision::Approve,
-        })
+        self.resolve_pending_approval(ApprovalDecision::Approve)
+    }
+
+    /// Approves the pending request for every later call to the same tool in this
+    /// session, and returns the command to send.
+    pub fn approve_pending_for_session(&mut self) -> Option<UserCommand> {
+        self.resolve_pending_approval(ApprovalDecision::ApproveForSession)
     }
 
     /// Rejects the pending request (optionally with a reason) and returns the command to send.
     pub fn reject_pending(&mut self, reason: Option<String>) -> Option<UserCommand> {
-        let request = self.pending_approval.take()?;
-        self.set_card_status(&request.call_id, ToolCardStatus::Rejected);
         let reason = reason
             .map(|reason| reason.trim().to_string())
             .filter(|r| !r.is_empty());
+        self.resolve_pending_approval(ApprovalDecision::Reject { reason })
+    }
+
+    /// Revokes every session-wide approval and returns the command to send.
+    pub fn revoke_session_approvals(&mut self) -> Option<UserCommand> {
+        if self.session_approvals == 0 {
+            return None;
+        }
+        self.session_approvals = 0;
+        Some(UserCommand::ClearSessionApprovals)
+    }
+
+    fn resolve_pending_approval(&mut self, decision: ApprovalDecision) -> Option<UserCommand> {
+        let request = self.pending_approval.take()?;
+        let status = if matches!(decision, ApprovalDecision::Reject { .. }) {
+            ToolCardStatus::Rejected
+        } else {
+            ToolCardStatus::Running
+        };
+        self.set_card_status(&request.call_id, status);
+        if matches!(decision, ApprovalDecision::ApproveForSession) {
+            self.session_approvals = self.session_approvals.saturating_add(1);
+        }
         Some(UserCommand::RespondApproval {
             call_id: request.call_id,
-            decision: ApprovalDecision::Reject { reason },
+            decision,
         })
     }
 
@@ -1453,7 +1497,7 @@ impl ComposerCompletion {
 }
 
 /// Built-in workbench slash commands (English fallback for headless tests).
-pub const SLASH_COMMANDS: [SlashCommand; 8] = [
+pub const SLASH_COMMANDS: [SlashCommand; 9] = [
     SlashCommand {
         name: "/compact",
         description: "Summarize older turns to free context budget",
@@ -1486,10 +1530,14 @@ pub const SLASH_COMMANDS: [SlashCommand; 8] = [
         name: "/clear",
         description: "Clear the composer draft",
     },
+    SlashCommand {
+        name: "/revoke",
+        description: "Revoke approvals granted for this session",
+    },
 ];
 
 /// Localized built-in workbench slash commands.
-pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 8] {
+pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 9] {
     [
         SlashCommand {
             name: "/compact",
@@ -1522,6 +1570,10 @@ pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 8] {
         SlashCommand {
             name: "/clear",
             description: t(locale, TextKey::SlashClearDesc),
+        },
+        SlashCommand {
+            name: "/revoke",
+            description: t(locale, TextKey::SlashRevokeDesc),
         },
     ]
 }
@@ -3094,6 +3146,16 @@ impl WorkbenchState {
     /// Rejects the approval the active session is blocked on.
     pub fn reject_pending(&mut self, reason: Option<String>) -> Option<BridgeCommand> {
         self.command_for_active(|state| state.reject_pending(reason))
+    }
+
+    /// Approves the pending request for the rest of the session.
+    pub fn approve_pending_for_session(&mut self) -> Option<BridgeCommand> {
+        self.command_for_active(AppState::approve_pending_for_session)
+    }
+
+    /// Revokes every approval granted for the rest of the active session.
+    pub fn revoke_session_approvals(&mut self) -> Option<BridgeCommand> {
+        self.command_for_active(AppState::revoke_session_approvals)
     }
 
     /// Cancels the turn the active session is running.

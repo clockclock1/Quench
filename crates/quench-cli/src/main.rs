@@ -273,6 +273,19 @@ async fn main() -> Result<()> {
                         );
                         flush_stdout();
                     }
+                    AgentEvent::PlanArtifactSaved { display, truncated, .. } => {
+                        let suffix = if truncated { " (truncated)" } else { "" };
+                        println!("{DIM}plan saved to {display}{suffix}{RESET}");
+                        flush_stdout();
+                    }
+                    AgentEvent::TodosUpdated { items, .. } => {
+                        let done = items
+                            .iter()
+                            .filter(|item| item.status == quench_core::TodoStatus::Completed)
+                            .count();
+                        println!("{DIM}todos updated ({done}/{} done){RESET}", items.len());
+                        flush_stdout();
+                    }
                     AgentEvent::StateChanged { state } => {
                         if state == AgentState::Idle && mode != Mode::Idle {
                             mode = Mode::Idle;

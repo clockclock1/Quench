@@ -44,7 +44,7 @@ const SESSIONS_DIR: &str = "sessions";
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Milliseconds since the Unix epoch, saturating at `u64::MAX`.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -189,6 +189,9 @@ pub struct SessionMeta {
     pub prompt_tokens: u64,
     /// Accumulated completion tokens.
     pub completion_tokens: u64,
+    /// Whether the session is hidden from the default sidebar list.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 impl SessionMeta {
@@ -213,6 +216,7 @@ impl SessionMeta {
             created_at_ms: timestamp,
             updated_at_ms: timestamp,
             prompt_tokens: 0,
+            archived: false,
             completion_tokens: 0,
         }
     }
@@ -225,6 +229,98 @@ impl SessionMeta {
         self.worktree_path = Some(info.path.clone());
         self.worktree_base_branch = Some(info.base_branch.clone());
     }
+}
+
+/// Default cap on the number of hits [`SessionStore::search`] returns.
+pub const MAX_SEARCH_HITS: usize = 50;
+
+/// Characters of context kept on each side of a transcript match.
+pub const SEARCH_SNIPPET_PAD: usize = 40;
+
+/// Longest snippet [`session_search_snippet`] produces.
+pub const MAX_SEARCH_SNIPPET_CHARS: usize = 160;
+
+/// One full-text match inside a session title or transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSearchHit {
+    /// Session containing the match.
+    pub id: SessionId,
+    /// Session title at match time (untranslated).
+    pub title: String,
+    /// Zero-based index of the matching record, or `None` when the title matched.
+    pub record_index: Option<usize>,
+    /// Single-line window of text around the match.
+    pub snippet: String,
+}
+
+/// Flattens one transcript record into the text full-text search scans.
+///
+/// Bookkeeping records (usage, approvals, dispatch markers) carry no user-facing
+/// prose and return `None`.
+pub fn record_search_text(record: &SessionRecord) -> Option<&str> {
+    match record {
+        SessionRecord::UserMessage { content, .. } => Some(content),
+        SessionRecord::AssistantMessage { content, .. } => Some(content),
+        SessionRecord::ToolCallFinished { output, .. } => Some(output),
+        SessionRecord::Compacted { summary, .. } => Some(summary),
+        SessionRecord::Error { message, .. } => Some(message),
+        SessionRecord::ToolCallRequested { .. }
+        | SessionRecord::ApprovalResolved { .. }
+        | SessionRecord::UsageUpdated { .. }
+        | SessionRecord::TurnCancelled { .. } => None,
+    }
+}
+
+/// Builds a single-line window of text around the first case-insensitive match.
+///
+/// Returns `None` when the query is blank or absent. Leading/trailing context that
+/// was cut is marked with `…` and control characters are flattened to spaces.
+pub fn session_search_snippet(text: &str, query: &str) -> Option<String> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let byte_index = text.to_lowercase().find(&needle)?;
+    let match_len = needle.chars().count();
+    // Lowercasing may change byte lengths, so count chars without slicing on a
+    // non-boundary index (a slice there would panic).
+    let char_index = text
+        .char_indices()
+        .take_while(|(index, _)| *index < byte_index)
+        .count();
+    let chars: Vec<char> = text.chars().collect();
+    let start = char_index.saturating_sub(SEARCH_SNIPPET_PAD);
+    let end = (char_index + match_len + SEARCH_SNIPPET_PAD).min(chars.len());
+    let mut snippet: String = chars[start..end]
+        .iter()
+        .map(|ch| if ch.is_control() { ' ' } else { *ch })
+        .collect();
+    snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    if start > 0 {
+        snippet.insert(0, '…');
+    }
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    Some(clamp_chars(snippet, MAX_SEARCH_SNIPPET_CHARS))
+}
+
+/// Truncates `text` to at most `max` characters, appending `…` when it was cut.
+pub fn clamp_chars(mut text: String, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max {
+        return text;
+    }
+    let index = text
+        .char_indices()
+        .nth(max)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len());
+    text.truncate(index);
+    text.push('…');
+    text
 }
 
 /// One append-only entry of a session transcript.
@@ -498,6 +594,118 @@ pub trait SessionStore: Send + Sync {
 
     /// Deletes a session's metadata and transcript.
     fn delete_session(&self, id: &SessionId) -> Result<(), CoreError>;
+
+    /// Archives (or restores) a session and returns the refreshed metadata.
+    ///
+    /// Implemented over [`Self::load_meta`] + [`Self::save_meta`], so every store
+    /// inherits it without extra code.
+    fn set_archived(&self, id: &SessionId, archived: bool) -> Result<SessionMeta, CoreError> {
+        let mut meta = self
+            .load_meta(id)?
+            .ok_or_else(|| CoreError::Session(format!("unknown session `{id}`")))?;
+        meta.archived = archived;
+        meta.updated_at_ms = meta.updated_at_ms.max(now_ms());
+        self.save_meta(&meta)?;
+        Ok(meta)
+    }
+
+    /// Copies a session's transcript into a fresh session with a new id.
+    ///
+    /// The fork keeps the source workspace (including worktree pointers) and model
+    /// but starts with zeroed token counters. Transcript records are copied
+    /// verbatim, so `turn_id` ordering stays continuous and the kernel derives the
+    /// next turn from the copied maximum.
+    fn fork_session(&self, id: &SessionId, title: &str) -> Result<SessionMeta, CoreError> {
+        let source = self
+            .load_meta(id)?
+            .ok_or_else(|| CoreError::Session(format!("unknown session `{id}`")))?;
+        let trimmed = title.trim();
+        let mut forked = SessionMeta::new(
+            SessionId::generate(),
+            if trimmed.is_empty() {
+                source.title.clone()
+            } else {
+                trimmed.to_string()
+            },
+            source.workspace.clone(),
+            source.model.clone(),
+        );
+        forked.primary_workspace = source.primary_workspace.clone();
+        forked.worktree_branch = source.worktree_branch.clone();
+        forked.worktree_path = source.worktree_path.clone();
+        forked.worktree_base_branch = source.worktree_base_branch.clone();
+        self.save_meta(&forked)?;
+        for record in self.load_records(id)? {
+            self.append_record(&forked.id, &record)?;
+        }
+        Ok(forked)
+    }
+
+    /// Reads a foreign transcript into normalised Quench records.
+    ///
+    /// This is the safe entry point for [`crate::import::parse_transcript`] output:
+    /// it always creates a *new* session, so an import can never overwrite an
+    /// existing transcript, and it replays the stored records once to prove the
+    /// result is loadable before handing the metadata back.
+    fn import_transcript(
+        &self,
+        workspace: &std::path::Path,
+        model: &str,
+        title: Option<&str>,
+        transcript: &crate::import::ImportedTranscript,
+    ) -> Result<SessionMeta, CoreError>
+    where
+        Self: Sized,
+    {
+        crate::import::import_transcript(self, workspace, model, title, transcript)
+    }
+
+    /// Case-insensitive full-text search over session titles and transcripts.
+    ///
+    /// Results are ordered newest session first, then transcript order. `limit` is
+    /// clamped to `1..=`[`MAX_SEARCH_HITS`].
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<SessionSearchHit>, CoreError> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, MAX_SEARCH_HITS);
+        let mut hits = Vec::new();
+        for meta in self.list_sessions()? {
+            if meta.title.to_lowercase().contains(&needle) {
+                hits.push(SessionSearchHit {
+                    id: meta.id.clone(),
+                    title: meta.title.clone(),
+                    record_index: None,
+                    snippet: meta.title.clone(),
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+            for (index, record) in self.load_records(&meta.id)?.iter().enumerate() {
+                let Some(text) = record_search_text(record) else {
+                    continue;
+                };
+                let Some(snippet) = session_search_snippet(text, &needle) else {
+                    continue;
+                };
+                hits.push(SessionSearchHit {
+                    id: meta.id.clone(),
+                    title: meta.title.clone(),
+                    record_index: Some(index),
+                    snippet,
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        Ok(hits)
+    }
 }
 
 /// Filesystem-backed store: `<root>/index.json` plus `<root>/sessions/<id>.jsonl`.
@@ -1058,5 +1266,161 @@ mod tests {
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[1].content, "hi");
         assert_eq!(messages[2].content, "hello");
+    }
+
+    fn seed_session(
+        store: &FileSessionStore,
+        title: &str,
+        messages: &[(TurnId, &str)],
+    ) -> SessionMeta {
+        let meta = SessionMeta::new(SessionId::generate(), title, "C:\\work", "model");
+        store.save_meta(&meta).unwrap();
+        for (turn_id, content) in messages {
+            store
+                .append_record(
+                    &meta.id,
+                    &SessionRecord::UserMessage {
+                        timestamp_ms: 1,
+                        turn_id: *turn_id,
+                        content: (*content).to_string(),
+                    },
+                )
+                .unwrap();
+        }
+        meta
+    }
+
+    #[test]
+    fn archived_flag_round_trips_and_survives_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSessionStore::open(dir.path()).unwrap();
+        let meta = seed_session(&store, "archivable", &[]);
+
+        let archived = store.set_archived(&meta.id, true).unwrap();
+        assert!(archived.archived);
+
+        let reopened = FileSessionStore::open(dir.path()).unwrap();
+        let reloaded = reopened.load_meta(&meta.id).unwrap().expect("meta");
+        assert!(reloaded.archived, "the index must persist the flag");
+
+        assert!(!reopened.set_archived(&meta.id, false).unwrap().archived);
+    }
+
+    #[test]
+    fn archiving_an_unknown_session_is_an_error() {
+        let (_dir, store) = temp_store();
+        assert!(store.set_archived(&SessionId::generate(), true).is_err());
+    }
+
+    #[test]
+    fn fork_copies_the_transcript_and_keeps_the_workspace() {
+        let (_dir, store) = temp_store();
+        let source = seed_session(&store, "source", &[(1, "first"), (2, "second")]);
+
+        let forked = store
+            .fork_session(&source.id, "  fork of source  ")
+            .unwrap();
+        assert_ne!(forked.id, source.id);
+        assert_eq!(forked.title, "fork of source");
+        assert_eq!(forked.workspace, source.workspace);
+        assert_eq!(forked.prompt_tokens, 0);
+        assert!(!forked.archived);
+
+        let copied = store.load_records(&forked.id).unwrap();
+        assert_eq!(copied.len(), 2);
+        assert_eq!(copied[0].turn_id(), Some(1));
+        assert_eq!(copied[1].turn_id(), Some(2));
+        assert_eq!(store.load_records(&source.id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn fork_without_a_title_inherits_the_source_title() {
+        let (_dir, store) = temp_store();
+        let source = seed_session(&store, "keep me", &[]);
+        assert_eq!(
+            store.fork_session(&source.id, "   ").unwrap().title,
+            "keep me"
+        );
+        assert!(store.fork_session(&SessionId::generate(), "x").is_err());
+    }
+
+    #[test]
+    fn search_matches_titles_and_transcripts_case_insensitively() {
+        let (_dir, store) = temp_store();
+        let alpha = seed_session(&store, "Alpha notes", &[(1, "nothing here")]);
+        let beta = seed_session(&store, "beta", &[(1, "let us refactor the Parser")]);
+
+        let hits = store.search("alpha", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, alpha.id);
+        assert_eq!(hits[0].record_index, None);
+
+        let hits = store.search("parser", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, beta.id);
+        assert_eq!(hits[0].record_index, Some(0));
+        assert!(hits[0].snippet.contains("Parser"));
+    }
+
+    #[test]
+    fn search_ignores_blank_queries_and_honours_the_limit() {
+        let (_dir, store) = temp_store();
+        seed_session(&store, "one", &[(1, "shared token")]);
+        seed_session(&store, "two", &[(1, "shared token")]);
+
+        assert!(store.search("   ", 10).unwrap().is_empty());
+        assert!(store.search("missing", 10).unwrap().is_empty());
+        assert_eq!(store.search("shared", 1).unwrap().len(), 1);
+        assert_eq!(
+            store.search("shared", 0).unwrap().len(),
+            1,
+            "limit clamps to 1"
+        );
+    }
+
+    #[test]
+    fn snippets_are_single_line_bounded_and_marked() {
+        assert_eq!(
+            session_search_snippet("hello world", "WORLD").as_deref(),
+            Some("hello world")
+        );
+        assert!(session_search_snippet("hello world", "   ").is_none());
+        assert!(session_search_snippet("hello", "absent").is_none());
+
+        let long = format!("{}needle{}", "a".repeat(200), "b".repeat(200));
+        let snippet = session_search_snippet(&long, "needle").unwrap();
+        assert!(snippet.starts_with('…') && snippet.ends_with('…'));
+        assert!(snippet.chars().count() <= MAX_SEARCH_SNIPPET_CHARS + 1);
+
+        assert_eq!(
+            session_search_snippet("line one\nneedle\nline three", "needle").as_deref(),
+            Some("line one needle line three")
+        );
+    }
+
+    #[test]
+    fn record_search_text_only_scans_prose() {
+        let message = SessionRecord::UserMessage {
+            timestamp_ms: 1,
+            turn_id: 1,
+            content: "prose".to_string(),
+        };
+        assert_eq!(record_search_text(&message), Some("prose"));
+        let usage = SessionRecord::UsageUpdated {
+            timestamp_ms: 1,
+            turn_id: 1,
+            prompt_tokens: 1,
+            completion_tokens: 1,
+        };
+        assert_eq!(record_search_text(&usage), None);
+    }
+
+    #[test]
+    fn clamp_chars_never_splits_a_character() {
+        assert_eq!(clamp_chars(String::new(), 5), "");
+        assert_eq!(clamp_chars("abc".to_string(), 5), "abc");
+        assert_eq!(clamp_chars("abcdef".to_string(), 3), "abc…");
+        assert_eq!(clamp_chars("轮次轮次".to_string(), 2), "轮次…");
+        assert_eq!(clamp_chars("abc".to_string(), 0), "");
     }
 }

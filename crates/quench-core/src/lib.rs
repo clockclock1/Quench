@@ -7,7 +7,11 @@ pub mod config;
 pub mod conversation;
 pub mod error;
 pub mod event;
+pub mod import;
+pub mod instructions;
 pub mod llm;
+pub mod modes;
+pub mod plans;
 pub mod runtime;
 pub mod session;
 pub mod settings;
@@ -27,11 +31,27 @@ pub use error::{CoreError, LlmError};
 pub use event::{
     AgentEvent, AgentState, ApprovalDecision, ApprovalKind, ApprovalRequest, TurnId, UserCommand,
 };
+pub use import::{
+    ImportedTranscript, MAX_IMPORTED_TITLE_CHARS, TranscriptFormat, import_transcript,
+    parse_timestamp_ms, parse_transcript, transcript_title,
+};
+pub use instructions::{
+    INSTRUCTION_DIR, INSTRUCTION_FILES, INSTRUCTIONS_HEADER, MAX_INSTRUCTION_BYTES,
+    MAX_TOTAL_INSTRUCTION_BYTES, ProjectInstruction, ProjectInstructions,
+};
 pub use llm::{
     LlmProvider, LlmRequest, LlmStreamEvent, OpenAiCompatibleProvider, OpenAiStreamParser,
     RetryPolicy, is_local_endpoint,
 };
-pub use quench_tools::{DiffPreview, OutputStream};
+pub use modes::{
+    DEFAULT_MODES, ModeDefinition, ModeSource, default_modes_dir, load_modes, load_modes_in,
+    parse_mode, workspace_modes_dir,
+};
+pub use plans::{
+    MAX_PLAN_BYTES, PLAN_EXTENSION, PLANS_SUBDIR, PlanArtifact, plan_document, plan_filename,
+    sanitize_segment, save_plan,
+};
+pub use quench_tools::{DiffPreview, OutputStream, TodoItem, TodoStatus, render_todo_list};
 pub use runtime::{AgentHandle, AgentRuntime, SessionPersistence};
 pub use session::{
     FileSessionStore, SessionId, SessionMeta, SessionRecord, SessionStore, rebuild_conversation,
@@ -44,7 +64,6 @@ pub use worktree::{
     MergeStrategy, WorktreeDiffSummary, WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions,
     WorktreeMergeResult,
 };
-
 /// Lists workspace-relative paths inside `workspace`, respecting `.gitignore` and skipping `.git`.
 ///
 /// Invalid or inaccessible directories return an empty list.

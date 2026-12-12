@@ -275,13 +275,20 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            max_retries: 3,
+            max_retries: 8,
             base_delay: Duration::from_millis(500),
             max_delay: Duration::from_secs(16),
             max_retry_after: Duration::from_secs(30),
         }
     }
 }
+
+/// Longest single stall tolerated between two SSE chunks.
+///
+/// Some gateways keep the connection open without forwarding keepalive comments,
+/// so a silent stretch is treated as a dead stream and retried rather than
+/// hanging the turn until the user cancels.
+pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Chat-completions client for any OpenAI-compatible endpoint.
 ///
@@ -394,7 +401,7 @@ impl OpenAiCompatibleProvider {
 
             let _ = sink.send(LlmStreamEvent::Retrying {
                 attempt: attempt + 1,
-                max_attempts: self.retry.max_retries,
+                max_attempts: self.retry.max_retries.saturating_add(1),
                 delay_ms: delay.as_millis() as u64,
                 reason,
             });
@@ -485,9 +492,17 @@ fn forward(
     Ok(())
 }
 
-/// HTTP statuses worth retrying: transient server-side or throttling conditions.
-fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+/// HTTP statuses worth retrying: throttling, timeouts and server-side faults.
+///
+/// `409` is included because OpenAI-compatible providers return it for transient
+/// container / resource contention, and `529` is the "overloaded" status some
+/// gateways use. Everything else (notably `400`, `401`, `403`, `404`, `422`) is a
+/// permanent client error and must not be retried.
+pub fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    match status.as_u16() {
+        408 | 409 | 425 | 429 | 529 => true,
+        code => (500..600).contains(&code),
+    }
 }
 
 /// Transport-level errors worth retrying (never an HTTP status error).
@@ -495,11 +510,21 @@ fn is_retryable_error(error: &reqwest::Error) -> bool {
     error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
 }
 
-/// Parses a `Retry-After` header expressed in whole seconds, clamped to `max`.
+/// Parses a `Retry-After` header, clamped to `max`.
+///
+/// Both wire formats are accepted: delay-seconds and an HTTP-date.
 fn parse_retry_after(headers: &reqwest::header::HeaderMap, max: Duration) -> Option<Duration> {
-    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-    let seconds: u64 = raw.trim().parse().ok()?;
-    Some(Duration::from_secs(seconds).min(max))
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(seconds).min(max));
+    }
+    let when = httpdate::parse_http_date(raw).ok()?;
+    let wait = when.duration_since(SystemTime::now()).unwrap_or_default();
+    Some(wait.min(max))
 }
 
 /// Exponential backoff for `attempt` (0-based) with bounded deterministic jitter.
@@ -542,12 +567,21 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
         let mut stream = response.bytes_stream();
         let mut parser = OpenAiStreamParser::new();
+        let mut idle = Box::pin(tokio::time::sleep(STREAM_IDLE_TIMEOUT));
         loop {
             let next = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                _ = &mut idle => {
+                    return Err(LlmError::Stream(format!(
+                        "the provider sent nothing for {}s",
+                        STREAM_IDLE_TIMEOUT.as_secs()
+                    )));
+                }
                 chunk = stream.next() => chunk,
             };
+            idle.as_mut()
+                .reset(tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT);
             match next {
                 None => break,
                 Some(Err(error)) => return Err(LlmError::Stream(error.to_string())),
@@ -606,7 +640,6 @@ mod tests {
         events = parser.push_line(second);
         assert!(events.is_empty());
         assert!(parser.push_line(third).is_empty());
-
         let usage = concat!(
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],",
             "\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7}}\n"
@@ -902,7 +935,8 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(retries, vec![(1, 3), (2, 3)]);
+            let max_attempts = RetryPolicy::default().max_retries + 1;
+            assert_eq!(retries, vec![(1, max_attempts), (2, max_attempts)]);
             let text: String = events
                 .iter()
                 .filter_map(|event| match event {
@@ -968,5 +1002,104 @@ mod tests {
                 "cancellation must interrupt the backoff sleep"
             );
         });
+    }
+
+    #[test]
+    fn retryable_statuses_cover_transient_conditions_only() {
+        for code in [408, 409, 425, 429, 529, 500, 502, 503, 504] {
+            let status = reqwest::StatusCode::from_u16(code).expect("status");
+            assert!(is_retryable_status(status), "{code} must be retried");
+        }
+        for code in [400, 401, 403, 404, 422] {
+            let status = reqwest::StatusCode::from_u16(code).expect("status");
+            assert!(!is_retryable_status(status), "{code} must not be retried");
+        }
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        let ceiling = Duration::from_secs(30);
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "5".parse().expect("value"));
+        assert_eq!(
+            parse_retry_after(&headers, ceiling),
+            Some(Duration::from_secs(5))
+        );
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "900".parse().expect("value"));
+        assert_eq!(
+            parse_retry_after(&headers, ceiling),
+            Some(ceiling),
+            "a long delay must clamp to the ceiling"
+        );
+
+        // An HTTP-date in the future: gateways such as Azure send this form.
+        let soon = SystemTime::now() + Duration::from_secs(60);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            httpdate::fmt_http_date(soon).parse().expect("value"),
+        );
+        let parsed =
+            parse_retry_after(&headers, Duration::from_secs(3600)).expect("a date must parse");
+        assert!(
+            parsed >= Duration::from_secs(30) && parsed <= Duration::from_secs(60),
+            "unexpected wait {parsed:?}"
+        );
+
+        // A date in the past means `retry immediately`, not `never retry`.
+        let past = SystemTime::now() - Duration::from_secs(60);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            httpdate::fmt_http_date(past).parse().expect("value"),
+        );
+        assert_eq!(parse_retry_after(&headers, ceiling), Some(Duration::ZERO));
+
+        assert_eq!(
+            parse_retry_after(&reqwest::header::HeaderMap::new(), ceiling),
+            None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_stream_is_aborted_by_the_idle_watchdog() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let address = listener.local_addr().expect("mock server address");
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = vec![0u8; 8192];
+            let _ = socket.read(&mut buffer).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.flush().await;
+            // Hold the connection open and never send a body chunk: without the
+            // watchdog the client would wait forever on a half-open gateway.
+            std::future::pending::<()>().await;
+        });
+        let provider = OpenAiCompatibleProvider::new(format!("http://{address}/v1"), "sk-test")
+            .expect("provider");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let request = LlmRequest::new("m", vec![Message::user("hi")], Vec::new());
+        let error = provider
+            .stream(request, CancellationToken::new(), tx)
+            .await
+            .expect_err("a silent provider must not hang forever");
+        match error {
+            LlmError::Stream(message) => {
+                assert!(message.contains("nothing"), "unexpected message: {message}");
+                assert!(
+                    message.contains(&STREAM_IDLE_TIMEOUT.as_secs().to_string()),
+                    "the message must name the timeout: {message}"
+                );
+            }
+            other => panic!("expected a stream error, got {other:?}"),
+        }
     }
 }

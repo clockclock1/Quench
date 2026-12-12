@@ -11,6 +11,7 @@ async-trait.workspace = true
 bytes.workspace = true
 directories.workspace = true
 futures-util.workspace = true
+httpdate.workspace = true
 quench-tools.workspace = true
 reqwest.workspace = true
 serde.workspace = true

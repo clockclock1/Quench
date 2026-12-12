@@ -243,6 +243,10 @@ pub enum TextKey {
     SlashExportDesc,
     SlashSettingsDesc,
     SlashClearDesc,
+    SlashRevokeDesc,
+    SlashRevokeNone,
+    /// Approval button that grants the same tool for the rest of the session.
+    AllowForSession,
 
     // Mentions
     MentionFilesHeader,
@@ -304,6 +308,7 @@ pub enum TextKey {
     TouchTool,
     CloseTip,
     DisplayTruncated,
+    PlanArtifactSaved,
     ConsoleLimitReached,
 
     // Search & Command Palette
@@ -453,6 +458,8 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::SlashExportDesc,
     TextKey::SlashSettingsDesc,
     TextKey::SlashClearDesc,
+    TextKey::SlashRevokeDesc,
+    TextKey::SlashRevokeNone,
     TextKey::MentionFilesHeader,
     TextKey::MentionNoMatches,
     TextKey::SuggestionHint,
@@ -468,6 +475,7 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::ContextCompactedLabel,
     TextKey::CloseTip,
     TextKey::DisplayTruncated,
+    TextKey::PlanArtifactSaved,
     TextKey::ConsoleLimitReached,
     TextKey::EditFileTitle,
     TextKey::CreateFileTitle,
@@ -479,6 +487,7 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::RejectFeedbackPlaceholder,
     TextKey::Deny,
     TextKey::Allow,
+    TextKey::AllowForSession,
     TextKey::WorktreeTab,
     TextKey::FilesTab,
     TextKey::PrimaryWorkspaceSession,
@@ -1098,6 +1107,20 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Ja => "入力中の下書きを消去",
             Locale::Ko => "입력 초안 지우기",
         },
+        TextKey::SlashRevokeDesc => match locale {
+            Locale::En => "Revoke approvals granted for this session",
+            Locale::ZhCn => "撤销本会话内已授予的许可",
+            Locale::ZhTw => "撤銷本工作階段內已授予的許可",
+            Locale::Ja => "このセッションで許可した内容を取り消す",
+            Locale::Ko => "이 세션에서 허용한 항목 취소",
+        },
+        TextKey::SlashRevokeNone => match locale {
+            Locale::En => "No session-wide approvals to revoke",
+            Locale::ZhCn => "当前没有可撤销的会话内许可",
+            Locale::ZhTw => "目前沒有可撤銷的工作階段內許可",
+            Locale::Ja => "取り消せるセッション許可はありません",
+            Locale::Ko => "취소할 세션 허용이 없습니다",
+        },
         TextKey::MentionFilesHeader => match locale {
             Locale::En => "Workspace files",
             Locale::ZhCn => "引用工作区文件",
@@ -1203,6 +1226,13 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Ja => "[表示を省略]",
             Locale::Ko => "[표시 생략됨]",
         },
+        TextKey::PlanArtifactSaved => match locale {
+            Locale::En => "Plan saved to",
+            Locale::ZhCn => "计划已保存到",
+            Locale::ZhTw => "計畫已儲存到",
+            Locale::Ja => "プランを保存しました:",
+            Locale::Ko => "계획을 저장했습니다:",
+        },
         TextKey::ConsoleLimitReached => match locale {
             Locale::En => "[console output limit reached]",
             Locale::ZhCn => "[已达控制台输出上限]",
@@ -1279,6 +1309,13 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "允許",
             Locale::Ja => "許可",
             Locale::Ko => "허용",
+        },
+        TextKey::AllowForSession => match locale {
+            Locale::En => "Allow for session",
+            Locale::ZhCn => "本会话内允许",
+            Locale::ZhTw => "本工作階段內允許",
+            Locale::Ja => "このセッションで許可",
+            Locale::Ko => "이 세션에서 허용",
         },
         TextKey::WorktreeTab => match locale {
             Locale::En => "Worktree",
@@ -2188,6 +2225,16 @@ pub fn fmt_diff_omitted(locale: Locale, omitted: usize) -> String {
         Locale::ZhTw => format!("… 另有 {omitted} 行差異未顯示"),
         Locale::Ja => format!("… 残り {omitted} 行の差分は省略"),
         Locale::Ko => format!("… 나머지 {omitted} 행 차이 생략됨"),
+    }
+}
+
+/// Formats the notice announcing a plan artifact written by a read-only mode.
+pub fn fmt_plan_artifact(locale: Locale, display: &str, truncated: bool) -> String {
+    let head = format!("{} `{display}`", t(locale, TextKey::PlanArtifactSaved));
+    if truncated {
+        format!("{head} {}", t(locale, TextKey::DisplayTruncated))
+    } else {
+        head
     }
 }
 

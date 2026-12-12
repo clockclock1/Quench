@@ -92,6 +92,10 @@ pub struct AgentConfig {
     pub agent_mode: AgentMode,
     /// Tool approval policy (`ask`, `accept-edits`, or `auto`).
     pub permission_mode: PermissionMode,
+    /// Whether `AGENTS.md` / `CLAUDE.md` / `QUENCH.md` are appended to the system prompt.
+    pub project_instructions: bool,
+    /// User-defined mode layered on top of [`Self::agent_mode`], when one is selected.
+    pub custom_mode: Option<crate::modes::ModeDefinition>,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -106,7 +110,9 @@ impl std::fmt::Debug for AgentConfig {
             .field("auto_compact_ratio", &self.auto_compact_ratio)
             .field("system_prompt", &self.system_prompt)
             .field("agent_mode", &self.agent_mode)
+            .field("custom_mode", &self.custom_mode)
             .field("permission_mode", &self.permission_mode)
+            .field("project_instructions", &self.project_instructions)
             .finish()
     }
 }
@@ -125,6 +131,8 @@ impl AgentConfig {
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             agent_mode: AgentMode::default(),
             permission_mode: PermissionMode::default(),
+            project_instructions: true,
+            custom_mode: None,
         }
     }
 
@@ -216,17 +224,48 @@ impl AgentConfig {
         self
     }
 
-    /// Effective per-turn step ceiling after applying [`Self::agent_mode`].
+    /// Builder helper: enables or disables workspace instruction-file injection.
+    pub fn with_project_instructions(mut self, enabled: bool) -> Self {
+        self.project_instructions = enabled;
+        self
+    }
+
+    /// Builder helper: selects a user-defined mode from `~/.quench/modes` or `.quench/modes`.
+    pub fn with_custom_mode(mut self, mode: Option<crate::modes::ModeDefinition>) -> Self {
+        self.custom_mode = mode;
+        self
+    }
+
+    /// Effective per-turn step ceiling after applying [`Self::agent_mode`] and [`Self::custom_mode`].
+    ///
+    /// A custom mode's explicit `max-steps` always wins: it is the most specific statement of
+    /// intent available.
     pub fn effective_max_steps(&self) -> usize {
+        if let Some(steps) = self.custom_mode.as_ref().and_then(|mode| mode.max_steps) {
+            return steps;
+        }
         match self.agent_mode {
             AgentMode::Goal => self.max_steps.max(40),
             AgentMode::Agent | AgentMode::Plan => self.max_steps,
         }
     }
 
+    /// Whether the active configuration forbids modifying the workspace.
+    ///
+    /// Plan mode is read-only by construction; a custom mode can request the same restriction.
+    pub fn is_read_only(&self) -> bool {
+        match &self.custom_mode {
+            Some(mode) => mode.read_only,
+            None => self.agent_mode == AgentMode::Plan,
+        }
+    }
+
     /// Effective system prompt sent to the LLM for [`Self::agent_mode`].
+    ///
+    /// A [`Self::custom_mode`], when set, appends its own block after the built-in mode
+    /// increment, so built-in and user-defined modes compose instead of replacing each other.
     pub fn effective_system_prompt(&self) -> String {
-        match self.agent_mode {
+        let base = match self.agent_mode {
             AgentMode::Agent => self.system_prompt.clone(),
             AgentMode::Plan => format!(
                 "{}\n\n[Plan Mode — Read-Only]\nYou are operating in read-only Plan mode. \
@@ -240,6 +279,29 @@ impl AgentConfig {
                  until the requested goal is implemented and verified with real tests or checks.",
                 self.system_prompt
             ),
+        };
+        match &self.custom_mode {
+            Some(mode) => format!("{base}\n\n{}", mode.system_prompt_increment()),
+            None => base,
+        }
+    }
+
+    /// The complete system prompt for one turn: the mode-incremented prompt plus, when
+    /// [`Self::project_instructions`] is enabled, every instruction file the workspace ships.
+    ///
+    /// Reading instruction files touches the disk, so callers should invoke this **once per
+    /// turn** rather than once per tool step.
+    pub fn full_system_prompt(&self) -> String {
+        let base = self.effective_system_prompt();
+        if !self.project_instructions {
+            return base;
+        }
+        let Ok(root) = quench_tools::WorkspaceRoot::new(&self.workspace) else {
+            return base;
+        };
+        match crate::instructions::ProjectInstructions::load(&root).render() {
+            Some(block) => format!("{base}\n\n{block}"),
+            None => base,
         }
     }
 

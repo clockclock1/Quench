@@ -211,6 +211,7 @@ pub fn render(
     reason_input: Entity<InputState>,
     on_approve: impl Fn(&mut Window, &mut App) + 'static,
     on_reject: impl Fn(&mut Window, &mut App) + 'static,
+    on_approve_for_session: impl Fn(&mut Window, &mut App) + 'static,
     on_cancel: impl Fn(&mut Window, &mut App) + 'static,
     on_open_editor: impl Fn(String, Option<u32>, &mut Window, &mut App) + 'static,
     tokens: &ThemeTokens,
@@ -454,6 +455,13 @@ pub fn render(
                                 .small()
                                 .outline()
                                 .on_click(move |_, window, cx| on_reject(window, cx)),
+                        )
+                        .child(
+                            Button::new("approve-session")
+                                .label(i18n::t(locale, TextKey::AllowForSession))
+                                .small()
+                                .outline()
+                                .on_click(move |_, window, cx| on_approve_for_session(window, cx)),
                         )
                         .child(
                             Button::new("approve")

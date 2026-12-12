@@ -15,6 +15,10 @@ pub use worktree::{
     WorktreeMergeResult,
 };
 
+pub use builtin::{
+    GlobTool, MAX_TODO_ITEMS, TodoItem, TodoStatus, TodoTool, builtin_tools, parse_todo_items,
+    render_todo_list,
+};
 pub use error::ToolError;
 pub use registry::ToolRegistry;
 pub use sandbox::{WorkspaceRoot, list_workspace_files};

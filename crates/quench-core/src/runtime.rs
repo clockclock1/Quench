@@ -4,8 +4,8 @@
 //! [`CancellationToken`] and approval channel, so `UserCommand`s (including cancellation) are
 //! consumed continuously while the LLM streams, an approval is pending, or a tool is running.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Mutex, mpsc};
@@ -17,7 +17,9 @@ use quench_tools::{
     WorkspaceRoot,
 };
 
-use crate::compaction::{DEFAULT_KEEP_RECENT_TURNS, compact_conversation, estimate_context_budget};
+use crate::compaction::{
+    DEFAULT_KEEP_RECENT_TURNS, compact_with_fallback, estimate_context_budget,
+};
 use crate::config::{AgentConfig, AgentMode, PermissionMode};
 use crate::conversation::{Conversation, Message, Role, ToolCall};
 use crate::error::CoreError;
@@ -120,6 +122,10 @@ struct TurnRunner {
     turn_id: TurnId,
     cancel: CancellationToken,
     config: Arc<AgentConfig>,
+    /// System prompt composed once at turn start (built-in mode + custom mode + project files).
+    system_prompt: String,
+    /// Tool names approved for the whole session via [`ApprovalDecision::ApproveForSession`].
+    session_approvals: Arc<StdMutex<HashSet<String>>>,
     tools: Arc<ToolRegistry>,
     llm: Arc<dyn LlmProvider>,
     conversation: Arc<Mutex<Conversation>>,
@@ -160,6 +166,7 @@ impl TurnRunner {
 
         match outcome {
             TurnOutcome::Completed(final_text) => {
+                self.persist_plan_artifact(&final_text);
                 emit(
                     &self.events,
                     AgentEvent::TurnCompleted {
@@ -232,6 +239,38 @@ impl TurnRunner {
         );
     }
 
+    /// Persists a read-only (plan) turn as a Markdown artifact and announces it.
+    ///
+    /// A plan is the deliverable of a read-only turn, so it is written into the workspace
+    /// instead of living only in the transcript. Without session persistence there is no stable
+    /// artifact name, so the write is skipped.
+    fn persist_plan_artifact(&self, final_text: &str) {
+        if !self.config.is_read_only() || final_text.trim().is_empty() {
+            return;
+        }
+        let Some(persistence) = self.persistence.as_ref() else {
+            return;
+        };
+        let Ok(root) = WorkspaceRoot::new(&self.config.workspace) else {
+            return;
+        };
+        match crate::plans::save_plan(
+            &root,
+            persistence.session_id.as_str(),
+            self.turn_id,
+            final_text,
+        ) {
+            Ok(artifact) => emit(
+                &self.events,
+                AgentEvent::PlanArtifactSaved {
+                    turn_id: self.turn_id,
+                    display: artifact.display,
+                    truncated: artifact.truncated,
+                },
+            ),
+            Err(error) => tracing::warn!(%error, "failed to persist the plan artifact"),
+        }
+    }
     async fn drive(&mut self) -> TurnOutcome {
         let workspace = match WorkspaceRoot::new(&self.config.workspace) {
             Ok(workspace) => workspace,
@@ -265,7 +304,7 @@ impl TurnRunner {
             if let Some(first) = messages.first_mut()
                 && first.role == Role::System
             {
-                first.content = self.config.effective_system_prompt();
+                first.content = self.system_prompt.clone();
             }
             let request = LlmRequest::new(self.config.model.clone(), messages, self.tools.specs());
             let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
@@ -412,6 +451,23 @@ impl TurnRunner {
                                 is_error: output.is_error,
                             },
                         );
+                        // A `todo` call publishes the whole checklist, so the desktop can
+                        // render progress without re-reading tool cards.
+                        if let Some(items) = output
+                            .metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.get("todos"))
+                            .and_then(|todos| serde_json::from_value(todos.clone()).ok())
+                            && !output.is_error
+                        {
+                            emit(
+                                &self.events,
+                                AgentEvent::TodosUpdated {
+                                    turn_id: self.turn_id,
+                                    items,
+                                },
+                            );
+                        }
                         persist(
                             &self.persistence,
                             SessionRecord::ToolCallFinished {
@@ -449,7 +505,7 @@ impl TurnRunner {
             ratio = budget.ratio,
             "context budget exceeded; compacting the conversation"
         );
-        let compacted = compact_conversation(
+        let compacted = compact_with_fallback(
             &Conversation::from_messages(messages),
             self.llm.as_ref(),
             &self.config.model,
@@ -533,7 +589,7 @@ impl TurnRunner {
         let approval = match &preparation {
             ToolPreparation::Ready => None,
             ToolPreparation::NeedsExecutionApproval { summary, .. } => {
-                if self.config.agent_mode == AgentMode::Plan {
+                if self.config.is_read_only() {
                     return ToolOutcome::Output(ToolOutput {
                         content: "Plan mode is active (read-only): do not modify files or run commands. Inspect with `read_file`/`grep_search` and present a concrete plan.".to_string(),
                         is_error: true,
@@ -541,7 +597,12 @@ impl TurnRunner {
                     });
                 }
                 let auto_exec = self.config.agent_mode == AgentMode::Goal
-                    || self.config.permission_mode == PermissionMode::Auto;
+                    || self.config.permission_mode == PermissionMode::Auto
+                    || self
+                        .session_approvals
+                        .lock()
+                        .map(|granted| granted.contains(&call.name))
+                        .unwrap_or(false);
                 if auto_exec {
                     None
                 } else {
@@ -553,7 +614,7 @@ impl TurnRunner {
                 }
             }
             ToolPreparation::NeedsDiffApproval { preview, .. } => {
-                if self.config.agent_mode == AgentMode::Plan {
+                if self.config.is_read_only() {
                     return ToolOutcome::Output(ToolOutput {
                         content: "Plan mode is active (read-only): do not modify files or run commands. Inspect with `read_file`/`grep_search` and present a concrete plan.".to_string(),
                         is_error: true,
@@ -606,12 +667,20 @@ impl TurnRunner {
                             decision: decision.clone(),
                         },
                     );
-                    if let ApprovalDecision::Reject { reason } = decision {
-                        return ToolOutcome::Output(ToolOutput {
-                            content: rejection_message(&call.name, reason.as_deref()),
-                            is_error: true,
-                            metadata: None,
-                        });
+                    match &decision {
+                        ApprovalDecision::Reject { reason } => {
+                            return ToolOutcome::Output(ToolOutput {
+                                content: rejection_message(&call.name, reason.as_deref()),
+                                is_error: true,
+                                metadata: None,
+                            });
+                        }
+                        ApprovalDecision::ApproveForSession => {
+                            if let Ok(mut granted) = self.session_approvals.lock() {
+                                granted.insert(call.name.clone());
+                            }
+                        }
+                        ApprovalDecision::Approve => {}
                     }
                 }
                 None => return ToolOutcome::Cancelled,
@@ -688,6 +757,8 @@ pub struct AgentRuntime {
     /// Latest provider-reported `(prompt_tokens, conversation length)` pair, used by the context
     /// budget estimator instead of re-tokenizing the whole transcript.
     last_usage: Arc<Mutex<Option<(u32, usize)>>>,
+    /// Tool names the user approved for the rest of this session.
+    session_approvals: Arc<StdMutex<HashSet<String>>>,
 }
 
 enum Wake {
@@ -761,6 +832,7 @@ impl AgentRuntime {
             next_turn_id,
             persistence,
             last_usage: Arc::new(Mutex::new(None)),
+            session_approvals: Arc::new(StdMutex::new(HashSet::new())),
         }
     }
 
@@ -953,6 +1025,18 @@ impl AgentRuntime {
                 }
             }
             UserCommand::CompactConversation => self.compact_now().await,
+            UserCommand::ClearSessionApprovals => {
+                let cleared = self
+                    .session_approvals
+                    .lock()
+                    .map(|mut granted| {
+                        let count = granted.len();
+                        granted.clear();
+                        count
+                    })
+                    .unwrap_or(0);
+                tracing::debug!(cleared, "cleared session-wide tool approvals");
+            }
             UserCommand::UpdateConfig { config } => self.apply_config(config).await,
             UserCommand::Shutdown => self.cancel_active(),
         }
@@ -968,7 +1052,7 @@ impl AgentRuntime {
         }
         {
             let mut conversation = self.conversation.lock().await;
-            conversation.set_system_prompt(self.config.effective_system_prompt());
+            conversation.set_system_prompt(self.config.full_system_prompt());
         }
         tracing::debug!(
             workspace = %workspace.display(),
@@ -1004,7 +1088,7 @@ impl AgentRuntime {
         let llm = self.llm.clone();
         let task_cancel = cancel.clone();
         let task = tokio::spawn(async move {
-            let outcome = compact_conversation(
+            let outcome = compact_with_fallback(
                 &conversation,
                 llm.as_ref(),
                 &model,
@@ -1135,6 +1219,8 @@ impl AgentRuntime {
             base_len,
             persistence: self.persistence.clone(),
             last_usage: self.last_usage.clone(),
+            system_prompt: self.config.full_system_prompt(),
+            session_approvals: Arc::clone(&self.session_approvals),
         };
         let task = tokio::spawn(async move {
             runner.run().await;

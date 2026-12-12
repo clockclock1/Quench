@@ -68,6 +68,8 @@ pub enum ApprovalDecision {
         /// Free-form reason forwarded to the LLM.
         reason: Option<String>,
     },
+    /// Let this tool run, and stop asking for it for the rest of the session.
+    ApproveForSession,
 }
 
 /// Everything the runtime tells the front-end.
@@ -178,6 +180,26 @@ pub enum AgentEvent {
         /// First characters of the generated summary.
         summary_preview: String,
     },
+    /// A Plan-mode turn was persisted as a Markdown artifact inside the workspace.
+    PlanArtifactSaved {
+        /// Turn whose final message became the artifact.
+        turn_id: TurnId,
+        /// Workspace-relative display path of the artifact.
+        display: String,
+        /// Whether the plan body was truncated to fit the artifact budget.
+        truncated: bool,
+    },
+    /// The agent replaced its checklist via the `todo` tool.
+    ///
+    /// Emitted after every `todo` call so the desktop can render progress without
+    /// parsing tool-card metadata. The list is the *whole* current checklist, so a
+    /// consumer can replace its copy rather than diff.
+    TodosUpdated {
+        /// Turn that set the list.
+        turn_id: TurnId,
+        /// Ordered checklist items.
+        items: Vec<crate::TodoItem>,
+    },
 }
 
 /// Commands the front-end sends into the runtime.
@@ -205,6 +227,8 @@ pub enum UserCommand {
         /// New configuration to apply.
         config: crate::config::AgentConfig,
     },
+    /// Forget every "allow for this session" approval granted so far.
+    ClearSessionApprovals,
     /// Stop the runtime loop.
     Shutdown,
 }
