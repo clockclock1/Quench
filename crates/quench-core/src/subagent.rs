@@ -428,9 +428,10 @@ impl Tool for SubagentTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: TASK_TOOL_NAME.to_string(),
-            description: "Delegate a self-contained job to a sub-agent that works on its own \
-                          until it is done, then reports back. Use it for work you can describe \
-                          completely up front and do not need to watch step by step."
+            description: "Delegate self-contained jobs to sub-agents that work on their own \
+                          until done, then report back. Pass `prompt` for one job, or `jobs` to \
+                          run several in sequence. Use it for work you can describe completely \
+                          up front and do not need to watch step by step."
                 .to_string(),
             parameters_schema: json!({
                 "type": "object",
@@ -441,7 +442,7 @@ impl Tool for SubagentTool {
                     },
                     "prompt": {
                         "type": "string",
-                        "description": "Complete instructions for the sub-agent. It cannot ask questions."
+                        "description": "Complete instructions for a single sub-agent. It cannot ask questions."
                     },
                     "max_steps": {
                         "type": "integer",
@@ -450,9 +451,26 @@ impl Tool for SubagentTool {
                     "timeout_seconds": {
                         "type": "integer",
                         "description": "Optional wall-clock budget in seconds, 1-1800. Defaults to 600."
+                    },
+                    "jobs": {
+                        "type": "array",
+                        "description": "Fan out to several sub-agents, one after another. At most 8.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "description": { "type": "string" },
+                                "prompt": { "type": "string" },
+                                "max_steps": { "type": "integer" },
+                                "timeout_seconds": { "type": "integer" }
+                            },
+                            "required": ["prompt"]
+                        }
                     }
                 },
-                "required": ["prompt"]
+                "anyOf": [
+                    { "required": ["prompt"] },
+                    { "required": ["jobs"] }
+                ]
             }),
         }
     }
@@ -462,17 +480,7 @@ impl Tool for SubagentTool {
         input: &Value,
         _ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
-        let prompt = input
-            .get("prompt")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|prompt| !prompt.is_empty())
-            .ok_or_else(|| ToolError::InvalidInput("`prompt` must be a non-empty string".into()))?;
-        if prompt.chars().count() > MAX_SUBAGENT_TASK_CHARS {
-            return Err(ToolError::InvalidInput(format!(
-                "`prompt` exceeds {MAX_SUBAGENT_TASK_CHARS} characters"
-            )));
-        }
+        parse_subagent_jobs(input).map_err(ToolError::InvalidInput)?;
         Ok(ToolPreparation::Ready)
     }
 
@@ -482,51 +490,165 @@ impl Tool for SubagentTool {
         _preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let prompt = input
-            .get("prompt")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_string();
-        let description = input
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| subagent_job_title(&prompt));
-        let steps = clamp_steps(input.get("max_steps").and_then(Value::as_u64));
-        let timeout = clamp_timeout_seconds(input.get("timeout_seconds").and_then(Value::as_u64));
-
-        let report = run_subagent(
-            self.provider.as_ref(),
-            &self.model,
-            self.tools.clone(),
-            ctx.workspace.clone(),
-            &prompt,
-            steps,
-            timeout,
-            ctx.cancel.clone(),
-            None,
-        )
-        .await
-        .map_err(ToolError::Execution)?;
-
-        let mut content = format!("Sub-agent `{description}` finished.\n\n{}", report.summary);
-        if report.truncated {
-            content.push_str("\n\n[the sub-agent hit its budget before finishing]");
+        let jobs = parse_subagent_jobs(&input).map_err(ToolError::InvalidInput)?;
+        let mut reports = Vec::with_capacity(jobs.len());
+        let mut failures = 0usize;
+        for job in jobs {
+            let outcome = run_subagent(
+                self.provider.as_ref(),
+                &self.model,
+                self.tools.clone(),
+                ctx.workspace.clone(),
+                &job.prompt,
+                clamp_steps(job.max_steps),
+                clamp_timeout_seconds(job.timeout_seconds),
+                ctx.cancel.clone(),
+                None,
+            )
+            .await;
+            if outcome.is_err() || outcome.as_ref().is_ok_and(|report| report.truncated) {
+                failures += 1;
+            }
+            reports.push(SubagentJobReport {
+                description: job.description,
+                outcome,
+            });
         }
+
+        let mut content = String::new();
+        for report in &reports {
+            content.push_str(&render_job_report(report));
+            content.push('\n');
+        }
+        let metadata = json!({
+            "jobs": reports
+                .iter()
+                .map(|job| match &job.outcome {
+                    Ok(report) => json!({
+                        "description": job.description,
+                        "steps": report.steps,
+                        "tool_calls": report.tool_calls,
+                        "truncated": report.truncated,
+                    }),
+                    Err(error) => json!({
+                        "description": job.description,
+                        "error": error,
+                        "truncated": true,
+                    }),
+                })
+                .collect::<Vec<_>>(),
+        });
         Ok(ToolOutput {
             content,
-            is_error: report.truncated,
-            metadata: Some(json!({
-                "tool_calls": report.tool_calls,
-                "steps": report.steps,
-                "truncated": report.truncated,
-                "description": description,
-            })),
+            is_error: failures > 0 && reports.len() == 1,
+            metadata: Some(metadata),
         })
     }
+}
+
+/// Upper bound on how many sub-agents one `task` call may run at once.
+pub const MAX_PARALLEL_TASKS: usize = 8;
+
+/// One job in a parallel `task` call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubagentJob {
+    /// Short label shown in progress events and in the report header.
+    pub description: String,
+    /// Complete instructions for the sub-agent.
+    pub prompt: String,
+    /// Raw step budget as requested by the model; clamped by [`clamp_steps`].
+    pub max_steps: Option<u64>,
+    /// Raw wall-clock budget as requested by the model; clamped by [`clamp_timeout_seconds`].
+    pub timeout_seconds: Option<u64>,
+}
+
+/// What one parallel job produced, keyed by its position in the request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubagentJobReport {
+    /// Short label of the job.
+    pub description: String,
+    /// The report, or the transport error that killed the run.
+    pub outcome: Result<SubagentReport, String>,
+}
+
+/// Parses the `jobs` array of a `task` call, or synthesises a single job from
+/// `prompt` when the model used the one-shot form.
+///
+/// Returns an error string suitable for handing back to the model.
+pub fn parse_subagent_jobs(input: &Value) -> Result<Vec<SubagentJob>, String> {
+    if let Some(jobs) = input.get("jobs") {
+        let jobs = jobs
+            .as_array()
+            .ok_or_else(|| "`jobs` must be an array".to_string())?;
+        if jobs.is_empty() {
+            return Err("`jobs` must contain at least one job".to_string());
+        }
+        if jobs.len() > MAX_PARALLEL_TASKS {
+            return Err(format!(
+                "`jobs` carries {} entries but at most {MAX_PARALLEL_TASKS} sub-agents run at once",
+                jobs.len()
+            ));
+        }
+        let mut parsed = Vec::with_capacity(jobs.len());
+        for (index, job) in jobs.iter().enumerate() {
+            parsed.push(parse_one_job(job).map_err(|error| format!("jobs[{index}]: {error}"))?);
+        }
+        return Ok(parsed);
+    }
+    Ok(vec![parse_one_job(input)?])
+}
+
+fn parse_one_job(value: &Value) -> Result<SubagentJob, String> {
+    let prompt = value
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .ok_or_else(|| "`prompt` must be a non-empty string".to_string())?
+        .to_string();
+    if prompt.chars().count() > MAX_SUBAGENT_TASK_CHARS {
+        return Err(format!(
+            "`prompt` exceeds {MAX_SUBAGENT_TASK_CHARS} characters"
+        ));
+    }
+    let description = value
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| subagent_job_title(&prompt));
+    Ok(SubagentJob {
+        description,
+        prompt,
+        max_steps: value.get("max_steps").and_then(Value::as_u64),
+        timeout_seconds: value.get("timeout_seconds").and_then(Value::as_u64),
+    })
+}
+
+/// Renders one job entry into the text the main agent reads back.
+pub fn render_job_report(report: &SubagentJobReport) -> String {
+    let mut out = format!("### {}\n", report.description);
+    match &report.outcome {
+        Ok(report) => {
+            if report.summary.trim().is_empty() {
+                out.push_str("(the sub-agent produced no final answer)");
+            } else {
+                out.push_str(&report.summary);
+            }
+            out.push_str(&format!(
+                "\n\n[{} steps, {} tool calls]\n",
+                report.steps, report.tool_calls
+            ));
+            if report.truncated {
+                out.push_str("[this sub-agent hit its budget before finishing]\n");
+            }
+        }
+        Err(error) => {
+            out.push_str(&format!("[the sub-agent failed: {error}]\n"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -737,7 +859,13 @@ mod tests {
         assert!(properties.get("prompt").is_some());
         assert!(properties.get("max_steps").is_some());
         assert!(properties.get("timeout_seconds").is_some());
-        assert_eq!(spec.parameters_schema["required"], json!(["prompt"]));
+        // Fan-out: either a single `prompt` or a `jobs` array satisfies the schema.
+        let jobs = properties.get("jobs").expect("jobs property");
+        assert_eq!(jobs["items"]["required"], json!(["prompt"]));
+        assert_eq!(
+            spec.parameters_schema["anyOf"],
+            json!([{ "required": ["prompt"] }, { "required": ["jobs"] }])
+        );
     }
 
     #[tokio::test]
@@ -760,5 +888,75 @@ mod tests {
         };
         let error = tool.prepare(&json!({"prompt": "   "}), &ctx).await;
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn a_single_prompt_is_one_job() {
+        let jobs = parse_subagent_jobs(&json!({"prompt": "fix the build"})).expect("jobs");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].prompt, "fix the build");
+        assert_eq!(jobs[0].description, "fix the build");
+    }
+
+    #[test]
+    fn a_jobs_array_fans_out_in_order() {
+        let jobs = parse_subagent_jobs(&json!({
+            "jobs": [
+                {"description": "lint", "prompt": "run clippy"},
+                {"prompt": "run tests", "max_steps": 5}
+            ]
+        }))
+        .expect("jobs");
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].description, "lint");
+        assert_eq!(jobs[1].description, "run tests");
+        assert_eq!(jobs[1].max_steps, Some(5));
+    }
+
+    #[test]
+    fn an_empty_or_oversized_jobs_array_is_rejected() {
+        let empty = parse_subagent_jobs(&json!({"jobs": []}));
+        assert!(empty.is_err());
+        let too_many = json!({
+            "jobs": (0..=MAX_PARALLEL_TASKS)
+                .map(|index| json!({"prompt": format!("job {index}")}))
+                .collect::<Vec<_>>()
+        });
+        let error = parse_subagent_jobs(&too_many).expect_err("too many jobs");
+        assert!(error.contains("at most"));
+    }
+
+    #[test]
+    fn a_bad_job_reports_its_index() {
+        let error = parse_subagent_jobs(&json!({
+            "jobs": [{"prompt": "fine"}, {"prompt": ""}]
+        }))
+        .expect_err("bad job");
+        assert!(error.starts_with("jobs[1]:"), "{error}");
+    }
+
+    #[test]
+    fn a_job_report_names_the_job_and_its_budget() {
+        let rendered = render_job_report(&SubagentJobReport {
+            description: "lint".to_string(),
+            outcome: Ok(SubagentReport {
+                summary: "clippy is clean".to_string(),
+                tool_calls: 2,
+                steps: 3,
+                truncated: false,
+            }),
+        });
+        assert!(rendered.starts_with("### lint\n"));
+        assert!(rendered.contains("clippy is clean"));
+        assert!(rendered.contains("[3 steps, 2 tool calls]"));
+    }
+
+    #[test]
+    fn a_failed_job_says_so_instead_of_looking_empty() {
+        let rendered = render_job_report(&SubagentJobReport {
+            description: "tests".to_string(),
+            outcome: Err("connection reset".to_string()),
+        });
+        assert!(rendered.contains("[the sub-agent failed: connection reset]"));
     }
 }
