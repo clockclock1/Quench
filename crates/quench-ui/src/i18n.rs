@@ -433,6 +433,12 @@ pub enum TextKey {
     ShortcutStop,
     ShortcutSlash,
     ShortcutMention,
+    ShortcutRecord,
+    ShortcutRecording,
+    ShortcutReset,
+    ShortcutInvalid,
+    ShortcutConflict,
+    ShortcutsEditableHint,
     StateIdle,
     StateThinking,
     StateAwaitingApproval,
@@ -449,6 +455,7 @@ pub enum TextKey {
     ShortcutsGroupComposer,
     ShortcutShowShortcuts,
     ShortcutAttachImage,
+    ShortcutToggleDrawer,
     ShortcutPasteImage,
     ShortcutsHint,
     TabTools,
@@ -685,6 +692,12 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::ShortcutStop,
     TextKey::ShortcutSlash,
     TextKey::ShortcutMention,
+    TextKey::ShortcutRecord,
+    TextKey::ShortcutRecording,
+    TextKey::ShortcutReset,
+    TextKey::ShortcutInvalid,
+    TextKey::ShortcutConflict,
+    TextKey::ShortcutsEditableHint,
     TextKey::StateIdle,
     TextKey::StateThinking,
     TextKey::StateAwaitingApproval,
@@ -701,6 +714,7 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::ShortcutsGroupComposer,
     TextKey::ShortcutShowShortcuts,
     TextKey::ShortcutAttachImage,
+    TextKey::ShortcutToggleDrawer,
     TextKey::ShortcutPasteImage,
     TextKey::ShortcutsHint,
     TextKey::TabTools,
@@ -3091,6 +3105,84 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Mentionner des fichiers du workspace",
             Locale::PtBr => "Mencionar arquivos do workspace",
         },
+        TextKey::ShortcutRecord => match locale {
+            Locale::En => "Record",
+            Locale::ZhCn => "录制",
+            Locale::ZhTw => "錄製",
+            Locale::Ja => "記録",
+            Locale::Ko => "기록",
+            Locale::De => "Aufnehmen",
+            Locale::Es => "Grabar",
+            Locale::Fr => "Enregistrer",
+            Locale::PtBr => "Gravar",
+        },
+        TextKey::ShortcutRecording => match locale {
+            Locale::En => "Press the keys… (Esc cancels)",
+            Locale::ZhCn => "请按下组合键…（Esc 取消）",
+            Locale::ZhTw => "請按下組合鍵…（Esc 取消）",
+            Locale::Ja => "キーを押してください…（Esc で取消）",
+            Locale::Ko => "키를 누르세요… (Esc 취소)",
+            Locale::De => "Tasten drücken… (Esc bricht ab)",
+            Locale::Es => "Pulsa las teclas… (Esc cancela)",
+            Locale::Fr => "Appuyez sur les touches… (Esc annule)",
+            Locale::PtBr => "Pressione as teclas… (Esc cancela)",
+        },
+        TextKey::ShortcutReset => match locale {
+            Locale::En => "Restore default",
+            Locale::ZhCn => "恢复默认",
+            Locale::ZhTw => "恢復預設",
+            Locale::Ja => "既定に戻す",
+            Locale::Ko => "기본값 복원",
+            Locale::De => "Standard wiederherstellen",
+            Locale::Es => "Restaurar predeterminado",
+            Locale::Fr => "Rétablir par défaut",
+            Locale::PtBr => "Restaurar padrão",
+        },
+        TextKey::ShortcutInvalid => match locale {
+            Locale::En => "That key cannot be used for a shortcut",
+            Locale::ZhCn => "该按键无法用作快捷键",
+            Locale::ZhTw => "該按鍵無法作為快捷鍵",
+            Locale::Ja => "このキーはショートカットに使えません",
+            Locale::Ko => "이 키는 단축키로 사용할 수 없습니다",
+            Locale::De => "Diese Taste kann nicht als Kürzel verwendet werden",
+            Locale::Es => "Esa tecla no puede usarse como atajo",
+            Locale::Fr => "Cette touche ne peut pas servir de raccourci",
+            Locale::PtBr => "Essa tecla não pode ser usada como atalho",
+        },
+        TextKey::ShortcutConflict => match locale {
+            Locale::En => "Already used by another shortcut",
+            Locale::ZhCn => "该组合键已被其他快捷键占用",
+            Locale::ZhTw => "該組合鍵已被其他快捷鍵佔用",
+            Locale::Ja => "すでに別のショートカットで使われています",
+            Locale::Ko => "이미 다른 단축키에서 사용 중입니다",
+            Locale::De => "Wird bereits von einem anderen Kürzel verwendet",
+            Locale::Es => "Ya lo usa otro atajo",
+            Locale::Fr => "Déjà utilisé par un autre raccourci",
+            Locale::PtBr => "Já usado por outro atalho",
+        },
+        TextKey::ShortcutsEditableHint => match locale {
+            Locale::En => {
+                "Click a shortcut to record a new key combination. Changes are saved immediately."
+            }
+            Locale::ZhCn => "点击快捷键即可录制新的组合键，改动会立即保存。",
+            Locale::ZhTw => "點擊快捷鍵即可錄製新的組合鍵，改動會立即儲存。",
+            Locale::Ja => {
+                "ショートカットをクリックして新しい組み合わせを記録します。変更はすぐに保存されます。"
+            }
+            Locale::Ko => "단축키를 클릭해 새로운 조합을 기록하세요. 변경은 즉시 저장됩니다.",
+            Locale::De => {
+                "Kürzel anklicken, um eine neue Tastenkombination aufzunehmen. Änderungen werden sofort gespeichert."
+            }
+            Locale::Es => {
+                "Haz clic en un atajo para grabar una nueva combinación. Los cambios se guardan al instante."
+            }
+            Locale::Fr => {
+                "Cliquez sur un raccourci pour enregistrer une nouvelle combinaison. Les modifications sont enregistrées immédiatement."
+            }
+            Locale::PtBr => {
+                "Clique em um atalho para gravar uma nova combinação. As alterações são salvas na hora."
+            }
+        },
         TextKey::StateIdle => match locale {
             Locale::En => "Idle",
             Locale::ZhCn => "空闲",
@@ -3266,6 +3358,17 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Adjuntar una imagen al compositor",
             Locale::Fr => "Joindre une image au composeur",
             Locale::PtBr => "Anexar uma imagem ao compositor",
+        },
+        TextKey::ShortcutToggleDrawer => match locale {
+            Locale::En => "Toggle the work panel",
+            Locale::ZhCn => "切换工作面板",
+            Locale::ZhTw => "切換工作面板",
+            Locale::Ja => "ワークパネルの表示切替",
+            Locale::Ko => "작업 패널 전환",
+            Locale::De => "Arbeitspanel umschalten",
+            Locale::Es => "Alternar el panel de trabajo",
+            Locale::Fr => "Afficher ou masquer le panneau de travail",
+            Locale::PtBr => "Alternar o painel de trabalho",
         },
         TextKey::ShortcutPasteImage => match locale {
             Locale::En => "Paste an image from the clipboard",

@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use crate::i18n::{TextKey, t};
 use crate::icons::Icons;
-use crate::shortcuts::{SHORTCUT_GROUPS, pretty_keystroke, shortcuts_in};
+use crate::shortcuts::{SHORTCUT_GROUPS, effective_keystroke, pretty_keystroke, shortcuts_in};
 use crate::state::WorkbenchState;
 use crate::theme::{
     CARD_RADIUS, ITEM_RADIUS, MODAL_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
@@ -45,12 +45,10 @@ pub fn render(
     for group in SHORTCUT_GROUPS {
         let mut rows = div().flex().flex_col().gap(px(2.0));
         for shortcut in shortcuts_in(group) {
+            let keystroke = effective_keystroke(shortcut, &workbench.settings.keybindings);
             rows = rows.child(
                 div()
-                    .id(SharedString::from(format!(
-                        "shortcut-row-{}",
-                        shortcut.keystroke
-                    )))
+                    .id(SharedString::from(format!("shortcut-row-{}", shortcut.id)))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -73,7 +71,11 @@ pub fn render(
                                     .border_1()
                                     .border_color(tokens.border)
                                     .child(
-                                        Label::new(pretty_keystroke(shortcut.keystroke))
+                                        Label::new(pretty_keystroke(&keystroke))
+                                            .id(SharedString::from(format!(
+                                                "shortcut-keys-{}",
+                                                shortcut.id
+                                            )))
                                             .text_size(px(TEXT_MICRO_PX))
                                             .text_color(tokens.text_secondary),
                                     ),
@@ -82,6 +84,10 @@ pub fn render(
                     .child(
                         div().flex_1().min_w(px(0.0)).child(
                             Label::new(t(locale, shortcut.label_key))
+                                .id(SharedString::from(format!(
+                                    "shortcut-label-{}",
+                                    shortcut.id
+                                )))
                                 .text_size(px(TEXT_SMALL_PX))
                                 .text_color(tokens.text_primary),
                         ),
@@ -96,6 +102,7 @@ pub fn render(
                 .child(
                     div().px(px(10.0)).pt(px(4.0)).pb(px(2.0)).child(
                         Label::new(t(locale, group.label_key()))
+                            .id(SharedString::from(format!("shortcut-group-{group:?}")))
                             .text_size(px(TEXT_MICRO_PX))
                             .text_color(tokens.text_muted),
                     ),

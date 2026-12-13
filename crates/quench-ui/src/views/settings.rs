@@ -24,6 +24,7 @@ use crate::i18n::{
     fmt_follow_system, t,
 };
 use crate::icons::Icons;
+use crate::shortcuts::{SHORTCUT_GROUPS, effective_keystroke, pretty_keystroke, shortcuts_in};
 use crate::state::{ConnectionTestState, SettingsTab, UiThemeMode};
 use crate::theme::{
     CARD_RADIUS, FontScale, ITEM_RADIUS, MODAL_RADIUS, PILL_RADIUS, TEXT_BODY_PX, TEXT_MICRO_PX,
@@ -53,6 +54,11 @@ pub struct SettingsInputs {
     pub headers: Entity<InputState>,
     /// MCP servers as JSON, in the shape `parse_server_configs` accepts.
     pub mcp_servers: Entity<InputState>,
+    /// Command id of the shortcut currently being recorded, if any.
+    ///
+    /// Not an `Entity<InputState>`: recording listens for raw keystrokes on the shortcut row
+    /// rather than text input, so a plain `Option<String>` held by the settings view is enough.
+    pub recording_shortcut: Option<String>,
 }
 
 impl SettingsInputs {
@@ -99,6 +105,7 @@ impl SettingsInputs {
                 .new(|cx| InputState::new(window, cx).placeholder("code -g {path}:{line}")),
             mcp_servers: cx.new(|cx| InputState::new(window, cx)),
             headers: cx.new(|cx| InputState::new(window, cx)),
+            recording_shortcut: None,
         }
     }
 
@@ -222,6 +229,8 @@ type BoolHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type ToolPermissionHandler = Rc<dyn Fn(&str, ToolPermission, &mut Window, &mut App)>;
 type DepthHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 type ProviderKindHandler = Rc<dyn Fn(ProviderKind, &mut Window, &mut App)>;
+type ShortcutHandler = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
+type ShortcutRecordHandler = Rc<dyn Fn(&'static str, Option<String>, &mut Window, &mut App)>;
 
 /// Intents emitted by the Settings modal.
 #[derive(Clone, Default)]
@@ -256,6 +265,10 @@ pub struct SettingsActions {
     pub delete_profile: Option<Handler>,
     /// Adds a preset template as a new profile.
     pub add_template: Option<TemplateHandler>,
+    /// Starts recording a new keystroke for one shortcut command.
+    pub record_shortcut: Option<ShortcutHandler>,
+    /// Stores (or with `None` clears) the recorded keystroke of one shortcut command.
+    pub set_shortcut: Option<ShortcutRecordHandler>,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -408,7 +421,9 @@ pub fn render(
         SettingsTab::Editor => {
             render_editor_tab(locale, &inputs, &actions, tokens).into_any_element()
         }
-        SettingsTab::Shortcuts => render_shortcuts_tab(locale, tokens).into_any_element(),
+        SettingsTab::Shortcuts => {
+            render_shortcuts_tab(locale, settings, &inputs, &actions, tokens).into_any_element()
+        }
         SettingsTab::Tools => render_tools_tab(
             locale,
             computer_use,
@@ -1120,56 +1135,126 @@ fn render_editor_tab(
         }))
 }
 
-fn render_shortcuts_tab(locale: Locale, tokens: &ThemeTokens) -> impl IntoElement {
-    let items = [
-        (t(locale, TextKey::ShortcutSend), "Enter"),
-        (t(locale, TextKey::ShortcutNewline), "Shift+Enter"),
-        (t(locale, TextKey::ShortcutSearch), "Ctrl+K"),
-        (t(locale, TextKey::ShortcutNewChat), "Ctrl+N"),
-        (t(locale, TextKey::ShortcutSidebar), "Ctrl+B"),
-        (t(locale, TextKey::ShortcutSettings), "Ctrl+,"),
-        (t(locale, TextKey::ShortcutStop), "Esc"),
-        (t(locale, TextKey::ShortcutSlash), "/"),
-        (t(locale, TextKey::ShortcutMention), "@"),
-    ];
+///
+/// Clicking a row starts recording; the next non-Escape keystroke replaces it, Escape or a
+/// click on the "restore default" button clears the override. The recording write is handled
+/// by `QuenchApp::record_shortcut`, so this function only emits intent.
+fn render_shortcuts_tab(
+    locale: Locale,
+    settings: &AppSettings,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let overrides = &settings.keybindings;
+    let recording = inputs.recording_shortcut.clone();
 
     let mut list = div()
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(2.0))
         .p(px(12.0))
         .rounded(px(CARD_RADIUS))
         .bg(tokens.surface_deep);
-    for (idx, (label, keys)) in items.into_iter().enumerate() {
+    for group in SHORTCUT_GROUPS {
         list = list.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .py(px(4.0))
-                .child(
-                    Label::new(label)
-                        .id(SharedString::from(format!("shortcut-label-{idx}")))
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_primary),
-                )
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(tokens.surface)
-                        .border_1()
-                        .border_color(tokens.border)
-                        .child(
-                            Label::new(keys)
-                                .id(SharedString::from(format!("shortcut-keys-{idx}")))
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(tokens.text_secondary),
-                        ),
-                ),
+            div().px(px(4.0)).pt(px(6.0)).pb(px(2.0)).child(
+                // `Label` defaults its id to the call site, so every label built on
+                // this line would share one id once the loop runs more than once.
+                Label::new(t(locale, group.label_key()))
+                    .id(SharedString::from(format!("shortcut-group-{group:?}")))
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted),
+            ),
         );
+        for shortcut in shortcuts_in(group) {
+            let keystroke = effective_keystroke(shortcut, overrides);
+            let is_custom = overrides.contains_key(shortcut.id);
+            let is_recording = recording.as_deref() == Some(shortcut.id);
+            let id = shortcut.id;
+
+            let record_action = actions.record_shortcut.clone();
+            let clear_action = actions.set_shortcut.clone();
+            let pill_id = SharedString::from(format!("shortcut-keys-{id}"));
+            let pill_bg = if is_recording {
+                tokens.surface
+            } else {
+                tokens.surface_deep
+            };
+            // `pretty_keystroke` allocates per frame, so the label owns its own copy.
+            let pill_text = if is_recording {
+                SharedString::from(t(locale, TextKey::ShortcutRecording))
+            } else {
+                SharedString::from(pretty_keystroke(&keystroke))
+            };
+            let mut pill = div()
+                .id(pill_id)
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(ITEM_RADIUS))
+                .bg(pill_bg)
+                .border_1()
+                .border_color(if is_recording {
+                    tokens.accent
+                } else {
+                    tokens.border
+                })
+                .child(
+                    Label::new(pill_text)
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(if is_recording {
+                            tokens.accent
+                        } else {
+                            tokens.text_secondary
+                        }),
+                );
+            if !is_recording && let Some(action) = record_action {
+                pill = pill.on_click(move |_, window, cx| action(id, window, cx));
+            }
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .py(px(3.0))
+                    .child(
+                        Label::new(t(locale, shortcut.label_key))
+                            .id(SharedString::from(format!("shortcut-label-{}", id)))
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_primary),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(if is_custom {
+                                div()
+                                    .id(SharedString::from(format!("shortcut-reset-{}", id)))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(ITEM_RADIUS))
+                                    .child(
+                                        Label::new(t(locale, TextKey::ShortcutReset))
+                                            .text_size(px(TEXT_MICRO_PX))
+                                            .text_color(tokens.text_muted),
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(action) = &clear_action {
+                                            action(id, None, window, cx);
+                                        }
+                                    })
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            })
+                            .child(pill),
+                    ),
+            );
+        }
     }
 
     div()
@@ -1181,6 +1266,12 @@ fn render_shortcuts_tab(locale: Locale, tokens: &ThemeTokens) -> impl IntoElemen
                 .id("settings-shortcuts-heading")
                 .text_size(px(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
+        )
+        .child(
+            Label::new(t(locale, TextKey::ShortcutsEditableHint))
+                .id("settings-shortcuts-hint")
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(tokens.text_muted),
         )
         .child(list)
 }

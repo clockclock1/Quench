@@ -18,6 +18,7 @@
 //! timeline without ever moving the visible one.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::ActiveTheme as _;
@@ -26,10 +27,11 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::{
-    App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyBinding, KeystrokeEvent, ParentElement,
-    PathPromptOptions, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Task, WeakEntity, Window, WindowOptions, actions, div, px,
+    Action, App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle,
+    Focusable as _, InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate,
+    KeystrokeEvent, ParentElement, PathPromptOptions, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Unbind, WeakEntity, Window,
+    WindowOptions, actions, div, px,
 };
 
 use crate::bridge::{BridgeCommand, BridgeEvent, TokioAgentBridge};
@@ -201,18 +203,78 @@ fn plan_panel_now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// Installs the global key bindings used by the workbench (`Esc`, `Ctrl+K`, `Ctrl+B`, `Ctrl+N`, `Ctrl+,`).
+/// Resolves a stable shortcut command id to the GPUI action it dispatches.
+///
+/// This is the only place that knows the mapping, so the table in [`crate::shortcuts`] stays
+/// authoritative for labels, defaults and contexts while this module owns the actions.
+pub(crate) struct ShortcutCommand;
+
+impl ShortcutCommand {
+    /// The action bound to `id`, or `None` for an unknown id.
+    pub(crate) fn action_for(id: &str) -> Option<Box<dyn Action>> {
+        let action: Box<dyn Action> = match id {
+            "cancel_turn" => Box::new(CancelTurn),
+            "toggle_search" => Box::new(ToggleSearch),
+            "new_chat" => Box::new(NewChat),
+            "toggle_sidebar" => Box::new(ToggleSidebar),
+            "toggle_drawer" => Box::new(ToggleDrawer),
+            "toggle_settings" => Box::new(ToggleSettings),
+            "toggle_shortcuts" => Box::new(ToggleShortcuts),
+            "attach_image" => Box::new(AttachImage),
+            _ => return None,
+        };
+        Some(action)
+    }
+}
+
+/// Parses a key-context source into the predicate a binding is gated on.
+fn shortcut_predicate(context: Option<&str>) -> Option<Rc<KeyBindingContextPredicate>> {
+    context
+        .and_then(|source| KeyBindingContextPredicate::parse(source).ok())
+        .map(Rc::new)
+}
+
+/// Builds one binding, returning `None` when the keystroke cannot be parsed.
+///
+/// A corrupt user override must not panic the way `KeyBinding::new` would, so callers fall
+/// back to the default keystroke instead.
+fn load_binding(
+    keystroke: &str,
+    action: Box<dyn Action>,
+    context: Option<&str>,
+    cx: &App,
+) -> Option<KeyBinding> {
+    KeyBinding::load(
+        keystroke,
+        action,
+        shortcut_predicate(context),
+        false,
+        None,
+        cx,
+    )
+    .ok()
+}
+
+/// Installs every shortcut with its default keystroke.
+///
+/// Called once during app start-up; user overrides arrive later through
+/// [`QuenchApp::apply_keybindings`] when the settings file has been read.
 pub fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("escape", CancelTurn, None),
-        KeyBinding::new("ctrl-k", ToggleSearch, None),
-        KeyBinding::new("ctrl-b", ToggleSidebar, None),
-        KeyBinding::new("ctrl-n", NewChat, None),
-        KeyBinding::new("ctrl-,", ToggleSettings, None),
-        KeyBinding::new("f1", ToggleShortcuts, None),
-        KeyBinding::new("ctrl-shift-a", AttachImage, Some("QuenchComposer")),
-        KeyBinding::new("ctrl-v", PasteImage, Some("QuenchComposer")),
-    ]);
+    let mut bindings = Vec::with_capacity(crate::shortcuts::SHORTCUTS.len());
+    for shortcut in crate::shortcuts::SHORTCUTS.iter() {
+        let Some(action) = ShortcutCommand::action_for(shortcut.id) else {
+            continue;
+        };
+        match load_binding(shortcut.default_keystroke, action, shortcut.context, cx) {
+            Some(binding) => bindings.push(binding),
+            None => tracing::warn!(
+                shortcut = shortcut.id,
+                keystroke = shortcut.default_keystroke,
+                "built-in shortcut does not parse"
+            ),
+        }
+    }
+    cx.bind_keys(bindings);
 }
 
 /// Window options for the workbench: 1160 脳 780, titled `Quench`.
@@ -372,7 +434,12 @@ impl QuenchApp {
         let weak_app = cx.weak_entity();
         let key_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
             let consumed = weak_app
-                .update(cx, |app, cx| app.handle_completion_key(event, window, cx))
+                .update(cx, |app, cx| {
+                    // Shortcut recording outranks everything: while a row is armed the next
+                    // keystroke belongs to the recorder, never to the composer or the keymap.
+                    app.handle_shortcut_recording_key(&event.keystroke, window, cx)
+                        || app.handle_completion_key(event, window, cx)
+                })
                 .unwrap_or(false);
             if consumed {
                 cx.stop_propagation();
@@ -641,6 +708,9 @@ impl QuenchApp {
         if settings_loaded {
             self.pending_settings_sync = true;
             self.pending_placeholder_sync = true;
+            // Shortcut overrides can only be applied once the keymap exists and the settings
+            // document has been read, so this is the earliest correct moment.
+            self.apply_keybindings(cx);
         }
         self.sync_scroller(effect, cx);
         // The drawer may already be showing the worktree tab for a session whose diff was never
@@ -1645,6 +1715,119 @@ impl QuenchApp {
         cx.notify();
     }
 
+    /// Rebinds the shortcuts whose effective keystroke differs from the built-in default.
+    ///
+    /// `gpui` only ever appends bindings, so an override cannot be installed by replacing the
+    /// default. Instead the new keystroke is added and the default one is neutralised with
+    /// `Unbind`, which only suppresses the matching action and leaves the rest of the keymap
+    /// (including everything `gpui-component` registered) intact.
+    pub(crate) fn apply_keybindings(&mut self, cx: &mut App) {
+        let overrides = self.workbench.settings.keybindings.clone();
+        let mut bindings = Vec::new();
+        for shortcut in crate::shortcuts::SHORTCUTS.iter() {
+            let Some(action) = ShortcutCommand::action_for(shortcut.id) else {
+                continue;
+            };
+            let action_name = SharedString::from(action.name());
+            let effective = crate::shortcuts::effective_keystroke(shortcut, &overrides);
+            if effective == crate::shortcuts::normalize_keystroke(shortcut.default_keystroke) {
+                // Back on the default. `gpui` cannot remove a binding, so re-asserting the
+                // default keystroke here is what lifts a suppression installed by an earlier
+                // override: bindings added later win at equal depth.
+                if let Some(binding) =
+                    load_binding(shortcut.default_keystroke, action, shortcut.context, cx)
+                {
+                    bindings.push(binding);
+                }
+                continue;
+            }
+            // The override itself first, then the suppression of the default it replaces.
+            match load_binding(&effective, action, shortcut.context, cx) {
+                Some(binding) => bindings.push(binding),
+                None => {
+                    tracing::warn!(
+                        shortcut = shortcut.id,
+                        keystroke = %effective,
+                        "user shortcut override does not parse; keeping the default"
+                    );
+                    continue;
+                }
+            }
+            let unbind: Box<dyn Action> = Box::new(Unbind(action_name));
+            if let Some(binding) =
+                load_binding(shortcut.default_keystroke, unbind, shortcut.context, cx)
+            {
+                bindings.push(binding);
+            }
+        }
+        if !bindings.is_empty() {
+            cx.bind_keys(bindings);
+        }
+    }
+
+    /// Records a new keystroke for `id` and persists it.
+    ///
+    /// An empty `keystroke` clears the override. Invalid keys and combinations that another
+    /// command already owns are reported as a notice instead of being stored.
+    fn record_shortcut(&mut self, id: &'static str, keystroke: &str, cx: &mut Context<Self>) {
+        let current = self.workbench.settings.keybindings.clone();
+        let mut settings = self.workbench.settings.clone();
+        match crate::shortcuts::validate_binding(id, keystroke, &current) {
+            Ok(None) => {
+                settings.keybindings.remove(id);
+            }
+            Ok(Some(normalized)) => {
+                settings.keybindings.insert(id.to_string(), normalized);
+            }
+            Err(crate::shortcuts::ShortcutError::InvalidKey) => {
+                self.notify_error(TextKey::ShortcutInvalid, cx);
+                return;
+            }
+            Err(crate::shortcuts::ShortcutError::Conflict { .. }) => {
+                self.notify_error(TextKey::ShortcutConflict, cx);
+                return;
+            }
+        }
+        self.workbench.settings = settings.clone();
+        self.apply_keybindings(cx);
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    /// Routes a keystroke to the armed shortcut row, if any.
+    ///
+    /// Returns `true` when the keystroke was consumed by the recorder, which lets the global
+    /// interceptor stop propagation so the composer and keymap never see it. Escape cancels.
+    fn handle_shortcut_recording_key(
+        &mut self,
+        keystroke: &gpui_kit::Keystroke,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(id) = self.settings_inputs.recording_shortcut.clone() else {
+            return false;
+        };
+        let Some(id) = crate::shortcuts::SHORTCUTS
+            .iter()
+            .find(|shortcut| shortcut.id == id)
+            .map(|shortcut| shortcut.id)
+        else {
+            self.settings_inputs.recording_shortcut = None;
+            return false;
+        };
+        self.settings_inputs.recording_shortcut = None;
+        if keystroke.key == "escape" {
+            cx.notify();
+            return true;
+        }
+        match crate::shortcuts::keystroke_to_binding(keystroke) {
+            Some(captured) => self.record_shortcut(id, &captured, cx),
+            None => self.notify_error(TextKey::ShortcutInvalid, cx),
+        }
+        cx.notify();
+        true
+    }
+
     /// Stores one built-in tool's approval policy and persists the whole settings document.
     fn set_tool_permission(
         &mut self,
@@ -2581,9 +2764,32 @@ impl QuenchApp {
                 }
             })),
             add_template: Some(std::rc::Rc::new({
+                let weak = weak.clone();
                 move |template: ProviderProfile, window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
                         app.add_settings_template(template, window, cx);
+                    });
+                }
+            })),
+            record_shortcut: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: &'static str, window: &mut Window, cx: &mut App| {
+                    let _ = window;
+                    let _ = weak.update(cx, |app, cx| {
+                        app.settings_inputs.recording_shortcut = Some(id.to_string());
+                        cx.notify();
+                    });
+                }
+            })),
+            set_shortcut: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: &'static str, keystroke: Option<String>, _window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.settings_inputs.recording_shortcut = None;
+                        match keystroke {
+                            Some(value) => app.record_shortcut(id, &value, cx),
+                            None => app.record_shortcut(id, "", cx),
+                        }
                     });
                 }
             })),

@@ -50,6 +50,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the executable so settings and sessions share one relocatable root (both stores are pinned to it
   by test), and `release.yml` emits a single `SHA256SUMS.txt` for the whole build matrix.
 - **Search palette badges** — archived and worker hits now carry `archived` / `task` labels.
+- **Customisable keyboard shortcuts** — `crates/quench-ui/src/shortcuts.rs` is the single source of
+  truth for the eight bindable commands (grouped as session / navigation / composer), and the settings
+  tab records a new chord by capturing the next keystroke, rejecting unbindable keys and conflicting
+  pairs, offering a per-row *reset to default*, and persisting through `AppSettings::keybindings`. An
+  override suppresses the old chord with `Unbind`; resetting re-asserts the default binding, because
+  the `gpui` keymap can never drop a binding. The `F1` overlay reads the effective chords, so it can
+  no longer drift from what the app actually listens to.
 
 ### Changed
 
