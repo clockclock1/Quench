@@ -192,6 +192,13 @@ pub struct SessionMeta {
     /// Whether the session is hidden from the default sidebar list.
     #[serde(default)]
     pub archived: bool,
+    /// Parent session when this one was spawned as a worker by a `task` call.
+    ///
+    /// Workers are ordinary sessions — they persist a transcript and can be
+    /// reopened — but they are listed under their parent rather than at the top
+    /// level, so a fan-out does not flood the sidebar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
 }
 
 impl SessionMeta {
@@ -218,6 +225,7 @@ impl SessionMeta {
             prompt_tokens: 0,
             archived: false,
             completion_tokens: 0,
+            parent_session_id: None,
         }
     }
 
@@ -229,6 +237,12 @@ impl SessionMeta {
         self.worktree_path = Some(info.path.clone());
         self.worktree_base_branch = Some(info.base_branch.clone());
     }
+
+    /// Marks this session as a worker of `parent`.
+    pub fn with_parent(mut self, parent: &SessionId) -> Self {
+        self.parent_session_id = Some(parent.clone());
+        self
+    }
 }
 
 /// Default cap on the number of hits [`SessionStore::search`] returns.
@@ -239,6 +253,9 @@ pub const SEARCH_SNIPPET_PAD: usize = 40;
 
 /// Longest snippet [`session_search_snippet`] produces.
 pub const MAX_SEARCH_SNIPPET_CHARS: usize = 160;
+
+/// Longest job description kept as a worker session title.
+pub const MAX_WORKER_TITLE_CHARS: usize = 72;
 
 /// One full-text match inside a session title or transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -617,6 +634,34 @@ pub trait SessionStore: Send + Sync {
         meta.updated_at_ms = meta.updated_at_ms.max(now_ms());
         self.save_meta(&meta)?;
         Ok(meta)
+    }
+
+    /// Creates a persisted worker session under `parent` and returns its metadata.
+    ///
+    /// The worker inherits the parent's workspace (including worktree pointers) and
+    /// model, so a sub-agent sees exactly the tree its parent does. Its title is the
+    /// job description, which is what the sidebar shows once it collapses under the
+    /// parent.
+    fn spawn_worker(&self, parent: &SessionMeta, title: &str) -> Result<SessionMeta, CoreError> {
+        let title = clamp_chars(title.trim().to_string(), MAX_WORKER_TITLE_CHARS);
+        let title = if title.is_empty() {
+            "Sub-agent".to_string()
+        } else {
+            title
+        };
+        let mut worker = SessionMeta::new(
+            SessionId::generate(),
+            title,
+            &parent.workspace,
+            &parent.model,
+        )
+        .with_parent(&parent.id);
+        worker.primary_workspace = parent.primary_workspace.clone();
+        worker.worktree_branch = parent.worktree_branch.clone();
+        worker.worktree_path = parent.worktree_path.clone();
+        worker.worktree_base_branch = parent.worktree_base_branch.clone();
+        self.save_meta(&worker)?;
+        Ok(worker)
     }
 
     /// Copies a session's transcript into a fresh session with a new id.
@@ -1323,6 +1368,40 @@ mod tests {
         assert!(reloaded.archived, "the index must persist the flag");
 
         assert!(!reopened.set_archived(&meta.id, false).unwrap().archived);
+    }
+
+    #[test]
+    fn a_worker_session_inherits_its_parent_and_records_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSessionStore::open(dir.path()).unwrap();
+        let parent = seed_session(&store, "parent", &[]);
+
+        let worker = store.spawn_worker(&parent, "run the tests").unwrap();
+        assert_eq!(worker.parent_session_id.as_ref(), Some(&parent.id));
+        assert_eq!(worker.workspace, parent.workspace);
+        assert_eq!(worker.model, parent.model);
+        assert_eq!(worker.title, "run the tests");
+
+        let reopened = FileSessionStore::open(dir.path()).unwrap();
+        let reloaded = reopened
+            .load_meta(&worker.id)
+            .unwrap()
+            .expect("worker meta");
+        assert_eq!(reloaded.parent_session_id.as_ref(), Some(&parent.id));
+    }
+
+    #[test]
+    fn a_worker_title_is_clamped_and_never_blank() {
+        let (_dir, store) = temp_store();
+        let parent = seed_session(&store, "p", &[]);
+        let long = "x".repeat(MAX_WORKER_TITLE_CHARS + 40);
+        let worker = store.spawn_worker(&parent, &long).unwrap();
+        // `clamp_chars` keeps `max` characters and appends one ellipsis.
+        assert_eq!(worker.title.chars().count(), MAX_WORKER_TITLE_CHARS + 1);
+        assert!(worker.title.ends_with('…'));
+
+        let blank = store.spawn_worker(&parent, "   ").unwrap();
+        assert_eq!(blank.title, "Sub-agent");
     }
 
     #[test]

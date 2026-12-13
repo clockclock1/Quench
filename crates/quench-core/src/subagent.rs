@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::AgentConfig;
 use crate::conversation::{Conversation, Message};
 use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent, OpenAiCompatibleProvider};
+use crate::session::now_ms;
 
 /// Name the main agent calls the sub-agent with.
 pub const TASK_TOOL_NAME: &str = "task";
@@ -374,6 +375,13 @@ pub struct SubagentTool {
     model: String,
     tools: ToolRegistry,
     system_prompt_cache: std::sync::Mutex<Option<String>>,
+    workers: Option<WorkerSink>,
+}
+
+/// Where a `task` call records its worker sessions.
+struct WorkerSink {
+    store: Arc<dyn crate::session::SessionStore>,
+    parent: crate::session::SessionMeta,
 }
 
 impl fmt::Debug for SubagentTool {
@@ -397,6 +405,71 @@ impl SubagentTool {
             model: model.into(),
             tools,
             system_prompt_cache: std::sync::Mutex::new(None),
+            workers: None,
+        }
+    }
+
+    /// Records every job as a persisted worker session under `parent`.
+    ///
+    /// Without this the sub-agent is a black box that vanishes with the turn; with
+    /// it each job keeps its own transcript, so "what did the worker actually do?"
+    /// survives a restart and the work can be reopened in the sidebar.
+    pub fn with_workers(
+        mut self,
+        store: Arc<dyn crate::session::SessionStore>,
+        parent: crate::session::SessionMeta,
+    ) -> Self {
+        self.workers = Some(WorkerSink { store, parent });
+        self
+    }
+
+    /// Persists `prompt` as the worker's opening record and returns its id.
+    fn open_worker(&self, job: &SubagentJob) -> Option<crate::session::SessionId> {
+        let sink = self.workers.as_ref()?;
+        let worker = match sink.store.spawn_worker(&sink.parent, &job.description) {
+            Ok(worker) => worker,
+            Err(error) => {
+                tracing::warn!(%error, "could not create a worker session");
+                return None;
+            }
+        };
+        let record = crate::session::SessionRecord::UserMessage {
+            timestamp_ms: now_ms(),
+            turn_id: 1,
+            content: job.prompt.clone(),
+            images: Vec::new(),
+        };
+        if let Err(error) = sink.store.append_record(&worker.id, &record) {
+            tracing::warn!(%error, "could not record the worker prompt");
+        }
+        Some(worker.id)
+    }
+
+    /// Writes the worker's ending record: its report, or the failure reason.
+    fn close_worker(
+        &self,
+        worker: &crate::session::SessionId,
+        outcome: &Result<SubagentReport, String>,
+    ) {
+        let Some(sink) = self.workers.as_ref() else {
+            return;
+        };
+        let record = match outcome {
+            Ok(report) => crate::session::SessionRecord::AssistantMessage {
+                timestamp_ms: now_ms(),
+                turn_id: 1,
+                content: report.summary.clone(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            },
+            Err(error) => crate::session::SessionRecord::Error {
+                timestamp_ms: now_ms(),
+                turn_id: Some(1),
+                message: error.clone(),
+            },
+        };
+        if let Err(error) = sink.store.append_record(worker, &record) {
+            tracing::warn!(%error, "could not record the worker result");
         }
     }
 
@@ -494,6 +567,7 @@ impl Tool for SubagentTool {
         let mut reports = Vec::with_capacity(jobs.len());
         let mut failures = 0usize;
         for job in jobs {
+            let worker = self.open_worker(&job);
             let outcome = run_subagent(
                 self.provider.as_ref(),
                 &self.model,
@@ -506,12 +580,16 @@ impl Tool for SubagentTool {
                 None,
             )
             .await;
+            if let Some(worker) = &worker {
+                self.close_worker(worker, &outcome);
+            }
             if outcome.is_err() || outcome.as_ref().is_ok_and(|report| report.truncated) {
                 failures += 1;
             }
             reports.push(SubagentJobReport {
                 description: job.description,
                 outcome,
+                worker_session: worker,
             });
         }
 
@@ -529,11 +607,13 @@ impl Tool for SubagentTool {
                         "steps": report.steps,
                         "tool_calls": report.tool_calls,
                         "truncated": report.truncated,
+                        "worker_session": job.worker_session.as_ref().map(|id| id.as_str()),
                     }),
                     Err(error) => json!({
                         "description": job.description,
                         "error": error,
                         "truncated": true,
+                        "worker_session": job.worker_session.as_ref().map(|id| id.as_str()),
                     }),
                 })
                 .collect::<Vec<_>>(),
@@ -569,6 +649,8 @@ pub struct SubagentJobReport {
     pub description: String,
     /// The report, or the transport error that killed the run.
     pub outcome: Result<SubagentReport, String>,
+    /// The persisted worker session holding this job's transcript, when one was recorded.
+    pub worker_session: Option<crate::session::SessionId>,
 }
 
 /// Parses the `jobs` array of a `task` call, or synthesises a single job from
@@ -647,6 +729,9 @@ pub fn render_job_report(report: &SubagentJobReport) -> String {
         Err(error) => {
             out.push_str(&format!("[the sub-agent failed: {error}]\n"));
         }
+    }
+    if let Some(worker) = &report.worker_session {
+        out.push_str(&format!("[worker session {worker}]\n"));
     }
     out
 }
@@ -945,6 +1030,7 @@ mod tests {
                 steps: 3,
                 truncated: false,
             }),
+            worker_session: Some(crate::session::SessionId::new("s-worker-lint").expect("id")),
         });
         assert!(rendered.starts_with("### lint\n"));
         assert!(rendered.contains("clippy is clean"));
@@ -956,7 +1042,86 @@ mod tests {
         let rendered = render_job_report(&SubagentJobReport {
             description: "tests".to_string(),
             outcome: Err("connection reset".to_string()),
+            worker_session: None,
         });
         assert!(rendered.contains("[the sub-agent failed: connection reset]"));
+    }
+
+    #[tokio::test]
+    async fn a_task_call_leaves_a_readable_worker_session_behind() {
+        use crate::session::{FileSessionStore, SessionStore};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(FileSessionStore::open(dir.path().join("sessions")).expect("store"));
+        let parent = crate::session::SessionMeta::new(
+            crate::session::SessionId::generate(),
+            "parent",
+            dir.path(),
+            "test-model",
+        );
+        store.save_meta(&parent).expect("parent meta");
+
+        let workspace = quench_tools::WorkspaceRoot::new(dir.path()).expect("workspace root");
+        let provider = Arc::new(ScriptedProvider {
+            script: std::sync::Mutex::new(
+                vec![vec![
+                    LlmStreamEvent::TextDelta("all green".to_string()),
+                    LlmStreamEvent::Done,
+                ]]
+                .into(),
+            ),
+            prompts: std::sync::Mutex::new(Vec::new()),
+        });
+        let tool = SubagentTool::new(provider, "test-model", test_registry())
+            .with_workers(store.clone(), parent.clone());
+        let ctx = ToolContext {
+            call_id: "call-worker".to_string(),
+            workspace,
+            cancel: CancellationToken::new(),
+            output_tx: None,
+        };
+
+        let preparation = tool
+            .prepare(
+                &json!({"description": "check the tests", "prompt": "say hi"}),
+                &ctx,
+            )
+            .await
+            .expect("prepare");
+        let output = tool
+            .execute(
+                json!({"description": "check the tests", "prompt": "say hi"}),
+                preparation,
+                &ctx,
+            )
+            .await
+            .expect("execute");
+        assert!(
+            output.content.contains("[worker session s-"),
+            "{}",
+            output.content
+        );
+
+        // The worker is a real session: it appears in the index with a parent link and
+        // keeps both the prompt it was handed and the answer it produced.
+        let workers: Vec<_> = store
+            .list_sessions()
+            .expect("index")
+            .into_iter()
+            .filter(|meta| meta.parent_session_id.as_ref() == Some(&parent.id))
+            .collect();
+        assert_eq!(workers.len(), 1, "one job must leave one worker session");
+        let worker = &workers[0];
+        assert_eq!(worker.title, "check the tests");
+
+        let records = store.load_records(&worker.id).expect("records");
+        assert!(
+            format!("{records:?}").contains("say hi"),
+            "prompt not recorded"
+        );
+        assert!(
+            format!("{records:?}").contains("all green"),
+            "answer not recorded"
+        );
     }
 }

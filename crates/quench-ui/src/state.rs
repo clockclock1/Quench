@@ -2434,6 +2434,12 @@ impl WorkbenchState {
             if meta.archived && Some(&meta.id) != active {
                 return false;
             }
+            // Workers belong to their parent's `task` call; listing them beside the
+            // parent would turn one fan-out into eight sidebar rows. The active one
+            // stays visible so a worker can still be opened and read.
+            if meta.parent_session_id.is_some() && Some(&meta.id) != active {
+                return false;
+            }
             if needle.is_empty() {
                 return true;
             }

@@ -990,7 +990,10 @@ impl Worker {
         // A sub-agent gets the same tool set minus `task` itself, so a job can never
         // recurse without bound.
         let subagent_tools = tools.clone();
-        let subagent = quench_core::SubagentTool::from_config(&config, subagent_tools);
+        // Each job is recorded as a worker session under this one, so the sub-agent's
+        // actual transcript survives the turn instead of vanishing with it.
+        let subagent = quench_core::SubagentTool::from_config(&config, subagent_tools)
+            .with_workers(self.store.clone(), meta.clone());
         tools.register(std::sync::Arc::new(subagent));
         let handle = AgentRuntime::spawn_handle_with_session_and_tools(
             config,
