@@ -14,8 +14,10 @@ pub mod tool;
 pub mod worktree;
 
 pub use worktree::{
-    MergeStrategy, WorktreeDiffSummary, WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions,
-    WorktreeMergeResult,
+    MergeStrategy, REGISTRY_FILE, REGISTRY_SCHEMA_VERSION, REGISTRY_SUBDIR, WorktreeDiffSummary,
+    WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
+    WorktreeRecordStatus, WorktreeRegistry, list_registered, load_registry, prune_missing,
+    record_status, register_worktree, registry_path, save_registry, unregister_worktree,
 };
 
 pub use builtin::{

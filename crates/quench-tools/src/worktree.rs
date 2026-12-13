@@ -391,10 +391,22 @@ fn parse_untracked(stdout: &str) -> Vec<String> {
         .lines()
         .filter_map(|line| line.strip_prefix("?? "))
         .map(|path| path.trim().to_string())
-        .filter(|path| !path.is_empty())
+        .filter(|path| !path.is_empty() && !is_bookkeeping_path(path))
         .collect()
 }
 
+/// True when `path` names Quench's own bookkeeping directory rather than user work.
+///
+/// The worktree registry ([`REGISTRY_FILE`]) and saved plan artifacts live under `.quench`, so a
+/// bare `git status` reports them as untracked. They must never count as uncommitted changes or
+/// they would block every merge into a repository that has merely been used by Quench.
+fn is_bookkeeping_path(path: &str) -> bool {
+    let path = path.trim().trim_matches('"');
+    match path.strip_prefix(REGISTRY_SUBDIR) {
+        Some(rest) => rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'),
+        None => false,
+    }
+}
 /// Summarises the committed, staged and unstaged changes of `worktree_path` against
 /// `base_branch`, including untracked files (reported as status `"?"` with `0/0` line counts).
 pub fn worktree_diff_summary(
@@ -476,11 +488,16 @@ pub fn has_uncommitted_changes(worktree_path: &Path) -> Result<Option<String>, T
         return Ok(None);
     }
     let output = run_git_checked(worktree_path, ["status", "--porcelain"])?;
-    let trimmed = output.trim_end_matches(['\n', '\r']);
-    if trimmed.trim().is_empty() {
+    // Quench's own bookkeeping must never look like uncommitted user work: a registry record or a
+    // saved plan would otherwise make every merge fail the clean-main-worktree check.
+    let kept: Vec<&str> = output
+        .lines()
+        .filter(|line| !line.get(3..).is_some_and(is_bookkeeping_path))
+        .collect();
+    if kept.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(trimmed.to_string()))
+        Ok(Some(kept.join("\n")))
     }
 }
 
@@ -1674,6 +1691,52 @@ mod tests {
         assert!(
             !unregister_worktree(repo.path(), "drop").expect("already removed"),
             "a second removal must report false"
+        );
+    }
+
+    #[test]
+    fn bookkeeping_records_never_mark_a_repository_dirty() {
+        let repo = init_repo();
+        assert_eq!(
+            has_uncommitted_changes(repo.path()).expect("clean repo"),
+            None,
+            "a freshly initialised repository is clean"
+        );
+
+        let worktrees = tempfile::tempdir().expect("worktree parent");
+        let info =
+            create_worktree_in(repo.path(), worktrees.path(), "bookkeeping").expect("create");
+        register_worktree(repo.path(), &info, &info.base_branch, None, 1).expect("register");
+        let plans = repo.path().join(REGISTRY_SUBDIR).join("plans");
+        std::fs::create_dir_all(&plans).expect("plans dir");
+        std::fs::write(plans.join("p.md"), "# plan\n").expect("plan");
+        assert!(
+            registry_path(repo.path()).exists(),
+            "the registry really is inside the bookkeeping directory"
+        );
+
+        assert_eq!(
+            has_uncommitted_changes(repo.path()).expect("bookkeeping only"),
+            None,
+            "the registry and plan artifacts must not count as uncommitted work"
+        );
+        let summary = worktree_diff_summary(repo.path(), &info.base_branch).expect("summary");
+        assert!(
+            summary
+                .files
+                .iter()
+                .all(|file| !file.path.starts_with(REGISTRY_SUBDIR)),
+            "bookkeeping files are never listed as changed: {:?}",
+            summary.files
+        );
+
+        std::fs::write(repo.path().join("README.md"), "# edited\n").expect("real change");
+        let dirty = has_uncommitted_changes(repo.path()).expect("dirty repo");
+        assert!(
+            dirty
+                .as_deref()
+                .is_some_and(|status| status.contains("README.md")),
+            "real changes are still reported: {dirty:?}"
         );
     }
 }

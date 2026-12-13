@@ -797,7 +797,16 @@ impl Worker {
             let repo = workspace.clone();
             let short_id = session_id.as_str().to_string();
             match worktree_call(move || worktree::create_worktree(&repo, &short_id)).await {
-                Ok(info) => meta.with_worktree(&info),
+                Ok(info) => {
+                    meta.with_worktree(&info);
+                    let record = info;
+                    let label = meta.title.clone();
+                    // The registry is bookkeeping: a failed write must never block the session.
+                    let _ = worktree_call(move || {
+                        worktree::register_worktree(&record, Some(label.as_str()))
+                    })
+                    .await;
+                }
                 Err(error) => {
                     self.report(
                         Some(session_id),
@@ -940,7 +949,12 @@ impl Worker {
             })
             .await
             {
-                Ok(()) => {}
+                Ok(()) => {
+                    let repo = meta.primary_workspace.clone();
+                    let short_id = session_id.as_str().to_string();
+                    let _ = worktree_call(move || worktree::unregister_worktree(&repo, &short_id))
+                        .await;
+                }
                 Err(CoreError::WorktreeDirty { path, status }) => {
                     self.emit(BridgeEvent::DeleteNeedsForce {
                         session_id,
@@ -1391,6 +1405,10 @@ impl Worker {
                     if let Some(session) = self.sessions.remove(&session_id) {
                         session.stop().await;
                     }
+                    let repo = meta.primary_workspace.clone();
+                    let short_id = session_id.as_str().to_string();
+                    let _ = worktree_call(move || worktree::unregister_worktree(&repo, &short_id))
+                        .await;
                     let mut updated = meta;
                     updated.worktree_branch = None;
                     updated.worktree_path = None;
@@ -1888,6 +1906,12 @@ mod tests {
         let worktree_path = meta.worktree_path.clone().expect("worktree path");
         assert!(meta.worktree_branch.is_some());
         assert!(worktree_path.exists());
+        let registry_file = repo.join(".quench").join("worktrees.json");
+        let recorded = fs::read_to_string(&registry_file).expect("worktree registry");
+        assert!(
+            recorded.contains(meta.id.as_str()),
+            "creating a worktree registers it: {recorded}"
+        );
 
         fs::write(worktree_path.join("lib.rs"), "fn main() { /* dirty */ }\n").expect("dirty");
 
@@ -1926,6 +1950,11 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         assert!(!worktree_path.exists());
+        let recorded = fs::read_to_string(&registry_file).expect("worktree registry");
+        assert!(
+            !recorded.contains(meta.id.as_str()),
+            "deleting the session drops its registry entry: {recorded}"
+        );
         bridge.send(BridgeCommand::Shutdown).expect("shutdown");
     }
 
@@ -2168,6 +2197,12 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         assert!(!worktree_path.exists());
+        let recorded = fs::read_to_string(repo.join(".quench").join("worktrees.json"))
+            .expect("worktree registry");
+        assert!(
+            !recorded.contains(meta.id.as_str()),
+            "a cleaned-up merge drops the registry entry: {recorded}"
+        );
         assert_eq!(
             fs::read_to_string(repo.join("lib.rs")).expect("merged file"),
             "pub fn v() -> u32 { 2 }\n"

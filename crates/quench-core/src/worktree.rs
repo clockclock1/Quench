@@ -12,8 +12,10 @@ use quench_tools::ToolError;
 use crate::error::CoreError;
 
 pub use quench_tools::worktree::{
-    MergeStrategy, WorktreeDiffSummary, WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions,
-    WorktreeMergeResult,
+    MergeStrategy, REGISTRY_FILE, REGISTRY_SCHEMA_VERSION, REGISTRY_SUBDIR, WorktreeDiffSummary,
+    WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
+    WorktreeRecordStatus, WorktreeRegistry, list_registered, load_registry, record_status,
+    registry_path,
 };
 
 /// Maps a tool error into the matching [`CoreError`] variant.
@@ -66,6 +68,36 @@ pub fn create_worktree_in(
 ) -> Result<WorktreeInfo, CoreError> {
     Ok(quench_tools::worktree::create_worktree_in(
         repo_path, parent, short_id,
+    )?)
+}
+
+/// Records a freshly created worktree in its own repository's `.quench/worktrees.json`.
+///
+/// The repository root, base branch and timestamp all come from `info`, so callers only supply the
+/// optional session title. Re-registering a known `short_id` updates that entry in place and keeps
+/// its original creation timestamp. The error is returned rather than logged because the record is
+/// bookkeeping: callers must be able to decide that a failed write does not block a session.
+pub fn register_worktree(
+    info: &WorktreeInfo,
+    title: Option<&str>,
+) -> Result<WorktreeRecord, CoreError> {
+    let record = quench_tools::worktree::register_worktree(
+        &info.repo_root,
+        info,
+        &info.base_branch,
+        title,
+        crate::session::now_ms(),
+    )?;
+    Ok(record)
+}
+
+/// Drops the registry entry `short_id` from `repo_root`'s registry.
+///
+/// Returns `true` when an entry was actually removed, so callers can tell a real deletion from a
+/// session that was never registered.
+pub fn unregister_worktree(repo_root: &Path, short_id: &str) -> Result<bool, CoreError> {
+    Ok(quench_tools::worktree::unregister_worktree(
+        repo_root, short_id,
     )?)
 }
 

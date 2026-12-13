@@ -22,8 +22,9 @@ pub mod subagent;
 pub mod worktree;
 
 pub use compaction::{
-    CompactionOutcome, ContextBudget, DEFAULT_KEEP_RECENT_TURNS, compact_conversation,
-    estimate_context_budget, estimate_message_tokens, find_safe_compaction_split,
+    CompactionOutcome, ContextBudget, DEFAULT_KEEP_RECENT_TURNS, MAX_ROLLING_SUMMARY_CHARS,
+    carry_summary_forward, compact_conversation, estimate_context_budget, estimate_message_tokens,
+    find_safe_compaction_split, find_turn_boundary_split, split_at_turn_boundary,
 };
 pub use config::{
     AgentConfig, AgentMode, DEFAULT_API_BASE, DEFAULT_AUTO_COMPACT_RATIO,
@@ -88,8 +89,10 @@ pub use subagent::{
     run_subagent, subagent_job_title,
 };
 pub use worktree::{
-    MergeStrategy, WorktreeDiffSummary, WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions,
-    WorktreeMergeResult,
+    MergeStrategy, REGISTRY_FILE, REGISTRY_SCHEMA_VERSION, REGISTRY_SUBDIR, WorktreeDiffSummary,
+    WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
+    WorktreeRecordStatus, WorktreeRegistry, list_registered, load_registry, record_status,
+    register_worktree, registry_path, unregister_worktree,
 };
 /// Lists workspace-relative paths inside `workspace`, respecting `.gitignore` and skipping `.git`.
 ///
