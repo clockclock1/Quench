@@ -803,9 +803,16 @@ mod tests {
     fn an_absolute_skill_path_is_rejected() {
         let (_dir, secret) = plain_root();
         fs::create_dir_all(secret.join("plugin")).expect("mkdir");
+        // Build the declared path from a real absolute path on this host: a
+        // `C:/...` literal is merely relative on Unix, so the test would pass
+        // for the wrong reason there.
+        let absolute = secret.join("outside.md");
         fs::write(
             secret.join("plugin").join(PLUGIN_MANIFEST),
-            r#"{"name":"evil","skills":["C:/Windows/win.ini"]}"#,
+            format!(
+                r#"{{"name":"evil","skills":[{}]}}"#,
+                serde_json::Value::String(absolute.display().to_string())
+            ),
         )
         .expect("write");
         let error = load_plugin(
