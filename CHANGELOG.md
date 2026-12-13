@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MCP over HTTP/SSE** (`McpHttpServer`, `McpConnection`) alongside stdio, with `Mcp-Session-Id` reuse, per-server headers, and the same isolated error surface.
 - **Plugin contributions beyond skills**: markdown modes (`PluginMode`, `ModeSource::Plugin`) and MCP servers (`MAX_MCP_SERVERS_PER_PLUGIN`), merged by the bridge with user settings always winning.
 - **Per-tool permissions** (`ToolPermission::{Allow, Ask, Deny}`) enforced in `AgentRuntime`, and a configurable subagent nesting depth (`max_subagent_depth`, default 2, clamped to 1–4).
-- **Computer use grew to six tools**: `scroll` and `ui_tree` (bounded UI Automation walk) next to screenshot / click / type_text / press_key.
+- **Computer use moved to the cua desktop driver**: the same six tools (`screenshot`, `click`, `type_text`, `press_key`, `scroll`, `ui_tree`) now run through [`trycua/cua`](https://github.com/trycua/cua) instead of an in-crate Win32 / UI Automation implementation, so desktop control is cross-platform and the crate carries no platform or image code.
 - **Nine interface locales** in `quench-ui`: En, ZhCn, ZhTw, Ja, Ko, De, Es, Fr, PtBr — 233 keys, checked exhaustively at compile time.
 - **Settings rows** for tool permissions, subagent depth, and provider protocol.
 - **Plan artifact panel** (`views/plans_panel.rs`): lists `.quench/plans`, previews the raw markdown, and can reopen a plan into the composer or execute it as a fresh session — all file access stays on the runtime thread behind `WorkspaceRoot`.
@@ -32,10 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the system prompt verbatim, tool contracts, runtime state machine, approval model, JSONL persistence,
   worktree isolation, desktop threading model, and the i18n design.
 - **Computer-use tools (opt-in)** — `crates/quench-tools/src/computer.rs` provides the sandboxed desktop
-  tools (`screenshot`, `click`, `type_text`, `press_key`, `scroll`, `ui_tree`) that share the
-  `run_command` PowerShell wrapper, a single argument escaper, and a capture directory under the app
-  data root. `AgentConfig::computer_use` (default **off**) gates registration in `spawn_session` — and
-  is inherited by sub-agents — while the **Tools** settings tab toggles `AppSettings::computer_use`.
+  tools (`screenshot`, `click`, `type_text`, `press_key`, `scroll`, `ui_tree`), each delegating to a
+  short-lived `cua-driver call <tool>` subprocess with JSON on stdin, and a capture directory under
+  `.quench/screenshots` resolved through `resolve_for_write`. `AgentConfig::computer_use` (default
+  **off**) gates registration in `spawn_session` — and is inherited by sub-agents — while the
+  **Tools** settings tab toggles `AppSettings::computer_use`.
 - **Read-only file preview in the work panel** — `quench-tools` gains `WorkspacePreview`
   (`Text` / `Image` / `Binary`) and `read_workspace_preview`, validated through `resolve_existing`
   and capped at 192 KiB of text / 8 MiB of image bytes. Clicking a file in the drawer's Files tab

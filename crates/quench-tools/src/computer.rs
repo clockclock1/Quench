@@ -1,22 +1,30 @@
-//! Desktop control tools: `screenshot`, `click`, `type_text` and `press_key`.
+//! Desktop control tools: `screenshot`, `click`, `type_text`, `press_key`, `scroll`, `ui_tree`.
 //!
-//! These tools act on the **real** desktop -they capture the visible screen, move the
+//! These tools act on the **real** desktop - they capture the visible screen, move the
 //! physical mouse pointer and deliver real keystrokes to whatever window has focus. They
 //! exist so the agent can inspect and drive a GUI application that has no CLI.
 //!
-//! Everything is delegated to PowerShell (Windows Forms / `System.Drawing` for capture,
-//! `user32!mouse_event` and `user32!keybd_event` through a two-line `Add-Type` block for
-//! input) because this crate must stay free of image and platform crates. On any other
-//! platform `execute` fails with [`ToolError::Execution`] and never touches a device.
+//! Every capture and every input event is delegated to the [`cua-driver`] desktop driver
+//! (<https://github.com/trycua/cua>), invoked as a short-lived `cua-driver call <tool>`
+//! subprocess with its JSON arguments on stdin. The driver owns the platform-specific
+//! work - screen capture, pointer synthesis, keyboard synthesis and the accessibility
+//! walk - so this crate stays free of image and platform crates and the tools keep working
+//! on Windows, macOS and Linux instead of being Windows-only.
+//!
+//! The executable is `cua-driver` on `PATH`, or whatever `QUENCH_CUA_DRIVER` names. When
+//! it cannot be started the tool fails with an actionable [`ToolError::Execution`] that
+//! points at the install instructions; it never silently degrades to a stub.
 //!
 //! Screenshots land in `.quench/screenshots/<unix_ms>-<suffix>.png` and are resolved
 //! through [`WorkspaceRoot::resolve_for_write`], so a capture can never be written outside
-//! the sandbox. The PNG is never decoded here: the capture script echoes its own pixel size
-//! and file length, and the file itself is re-resolved through the sandbox afterwards.
+//! the sandbox. The PNG is never decoded here: the driver reports its own pixel size, and
+//! the file itself is re-resolved through the sandbox afterwards.
 //!
 //! Subprocess discipline is copied from `builtin/run_command.rs`: `kill_on_drop(true)`, a
-//! UTF-8 PowerShell preamble, polling for exit so a cancellation token stays responsive,
-//! whole-process-tree teardown on cancel or timeout, and lossy UTF-8 decoding of output.
+//! polled exit so a cancellation token stays responsive, whole-process-tree teardown on
+//! cancel or timeout, and lossy UTF-8 decoding of output.
+//!
+//! [`cua-driver`]: https://github.com/trycua/cua
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -25,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
 use crate::builtin::{optional_str, optional_u64, required_str};
@@ -51,6 +59,9 @@ pub const SCROLL_TOOL_NAME: &str = "scroll";
 /// Name of the `ui_tree` tool.
 pub const UI_TREE_TOOL_NAME: &str = "ui_tree";
 
+/// Environment variable that overrides the `cua-driver` executable.
+pub const CUA_DRIVER_ENV: &str = "QUENCH_CUA_DRIVER";
+
 /// Maximum number of characters one `type_text` call may synthesise.
 pub const MAX_TYPE_TEXT_CHARS: usize = 4000;
 
@@ -69,68 +80,58 @@ pub const MAX_SCROLL_TICKS: u8 = 15;
 /// Wall clock allowed for one accessibility-tree capture.
 const UI_TREE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Wall clock allowed for one window enumeration.
+const LIST_WINDOWS_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Maximum nodes one `ui_tree` call reports.
 pub const MAX_UI_TREE_NODES: u32 = 400;
 
 /// Maximum depth one `ui_tree` call descends to.
 pub const MAX_UI_TREE_DEPTH: u32 = 12;
 
-/// `MOUSEEVENTF_WHEEL` flag for vertical wheel events.
-const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+/// Maximum bytes of accessibility-tree text returned to the model.
+const MAX_UI_TREE_BYTES: usize = 8 * 1024;
 
-/// `MOUSEEVENTF_HWHEEL` flag for horizontal wheel events.
-const MOUSEEVENTF_HWHEEL: u32 = 0x0100;
-
-/// Wheel delta Windows reports for one tick.
-const MOUSE_WHEEL_DELTA: i64 = 120;
-
-/// Wall clock allowed for one input-synthesis call (click, typing, key chord).
-const INPUT_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Wall clock allowed for one input-synthesis call, including typing a full `type_text`
+/// payload one character at a time.
+const INPUT_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Poll interval while waiting for a child process (keeps cancellation responsive).
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Maximum bytes of script output kept per stream.
-const MAX_SCRIPT_OUTPUT_BYTES: usize = 8 * 1024;
+/// Maximum bytes of driver output kept per stream.
+///
+/// Generous on purpose: a `get_window_state` reply embeds the whole markdown tree, so a
+/// small cap would truncate the JSON mid-object and turn a good answer into a parse error.
+const MAX_DRIVER_OUTPUT_BYTES: usize = 1024 * 1024;
 
-/// Windows virtual-key code of `VK_LWIN`, the left Windows key.
-const VK_LWIN: u8 = 0x5B;
-
-/// `KEYEVENTF_KEYUP` flag for `keybd_event`.
-const KEYEVENTF_KEYUP: u32 = 0x0002;
-
-/// Prefix every Windows script runs behind so its output is UTF-8 and errors are fatal.
-#[cfg(windows)]
-const POWERSHELL_PREFIX: &str = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-     $OutputEncoding = [Console]::OutputEncoding; $ErrorActionPreference = 'Stop'; ";
-
-/// Accepted modifier names, in the canonical order used for scripts and labels.
+/// Accepted modifier names, in the canonical order used for driver calls and labels.
 const MODIFIERS: [&str; 4] = ["ctrl", "shift", "alt", "win"];
 
-/// Named (non-modifier) keys accepted by [`parse_key_chord`] and their virtual-key codes.
-const NAMED_KEYS: [(&str, u8); 14] = [
-    ("enter", 0x0D),
-    ("tab", 0x09),
-    ("escape", 0x1B),
-    ("space", 0x20),
-    ("backspace", 0x08),
-    ("delete", 0x2E),
-    ("up", 0x26),
-    ("down", 0x28),
-    ("left", 0x25),
-    ("right", 0x27),
-    ("home", 0x24),
-    ("end", 0x23),
-    ("pageup", 0x21),
-    ("pagedown", 0x22),
+/// Named (non-modifier) keys accepted by [`parse_key_chord`].
+const NAMED_KEYS: [&str; 14] = [
+    "enter",
+    "tab",
+    "escape",
+    "space",
+    "backspace",
+    "delete",
+    "up",
+    "down",
+    "left",
+    "right",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
 ];
 
 /// Which part of the desktop one capture covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenshotRegion {
-    /// Every monitor, as one virtual screen.
+    /// The whole primary display.
     Full,
-    /// A single window, identified by its native handle (`HWND`).
+    /// A single window, identified by its driver window id (`HWND` on Windows).
     Window(u64),
 }
 
@@ -158,21 +159,12 @@ impl ClickButton {
         }
     }
 
-    /// Canonical lowercase name, used in messages and metadata.
+    /// Canonical lowercase name, used in messages, metadata and driver arguments.
     const fn name(self) -> &'static str {
         match self {
             Self::Left => "left",
             Self::Right => "right",
             Self::Middle => "middle",
-        }
-    }
-
-    /// `(down, up)` `mouse_event` flags for this button.
-    const fn flags(self) -> (u32, u32) {
-        match self {
-            Self::Left => (0x0002, 0x0004),
-            Self::Right => (0x0008, 0x0010),
-            Self::Middle => (0x0020, 0x0040),
         }
     }
 }
@@ -194,32 +186,9 @@ impl KeyChord {
         parts.join("+")
     }
 
-    /// The chord as `(modifier virtual-key codes, key virtual-key code)`.
-    pub fn virtual_keys(&self) -> Result<(Vec<u8>, u8), ToolError> {
-        let mut modifiers = Vec::with_capacity(self.modifiers.len());
-        for name in &self.modifiers {
-            let code = match name.as_str() {
-                "ctrl" => 0x11,
-                "shift" => 0x10,
-                "alt" => 0x12,
-                "win" => VK_LWIN,
-                other => {
-                    return Err(ToolError::InvalidInput(format!(
-                        "unknown modifier `{other}`; accepted modifiers: {}",
-                        MODIFIERS.join(", ")
-                    )));
-                }
-            };
-            modifiers.push(code);
-        }
-        let key = virtual_key(&self.key).ok_or_else(|| {
-            ToolError::InvalidInput(format!(
-                "unknown key `{}`; accepted: {}",
-                self.key,
-                accepted_keys_message()
-            ))
-        })?;
-        Ok((modifiers, key))
+    /// The single key, renamed to the spelling `cua-driver` accepts.
+    pub fn driver_key(&self) -> &str {
+        driver_key_name(&self.key)
     }
 }
 
@@ -248,7 +217,7 @@ pub fn parse_key_chord(keys: &[String]) -> Result<KeyChord, ToolError> {
             }
             continue;
         }
-        if virtual_key(&token).is_none() {
+        if !is_known_key(&token) {
             return Err(ToolError::InvalidInput(format!(
                 "unknown key `{token}`; accepted: {}",
                 accepted_keys_message()
@@ -279,34 +248,55 @@ pub fn parse_key_chord(keys: &[String]) -> Result<KeyChord, ToolError> {
     })
 }
 
-/// Windows virtual-key code for one lowercase key name, or `None` when unsupported.
-fn virtual_key(name: &str) -> Option<u8> {
-    if let Some((_, code)) = NAMED_KEYS.iter().find(|(known, _)| *known == name) {
-        return Some(*code);
+/// Whether `name` is a key this tool accepts.
+fn is_known_key(name: &str) -> bool {
+    if NAMED_KEYS.contains(&name) {
+        return true;
     }
     if let Some(rest) = name.strip_prefix('f') {
         if let Ok(index) = rest.parse::<u8>() {
-            if (1..=24).contains(&index) {
-                return Some(0x70 + index - 1);
-            }
+            return (1..=24).contains(&index);
         }
     }
     let mut chars = name.chars();
-    match (chars.next(), chars.next()) {
-        (Some(ch), None) if ch.is_ascii_alphabetic() => Some(ch.to_ascii_uppercase() as u8),
-        (Some(ch), None) if ch.is_ascii_digit() => Some(ch as u8),
-        _ => None,
-    }
+    matches!((chars.next(), chars.next()), (Some(ch), None) if ch.is_ascii_alphanumeric())
 }
 
-/// Every accepted key and modifier, rendered for an [`ToolError::InvalidInput`] message.
+/// Every accepted key and modifier, rendered for a [`ToolError::InvalidInput`] message.
 fn accepted_keys_message() -> String {
-    let named: Vec<&str> = NAMED_KEYS.iter().map(|(name, _)| *name).collect();
     format!(
         "modifiers {}; keys {}; f1-f24; single letters a-z and digits 0-9",
         MODIFIERS.join(", "),
-        named.join(", ")
+        NAMED_KEYS.join(", ")
     )
+}
+
+/// Maps one of our key names onto the vocabulary `cua-driver` uses.
+///
+/// The driver calls the Enter key `return`; everything else in [`NAMED_KEYS`] plus letters,
+/// digits and function keys is already spelled the same way on both sides.
+fn driver_key_name(key: &str) -> &str {
+    match key {
+        "enter" => "return",
+        other => other,
+    }
+}
+
+/// The `cua-driver` tool and arguments for one validated chord.
+///
+/// A bare key goes through `press_key`; anything with a modifier needs `hotkey`, which
+/// takes the whole list at once so no modifier is left held down.
+fn chord_invocation(chord: &KeyChord) -> (&'static str, Value) {
+    if chord.modifiers.is_empty() {
+        (
+            "press_key",
+            json!({ "key": chord.driver_key(), "scope": "desktop" }),
+        )
+    } else {
+        let mut keys: Vec<String> = chord.modifiers.clone();
+        keys.push(chord.driver_key().to_string());
+        ("hotkey", json!({ "keys": keys, "scope": "desktop" }))
+    }
 }
 
 /// Resolves the PNG path for one capture and makes sure its directory exists.
@@ -353,55 +343,17 @@ fn unix_millis() -> u128 {
         .unwrap_or_default()
 }
 
-/// Whether this build can reach a desktop at all.
-fn ensure_windows(tool: &str) -> Result<(), ToolError> {
-    if cfg!(windows) {
-        Ok(())
-    } else {
-        Err(ToolError::Execution(format!(
-            "{tool} is only implemented on Windows"
-        )))
-    }
+/// The `cua-driver` executable this build talks to.
+fn driver_program() -> String {
+    std::env::var(CUA_DRIVER_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "cua-driver".to_string())
 }
 
-/// Quotes a value as a PowerShell single-quoted literal.
-fn ps_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-/// Escapes text for `[System.Windows.Forms.SendKeys]::SendWait`.
-///
-/// `+ ^ % ~ ( ) [ ]` are SendKeys metacharacters, `{`/`}` open and close groups, and
-/// newlines/tabs have named forms. Everything else (including non-ASCII text) is sent as a
-/// literal character.
-fn send_keys_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                out.push_str("{ENTER}");
-            }
-            '\n' => out.push_str("{ENTER}"),
-            '\t' => out.push_str("{TAB}"),
-            '+' | '^' | '%' | '~' | '(' | ')' | '[' | ']' => {
-                out.push('{');
-                out.push(ch);
-                out.push('}');
-            }
-            '{' => out.push_str("{{}"),
-            '}' => out.push_str("{}}"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// How a script ended, before the child is reaped.
-enum ScriptExit {
+/// How a driver call ended, before the child is reaped.
+enum DriverExit {
     /// The child exited with this status.
     Exited(std::process::ExitStatus),
     /// The turn was cancelled through [`ToolContext::cancel`].
@@ -412,290 +364,149 @@ enum ScriptExit {
     Failed(String),
 }
 
-/// `Add-Type` interop block exposing `SetCursorPos` and `mouse_event`.
-const MOUSE_SIGNATURE: &str = r#"$interop = @'
-using System;
-using System.Runtime.InteropServices;
-public static class QMouse {
-    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll", SetLastError = true)] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
+/// One top-level window as reported by `cua-driver list_windows`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DesktopWindow {
+    /// Native window handle (HWND on Windows), the id every other tool expects.
+    window_id: u64,
+    /// Owning process id.
+    pid: u64,
+    /// Window title.
+    title: String,
+    /// Owning application name.
+    app_name: String,
+    /// Stacking order; higher is closer to the front.
+    z_index: Option<i64>,
+    /// Window width in screen pixels, as reported by `bounds`.
+    width: i64,
+    /// Window height in screen pixels, as reported by `bounds`.
+    height: i64,
+    /// Whether the window is on screen right now.
+    is_on_screen: bool,
+    /// Whether the window is minimised.
+    minimized: bool,
 }
-'@
-Add-Type -TypeDefinition $interop
-"#;
 
-/// `Add-Type` interop block exposing `keybd_event`.
-const KEYBOARD_SIGNATURE: &str = r#"$interop = @'
-using System;
-using System.Runtime.InteropServices;
-public static class QKey {
-    [DllImport("user32.dll", SetLastError = true)] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+/// Parses a `list_windows` reply into the windows this module cares about.
+///
+/// Newer driver builds answer with `windows` (which carries `app_name` and `z_index`);
+/// older ones only have `_legacy_windows`. Both are accepted so a driver upgrade never
+/// breaks the tools.
+fn parse_windows(value: &Value) -> Vec<DesktopWindow> {
+    let entries = value
+        .get("windows")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("_legacy_windows").and_then(Value::as_array));
+    let Some(entries) = entries else {
+        return Vec::new();
+    };
+    entries.iter().filter_map(parse_window).collect()
 }
-'@
-Add-Type -TypeDefinition $interop
-"#;
 
-/// `Add-Type` interop block exposing `GetWindowRect`.
-const WINDOW_SIGNATURE: &str = r#"$interop = @'
-using System;
-using System.Runtime.InteropServices;
-public static class QWindow {
-    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
-    [DllImport("user32.dll", SetLastError = true)] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+/// Parses one entry of a `list_windows` reply, rejecting anything without an id or pid.
+fn parse_window(entry: &Value) -> Option<DesktopWindow> {
+    Some(DesktopWindow {
+        window_id: entry.get("window_id").and_then(Value::as_u64)?,
+        pid: entry.get("pid").and_then(Value::as_u64)?,
+        title: entry
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        app_name: entry
+            .get("app_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        z_index: entry.get("z_index").and_then(Value::as_i64),
+        width: entry
+            .pointer("/bounds/width")
+            .and_then(Value::as_i64)
+            .or_else(|| entry.get("width").and_then(Value::as_i64))
+            .unwrap_or_default(),
+        height: entry
+            .pointer("/bounds/height")
+            .and_then(Value::as_i64)
+            .or_else(|| entry.get("height").and_then(Value::as_i64))
+            .unwrap_or_default(),
+        is_on_screen: entry
+            .get("is_on_screen")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        minimized: entry
+            .get("minimized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
 }
-'@
-Add-Type -TypeDefinition $interop
-"#;
 
-/// Builds the capture script: it saves the PNG, then echoes `WIDTHxHEIGHT` and the length.
-fn screenshot_script(path: &str, region: ScreenshotRegion) -> String {
-    let mut script = String::new();
-    script.push_str("Add-Type -AssemblyName System.Drawing\n");
-    script.push_str("Add-Type -AssemblyName System.Windows.Forms\n");
-    match region {
-        ScreenshotRegion::Full => {
-            script.push_str("$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen\n");
-            script.push_str("$x = $vs.X; $y = $vs.Y; $w = $vs.Width; $h = $vs.Height\n");
-        }
-        ScreenshotRegion::Window(id) => {
-            script.push_str(WINDOW_SIGNATURE);
-            script.push_str(&format!(
-                "$rect = New-Object 'QWindow+RECT'\n\
-                 if (-not [QWindow]::GetWindowRect([IntPtr]([int64]{id}), [ref]$rect)) {{ throw 'GetWindowRect failed for window {id}' }}\n\
-                 $x = $rect.Left; $y = $rect.Top; $w = $rect.Right - $rect.Left; $h = $rect.Bottom - $rect.Top\n\
-                 if ($w -le 0 -or $h -le 0) {{ throw 'window {id} has no visible area' }}\n"
-            ));
-        }
+/// Smallest window edge, in pixels, that still counts as a real, clickable window.
+///
+/// Some applications keep one-pixel helper windows alive with a high stacking order: the test
+/// machine reports a `1x1` window above every real one, so picking the topmost entry by
+/// `z_index` alone lands on a window with no content at all.
+const MIN_TARGET_WINDOW_EDGE: i64 = 16;
+
+/// Whether `window` is big enough to hold anything a tool could act on.
+fn is_usable_window(window: &DesktopWindow) -> bool {
+    window.width >= MIN_TARGET_WINDOW_EDGE && window.height >= MIN_TARGET_WINDOW_EDGE
+}
+
+/// The window a keystroke, wheel event or tree read should target: frontmost, on screen,
+/// large enough to hold content, and not the driver's own overlay.
+fn target_window(windows: &[DesktopWindow]) -> Option<&DesktopWindow> {
+    windows
+        .iter()
+        .filter(|window| window.is_on_screen && !window.minimized)
+        .filter(|window| is_usable_window(window))
+        .filter(|window| !is_driver_overlay(window))
+        .max_by_key(|window| window.z_index)
+}
+
+/// Whether `window` belongs to the driver itself rather than to the user's desktop.
+///
+/// The driver draws its own agent-cursor overlay on top of everything, and that overlay
+/// would otherwise win every "frontmost window" query.
+fn is_driver_overlay(window: &DesktopWindow) -> bool {
+    let app = window.app_name.to_ascii_lowercase();
+    app.contains("agentcursoroverlay") || app.contains("cua-driver")
+}
+
+/// Looks up one window by its native id.
+fn find_window(windows: &[DesktopWindow], window_id: u64) -> Option<&DesktopWindow> {
+    windows.iter().find(|window| window.window_id == window_id)
+}
+
+/// Keeps at most `limit` bytes of `text` without splitting a character.
+fn truncate_bytes(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
     }
-    script.push_str(&format!("$out = {}\n", ps_literal(path)));
-    script.push_str("$bmp = New-Object System.Drawing.Bitmap($w, $h)\n");
-    script.push_str("$g = [System.Drawing.Graphics]::FromImage($bmp)\n");
-    script.push_str("$size = New-Object System.Drawing.Size($w, $h)\n");
-    script.push_str("$g.CopyFromScreen($x, $y, 0, 0, $size)\n");
-    script.push_str("$bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)\n");
-    script.push_str("$g.Dispose()\n");
-    script.push_str("$bmp.Dispose()\n");
-    script.push_str("'{0}x{1}' -f $w, $h\n");
-    script.push_str("(Get-Item -LiteralPath $out).Length\n");
-    script
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
 }
 
-/// Builds the click script: move the pointer to the pixel, then press and release.
-fn click_script(x: i32, y: i32, button: ClickButton, clicks: u8) -> String {
-    let (down, up) = button.flags();
-    let mut script = String::from(MOUSE_SIGNATURE);
-    for index in 0..clicks {
-        if index > 0 {
-            script.push_str("Start-Sleep -Milliseconds 40\n");
-        }
-        script.push_str(&format!("[QMouse]::SetCursorPos({x}, {y}) | Out-Null\n"));
-        script.push_str(&format!(
-            "[QMouse]::mouse_event(0x{down:04X}, 0, 0, 0, [UIntPtr]::Zero)\n"
-        ));
-        script.push_str(&format!(
-            "[QMouse]::mouse_event(0x{up:04X}, 0, 0, 0, [UIntPtr]::Zero)\n"
-        ));
-    }
-    script.push_str("'clicked'\n");
-    script
-}
-
-/// Builds the typing script: one `SendWait` with every metacharacter escaped.
-fn type_text_script(text: &str) -> String {
-    format!(
-        "Add-Type -AssemblyName System.Windows.Forms\n\
-         [System.Windows.Forms.SendKeys]::SendWait({})\n\
-         'typed'\n",
-        ps_literal(&send_keys_escape(text))
-    )
-}
-
-/// Builds the key-chord script: modifiers down, key down/up, modifiers up in reverse.
-fn press_key_script(chord: &KeyChord) -> Result<String, ToolError> {
-    let (modifiers, key) = chord.virtual_keys()?;
-    let mut script = String::from(KEYBOARD_SIGNATURE);
-    for code in &modifiers {
-        script.push_str(&format!(
-            "[QKey]::keybd_event(0x{code:02X}, 0, 0, [UIntPtr]::Zero)\n"
-        ));
-        script.push_str("Start-Sleep -Milliseconds 10\n");
-    }
-    script.push_str(&format!(
-        "[QKey]::keybd_event(0x{key:02X}, 0, 0, [UIntPtr]::Zero)\n"
-    ));
-    script.push_str("Start-Sleep -Milliseconds 20\n");
-    script.push_str(&format!(
-        "[QKey]::keybd_event(0x{key:02X}, 0, 0x{KEYEVENTF_KEYUP:04X}, [UIntPtr]::Zero)\n"
-    ));
-    for code in modifiers.iter().rev() {
-        script.push_str(&format!(
-            "[QKey]::keybd_event(0x{code:02X}, 0, 0x{KEYEVENTF_KEYUP:04X}, [UIntPtr]::Zero)\n"
-        ));
-    }
-    script.push_str("'pressed'\n");
-    Ok(script)
-}
-
-/// Which way one `scroll` call turns the wheel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScrollDirection {
-    /// Away from the user.
-    Up,
-    /// Towards the user.
-    Down,
-    /// Towards the left.
-    Left,
-    /// Towards the right.
-    Right,
-}
-
-impl ScrollDirection {
-    /// Stable lowercase identifier used in output and metadata.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Up => "up",
-            Self::Down => "down",
-            Self::Left => "left",
-            Self::Right => "right",
-        }
-    }
-
-    /// Parses a model-supplied direction, rejecting anything else.
-    pub fn from_id(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "up" => Some(Self::Up),
-            "down" => Some(Self::Down),
-            "left" => Some(Self::Left),
-            "right" => Some(Self::Right),
-            _ => None,
-        }
-    }
-
-    /// `(mouse_event flag, signed per-tick delta)`.
-    const fn tick(self) -> (u32, i64) {
-        match self {
-            Self::Up => (MOUSEEVENTF_WHEEL, MOUSE_WHEEL_DELTA),
-            Self::Down => (MOUSEEVENTF_WHEEL, -MOUSE_WHEEL_DELTA),
-            Self::Left => (MOUSEEVENTF_HWHEEL, -MOUSE_WHEEL_DELTA),
-            Self::Right => (MOUSEEVENTF_HWHEEL, MOUSE_WHEEL_DELTA),
-        }
-    }
-}
-
-/// Builds the wheel script: optional pointer move, then one event per tick.
-fn scroll_script(direction: ScrollDirection, ticks: u8, at: Option<(i32, i32)>) -> String {
-    let (flag, delta) = direction.tick();
-    let mut script = String::from(MOUSE_SIGNATURE);
-    if let Some((x, y)) = at {
-        script.push_str(&format!("[QMouse]::SetCursorPos({x}, {y}) | Out-Null\n"));
-        script.push_str("Start-Sleep -Milliseconds 30\n");
-    }
-    for _ in 0..ticks {
-        script.push_str(&format!(
-            "[QMouse]::mouse_event(0x{flag:04X}, 0, 0, {delta}, [UIntPtr]::Zero)\n"
-        ));
-        script.push_str("Start-Sleep -Milliseconds 25\n");
-    }
-    script.push_str("'scrolled'\n");
-    script
-}
-
-/// `Add-Type` interop block exposing `GetForegroundWindow`.
-const FOCUS_SIGNATURE: &str = r#"$interop = @'
-using System;
-using System.Runtime.InteropServices;
-public static class QFocus {
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-}
-'@
-Add-Type -TypeDefinition $interop
-"#;
-
-/// Bounded depth-first UI Automation walk, appended after the budget variables.
-const UI_TREE_WALK: &str = r#"$script:count = 0
-$script:sb = New-Object System.Text.StringBuilder
-function Walk($node, $depth) {
-    if ($script:count -ge $maxNodes) { return }
-    if ($depth -gt $maxDepth) { return }
-    $script:count = $script:count + 1
-    $name = ''
-    $type = 'Unknown'
-    $auto = ''
-    $flags = ''
-    try { $name = ([string]$node.Current.Name) -replace '\s+', ' ' } catch { }
-    try { $type = ([string]$node.Current.ControlType.ProgrammaticName) -replace '^ControlType\.', '' } catch { }
-    try { $auto = [string]$node.Current.AutomationId } catch { }
-    try { if ($node.Current.IsPassword) { $flags = $flags + ' [password]' } } catch { }
-    try { if (-not $node.Current.IsEnabled) { $flags = $flags + ' [disabled]' } } catch { }
-    $line = ('  ' * $depth) + $type + ' "' + $name + '"'
-    if ($auto) { $line = $line + ' #' + $auto }
-    $line = $line + $flags
-    [void]$script:sb.AppendLine($line)
-    try { $child = $walker.GetFirstChild($node) } catch { $child = $null }
-    while ($child -ne $null) {
-        Walk $child ($depth + 1)
-        if ($script:count -ge $maxNodes) { return }
-        try { $next = $walker.GetNextSibling($child) } catch { $next = $null }
-        $child = $next
-    }
-}
-"#;
-
-/// Builds the accessibility-tree script for one window (or the foreground one).
-fn ui_tree_script(window: Option<u64>, max_nodes: u32, max_depth: u32) -> String {
-    let mut script = String::new();
-    script.push_str("Add-Type -AssemblyName UIAutomationClient\n");
-    script.push_str("Add-Type -AssemblyName UIAutomationTypes\n");
-    script.push_str(FOCUS_SIGNATURE);
-    match window {
-        Some(id) => script.push_str(&format!("$hwnd = [IntPtr]([int64]{id})\n")),
-        None => script.push_str("$hwnd = [QFocus]::GetForegroundWindow()\n"),
-    }
-    script.push_str("if ($hwnd -eq [IntPtr]::Zero) { throw 'no foreground window to describe' }\n");
-    script.push_str("$rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)\n");
-    script.push_str("$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker\n");
-    script.push_str(&format!("$maxNodes = {max_nodes}\n"));
-    script.push_str(&format!("$maxDepth = {max_depth}\n"));
-    script.push_str(UI_TREE_WALK);
-    script.push_str("Walk $rootEl 0\n");
-    script.push_str("$script:sb.ToString()\n");
-    script
-}
-
-/// Wraps `script` in the platform shell.
-fn build_shell(script: &str) -> Command {
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new("powershell.exe");
-        cmd.arg("-NoProfile")
-            .arg("-NonInteractive")
-            .arg("-Command")
-            .arg(format!("{POWERSHELL_PREFIX}{script}"));
-        cmd
-    }
-    #[cfg(not(windows))]
-    {
-        // Unreachable in practice: every caller is gated behind `ensure_windows`, which
-        // refuses on other platforms. Kept so the module stays cross-platform compilable.
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(script);
-        cmd
-    }
-}
-
-/// Runs one script, honouring cancellation and a wall-clock deadline.
-async fn run_script(
-    script: &str,
+/// Runs one `cua-driver call <tool>` and returns its parsed JSON reply.
+///
+/// Arguments travel on stdin so no shell is involved and no quoting rule can mangle them.
+async fn run_cua(
+    tool: &str,
+    args: &Value,
     ctx: &ToolContext,
     timeout: Duration,
-    tool: &str,
-) -> Result<String, ToolError> {
+) -> Result<Value, ToolError> {
     if ctx.cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
 
-    let mut cmd = build_shell(script);
-    cmd.stdin(Stdio::null())
+    let program = driver_program();
+    let mut cmd = Command::new(&program);
+    cmd.arg("call")
+        .arg(tool)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -704,40 +515,74 @@ async fn run_script(
         cmd.process_group(0);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| ToolError::Execution(format!("failed to start `{tool}`: {error}")))?;
+    let mut child = cmd.spawn().map_err(|error| {
+        ToolError::Execution(format!(
+            "cannot start `{program}` for `{tool}` ({error}); install the cua desktop driver \
+             from https://github.com/trycua/cua, or point {CUA_DRIVER_ENV} at its executable"
+        ))
+    })?;
     let pid = child.id();
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| ToolError::Execution("driver stdin pipe unavailable".to_string()))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| ToolError::Execution("child stdout pipe unavailable".to_string()))?;
+        .ok_or_else(|| ToolError::Execution("driver stdout pipe unavailable".to_string()))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| ToolError::Execution("child stderr pipe unavailable".to_string()))?;
+        .ok_or_else(|| ToolError::Execution("driver stderr pipe unavailable".to_string()))?;
+    let payload = serde_json::to_vec(args).map_err(|error| {
+        ToolError::Execution(format!("cannot encode `{tool}` arguments: {error}"))
+    })?;
+
     let stdout_task = tokio::spawn(read_capped(stdout));
     let stderr_task = tokio::spawn(read_capped(stderr));
 
+    // Feed the arguments and close stdin so the driver sees EOF, then wait for the exit.
     let outcome = tokio::select! {
-        _ = ctx.cancel.cancelled() => ScriptExit::Cancelled,
-        outcome = wait_for_exit(&mut child, timeout) => outcome,
+        _ = ctx.cancel.cancelled() => DriverExit::Cancelled,
+        outcome = async {
+            let _ = stdin.write_all(&payload).await;
+            let _ = stdin.write_all(b"\n").await;
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+            wait_for_exit(&mut child, timeout).await
+        } => outcome,
     };
 
     match outcome {
-        ScriptExit::Exited(status) => {
+        DriverExit::Exited(status) => {
             let stdout_text = join_reader(stdout_task).await;
             let stderr_text = join_reader(stderr_task).await;
             if !status.success() {
                 return Err(ToolError::Execution(format!(
                     "`{tool}` failed ({}): {}",
                     render_status(status.code()),
-                    stderr_text.trim()
+                    driver_error_message(&stdout_text, &stderr_text)
                 )));
             }
-            Ok(stdout_text)
+            let trimmed = stdout_text.trim();
+            if trimmed.is_empty() {
+                return Err(ToolError::Execution(format!("`{tool}` produced no output")));
+            }
+            let parsed: Value = serde_json::from_str(trimmed).map_err(|error| {
+                ToolError::Execution(format!(
+                    "`{tool}` returned malformed JSON ({error}): {}",
+                    truncate_bytes(trimmed, 400)
+                ))
+            })?;
+            if parsed.get("effect").and_then(Value::as_str) == Some("refused") {
+                return Err(ToolError::Execution(format!(
+                    "`{tool}` was refused: {}",
+                    driver_error_message(trimmed, &stderr_text)
+                )));
+            }
+            Ok(parsed)
         }
-        ScriptExit::TimedOut => {
+        DriverExit::TimedOut => {
             terminate(&mut child, pid).await;
             stop_readers(stdout_task, stderr_task).await;
             Err(ToolError::Execution(format!(
@@ -745,12 +590,12 @@ async fn run_script(
                 timeout.as_millis()
             )))
         }
-        ScriptExit::Cancelled => {
+        DriverExit::Cancelled => {
             terminate(&mut child, pid).await;
             stop_readers(stdout_task, stderr_task).await;
             Err(ToolError::Cancelled)
         }
-        ScriptExit::Failed(reason) => {
+        DriverExit::Failed(reason) => {
             terminate(&mut child, pid).await;
             stop_readers(stdout_task, stderr_task).await;
             Err(ToolError::Execution(format!("`{tool}` failed: {reason}")))
@@ -758,17 +603,46 @@ async fn run_script(
     }
 }
 
+/// Turns a failed driver call into one actionable line.
+///
+/// A structured refusal arrives as JSON on stdout; an unknown tool name arrives as plain
+/// text on stderr. Both are covered here.
+fn driver_error_message(stdout: &str, stderr: &str) -> String {
+    let trimmed = stdout.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        let code = value.get("code").and_then(Value::as_str).unwrap_or("error");
+        if let Some(message) = value.get("message").and_then(Value::as_str) {
+            return format!("{code}: {message}");
+        }
+        if let Some(hint) = value.get("hint").and_then(Value::as_str) {
+            return format!("{code}: {hint}");
+        }
+        if value.get("code").is_some() {
+            return format!("{code}: {trimmed}");
+        }
+    }
+    let stderr_trimmed = stderr.trim();
+    if !stderr_trimmed.is_empty() {
+        return stderr_trimmed.to_string();
+    }
+    if trimmed.is_empty() {
+        "no output".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Polls `child` until it exits, the deadline passes, or polling fails.
-async fn wait_for_exit(child: &mut Child, timeout: Duration) -> ScriptExit {
+async fn wait_for_exit(child: &mut Child, timeout: Duration) -> DriverExit {
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return ScriptExit::Exited(status),
+            Ok(Some(status)) => return DriverExit::Exited(status),
             Ok(None) => {}
-            Err(error) => return ScriptExit::Failed(format!("cannot poll the child: {error}")),
+            Err(error) => return DriverExit::Failed(format!("cannot poll the child: {error}")),
         }
         if started.elapsed() >= timeout {
-            return ScriptExit::TimedOut;
+            return DriverExit::TimedOut;
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
@@ -813,18 +687,18 @@ async fn stop_readers(
     .await;
 }
 
-/// Reads one stream to EOF, keeping at most [`MAX_SCRIPT_OUTPUT_BYTES`].
+/// Reads one stream to EOF, keeping at most [`MAX_DRIVER_OUTPUT_BYTES`].
 async fn read_capped<R>(mut reader: R) -> String
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut collected: Vec<u8> = Vec::new();
-    let mut scratch = vec![0u8; 4096];
+    let mut scratch = vec![0u8; 8192];
     loop {
         match reader.read(&mut scratch).await {
             Ok(0) => break,
             Ok(read) => {
-                let remaining = MAX_SCRIPT_OUTPUT_BYTES.saturating_sub(collected.len());
+                let remaining = MAX_DRIVER_OUTPUT_BYTES.saturating_sub(collected.len());
                 collected.extend_from_slice(&scratch[..read.min(remaining)]);
             }
             Err(_) => break,
@@ -948,333 +822,39 @@ fn parse_press_keys(input: &Value) -> Result<KeyChord, ToolError> {
     parse_key_chord(&keys)
 }
 
-/// Reads the `WIDTHxHEIGHT` line and the file length echoed by the capture script.
-fn parse_capture_report(stdout: &str) -> Option<(u32, u32, u64)> {
-    let mut dimensions = None;
-    let mut bytes = None;
-    for line in stdout.lines() {
-        let line = line.trim();
-        if let Some((width, height)) = line.split_once('x') {
-            if let (Ok(width), Ok(height)) = (width.parse::<u32>(), height.parse::<u32>()) {
-                dimensions = Some((width, height));
-            }
-            continue;
-        }
-        if let Ok(length) = line.parse::<u64>() {
-            bytes = Some(length);
-        }
-    }
-    match (dimensions, bytes) {
-        (Some((width, height)), Some(bytes)) if width > 0 && height > 0 && bytes > 0 => {
-            Some((width, height, bytes))
-        }
-        _ => None,
-    }
+/// Which way one `scroll` call turns the wheel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollDirection {
+    /// Away from the user.
+    Up,
+    /// Towards the user.
+    Down,
+    /// Towards the left.
+    Left,
+    /// Towards the right.
+    Right,
 }
 
-/// `screenshot` -captures the desktop to a PNG inside the workspace.
-pub struct ScreenshotTool;
-
-#[async_trait]
-impl Tool for ScreenshotTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: SCREENSHOT_TOOL_NAME.to_string(),
-            description: "Capture the real desktop screen (every monitor, or one window by \
-                          `window_id`) to a PNG under .quench/screenshots in the workspace and \
-                          report its size. Coordinates are screen pixels with the origin at the \
-                          top-left. Windows only."
-                .to_string(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "region": {
-                        "type": "string",
-                        "enum": ["full", "window"],
-                        "description": "`full` for every monitor (default), `window` for a single window"
-                    },
-                    "window_id": {
-                        "type": "integer",
-                        "description": "Native window handle (HWND) to capture when `region` is `window`"
-                    }
-                },
-                "additionalProperties": false
-            }),
+impl ScrollDirection {
+    /// Stable lowercase identifier used in output, metadata and driver arguments.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Left => "left",
+            Self::Right => "right",
         }
     }
 
-    async fn prepare(
-        &self,
-        input: &Value,
-        _ctx: &ToolContext,
-    ) -> Result<ToolPreparation, ToolError> {
-        parse_region(input)?;
-        Ok(ToolPreparation::Ready)
-    }
-
-    async fn execute(
-        &self,
-        input: Value,
-        _preparation: ToolPreparation,
-        ctx: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        ensure_windows(SCREENSHOT_TOOL_NAME)?;
-        let region = parse_region(&input)?;
-        let suffix = match region {
-            ScreenshotRegion::Full => "full".to_string(),
-            ScreenshotRegion::Window(id) => format!("window-{id}"),
-        };
-        let path = screenshot_path(&ctx.workspace, unix_millis(), &suffix)?;
-        let display_path = ctx.workspace.display_path(&path);
-
-        let script = screenshot_script(&path.to_string_lossy(), region);
-        let stdout =
-            run_script(&script, ctx, SCREENSHOT_TOOL_TIMEOUT, SCREENSHOT_TOOL_NAME).await?;
-        let (width, height, bytes) = parse_capture_report(&stdout).ok_or_else(|| {
-            ToolError::Execution(format!(
-                "screenshot produced no image report: {}",
-                stdout.trim()
-            ))
-        })?;
-        // Prove the file landed where the sandbox allowed before reporting it.
-        let saved = ctx.workspace.resolve_existing(&path)?;
-        tracing::debug!(
-            path = %saved.display(),
-            width,
-            height,
-            bytes,
-            "screenshot saved"
-        );
-
-        Ok(ToolOutput {
-            content: format!("saved {display_path} ({width}x{height} px, {bytes} bytes)"),
-            is_error: false,
-            metadata: Some(json!({
-                "screenshot_path": display_path,
-                "width": width,
-                "height": height,
-                "bytes": bytes,
-            })),
-        })
-    }
-}
-
-/// `click` -moves the real mouse pointer to a screen pixel and clicks.
-pub struct ClickTool;
-
-#[async_trait]
-impl Tool for ClickTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: CLICK_TOOL_NAME.to_string(),
-            description: "Move the real mouse pointer to a screen pixel and click. This drives \
-                          the actual desktop, so it affects whatever window is under that pixel. \
-                          `x`/`y` are screen pixels with the origin at the top-left. Windows only."
-                .to_string(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "x": {
-                        "type": "integer",
-                        "description": "Screen pixel x, origin at the top-left"
-                    },
-                    "y": {
-                        "type": "integer",
-                        "description": "Screen pixel y, origin at the top-left"
-                    },
-                    "button": {
-                        "type": "string",
-                        "enum": ["left", "right", "middle"],
-                        "description": "Mouse button (default left)"
-                    },
-                    "clicks": {
-                        "type": "integer",
-                        "description": "Number of clicks, 1-3 (default 1)"
-                    }
-                },
-                "required": ["x", "y"],
-                "additionalProperties": false
-            }),
+    /// Parses a model-supplied direction, rejecting anything else.
+    fn from_id(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "up" => Some(Self::Up),
+            "down" => Some(Self::Down),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
         }
-    }
-
-    async fn prepare(
-        &self,
-        input: &Value,
-        _ctx: &ToolContext,
-    ) -> Result<ToolPreparation, ToolError> {
-        required_i32(input, "x")?;
-        required_i32(input, "y")?;
-        parse_click_button(input)?;
-        parse_clicks(input)?;
-        Ok(ToolPreparation::Ready)
-    }
-
-    async fn execute(
-        &self,
-        input: Value,
-        _preparation: ToolPreparation,
-        ctx: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        ensure_windows(CLICK_TOOL_NAME)?;
-        let x = required_i32(&input, "x")?;
-        let y = required_i32(&input, "y")?;
-        let button = parse_click_button(&input)?;
-        let clicks = parse_clicks(&input)?;
-
-        let script = click_script(x, y, button, clicks);
-        let stdout = run_script(&script, ctx, INPUT_TOOL_TIMEOUT, CLICK_TOOL_NAME).await?;
-        if !stdout.contains("clicked") {
-            return Err(ToolError::Execution(format!(
-                "`click` produced no confirmation: {}",
-                stdout.trim()
-            )));
-        }
-        tracing::debug!(x, y, button = button.name(), clicks, "click sent");
-
-        Ok(ToolOutput {
-            content: format!("clicked {} {clicks}x at ({x}, {y})", button.name()),
-            is_error: false,
-            metadata: Some(json!({
-                "x": x,
-                "y": y,
-                "button": button.name(),
-                "clicks": clicks,
-            })),
-        })
-    }
-}
-
-/// `type_text` -types text into the focused window on the real desktop.
-pub struct TypeTextTool;
-
-#[async_trait]
-impl Tool for TypeTextTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: TYPE_TEXT_TOOL_NAME.to_string(),
-            description: "Type text into whatever window currently has keyboard focus on the \
-                          real desktop (up to 4000 characters, newlines become Enter). This \
-                          drives the actual desktop; use `press_key` for shortcuts and special \
-                          keys. Windows only."
-                .to_string(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "text": {
-                        "type": "string",
-                        "description": "Text to type (1-4000 characters)"
-                    }
-                },
-                "required": ["text"],
-                "additionalProperties": false
-            }),
-        }
-    }
-
-    async fn prepare(
-        &self,
-        input: &Value,
-        _ctx: &ToolContext,
-    ) -> Result<ToolPreparation, ToolError> {
-        parse_type_text(input)?;
-        Ok(ToolPreparation::Ready)
-    }
-
-    async fn execute(
-        &self,
-        input: Value,
-        _preparation: ToolPreparation,
-        ctx: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        ensure_windows(TYPE_TEXT_TOOL_NAME)?;
-        let text = parse_type_text(&input)?;
-        let characters = text.chars().count();
-
-        let script = type_text_script(&text);
-        let stdout = run_script(&script, ctx, INPUT_TOOL_TIMEOUT, TYPE_TEXT_TOOL_NAME).await?;
-        if !stdout.contains("typed") {
-            return Err(ToolError::Execution(format!(
-                "`type_text` produced no confirmation: {}",
-                stdout.trim()
-            )));
-        }
-        tracing::debug!(characters, "text typed");
-
-        Ok(ToolOutput {
-            content: format!("typed {characters} characters into the focused window"),
-            is_error: false,
-            metadata: Some(json!({ "characters": characters })),
-        })
-    }
-}
-
-/// `press_key` -presses one key chord on the real desktop.
-pub struct PressKeyTool;
-
-#[async_trait]
-impl Tool for PressKeyTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: PRESS_KEY_TOOL_NAME.to_string(),
-            description:
-                "Press a key chord on the real desktop, e.g. [\"ctrl\", \"shift\", \"t\"]. \
-                          Modifiers: ctrl, shift, alt, win. Keys: enter, tab, escape, space, \
-                          backspace, delete, arrows, home, end, pageup, pagedown, f1-f24, single \
-                          letters and digits. Windows only."
-                    .to_string(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "keys": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Chord parts, e.g. [\"ctrl\", \"shift\", \"t\"]"
-                    }
-                },
-                "required": ["keys"],
-                "additionalProperties": false
-            }),
-        }
-    }
-
-    async fn prepare(
-        &self,
-        input: &Value,
-        _ctx: &ToolContext,
-    ) -> Result<ToolPreparation, ToolError> {
-        parse_press_keys(input)?;
-        Ok(ToolPreparation::Ready)
-    }
-
-    async fn execute(
-        &self,
-        input: Value,
-        _preparation: ToolPreparation,
-        ctx: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        ensure_windows(PRESS_KEY_TOOL_NAME)?;
-        let chord = parse_press_keys(&input)?;
-        let label = chord.label();
-
-        let script = press_key_script(&chord)?;
-        let stdout = run_script(&script, ctx, INPUT_TOOL_TIMEOUT, PRESS_KEY_TOOL_NAME).await?;
-        if !stdout.contains("pressed") {
-            return Err(ToolError::Execution(format!(
-                "`press_key` produced no confirmation: {}",
-                stdout.trim()
-            )));
-        }
-        tracing::debug!(chord = %label, "key chord sent");
-
-        Ok(ToolOutput {
-            content: format!("pressed {label}"),
-            is_error: false,
-            metadata: Some(json!({
-                "keys": chord.modifiers.iter().chain(std::iter::once(&chord.key)).cloned().collect::<Vec<String>>(),
-                "chord": label,
-            })),
-        })
     }
 }
 
@@ -1321,7 +901,7 @@ fn coordinate(value: u64, key: &str) -> Result<i32, ToolError> {
         .map_err(|_| ToolError::InvalidInput(format!("`{key}` is outside the screen range")))
 }
 
-/// Parses `ui_tree` input into `(window handle, node budget, depth budget)`.
+/// Parses `ui_tree` input into `(window id, node budget, depth budget)`.
 fn parse_ui_tree(input: &Value) -> Result<(Option<u64>, u32, u32), ToolError> {
     let window = optional_u64(input, "window")?;
     let nodes = match optional_u64(input, "max_nodes")? {
@@ -1355,7 +935,391 @@ fn parse_ui_tree(input: &Value) -> Result<(Option<u64>, u32, u32), ToolError> {
     Ok((window, nodes, depth))
 }
 
-/// `scroll` -turns the wheel on the real desktop so the model can reach off-screen UI.
+/// Enumerates the desktop's top-level windows through the driver.
+async fn list_windows(ctx: &ToolContext) -> Result<Vec<DesktopWindow>, ToolError> {
+    let reply = run_cua("list_windows", &json!({}), ctx, LIST_WINDOWS_TIMEOUT).await?;
+    Ok(parse_windows(&reply))
+}
+
+/// Types one line of literal text into whatever window has keyboard focus.
+async fn type_literal(text: &str, ctx: &ToolContext) -> Result<(), ToolError> {
+    run_cua(
+        "type_text",
+        &json!({ "scope": "desktop", "text": text, "delivery_mode": "foreground" }),
+        ctx,
+        INPUT_TOOL_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Presses one bare key (no modifiers) on the real desktop.
+async fn press_literal_key(key: &str, ctx: &ToolContext) -> Result<(), ToolError> {
+    run_cua(
+        "press_key",
+        &json!({ "key": key, "scope": "desktop" }),
+        ctx,
+        INPUT_TOOL_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
+/// `screenshot` - captures the desktop to a PNG inside the workspace.
+pub struct ScreenshotTool;
+
+#[async_trait]
+impl Tool for ScreenshotTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: SCREENSHOT_TOOL_NAME.to_string(),
+            description: "Capture the real desktop screen (the primary display, or one window \
+                          by `window_id`) to a PNG under .quench/screenshots in the workspace \
+                          and report its size. Coordinates are screen pixels with the origin \
+                          at the top-left. Backed by the cua desktop driver."
+                .to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "region": {
+                        "type": "string",
+                        "enum": ["full", "window"],
+                        "description": "`full` for the primary display (default), `window` for a single window"
+                    },
+                    "window_id": {
+                        "type": "integer",
+                        "description": "Window id (HWND on Windows) to capture when `region` is `window`"
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        input: &Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolPreparation, ToolError> {
+        parse_region(input)?;
+        Ok(ToolPreparation::Ready)
+    }
+
+    async fn execute(
+        &self,
+        input: Value,
+        _preparation: ToolPreparation,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let region = parse_region(&input)?;
+        let suffix = match region {
+            ScreenshotRegion::Full => "full".to_string(),
+            ScreenshotRegion::Window(id) => format!("window-{id}"),
+        };
+        let path = screenshot_path(&ctx.workspace, unix_millis(), &suffix)?;
+        let display_path = ctx.workspace.display_path(&path);
+        let out_file = path.to_string_lossy().to_string();
+
+        let reply = match region {
+            ScreenshotRegion::Full => {
+                run_cua(
+                    "get_desktop_state",
+                    &json!({ "screenshot_out_file": out_file }),
+                    ctx,
+                    SCREENSHOT_TOOL_TIMEOUT,
+                )
+                .await?
+            }
+            ScreenshotRegion::Window(id) => {
+                let windows = list_windows(ctx).await?;
+                let window = find_window(&windows, id).ok_or_else(|| {
+                    ToolError::Execution(format!(
+                        "no window with id {id}; capture region \"full\" or call `ui_tree` \
+                         to discover the current window ids"
+                    ))
+                })?;
+                run_cua(
+                    "get_window_state",
+                    &json!({
+                        "pid": window.pid,
+                        "window_id": window.window_id,
+                        "include_accessibility_tree": false,
+                        "screenshot_out_file": out_file,
+                    }),
+                    ctx,
+                    SCREENSHOT_TOOL_TIMEOUT,
+                )
+                .await?
+            }
+        };
+
+        let width = reply
+            .get("screenshot_width")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let height = reply
+            .get("screenshot_height")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if width == 0 || height == 0 {
+            return Err(ToolError::Execution(format!(
+                "cua-driver did not report the captured image size: {}",
+                truncate_bytes(reply.to_string().as_str(), 400)
+            )));
+        }
+
+        // Prove the file landed where the sandbox allowed before reporting it.
+        let saved = ctx.workspace.resolve_existing(&path).map_err(|error| {
+            ToolError::Execution(format!("cua-driver did not write {display_path}: {error}"))
+        })?;
+        let bytes = std::fs::metadata(&saved)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        tracing::debug!(
+            path = %saved.display(),
+            width,
+            height,
+            bytes,
+            "screenshot saved"
+        );
+
+        Ok(ToolOutput {
+            content: format!("saved {display_path} ({width}x{height} px, {bytes} bytes)"),
+            is_error: false,
+            metadata: Some(json!({
+                "screenshot_path": display_path,
+                "width": width,
+                "height": height,
+                "bytes": bytes,
+            })),
+        })
+    }
+}
+
+/// `click` - moves the real mouse pointer to a screen pixel and clicks.
+pub struct ClickTool;
+
+#[async_trait]
+impl Tool for ClickTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: CLICK_TOOL_NAME.to_string(),
+            description: "Move the real mouse pointer to a screen pixel and click. This drives \
+                          the actual desktop, so it affects whatever window is under that pixel. \
+                          `x`/`y` are screen pixels with the origin at the top-left."
+                .to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "x": {
+                        "type": "integer",
+                        "description": "Screen pixel x, origin at the top-left"
+                    },
+                    "y": {
+                        "type": "integer",
+                        "description": "Screen pixel y, origin at the top-left"
+                    },
+                    "button": {
+                        "type": "string",
+                        "enum": ["left", "right", "middle"],
+                        "description": "Mouse button (default left)"
+                    },
+                    "clicks": {
+                        "type": "integer",
+                        "description": "Number of clicks, 1-3 (default 1)"
+                    }
+                },
+                "required": ["x", "y"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        input: &Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolPreparation, ToolError> {
+        required_i32(input, "x")?;
+        required_i32(input, "y")?;
+        parse_click_button(input)?;
+        parse_clicks(input)?;
+        Ok(ToolPreparation::Ready)
+    }
+
+    async fn execute(
+        &self,
+        input: Value,
+        _preparation: ToolPreparation,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let x = required_i32(&input, "x")?;
+        let y = required_i32(&input, "y")?;
+        let button = parse_click_button(&input)?;
+        let clicks = parse_clicks(&input)?;
+
+        run_cua(
+            "click",
+            &json!({
+                "scope": "desktop",
+                "x": x,
+                "y": y,
+                "button": button.name(),
+                "count": clicks,
+            }),
+            ctx,
+            INPUT_TOOL_TIMEOUT,
+        )
+        .await?;
+        tracing::debug!(x, y, button = button.name(), clicks, "click sent");
+
+        Ok(ToolOutput {
+            content: format!("clicked {} {clicks}x at ({x}, {y})", button.name()),
+            is_error: false,
+            metadata: Some(json!({
+                "x": x,
+                "y": y,
+                "button": button.name(),
+                "clicks": clicks,
+            })),
+        })
+    }
+}
+
+/// `type_text` - types text into the focused window on the real desktop.
+pub struct TypeTextTool;
+
+#[async_trait]
+impl Tool for TypeTextTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: TYPE_TEXT_TOOL_NAME.to_string(),
+            description: "Type text into whatever window currently has keyboard focus on the \
+                          real desktop (up to 4000 characters, newlines become Enter). This \
+                          drives the actual desktop; use `press_key` for shortcuts and special \
+                          keys."
+                .to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "Text to type (1-4000 characters)"
+                    }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        input: &Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolPreparation, ToolError> {
+        parse_type_text(input)?;
+        Ok(ToolPreparation::Ready)
+    }
+
+    async fn execute(
+        &self,
+        input: Value,
+        _preparation: ToolPreparation,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let text = parse_type_text(&input)?;
+        let characters = text.chars().count();
+
+        // The driver inserts text literally, so every line break is an explicit Enter.
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut breaks = 0usize;
+        for (index, line) in normalized.split('\n').enumerate() {
+            if index > 0 {
+                press_literal_key("return", ctx).await?;
+                breaks += 1;
+            }
+            if !line.is_empty() {
+                type_literal(line, ctx).await?;
+            }
+        }
+        tracing::debug!(characters, breaks, "text typed");
+
+        Ok(ToolOutput {
+            content: format!("typed {characters} characters into the focused window"),
+            is_error: false,
+            metadata: Some(json!({
+                "characters": characters,
+                "line_breaks": breaks,
+            })),
+        })
+    }
+}
+
+/// `press_key` - presses one key chord on the real desktop.
+pub struct PressKeyTool;
+
+#[async_trait]
+impl Tool for PressKeyTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: PRESS_KEY_TOOL_NAME.to_string(),
+            description:
+                "Press a key chord on the real desktop, e.g. [\"ctrl\", \"shift\", \"t\"]. \
+                          Modifiers: ctrl, shift, alt, win. Keys: enter, tab, escape, space, \
+                          backspace, delete, arrows, home, end, pageup, pagedown, f1-f24, single \
+                          letters and digits. The chord goes to whatever window has keyboard \
+                          focus, which may be this application: a bare escape can cancel the \
+                          turn you are in, so prefer clicking the target first."
+                    .to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "keys": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Chord parts, e.g. [\"ctrl\", \"shift\", \"t\"]"
+                    }
+                },
+                "required": ["keys"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        input: &Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolPreparation, ToolError> {
+        parse_press_keys(input)?;
+        Ok(ToolPreparation::Ready)
+    }
+
+    async fn execute(
+        &self,
+        input: Value,
+        _preparation: ToolPreparation,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let chord = parse_press_keys(&input)?;
+        let label = chord.label();
+        let (tool, args) = chord_invocation(&chord);
+        run_cua(tool, &args, ctx, INPUT_TOOL_TIMEOUT).await?;
+        tracing::debug!(chord = %label, "key chord sent");
+
+        Ok(ToolOutput {
+            content: format!("pressed {label}"),
+            is_error: false,
+            metadata: Some(json!({
+                "keys": chord.modifiers.iter().chain(std::iter::once(&chord.key)).cloned().collect::<Vec<String>>(),
+                "chord": label,
+            })),
+        })
+    }
+}
+
+/// `scroll` - turns the wheel on the real desktop so the model can reach off-screen UI.
 pub struct ScrollTool;
 
 #[async_trait]
@@ -1363,10 +1327,10 @@ impl Tool for ScrollTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: SCROLL_TOOL_NAME.to_string(),
-            description:
-                "Turn the mouse wheel on the real desktop. Pass `x`/`y` to move the pointer \
-                          onto the pane that should scroll first. Windows only."
-                    .to_string(),
+            description: "Turn the mouse wheel on the real desktop. Pass `x`/`y` to move the \
+                          pointer onto the pane that should scroll first; without them the \
+                          frontmost window receives the wheel."
+                .to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1396,7 +1360,6 @@ impl Tool for ScrollTool {
         _ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
         parse_scroll(input)?;
-        ensure_windows(SCROLL_TOOL_NAME)?;
         Ok(ToolPreparation::Ready)
     }
 
@@ -1406,17 +1369,38 @@ impl Tool for ScrollTool {
         _preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        ensure_windows(SCROLL_TOOL_NAME)?;
         let (direction, ticks, pointer) = parse_scroll(&input)?;
-        let script = scroll_script(direction, ticks, pointer);
-        let stdout = run_script(&script, ctx, INPUT_TOOL_TIMEOUT, SCROLL_TOOL_NAME).await?;
-        if !stdout.contains("scrolled") {
-            return Err(ToolError::Execution(format!(
-                "`scroll` produced no confirmation: {}",
-                stdout.trim()
-            )));
-        }
+        // Wheel events are dropped by some surfaces in background mode, so both branches ask
+        // for foreground delivery; the driver would otherwise answer `background_unavailable`
+        // and the model would have no way to recover.
+        let args = match pointer {
+            Some((x, y)) => json!({
+                "scope": "desktop",
+                "x": x,
+                "y": y,
+                "direction": direction.as_str(),
+                "amount": ticks,
+                "delivery_mode": "foreground",
+            }),
+            None => {
+                // Without a pointer the driver needs an explicit window; use the frontmost one.
+                let windows = list_windows(ctx).await?;
+                let window = target_window(&windows).ok_or_else(|| {
+                    ToolError::Execution(
+                        "no on-screen window to scroll; pass `x`/`y` to target a pane".to_string(),
+                    )
+                })?;
+                json!({
+                    "pid": window.pid,
+                    "direction": direction.as_str(),
+                    "amount": ticks,
+                    "delivery_mode": "foreground",
+                })
+            }
+        };
+        run_cua("scroll", &args, ctx, INPUT_TOOL_TIMEOUT).await?;
         tracing::debug!(direction = direction.as_str(), ticks, "wheel events sent");
+
         Ok(ToolOutput {
             content: format!("scrolled {} by {ticks} tick(s)", direction.as_str()),
             is_error: false,
@@ -1438,18 +1422,18 @@ impl Tool for UiTreeTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: UI_TREE_TOOL_NAME.to_string(),
-            description: "Describe the windows accessibility tree (UI Automation control view) as \
-                          indented `ControlType \"Name\" #AutomationId` lines. Defaults to the \
-                          foreground window; pass `window` (HWND) for a specific one. Use it \
-                          before `click` when pixel targets are ambiguous. Output is capped at \
-                          8 KiB. Windows only."
+            description: "Describe a window's accessibility tree as an indented markdown \
+                          outline (`- Window \"Title\"`, then `- [N] Role \"Name\" [id=… \
+                          actions=[…]]`). Defaults to the frontmost window; pass `window` \
+                          (window id) for a specific one. Use it before `click` when pixel \
+                          targets are ambiguous. Output is capped at 8 KiB."
                 .to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
                     "window": {
                         "type": "integer",
-                        "description": "Optional HWND; defaults to the foreground window."
+                        "description": "Optional window id (HWND on Windows); defaults to the frontmost window."
                     },
                     "max_nodes": {
                         "type": "integer",
@@ -1475,7 +1459,6 @@ impl Tool for UiTreeTool {
         _ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
         parse_ui_tree(input)?;
-        ensure_windows(UI_TREE_TOOL_NAME)?;
         Ok(ToolPreparation::Ready)
     }
 
@@ -1485,33 +1468,77 @@ impl Tool for UiTreeTool {
         _preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        ensure_windows(UI_TREE_TOOL_NAME)?;
         let (window, nodes, depth) = parse_ui_tree(&input)?;
-        let script = ui_tree_script(window, nodes, depth);
-        let stdout = run_script(&script, ctx, UI_TREE_TIMEOUT, UI_TREE_TOOL_NAME).await?;
-        let tree = stdout.trim_end();
+        let windows = list_windows(ctx).await?;
+        let target = match window {
+            Some(id) => find_window(&windows, id).cloned().ok_or_else(|| {
+                ToolError::Execution(format!(
+                    "no window with id {id}; capture a screenshot to discover the current \
+                     window ids"
+                ))
+            })?,
+            None => target_window(&windows).cloned().ok_or_else(|| {
+                ToolError::Execution("no on-screen window to describe".to_string())
+            })?,
+        };
+
+        let reply = run_cua(
+            "get_window_state",
+            &json!({
+                "pid": target.pid,
+                "window_id": target.window_id,
+                "tree_format": "markdown",
+                "max_elements": nodes,
+                "max_depth": depth,
+                "timeout_ms": 5000,
+                "include_screenshot": false,
+            }),
+            ctx,
+            UI_TREE_TIMEOUT,
+        )
+        .await?;
+
+        let tree = reply
+            .get("tree_markdown")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim_end()
+            .to_string();
         if tree.trim().is_empty() {
             return Err(ToolError::Execution(
-                "`ui_tree` returned no accessibility nodes; the window may be \
-                 unelevated-invisible or use a custom-drawn surface"
+                "`ui_tree` returned no accessibility nodes; the window may be unelevated-invisible \
+                 or use a custom-drawn surface"
                     .to_string(),
             ));
         }
         let reported = tree.lines().count();
+        let clipped = truncate_bytes(&tree, MAX_UI_TREE_BYTES);
+        let truncated = clipped.len() != tree.len();
+        let content = if truncated {
+            format!("{clipped}\n… truncated at {MAX_UI_TREE_BYTES} bytes")
+        } else {
+            clipped
+        };
+
         Ok(ToolOutput {
-            content: tree.to_string(),
+            content,
             is_error: false,
             metadata: Some(json!({
-                "window": window,
+                "window": target.window_id,
+                "title": target.title,
+                "app_name": target.app_name,
                 "lines": reported,
                 "max_nodes": nodes,
                 "max_depth": depth,
+                "elements": reply.get("total_element_count").cloned().unwrap_or(Value::Null),
+                "complete": reply.get("elements_complete").cloned().unwrap_or(Value::Null),
+                "truncated": truncated,
             })),
         })
     }
 }
 
-/// Every desktop-control tool, in a stable order: screenshot, click, type, press.
+/// Every desktop-control tool, in a stable order: screenshot, click, type, press, scroll, tree.
 pub fn computer_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ScreenshotTool),
@@ -1632,14 +1659,31 @@ mod tests {
         );
         assert_eq!(chord.key, "t");
         assert_eq!(chord.label(), "ctrl+shift+t");
-        let (modifiers, key) = chord.virtual_keys().expect("codes");
-        assert_eq!(modifiers, vec![0x11, 0x10]);
-        assert_eq!(key, 0x54);
+        assert_eq!(chord.driver_key(), "t");
 
         let function = parse_key_chord(&keys(&["f24"])).expect("f24");
-        assert_eq!(function.virtual_keys().expect("codes").1, 0x87);
+        assert_eq!(function.driver_key(), "f24");
         let digit = parse_key_chord(&keys(&["7"])).expect("digit");
-        assert_eq!(digit.virtual_keys().expect("codes").1, 0x37);
+        assert_eq!(digit.driver_key(), "7");
+    }
+
+    #[test]
+    fn a_chord_becomes_a_press_or_a_hotkey() {
+        let bare = parse_key_chord(&keys(&["ENTER"])).expect("chord");
+        let (tool, args) = chord_invocation(&bare);
+        assert_eq!(tool, "press_key");
+        assert_eq!(args["key"], "return");
+        assert_eq!(args["scope"], "desktop");
+        assert!(
+            args.get("keys").is_none(),
+            "a bare key must not be sent as a hotkey"
+        );
+
+        let combo = parse_key_chord(&keys(&["shift", "ctrl", "t"])).expect("chord");
+        let (tool, args) = chord_invocation(&combo);
+        assert_eq!(tool, "hotkey");
+        assert_eq!(args["keys"], json!(["ctrl", "shift", "t"]));
+        assert_eq!(args["scope"], "desktop");
     }
 
     #[tokio::test]
@@ -1755,50 +1799,159 @@ mod tests {
     }
 
     #[test]
-    fn send_keys_metacharacters_are_escaped() {
-        assert_eq!(send_keys_escape("a+b"), "a{+}b");
-        assert_eq!(send_keys_escape("{x}"), "{{}x{}}");
-        assert_eq!(send_keys_escape("a\r\nb\nc"), "a{ENTER}b{ENTER}c");
-        assert_eq!(send_keys_escape("\t"), "{TAB}");
-        assert_eq!(send_keys_escape("plain text"), "plain text");
-    }
-
-    #[test]
-    fn the_capture_script_saves_png_and_reports_its_size() {
-        let script = screenshot_script(
-            "C:/ws/.quench/screenshots/1-full.png",
-            ScreenshotRegion::Full,
-        );
-        assert!(script.contains("Add-Type -AssemblyName System.Drawing"));
-        assert!(script.contains("CopyFromScreen"));
-        assert!(script.contains("[System.Drawing.Imaging.ImageFormat]::Png"));
-        assert!(script.contains("$out = 'C:/ws/.quench/screenshots/1-full.png'"));
-        assert!(script.contains("(Get-Item -LiteralPath $out).Length"));
-    }
-
-    #[test]
-    fn a_click_script_moves_the_pointer_to_the_pixel() {
-        let script = click_script(-12, 34, ClickButton::Right, 2);
-        assert!(script.contains("[QMouse]::SetCursorPos(-12, 34)"));
-        assert!(script.contains("0x0008"));
-        assert!(script.contains("0x0010"));
+    fn windows_are_parsed_with_their_stacking_order() {
+        let windows = parse_windows(&json!({
+            "windows": [
+                { "window_id": 10, "pid": 100, "title": "A", "app_name": "Alpha", "z_index": 3, "bounds": { "x": 0, "y": 0, "width": 800, "height": 600 }, "is_on_screen": true, "minimized": false },
+                { "window_id": 11, "pid": 101, "title": "B", "app_name": "Beta", "z_index": 9, "bounds": { "x": 0, "y": 0, "width": 800, "height": 600 }, "is_on_screen": true, "minimized": false },
+                { "window_id": 12, "pid": 102, "title": "C", "app_name": "Gamma", "z_index": 7, "bounds": { "x": 0, "y": 0, "width": 800, "height": 600 }, "is_on_screen": false, "minimized": false },
+                { "window_id": 13, "pid": 103, "title": "D", "app_name": "Delta", "z_index": 8, "bounds": { "x": 0, "y": 0, "width": 800, "height": 600 }, "is_on_screen": true, "minimized": true },
+            ]
+        }));
+        assert_eq!(windows.len(), 4);
+        assert_eq!(windows[1].title, "B");
+        let foreground = target_window(&windows).expect("a target window");
         assert_eq!(
-            script.matches("[QMouse]::SetCursorPos(").count(),
-            2,
-            "one pointer move per click"
+            foreground.window_id, 11,
+            "off-screen and minimised windows must never win"
+        );
+        assert_eq!(find_window(&windows, 10).expect("window 10").pid, 100);
+        assert!(find_window(&windows, 99).is_none());
+    }
+
+    #[test]
+    fn the_foreground_window_skips_the_driver_overlay() {
+        let windows = parse_windows(&json!({
+            "windows": [
+                { "window_id": 20, "pid": 200, "title": "cursor", "app_name": "Cua.AgentCursorOverlay.default", "z_index": 99, "bounds": { "x": 0, "y": 0, "width": 1920, "height": 1080 }, "is_on_screen": true, "minimized": false },
+                { "window_id": 21, "pid": 201, "title": "Editor", "app_name": "Notepad", "z_index": 2, "bounds": { "x": 0, "y": 0, "width": 800, "height": 600 }, "is_on_screen": true, "minimized": false },
+            ]
+        }));
+        assert_eq!(
+            target_window(&windows).expect("target").window_id,
+            21,
+            "the driver's own overlay must never be the target"
         );
     }
 
     #[test]
-    fn a_key_chord_script_presses_and_releases_every_key() {
-        let chord = parse_key_chord(&keys(&["ctrl", "t"])).expect("chord");
-        let script = press_key_script(&chord).expect("script");
-        assert!(script.contains("keybd_event(0x11, 0, 0, [UIntPtr]::Zero)"));
-        assert!(script.contains("keybd_event(0x54, 0, 0, [UIntPtr]::Zero)"));
-        assert!(script.contains("keybd_event(0x54, 0, 0x0002, [UIntPtr]::Zero)"));
-        assert!(script.contains("keybd_event(0x11, 0, 0x0002, [UIntPtr]::Zero)"));
+    fn a_degenerate_topmost_window_is_never_the_target() {
+        // The real desktop reports a 1x1 helper window above every usable one.
+        let windows = parse_windows(&json!({
+            "windows": [
+                { "window_id": 30, "pid": 300, "title": "WeMail", "app_name": "WeMail.exe", "z_index": 25, "bounds": { "x": 0, "y": 0, "width": 1, "height": 1 }, "is_on_screen": true, "minimized": false },
+                { "window_id": 31, "pid": 301, "title": "chrome", "app_name": "chrome.exe", "z_index": 24, "bounds": { "x": 0, "y": 0, "width": 1920, "height": 1040 }, "is_on_screen": true, "minimized": false },
+            ]
+        }));
+        assert_eq!(
+            target_window(&windows).expect("target").window_id,
+            31,
+            "a 1x1 window has no content to act on and must be skipped"
+        );
+        assert!(
+            !is_usable_window(find_window(&windows, 30).expect("window 30")),
+            "a 1x1 window is not usable"
+        );
     }
 
+    #[test]
+    fn a_desktop_without_usable_windows_has_no_target() {
+        let windows = parse_windows(&json!({
+            "windows": [
+                { "window_id": 40, "pid": 400, "title": "tiny", "app_name": "Tiny", "z_index": 1, "bounds": { "x": 0, "y": 0, "width": 4, "height": 4 }, "is_on_screen": true, "minimized": false },
+            ]
+        }));
+        assert!(target_window(&windows).is_none());
+        assert!(target_window(&[]).is_none());
+    }
+
+    #[test]
+    fn legacy_window_lists_still_parse() {
+        let windows = parse_windows(&json!({
+            "_legacy_windows": [
+                { "window_id": 5, "pid": 50, "title": "Old", "x": 0, "y": 0, "width": 10, "height": 10, "is_on_screen": true, "minimized": false }
+            ]
+        }));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].title, "Old");
+        assert_eq!(windows[0].app_name, "");
+        assert_eq!(windows[0].z_index, None);
+        assert_eq!(parse_windows(&json!({})).len(), 0);
+    }
+
+    #[test]
+    fn a_truncated_tree_never_splits_a_character() {
+        let text = "中".repeat(10);
+        assert_eq!(truncate_bytes(&text, 7), "中中…");
+        assert_eq!(truncate_bytes("short", 99), "short");
+        assert_eq!(truncate_bytes("exact", 5), "exact");
+    }
+
+    #[test]
+    fn driver_failures_render_their_code_and_message() {
+        assert_eq!(
+            driver_error_message(
+                r#"{"code":"window_target_not_found","message":"window 7 is gone"}"#,
+                ""
+            ),
+            "window_target_not_found: window 7 is gone"
+        );
+        assert_eq!(
+            driver_error_message("", "Unknown tool: no_such_tool"),
+            "Unknown tool: no_such_tool"
+        );
+        assert_eq!(driver_error_message("plain text", ""), "plain text");
+        assert_eq!(driver_error_message("", ""), "no output");
+    }
+
+    /// End-to-end smoke test against the real `cua-driver`.
+    ///
+    /// Ignored by default because it moves the real pointer and types into whatever window
+    /// has focus. Run it explicitly with
+    /// `cargo test -p quench-tools --lib live_desktop -- --ignored --nocapture`
+    /// while a desktop session is available.
+    #[tokio::test]
+    #[ignore = "drives the real desktop; run explicitly with --ignored"]
+    async fn live_desktop_round_trip() {
+        let (dir, root) = workspace();
+        let ctx = context(&root);
+
+        let screenshot = ScreenshotTool
+            .execute(json!({ "region": "full" }), ToolPreparation::Ready, &ctx)
+            .await
+            .expect("desktop capture");
+        let meta = screenshot.metadata.expect("metadata");
+        let width = meta["width"].as_u64().expect("width");
+        let height = meta["height"].as_u64().expect("height");
+        assert!(width > 0 && height > 0, "capture must report its size");
+        assert!(meta["bytes"].as_u64().expect("bytes") > 1024);
+        let saved = dir.path().join(".quench/screenshots");
+        assert!(
+            std::fs::read_dir(&saved).expect("screenshots dir").count() >= 1,
+            "the PNG must exist on disk"
+        );
+
+        // A real window tree, addressed through the frontmost window.
+        let tree = UiTreeTool
+            .execute(json!({}), ToolPreparation::Ready, &ctx)
+            .await
+            .expect("accessibility tree");
+        assert!(!tree.content.trim().is_empty());
+
+        // Real input synthesis: a no-op chord and a wheel tick are enough to prove the path.
+        PressKeyTool
+            .execute(json!({ "keys": ["escape"] }), ToolPreparation::Ready, &ctx)
+            .await
+            .expect("escape key");
+        ScrollTool
+            .execute(
+                json!({ "direction": "down", "amount": 1, "x": 10, "y": 10 }),
+                ToolPreparation::Ready,
+                &ctx,
+            )
+            .await
+            .expect("wheel tick");
+    }
     #[test]
     fn the_computer_tools_are_exported_in_a_stable_order() {
         let tools = computer_tools();
@@ -1820,25 +1973,20 @@ mod tests {
                 "{} needs a description",
                 tool.spec().name
             );
+            assert!(
+                !tool.spec().description.contains("Windows only"),
+                "{} must advertise cross-platform support",
+                tool.spec().name
+            );
         }
     }
 
     #[test]
-    fn a_capture_report_parses_only_complete_lines() {
-        assert_eq!(
-            parse_capture_report("1920x1080\n4096\n"),
-            Some((1920, 1080, 4096))
-        );
-        assert_eq!(parse_capture_report(""), None);
-        assert_eq!(parse_capture_report("1920x1080\n"), None);
-    }
-
-    #[test]
-    fn scroll_directions_map_to_signed_wheel_deltas() {
-        assert_eq!(ScrollDirection::Up.tick(), (MOUSEEVENTF_WHEEL, 120));
-        assert_eq!(ScrollDirection::Down.tick(), (MOUSEEVENTF_WHEEL, -120));
-        assert_eq!(ScrollDirection::Left.tick(), (MOUSEEVENTF_HWHEEL, -120));
-        assert_eq!(ScrollDirection::Right.tick(), (MOUSEEVENTF_HWHEEL, 120));
+    fn scroll_directions_round_trip() {
+        assert_eq!(ScrollDirection::Up.as_str(), "up");
+        assert_eq!(ScrollDirection::Down.as_str(), "down");
+        assert_eq!(ScrollDirection::Left.as_str(), "left");
+        assert_eq!(ScrollDirection::Right.as_str(), "right");
         assert_eq!(
             ScrollDirection::from_id(" DoWn "),
             Some(ScrollDirection::Down)
@@ -1847,7 +1995,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_input_is_validated_before_any_script_runs() {
+    fn scroll_input_is_validated_before_the_driver_runs() {
         assert!(matches!(
             parse_scroll(&json!({ "direction": "sideways" })),
             Err(ToolError::InvalidInput(_))
@@ -1876,15 +2024,6 @@ mod tests {
     }
 
     #[test]
-    fn a_scroll_script_moves_the_pointer_then_turns_the_wheel() {
-        let script = scroll_script(ScrollDirection::Down, 2, Some((40, 50)));
-        assert!(script.contains("[QMouse]::SetCursorPos(40, 50)"));
-        assert_eq!(script.matches("mouse_event(0x0800").count(), 2);
-        assert_eq!(script.matches(", -120,").count(), 2);
-        assert!(script.trim_end().ends_with("'scrolled'"));
-    }
-
-    #[test]
     fn ui_tree_input_is_bounded_to_the_declared_limits() {
         assert!(matches!(
             parse_ui_tree(&json!({ "max_nodes": 0 })),
@@ -1903,17 +2042,5 @@ mod tests {
                 .expect("explicit"),
             (Some(4321), 20, 4)
         );
-    }
-
-    #[test]
-    fn a_ui_tree_script_uses_the_requested_window_and_budgets() {
-        let script = ui_tree_script(Some(4321), 20, 4);
-        assert!(script.contains("$hwnd = [IntPtr]([int64]4321)"));
-        assert!(script.contains("$maxNodes = 20"));
-        assert!(script.contains("$maxDepth = 4"));
-        assert!(script.contains("TreeWalker]::ControlViewWalker"));
-        assert!(script.contains("Walk $rootEl 0"));
-        let foreground = ui_tree_script(None, MAX_UI_TREE_NODES, MAX_UI_TREE_DEPTH);
-        assert!(foreground.contains("[QFocus]::GetForegroundWindow()"));
     }
 }

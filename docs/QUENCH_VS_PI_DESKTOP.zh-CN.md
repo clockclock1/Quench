@@ -9,7 +9,7 @@
 
 - 18 个维度里：**8 项明确超越**（模式、MCP、Worktree、Provider、权限、压缩、桌面端平台、计算机使用），**8 项对齐**（多智能体、插件、会话、重试、i18n、图像、计划产物、会话导入），**2 项部分对齐**（浏览器/工作面板、快捷键/搜索），**0 项落后**。
 - 唯一无法用代码补齐的是**插件市场与技能生态体量**——那是产品运营，不是工程能力。
-- Quench 的结构性优势来自“**单进程原生 Rust**”：没有 Electron / Node 运行时，计算机使用用纯 Win32 P/Invoke + UI Automation（零外部依赖），MCP 同时支持 stdio 与 HTTP/SSE，Provider 同时支持 OpenAI Chat Completions 与 Anthropic Messages。
+- Quench 的结构性优势来自“**单进程原生 Rust**”：没有 Electron / Node 运行时，计算机控制委托给跨平台的 [trycua/cua](https://github.com/trycua/cua) `cua-driver`（子进程 + stdin JSON，本仓库零平台/图像依赖），MCP 同时支持 stdio 与 HTTP/SSE，Provider 同时支持 OpenAI Chat Completions 与 Anthropic Messages。
 - 本轮把上一版文档里列出的 P0 缺口全部关掉：Anthropic 原生适配、MCP HTTP 传输、模型能力目录、插件贡献模式与 MCP 服务器、计算机使用 6 工具、9 语言界面、工具级权限、子代理深度、Provider 协议选择。
 
 ---
@@ -64,7 +64,7 @@ Electron 外壳 + React 前端 + `crates/host-core`（Rust，经 napi 桥接）+
 | 10 | 重试 | 指数退避 | `RetryPolicy` 最多 **10 次**，解析 `Retry-After`，按状态码/错误体判定可重试，Anthropic 侧独立实现同一策略；`UsageUpdated` 事件无损不丢 | 对齐 |
 | 11 | i18n | 多语言资源包 | **9 语言**：En / ZhCn / ZhTw / Ja / Ko / De / Es / Fr / PtBr；**233 个文本键 × 247 条字符串**全量翻译（含 14 个动态格式化器 + `run_command` 摘要 8 个元组分支）；`t()` 是编译期穷尽 `match`，`ALL_TEXT_KEYS` 穷尽测试；启动按宿主 OS 语言自动检测（BCP-47 与 POSIX 变体都认）；语言切换立即持久化 | 对齐（语言数领先） |
 | 12 | 桌面端平台 | Electron 三平台 | GPUI + `gpui-kit` 0.11 原生窗口；独立 OS 线程托管 Tokio，多会话并发不阻塞渲染；`release.yml` 矩阵 Windows x64(zip) / Linux x64(tar.gz) / macOS arm64 / macOS x64，附 `SHA256SUMS.txt`；便携模式（数据目录可迁移） | 超越（无 Electron 体积与内存开销） |
-| 13 | 计算机使用 | 截图 / 点击 / 输入 | **6 工具**：`screenshot`、`click`、`type_text`、`press_key`、`scroll`、`ui_tree`；纯 Win32 P/Invoke（`mouse_event` 滚轮左右各 ±120、`SetCursorPos`、`GetForegroundWindow`）+ UI Automation `ControlViewWalker` 有界 DFS（≤400 节点、深度 ≤12、20 s 超时）；输出统一 8 KiB 截断 | 超越（原生零依赖，含可访问性树） |
+| 13 | 计算机使用 | 截图 / 点击 / 输入 | **6 工具**：`screenshot`、`click`、`type_text`、`press_key`、`scroll`、`ui_tree`；底层换成 [trycua/cua](https://github.com/trycua/cua) 的 `cua-driver`（`cua-driver call <tool>` + stdin JSON，`kill_on_drop` / 可取消 / 超时杀进程树），截图与可访问性树都走驱动，`ui_tree` 为有界 DFS（≤400 节点、深度 ≤12、20 s 超时）且输出 8 KiB 截断；跨 Windows / macOS / Linux，驱动缺失时给安装指引 | 超越（跨平台 + 含可访问性树） |
 | 14 | 图像 | 贴图 / 拖拽 / 视觉模型 | 附件走 `Message.images` data URL；**模型能力门控**（`supports_vision` + 目录），不支持视觉时在 `attach_image` 就拒绝而不是等到 400；粘贴 / 拖拽 / 文件选择三入口；预览与读取有字节上限 | 对齐 |
 | 15 | 浏览器 / 工作面板 | 内嵌浏览器 + 页面读取 | 工作面板文件预览（文本 + 图片，`WORKSPACE_PREVIEW_MAX_BYTES` 与 `WORKSPACE_PREVIEW_MAX_IMAGE_BYTES` 双重上限）、`web_fetch` 工具；**没有内嵌 Chromium 面板** | 部分 |
 | 16 | 快捷键 / 搜索 | 全量可自定义 + 文件搜索 | `shortcuts.rs` 8 条核心快捷键 + F1 速查表 + 命令面板 + 会话搜索徽标；`AppSettings.keybindings` 字段已持久化，但**自定义 UI 尚未接**；搜索只覆盖会话与命令，不含文件命中 | 部分 |
