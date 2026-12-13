@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -25,8 +26,9 @@ use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::state::{DirtyDeletePrompt, OrphanCleanupPrompt, SidebarStatus, WorkbenchState};
 use crate::theme::{
-    CARD_RADIUS, ITEM_RADIUS, SESSION_ROW_HEIGHT, SIDEBAR_PX, SIDEBAR_WIDTH, TEXT_MICRO_PX,
-    TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
+    CARD_RADIUS, ITEM_RADIUS, SESSION_GROUP_INDENT, SESSION_ROW_GAP, SESSION_ROW_HEIGHT,
+    SESSION_ROW_STATUS_GUTTER, SIDEBAR_HEADER_HEIGHT, SIDEBAR_PX, SIDEBAR_ROW_HEIGHT,
+    SIDEBAR_ROW_RADIUS, SIDEBAR_WIDTH, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
 };
 
 /// Expanded width of the left session rail (re-exported for callers/tests).
@@ -128,14 +130,23 @@ fn status_dot(status: SidebarStatus, tokens: &ThemeTokens) -> Option<impl IntoEl
     };
     Some(div().flex_none().size(px(6.0)).rounded_full().bg(dot_color))
 }
-
 fn section_header(label: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
-    div().px(px(8.0)).pt(px(10.0)).pb(px(4.0)).child(
-        Label::new(label)
-            .id(SharedString::from(format!("sidebar-sec-{label}")))
-            .text_size(px(TEXT_MICRO_PX))
-            .text_color(tokens.text_muted),
-    )
+    // Mirrors the reference `.sidebar-list-subheader`: a 24px minimum height with
+    // 8px of top padding, then an 11px uppercase-ish muted label.
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .min_h(px(24.0))
+        .w_full()
+        .px(px(2.0))
+        .pt(px(8.0))
+        .child(
+            Label::new(label)
+                .id(SharedString::from(format!("sidebar-sec-{label}")))
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(tokens.text_muted),
+        )
 }
 
 /// Renders the heading that introduces one repository's sessions.
@@ -152,15 +163,21 @@ fn workspace_header(workspace: &std::path::Path, tokens: &ThemeTokens) -> impl I
             "sidebar-workspace-{}",
             workspace.display()
         )))
-        .px(px(8.0))
+        .flex()
+        .items_center()
+        .min_h(px(22.0))
+        .w_full()
+        .px(px(2.0))
         .pt(px(10.0))
-        .pb(px(4.0))
         .child(
             Label::new(SharedString::from(name))
                 .id(SharedString::from(format!(
                     "sidebar-workspace-label-{}",
                     workspace.display()
                 )))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
                 .text_size(px(TEXT_MICRO_PX))
                 .text_color(tokens.text_muted),
         )
@@ -174,6 +191,8 @@ pub fn render(
     filter_input: Entity<InputState>,
     actions: SidebarActions,
     tokens: &ThemeTokens,
+    // Increments on every sidebar toggle so the enter transition plays once per open.
+    epoch: u64,
 ) -> impl IntoElement {
     let locale = workbench.locale;
     let active = workbench.active_session_id.clone();
@@ -186,8 +205,8 @@ pub fn render(
         .id("session-list")
         .flex()
         .flex_col()
+        .gap(px(SESSION_ROW_GAP))
         .size_full()
-        .gap(px(2.0))
         .overflow_y_scroll();
 
     let mut pinned_heading_drawn = false;
@@ -208,6 +227,12 @@ pub fn render(
             }
             list = list.child(workspace_header(group.workspace, tokens));
         }
+        // `.sidebar-session-group-body.project { margin-left:13px; padding-left:9px }`
+        // nests a repository's sessions under its group header.
+        let mut group_body = div().flex().flex_col().w_full().gap(px(SESSION_ROW_GAP));
+        if !group.pinned && groups.len() > 1 {
+            group_body = group_body.ml(px(13.0)).pl(px(SESSION_GROUP_INDENT - 13.0));
+        }
         for meta in &group.sessions {
             let row_view = RowView {
                 active: active.as_ref() == Some(&meta.id),
@@ -221,7 +246,7 @@ pub fn render(
                     .filter(|prompt| prompt.session_id == meta.id)
                     .cloned(),
             };
-            list = list.child(session_row(
+            group_body = group_body.child(session_row(
                 locale,
                 meta,
                 row_view,
@@ -230,6 +255,7 @@ pub fn render(
                 tokens,
             ));
         }
+        list = list.child(group_body);
     }
 
     if workbench.sessions.is_empty() {
@@ -259,6 +285,8 @@ pub fn render(
     let worktree_available = workbench.worktree_available;
     let footer_hover = tokens.hover;
 
+    // Reference `@keyframes sidebar-in`: the rail fades in while sliding 8px from
+    // the left. `App::reduce_motion` renders it in its static end state.
     div()
         .flex_none()
         .flex()
@@ -276,33 +304,36 @@ pub fn render(
                 .items_center()
                 .gap(px(6.0))
                 .w_full()
+                .h(px(SIDEBAR_HEADER_HEIGHT))
                 .px(px(SIDEBAR_PX))
-                .pt(px(10.0))
-                .pb(px(4.0))
                 .child(
                     div().flex_1().min_w(px(0.0)).child(
+                        // The reference renders primary destinations as 32px labelled
+                        // rows (`.sidebar-primary-item`) on a --radius-sm fill rather
+                        // than a boxed 36px button.
                         Button::new("new-session")
-                            .icon(Icons::plus(14.0, tokens.text_primary))
+                            .icon(Icons::plus(15.0, tokens.text_secondary))
                             .label(t(locale, TextKey::NewChat))
                             .small()
-                            .secondary()
+                            .ghost()
                             .w_full()
-                            .h(px(36.0))
-                            .rounded(px(ITEM_RADIUS))
-                            .text_color(tokens.text_primary)
+                            .h(px(SIDEBAR_ROW_HEIGHT))
+                            .rounded(px(SIDEBAR_ROW_RADIUS))
+                            .text_color(tokens.text_secondary)
                             .tooltip(t(locale, TextKey::CmdNewChat))
                             .on_click(move |_, window, cx| create_normal(window, cx)),
                     ),
                 )
                 .child(
+                    // The worktree entry is an icon-only affordance next to the labelled
+                    // primary row; it keeps the same 32px control line.
                     Button::new("new-worktree-session")
-                        .icon(Icons::branch_plus(15.0, tokens.text_primary))
+                        .icon(Icons::branch_plus(15.0, tokens.text_secondary))
                         .small()
-                        .secondary()
-                        .outline()
-                        .w(px(36.0))
-                        .h(px(36.0))
-                        .rounded(px(ITEM_RADIUS))
+                        .ghost()
+                        .w(px(SIDEBAR_ROW_HEIGHT))
+                        .h(px(SIDEBAR_ROW_HEIGHT))
+                        .rounded(px(SIDEBAR_ROW_RADIUS))
                         .opacity(if worktree_available { 1.0 } else { 0.38 })
                         .disabled(!worktree_available)
                         .tooltip(if worktree_available {
@@ -318,21 +349,18 @@ pub fn render(
                 .flex_none()
                 .w_full()
                 .px(px(SIDEBAR_PX))
-                .pt(px(4.0))
-                .pb(px(4.0))
+                .pb(px(6.0))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .h(px(30.0))
+                        .h(px(SIDEBAR_ROW_HEIGHT))
                         .px(px(8.0))
-                        .rounded(px(ITEM_RADIUS))
+                        .rounded(px(SIDEBAR_ROW_RADIUS))
                         .bg(tokens.surface_deep)
-                        .border_1()
-                        .border_color(tokens.border)
-                        .child(Icons::search(12.0, tokens.text_muted))
+                        .child(Icons::search(13.0, tokens.text_muted))
                         .child(
                             div()
                                 .flex_1()
@@ -347,7 +375,7 @@ pub fn render(
                 .min_h(px(0.0))
                 .w_full()
                 .px(px(SIDEBAR_PX))
-                .py(px(4.0))
+                .pb(px(4.0))
                 .child(list),
         )
         .child(render_orphans(
@@ -357,43 +385,39 @@ pub fn render(
             &actions,
             tokens,
         ))
+        // The footer mirrors the reference `.sidebar-footer`: transparent, no top
+        // rule, a 32px labelled Settings row on a --radius-md fill, and the build /
+        // model chip pushed to the trailing edge.
         .child(
-            div()
-                .flex_none()
-                .w_full()
-                .px(px(SIDEBAR_PX))
-                .pt(px(6.0))
-                .child(
-                    div()
-                        .id("sidebar-import-session")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .w_full()
-                        .h(px(32.0))
-                        .px(px(10.0))
-                        .rounded(px(ITEM_RADIUS))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(footer_hover))
-                        .on_click(move |_, window, cx| import_session(window, cx))
-                        .child(Icons::download(14.0, tokens.text_secondary))
-                        .child(
-                            Label::new(t(locale, TextKey::ImportSession))
-                                .id("sidebar-import-label")
-                                .text_size(px(TEXT_UI_PX))
-                                .text_color(tokens.text_primary),
-                        ),
-                ),
+            div().flex_none().w_full().px(px(SIDEBAR_PX)).child(
+                div()
+                    .id("sidebar-import-session")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(SIDEBAR_ROW_HEIGHT))
+                    .px(px(8.0))
+                    .rounded(px(SIDEBAR_ROW_RADIUS))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(footer_hover))
+                    .on_click(move |_, window, cx| import_session(window, cx))
+                    .child(Icons::download(14.0, tokens.text_muted))
+                    .child(
+                        Label::new(t(locale, TextKey::ImportSession))
+                            .id("sidebar-import-label")
+                            .text_size(px(TEXT_UI_PX))
+                            .text_color(tokens.text_secondary),
+                    ),
+            ),
         )
         .child(
             div()
                 .flex_none()
                 .w_full()
                 .px(px(SIDEBAR_PX))
-                .py(px(8.0))
-                .border_t_1()
-                .border_color(tokens.border)
+                .pb(px(2.0))
                 .child(
                     div()
                         .id("sidebar-settings-footer")
@@ -403,9 +427,10 @@ pub fn render(
                         .justify_between()
                         .gap(px(8.0))
                         .w_full()
-                        .h(px(36.0))
-                        .px(px(10.0))
-                        .rounded(px(ITEM_RADIUS))
+                        .h(px(SIDEBAR_ROW_HEIGHT))
+                        .pl(px(8.0))
+                        .pr(px(10.0))
+                        .rounded(px(SIDEBAR_ROW_RADIUS))
                         .cursor_pointer()
                         .hover(move |s| s.bg(footer_hover))
                         .on_click(move |_, window, cx| open_settings(window, cx))
@@ -415,29 +440,54 @@ pub fn render(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(Icons::settings(14.0, tokens.text_secondary))
+                                .min_w(px(0.0))
+                                .child(Icons::settings(15.0, tokens.text_muted))
                                 .child(
                                     Label::new(t(locale, TextKey::Settings))
                                         .id("sidebar-settings-label")
                                         .text_size(px(TEXT_UI_PX))
-                                        .text_color(tokens.text_primary),
+                                        .text_color(tokens.text_secondary),
                                 ),
                         )
                         .child(
+                            // Build chip, matching `.footer-build`: tabular numerals,
+                            // 12px muted text, trailing evidence dot.
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
                                 .min_w(px(0.0))
-                                .max_w(px(110.0))
+                                .max_w(px(120.0))
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
                                 .overflow_hidden()
                                 .child(
                                     Label::new(SharedString::from(active_model.to_string()))
+                                        .id("sidebar-model-chip")
                                         .whitespace_nowrap()
                                         .overflow_hidden()
                                         .text_ellipsis()
-                                        .text_size(px(TEXT_MICRO_PX))
+                                        .text_size(px(TEXT_SMALL_PX))
                                         .text_color(tokens.text_muted),
                                 ),
                         ),
                 ),
+        )
+        // One-shot `sidebar-in`: fade in while sliding 8px from the left, keyed by
+        // the toggle epoch so it plays once per open rather than on every repaint.
+        // `App::reduce_motion()` renders it in its static end state.
+        .with_animation(
+            crate::motion::scoped_id("sidebar-in", epoch),
+            crate::motion::enter(crate::motion::NORMAL_MS),
+            |el, delta| {
+                el.opacity(crate::motion::fade(delta))
+                    .ml(px(crate::motion::slide_up(
+                        delta,
+                        crate::motion::SURFACE_ENTER_OFFSET,
+                    ) - crate::motion::SURFACE_ENTER_OFFSET))
+            },
         )
 }
 
@@ -489,7 +539,7 @@ fn session_row(
         .flex_col()
         .gap_1()
         .w_full()
-        .rounded(px(ITEM_RADIUS))
+        .rounded(px(SIDEBAR_ROW_RADIUS))
         .bg(background)
         .hover(move |style| style.bg(hover_bg))
         .on_hover(move |is_hovered, window, cx| {
@@ -502,11 +552,14 @@ fn session_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(5.0))
         .w_full()
         .h(px(SESSION_ROW_HEIGHT))
-        .pl(px(if worker { 24.0 } else { 10.0 }))
-        .pr(px(10.0))
+        // `.thread-item-main { padding: 5px 6px 5px 20px }` — the 20px left inset is
+        // the status-mark gutter, so titles align across every row regardless of
+        // whether that row currently shows a mark.
+        .pl(px(SESSION_ROW_STATUS_GUTTER))
+        .pr(px(6.0))
         .overflow_hidden()
         .children(status_dot(status, tokens));
 
@@ -572,7 +625,8 @@ fn session_row(
                 .overflow_hidden()
                 .text_ellipsis()
                 .text_size(px(TEXT_UI_PX))
-                .text_color(title_color),
+                .text_color(title_color)
+                .line_height(px(SESSION_ROW_HEIGHT - 14.0)),
             ),
         );
 

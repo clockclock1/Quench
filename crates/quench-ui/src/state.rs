@@ -1926,7 +1926,13 @@ pub struct WorkbenchState {
     pub default_model: String,
     /// Whether the left sidebar is collapsed.
     pub sidebar_collapsed: bool,
-    /// Whether the primary workspace is a git repository (enables "+ Worktree").
+    /// Bumped every time the sidebar is shown or hidden.
+    ///
+    /// The reference plays a one-shot `sidebar-in` / `sidebar-out` transition on the
+    /// *transition*, not on every render. GPUI keys an animation by its element id, so
+    /// embedding this counter in the id makes each toggle start one fresh playback
+    /// instead of restarting the fade on every repaint.
+    pub sidebar_epoch: u64,
     pub worktree_available: bool,
     /// Persisted user settings; the settings panel edits a copy and saves via the bridge.
     pub settings: AppSettings,
@@ -2068,6 +2074,7 @@ impl WorkbenchState {
             primary_workspace: primary_workspace.into(),
             default_model: default_model.into(),
             sidebar_collapsed: false,
+            sidebar_epoch: 0,
             worktree_available: false,
             browser_address: String::new(),
             browser_current: None,
@@ -2159,6 +2166,9 @@ impl WorkbenchState {
     /// Flips the sidebar.
     pub fn toggle_sidebar(&mut self) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        // One-shot enter/exit playback: the sidebar view keys its animation by this
+        // epoch, so each toggle restarts exactly one transition.
+        self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
     }
 
     /// Switches the active colour palette mode.
@@ -4987,6 +4997,11 @@ mod workbench_tests {
         assert!(workbench.sidebar_collapsed);
         workbench.toggle_sidebar();
         assert!(!workbench.sidebar_collapsed);
+        // Every toggle bumps the animation epoch exactly once, so the sidebar plays a
+        // single enter/exit transition per click rather than on every repaint.
+        assert_eq!(workbench.sidebar_epoch, 2);
+        workbench.toggle_sidebar();
+        assert_eq!(workbench.sidebar_epoch, 3);
 
         // Switching sessions is a clean change: the new session starts without rows.
         workbench.select_session(&beta.id).expect("open command");

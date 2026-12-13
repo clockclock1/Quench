@@ -3185,7 +3185,7 @@ impl QuenchApp {
                 &self.workbench.connection_test,
                 self.workbench.active_context_window_tokens,
                 self.workbench.active_auto_compact_ratio,
-                self.settings_inputs.clone(),
+                &self.settings_inputs,
                 self.settings_actions(weak),
                 tokens,
             )
@@ -3451,6 +3451,7 @@ impl Render for QuenchApp {
                 self.filter_input.clone(),
                 actions,
                 &tokens,
+                self.workbench.sidebar_epoch,
             )
         });
 

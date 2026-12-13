@@ -13,7 +13,13 @@ use quench_core::AgentState;
 use crate::state::{DiffLineKind, SidebarStatus, ToolCardStatus, UiThemeMode};
 
 /// Layout dimensions shared across the workbench shell.
-pub const SIDEBAR_WIDTH: f32 = 248.0;
+/// Expanded sidebar width. Reference `--ds-sidebar-width` defaults to 275px
+/// (`clamp(240px, 275px, min(520px, calc(100vw - 320px)))`).
+pub const SIDEBAR_WIDTH: f32 = 275.0;
+/// Narrowest expanded sidebar; below this the reference collapses instead.
+pub const SIDEBAR_WIDTH_MIN: f32 = 240.0;
+/// Widest expanded sidebar (`SIDEBAR_WIDTH_MAX` in `sidebar-preferences.ts`).
+pub const SIDEBAR_WIDTH_MAX: f32 = 520.0;
 /// Right Worktree & Files inspector drawer width.
 pub const DRAWER_WIDTH: f32 = 360.0;
 /// Minimal 40px integrated split title bar height.
@@ -31,9 +37,24 @@ pub const TOOL_STACK_GAP: f32 = 2.0;
 /// Compact single-line tool-call step height.
 pub const TOOL_ROW_HEIGHT: f32 = 28.0;
 /// Sidebar session row height.
-pub const SESSION_ROW_HEIGHT: f32 = 34.0;
-/// Sidebar horizontal padding.
-pub const SIDEBAR_PX: f32 = 10.0;
+/// Height of one session row. The reference budgets rows as `18px` line pitch
+/// (`--leading-row`) plus `10px` vertical padding, `min-height:28px`.
+pub const SESSION_ROW_HEIGHT: f32 = 28.0;
+/// Gap between consecutive sidebar rows (`.sidebar-session-group-list` `gap:1px`).
+pub const SESSION_ROW_GAP: f32 = 1.0;
+/// Left gutter reserved for the status mark inside a session row.
+pub const SESSION_ROW_STATUS_GUTTER: f32 = 20.0;
+/// Indent a nested (per-repository) session body under its group header.
+/// Reference `.sidebar-session-group-body.project`: `margin-left:13px` + `padding-left:9px`.
+pub const SESSION_GROUP_INDENT: f32 = 22.0;
+/// Sidebar horizontal padding. The reference `.sidebar-body` uses an 8px inset.
+pub const SIDEBAR_PX: f32 = 8.0;
+/// Height of the sidebar's primary destinations (New chat) and the footer Settings row.
+pub const SIDEBAR_ROW_HEIGHT: f32 = 32.0;
+/// Height of the sidebar's top action strip. The reference uses its 46px toolbar height.
+pub const SIDEBAR_HEADER_HEIGHT: f32 = 46.0;
+/// Radius of a sidebar row / primary-nav item (`--radius-sm` = 10px in the reference).
+pub const SIDEBAR_ROW_RADIUS: f32 = 10.0;
 /// Bottom breathing space under the floating composer.
 pub const COMPOSER_BOTTOM_MARGIN: f32 = 14.0;
 /// Height of the bottom toolbar inside the composer capsule.
@@ -469,6 +490,31 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_geometry_matches_the_reference_shell() {
+        // Values transcribed from the reference sidebar stylesheet; a drift here means
+        // the shell no longer lines up with pi-desktop's column and row metrics.
+        assert_eq!(SIDEBAR_WIDTH, 275.0);
+        assert_eq!(SIDEBAR_WIDTH_MIN, 240.0);
+        assert_eq!(SIDEBAR_WIDTH_MAX, 520.0);
+        assert_eq!(SIDEBAR_PX, 8.0);
+        assert_eq!(SIDEBAR_HEADER_HEIGHT, 46.0);
+        assert_eq!(SIDEBAR_ROW_HEIGHT, 32.0);
+        assert_eq!(SIDEBAR_ROW_RADIUS, 10.0);
+        // `--leading-row` 18px plus 10px of vertical padding.
+        assert_eq!(SESSION_ROW_HEIGHT, 28.0);
+        assert_eq!(SESSION_ROW_GAP, 1.0);
+        // The 20px status gutter plus the 6px trailing pad keeps titles aligned.
+        assert_eq!(SESSION_ROW_STATUS_GUTTER, 20.0);
+        assert_eq!(SESSION_GROUP_INDENT, 22.0);
+        // Checked at compile time so the metrics cannot drift apart silently.
+        const {
+            assert!(SIDEBAR_WIDTH_MIN < SIDEBAR_WIDTH && SIDEBAR_WIDTH < SIDEBAR_WIDTH_MAX);
+            assert!(SESSION_ROW_HEIGHT < SIDEBAR_ROW_HEIGHT);
+            assert!(SESSION_ROW_STATUS_GUTTER + SIDEBAR_PX <= SIDEBAR_WIDTH);
+        }
+    }
 
     #[test]
     fn warm_dark_palette_matches_claude_charcoal_spec() {

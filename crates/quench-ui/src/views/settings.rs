@@ -6,6 +6,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -27,12 +28,32 @@ use crate::icons::Icons;
 use crate::shortcuts::{SHORTCUT_GROUPS, effective_keystroke, pretty_keystroke, shortcuts_in};
 use crate::state::{ConnectionTestState, SettingsTab, UiThemeMode};
 use crate::theme::{
-    CARD_RADIUS, FontScale, ITEM_RADIUS, MODAL_RADIUS, PILL_RADIUS, TEXT_BODY_PX, TEXT_MICRO_PX,
-    TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
+    CARD_RADIUS, FontScale, ITEM_RADIUS, PILL_RADIUS, TEXT_BODY_PX, TEXT_MICRO_PX, TEXT_SMALL_PX,
+    TEXT_UI_PX, ThemeTokens,
 };
 
+/// Width of the settings rail. The reference reserves 275px for it.
+pub const SETTINGS_NAV_WIDTH: f32 = 275.0;
+/// Height of one settings rail row (7px padding around a 13px/1.25 line).
+pub const SETTINGS_ROW_HEIGHT: f32 = 30.0;
+/// Interior padding of the settings content column: `28px 48px 48px 40px`.
+pub const SETTINGS_CONTENT_PAD_TOP: f32 = 28.0;
+/// See [`SETTINGS_CONTENT_PAD_TOP`].
+pub const SETTINGS_CONTENT_PAD_RIGHT: f32 = 48.0;
+/// See [`SETTINGS_CONTENT_PAD_TOP`].
+pub const SETTINGS_CONTENT_PAD_BOTTOM: f32 = 48.0;
+/// See [`SETTINGS_CONTENT_PAD_TOP`].
+pub const SETTINGS_CONTENT_PAD_LEFT: f32 = 40.0;
+/// The reference heading ramp: 28px at weight 560 with -0.03em tracking.
+pub const SETTINGS_TITLE_PX: f32 = 28.0;
+/// Upper bound of the settings dialog (`min(100%, 1080px)`).
+pub const SETTINGS_MAX_WIDTH: f32 = 1080.0;
+/// Upper bound of the settings dialog (`min(100%, 760px)`).
+pub const SETTINGS_MAX_HEIGHT: f32 = 760.0;
+/// Corner radius of the settings dialog (`--radius-lg`).
+pub const SETTINGS_RADIUS: f32 = 18.0;
+
 /// Input entities bound by the Settings modal.
-#[derive(Debug, Clone)]
 pub struct SettingsInputs {
     /// Provider display name.
     pub name: Entity<InputState>,
@@ -338,7 +359,7 @@ pub fn render(
     connection: &ConnectionTestState,
     context_window_tokens: u32,
     auto_compact_ratio: f32,
-    inputs: SettingsInputs,
+    inputs: &SettingsInputs,
     actions: SettingsActions,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -356,17 +377,21 @@ pub fn render(
         SettingsTab::Shortcuts,
         SettingsTab::Tools,
     ];
+    // Mirrors the reference rail: 275px column, 12px inner gutter, 1px gaps
+    // inside a cluster, radius-md rows, and a selected row tinted with the
+    // accent rather than another step of gray.
     let mut nav = div()
         .flex()
         .flex_col()
-        .gap(px(4.0))
-        .w(px(148.0))
-        .flex_none();
+        .gap(px(1.0))
+        .w(px(SETTINGS_NAV_WIDTH))
+        .flex_none()
+        .p(px(10.0));
     for tab in nav_tabs {
         let selected = tab == active_tab;
         let actions_ref = actions.clone();
         let tab_bg = if selected {
-            tokens.hover
+            tokens.accent.opacity(0.12)
         } else {
             tokens.surface
         };
@@ -380,7 +405,10 @@ pub fn render(
             .small()
             .ghost()
             .w_full()
-            .rounded(px(ITEM_RADIUS))
+            .h(px(SETTINGS_ROW_HEIGHT))
+            .justify_start()
+            .rounded(px(CARD_RADIUS))
+            .text_size(px(TEXT_UI_PX))
             .text_color(tab_fg)
             .on_click(move |_, window, cx| {
                 if let Some(action) = &actions_ref.select_tab {
@@ -390,7 +418,7 @@ pub fn render(
         nav = nav.child(
             div()
                 .w_full()
-                .rounded(px(ITEM_RADIUS))
+                .rounded(px(CARD_RADIUS))
                 .bg(tab_bg)
                 .child(btn),
         );
@@ -404,7 +432,7 @@ pub fn render(
             connection,
             context_window_tokens,
             auto_compact_ratio,
-            &inputs,
+            inputs,
             &actions,
             tokens,
         )
@@ -419,10 +447,10 @@ pub fn render(
         )
         .into_any_element(),
         SettingsTab::Editor => {
-            render_editor_tab(locale, &inputs, &actions, tokens).into_any_element()
+            render_editor_tab(locale, inputs, &actions, tokens).into_any_element()
         }
         SettingsTab::Shortcuts => {
-            render_shortcuts_tab(locale, settings, &inputs, &actions, tokens).into_any_element()
+            render_shortcuts_tab(locale, settings, inputs, &actions, tokens).into_any_element()
         }
         SettingsTab::Tools => render_tools_tab(
             locale,
@@ -450,67 +478,157 @@ pub fn render(
             move |_, window, cx| call(&actions.close, window, cx)
         })
         .child(
+            // `surface-in` (reference `@keyframes`): opacity 0→1, translateY 8px→0, scale
+            // 0.98→1 over 200ms on the decelerating curve. `App::reduce_motion` renders the
+            // static end state instead of scheduling frames.
             div()
-                .id("settings-modal")
                 .flex()
-                .flex_col()
-                .gap(px(14.0))
-                .w(px(660.0))
-                .h(px(548.0))
-                .overflow_hidden()
-                .p(px(20.0))
-                .rounded(px(MODAL_RADIUS))
-                .bg(tokens.surface)
-                .border_1()
-                .border_color(tokens.border)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(|_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .pb(px(10.0))
-                        .border_b_1()
-                        .border_color(tokens.border.opacity(0.6))
-                        .child(
-                            Label::new(title)
-                                .text_size(px(16.0))
-                                .text_color(tokens.text_primary),
-                        )
-                        .child({
-                            let actions = actions.clone();
-                            Button::new("settings-close")
-                                .icon(Icons::close(14.0, tokens.text_secondary))
-                                .small()
-                                .ghost()
-                                .tooltip(t(locale, TextKey::CloseTip))
-                                .on_click(move |_, window, cx| call(&actions.close, window, cx))
-                        }),
+                .flex_1()
+                .justify_center()
+                .items_center()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .with_animation(
+                    "settings-surface-in",
+                    crate::motion::surface_in(),
+                    |el, delta| {
+                        el.opacity(crate::motion::fade(delta))
+                            .pt(px(crate::motion::slide_up(
+                                delta,
+                                crate::motion::SURFACE_ENTER_OFFSET,
+                            )))
+                    },
                 )
                 .child(
+                    // Reference `.settings-dialog`: `min(100%, 1080px)` by
+                    // `min(100%, 760px)`, radius-lg, zero padding, and a rail that is
+                    // tonally separated from the content column (no divider rule).
                     div()
+                        .id("settings-modal")
                         .flex()
-                        .flex_row()
-                        .gap(px(18.0))
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .child(nav)
+                        .flex_col()
+                        .w_full()
+                        .max_w(px(SETTINGS_MAX_WIDTH))
+                        .h_full()
+                        .max_h(px(SETTINGS_MAX_HEIGHT))
+                        .m(px(24.0))
+                        .overflow_hidden()
+                        .rounded(px(SETTINGS_RADIUS))
+                        .bg(tokens.surface)
+                        .border_1()
+                        .border_color(tokens.border)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
-                                .id("settings-body-scroll")
                                 .flex()
-                                .flex_col()
+                                .flex_row()
                                 .flex_1()
-                                .min_w(px(0.0))
                                 .min_h(px(0.0))
-                                .overflow_y_scroll()
-                                .child(body),
+                                .child(
+                                    // The rail keeps the dialog's own tone; the reference
+                                    // has no right rule between rail and content.
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_none()
+                                        .w(px(SETTINGS_NAV_WIDTH))
+                                        .h_full()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .h(px(52.0))
+                                                .px(px(18.0))
+                                                .child(
+                                                    Label::new(title)
+                                                        .id("settings-title")
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .text_size(px(TEXT_BODY_PX))
+                                                        .text_color(tokens.text_primary),
+                                                )
+                                                .child({
+                                                    let actions = actions.clone();
+                                                    Button::new("settings-close")
+                                                        .icon(Icons::close(
+                                                            14.0,
+                                                            tokens.text_secondary,
+                                                        ))
+                                                        .small()
+                                                        .ghost()
+                                                        .w(px(28.0))
+                                                        .h(px(28.0))
+                                                        .rounded(px(ITEM_RADIUS))
+                                                        .tooltip(t(locale, TextKey::CloseTip))
+                                                        .on_click(move |_, window, cx| {
+                                                            call(&actions.close, window, cx)
+                                                        })
+                                                }),
+                                        )
+                                        .child(div().flex_1().min_h(px(0.0)).child(nav)),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-body-scroll")
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .min_h(px(0.0))
+                                        .overflow_y_scroll()
+                                        .bg(tokens.surface)
+                                        .pt(px(SETTINGS_CONTENT_PAD_TOP))
+                                        .pr(px(SETTINGS_CONTENT_PAD_RIGHT))
+                                        .pb(px(SETTINGS_CONTENT_PAD_BOTTOM))
+                                        .pl(px(SETTINGS_CONTENT_PAD_LEFT))
+                                        // `.settings-page-header` — 38px accent tile, then the
+                                        // page name and its one-line orientation. The reference
+                                        // gives the header a 28px bottom margin and no top pad of
+                                        // its own; the content pane supplies that padding.
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(14.0))
+                                                .mb(px(28.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_none()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .w(px(38.0))
+                                                        .h(px(38.0))
+                                                        .rounded(px(CARD_RADIUS))
+                                                        .bg(tokens.accent.opacity(0.14))
+                                                        .child(Icons::settings(
+                                                            18.0,
+                                                            tokens.accent,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div().flex().flex_col().gap(px(2.0)).child(
+                                                        Label::new(title)
+                                                            .id("settings-section-title")
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .text_size(px(SETTINGS_TITLE_PX))
+                                                            .text_color(tokens.text_primary),
+                                                    ),
+                                                ),
+                                        )
+                                        .child(body),
+                                ),
                         ),
                 ),
         )
