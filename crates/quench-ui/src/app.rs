@@ -460,6 +460,11 @@ impl QuenchApp {
                 InputEvent::Change => {
                     let query = state.read(cx).value().to_string();
                     this.workbench.set_search_query(query);
+                    // Search the active session's workspace, which is the root the drawer preview
+                    // resolves against. Walking the primary workspace instead would list files an
+                    // isolated worktree session cannot open.
+                    let root = this.workbench.active_workspace_path();
+                    this.workbench.refresh_file_hits(&root);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -2884,7 +2889,8 @@ impl QuenchApp {
         }
         let close_h = weak.clone();
         let select_h = weak.clone();
-        let cmd_h = weak;
+        let cmd_h = weak.clone();
+        let preview_h = weak;
         Some(
             crate::views::search_modal::render(
                 &self.workbench,
@@ -2905,6 +2911,13 @@ impl QuenchApp {
                     run_command: Some(std::rc::Rc::new(move |action, window, cx| {
                         let _ = cmd_h.update(cx, |app, cx| {
                             app.run_command_action(action, window, cx);
+                        });
+                    })),
+                    preview_file: Some(std::rc::Rc::new(move |path, _, cx| {
+                        let _ = preview_h.update(cx, |app, cx| {
+                            app.workbench.close_search();
+                            app.workbench.open_drawer(WorkDrawerTab::Files);
+                            app.open_preview(&path, cx);
                         });
                     })),
                 },

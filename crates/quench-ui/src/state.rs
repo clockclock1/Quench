@@ -1294,6 +1294,14 @@ pub struct OrphanCleanupPrompt {
     pub status: String,
 }
 
+/// Minimum query length before the palette walks the workspace for file hits.
+///
+/// One character matches almost every file, so the section would be noise rather than a shortcut.
+pub const FILE_HIT_MIN_QUERY_CHARS: usize = 2;
+
+/// Files listed in the palette's file section; deeper matches are reachable by typing more.
+pub const FILE_HIT_LIMIT: usize = 8;
+
 /// One repository's slice of the sidebar: the sessions that started from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionGroup<'a> {
@@ -2000,6 +2008,9 @@ pub struct WorkbenchState {
     pub search_open: bool,
     /// Current query inside the Search & Command Palette modal.
     pub search_query: String,
+    /// Workspace files matching [`Self::search_query`], freshened by
+    /// [`Self::refresh_file_hits`] on every keystroke.
+    pub file_hits: Vec<String>,
     /// Whether the `F1` keyboard-shortcut cheat sheet is open.
     pub shortcuts_open: bool,
     /// Whether the top-right Context Usage Inspector popover is open.
@@ -2085,6 +2096,7 @@ impl WorkbenchState {
             model_menu_open: false,
             search_open: false,
             search_query: String::new(),
+            file_hits: Vec::new(),
             shortcuts_open: false,
             context_inspector_open: false,
             copied_code_key: None,
@@ -2956,6 +2968,24 @@ impl WorkbenchState {
         self.search_query = query.into();
     }
 
+    /// Recomputes [`Self::file_hits`] for the current query against `root`.
+    ///
+    /// The filesystem walk lives in `quench_core::filesearch`, which bounds both depth and the
+    /// number of visited entries, so a keystroke inside a huge repository cannot stall the shell.
+    /// A query shorter than [`FILE_HIT_MIN_QUERY_CHARS`] skips the walk entirely: one letter would
+    /// match nearly every file and the section would only push the real results off-screen. Errors
+    /// (a missing workspace, an unreadable root) clear the list rather than surfacing a notice, since
+    /// a transient walk failure must not interrupt typing.
+    pub fn refresh_file_hits(&mut self, root: &Path) {
+        let query = self.search_query.trim().to_string();
+        if query.chars().count() < FILE_HIT_MIN_QUERY_CHARS {
+            self.file_hits.clear();
+            return;
+        }
+        self.file_hits =
+            quench_core::find_file_paths(root, &query, FILE_HIT_LIMIT).unwrap_or_default();
+    }
+
     /// Filters sessions by case-insensitive title or workspace path substring.
     pub fn filter_sessions(&self, query: &str) -> Vec<&SessionMeta> {
         let needle = query.trim().to_ascii_lowercase();
@@ -3711,6 +3741,27 @@ mod tests {
         let mut meta = SessionMeta::new(id, "t", workspace, "m");
         meta.updated_at_ms = updated_at_ms;
         meta
+    }
+
+    #[test]
+    fn file_hits_need_a_query_long_enough_to_be_useful() {
+        let mut workbench = WorkbenchState::new("C:/alpha", "m");
+        workbench.file_hits = vec!["stale.rs".to_string()];
+
+        // A single character would match nearly every file, so the stale list is cleared rather
+        // than grown.
+        workbench.set_search_query("a");
+        workbench.refresh_file_hits(Path::new("C:/definitely/missing"));
+        assert!(workbench.file_hits.is_empty());
+    }
+
+    #[test]
+    fn file_hits_survive_an_unreadable_workspace() {
+        let mut workbench = WorkbenchState::new("C:/alpha", "m");
+        workbench.set_search_query("lib");
+        // A walk failure must not interrupt typing: it just yields no hits.
+        workbench.refresh_file_hits(Path::new("C:/definitely/missing"));
+        assert!(workbench.file_hits.is_empty());
     }
 
     #[test]

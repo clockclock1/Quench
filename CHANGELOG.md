@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Workspace file hits in the command palette** — `Ctrl+K` now lists up to eight matching workspace files above conversations. `quench_core::filesearch` walks the tree with a bounded depth and node budget, skips build and VCS directories, and scores a basename hit above a path-only hit. The walk is rooted at the *active session's* workspace, so the files it offers are exactly the ones the drawer preview can resolve — an isolated worktree no longer lists files it cannot open.
+- **Theme renderer command** — `render.renderer` in `theme.json` is an argv template (`{path}` / `{line}`) that `quench_tools::render` resolves for markdown and HTML-family files, letting a local `pandoc`-style toolchain render the fonts and HTML that GPUI's own preview cannot.
 - **Sessions grouped by repository** — the sidebar buckets its list by `primary_workspace`, so every worktree of one repository sits under a single heading instead of each worktree claiming its own. The pinned band keeps one flat heading; recents gain a per-repository heading below it. Within a group the existing newest-first, workers-under-parent order is preserved, and groups themselves are ordered by their most recent session.
 - **Second LLM protocol**: native Anthropic Messages provider (`AnthropicProvider`, `AnthropicStreamParser`) selected through `ProviderKind` and a single `llm::provider_for` constructor.
 - **Model capability catalog** (`models.rs`): 28 known models, `context_window_or` may only narrow the configured window, plus vision/reasoning gates.

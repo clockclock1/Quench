@@ -26,6 +26,7 @@ use crate::theme::{
 type VoidHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 type SessionHandler = Rc<dyn Fn(SessionId, &mut Window, &mut App)>;
 type CommandHandler = Rc<dyn Fn(CommandAction, &mut Window, &mut App)>;
+type PathHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 /// Actions emitted by the `Ctrl+K` Search & Command Palette modal.
 #[derive(Clone, Default)]
@@ -33,6 +34,8 @@ pub struct SearchModalActions {
     pub close: Option<VoidHandler>,
     pub select_session: Option<SessionHandler>,
     pub run_command: Option<CommandHandler>,
+    /// Opens the read-only drawer preview for a workspace-relative path.
+    pub preview_file: Option<PathHandler>,
 }
 
 /// Renders the centered 560px Search & Command Palette modal over a dark scrim.
@@ -136,6 +139,61 @@ pub fn render(
                             && let Some(cb) = &actions_ref.run_command
                         {
                             cb(action, window, cx);
+                        }
+                    }),
+            );
+        }
+    }
+
+    if !workbench.file_hits.is_empty() {
+        body = body.child(section_label(
+            "files",
+            t(locale, TextKey::FilesSection),
+            tokens,
+        ));
+        for (idx, hit) in workbench.file_hits.iter().enumerate() {
+            let actions_ref = actions.clone();
+            let open_path = hit.clone();
+            let hover_bg = tokens.hover;
+            // Split the row so the basename stays readable and the directory fades behind it.
+            let (dir, name) = match hit.rfind('/') {
+                Some(at) => (&hit[..at], &hit[at + 1..]),
+                None => ("", hit.as_str()),
+            };
+            body = body.child(
+                div()
+                    .id(SharedString::from(format!("palette-file-{idx}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .child(Icons::file(13.0, tokens.text_secondary))
+                    .child(
+                        div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                            Label::new(SharedString::from(name.to_string()))
+                                .id(SharedString::from(format!("palette-file-name-{idx}")))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_UI_PX))
+                                .text_color(tokens.text_primary),
+                        ),
+                    )
+                    .children((!dir.is_empty()).then(|| {
+                        Label::new(SharedString::from(dir.to_string()))
+                            .id(SharedString::from(format!("palette-file-dir-{idx}")))
+                            .whitespace_nowrap()
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted)
+                    }))
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &actions_ref.preview_file {
+                            cb(open_path.clone(), window, cx);
                         }
                     }),
             );
@@ -318,7 +376,8 @@ pub fn render(
 }
 
 fn body_is_empty(locale: Locale, workbench: &WorkbenchState, query: &str) -> bool {
-    workbench.filter_sessions(query).is_empty()
+    workbench.file_hits.is_empty()
+        && workbench.filter_sessions(query).is_empty()
         && WorkbenchState::filter_commands_for_locale(locale, query, workbench.worktree_available)
             .is_empty()
 }

@@ -9,6 +9,7 @@ pub mod error;
 pub mod mcp;
 pub mod plugins;
 pub mod registry;
+pub mod render;
 pub mod sandbox;
 pub mod tool;
 pub mod worktree;
@@ -49,6 +50,10 @@ pub use plugins::{
 };
 
 pub use registry::ToolRegistry;
+pub use render::{
+    PLACEHOLDER_LINE, PLACEHOLDER_PATH, RENDERABLE_EXTENSIONS, ThemeRenderCommand, expand_template,
+    is_renderable, renderer_for, spawn_renderer,
+};
 pub use sandbox::{
     WORKSPACE_PREVIEW_MAX_BYTES, WORKSPACE_PREVIEW_MAX_IMAGE_BYTES, WorkspacePreview,
     WorkspaceRoot, list_workspace_files, preview_image_mime, read_workspace_preview,

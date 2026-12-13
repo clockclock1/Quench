@@ -7,6 +7,7 @@ pub mod config;
 pub mod conversation;
 pub mod error;
 pub mod event;
+pub mod filesearch;
 pub mod import;
 pub mod instructions;
 pub mod llm;
@@ -36,6 +37,10 @@ pub use conversation::{Conversation, Message, Role, ToolCall};
 pub use error::{CoreError, LlmError};
 pub use event::{
     AgentEvent, AgentState, ApprovalDecision, ApprovalKind, ApprovalRequest, TurnId, UserCommand,
+};
+pub use filesearch::{
+    FILE_SEARCH_MAX_DEPTH, FILE_SEARCH_MAX_HITS, FILE_SEARCH_MAX_NODES, FILE_SEARCH_SKIP_DIRS,
+    FileHit, find_file_paths, find_files,
 };
 pub use import::{
     ImportedTranscript, MAX_IMPORTED_TITLE_CHARS, TranscriptFormat, import_transcript,
