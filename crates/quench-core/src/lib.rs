@@ -1,7 +1,7 @@
 //! Quench core: the agent state machine, conversation context and the streaming LLM client.
 //!
 //! This crate is GUI-free by design (see `AGENTS.md`): the desktop shell lives in `quench-ui`.
-
+pub mod browser;
 pub mod compaction;
 pub mod config;
 pub mod conversation;
@@ -22,6 +22,11 @@ pub mod settings;
 pub mod subagent;
 pub mod worktree;
 
+pub use browser::{
+    BrowserAddressError, BrowserHistory, BrowserHostRect, DEFAULT_BROWSER_SCHEME,
+    MAX_BROWSER_ADDRESS_CHARS, MIN_BROWSER_HOST_EDGE_PX, browser_host_rect,
+    normalize_browser_address,
+};
 pub use compaction::{
     CompactionOutcome, ContextBudget, DEFAULT_KEEP_RECENT_TURNS, MAX_ROLLING_SUMMARY_CHARS,
     carry_summary_forward, compact_conversation, estimate_context_budget, estimate_message_tokens,

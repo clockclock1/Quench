@@ -43,8 +43,8 @@ use crate::state::{
     matching_slash_commands_for_locale, session_touched_files, welcome_suggestions_for_locale,
 };
 use crate::theme::{
-    FontScale, PILL_RADIUS, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens, WELCOME_MAX_WIDTH,
-    apply_to_gpui,
+    DRAWER_WIDTH, FontScale, PILL_RADIUS, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens,
+    WELCOME_MAX_WIDTH, apply_to_gpui,
 };
 use crate::views::composer::{ComposerActions, ComposerIntent, ComposerProps};
 use crate::views::context_popover::ContextPopoverActions;
@@ -103,6 +103,29 @@ pub(crate) const MAX_PENDING_IMAGES: usize = 6;
 /// `flex_shrink_0`), so it degrades to icon-only chips once the conversation
 /// column falls below this width.
 const COMPOSER_COMPACT_WIDTH: f32 = 900.0;
+
+/// The platform window handle of `window`, used to parent the WebView2 host.
+fn window_parent_hwnd(window: &Window) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let native: &dyn HasWindowHandle = window;
+        if let Ok(handle) = native.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            return Some(win32.hwnd.get());
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+/// Top edge of the embedded browser page inside the drawer, below the tab strip and address bar.
+const BROWSER_PANEL_TOP_PX: f32 = 116.0;
 
 /// Width actually available to the conversation column: the viewport minus the
 /// sidebar and the work drawer when they are open.
@@ -346,6 +369,8 @@ pub struct QuenchApp {
     settings_inputs: SettingsInputs,
     /// Commit message used by the worktree merge panel.
     commit_message_input: Entity<InputState>,
+    /// Address bar of the embedded browser panel.
+    browser_address_input: Entity<InputState>,
     /// Focus target for the root view (receives `Esc` and shortcuts).
     focus_handle: FocusHandle,
     /// Kept alive so the composer keeps forwarding `Enter` presses.
@@ -354,6 +379,8 @@ pub struct QuenchApp {
     _search_subscription: Subscription,
     /// Kept alive so the sidebar filter narrows the session list live.
     _filter_subscription: Subscription,
+    /// Kept alive so `Enter` in the browser address bar navigates.
+    _browser_subscription: Subscription,
     /// Kept alive so the composer autocomplete panel owns arrow/Tab/Enter/Esc keys.
     _key_interceptor: Subscription,
     /// Index of the idle composer placeholder hint currently shown.
@@ -448,11 +475,27 @@ impl QuenchApp {
         let settings_inputs = SettingsInputs::new(window, cx);
         let commit_message_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t(locale, TextKey::CommitMessage)));
+        let browser_address_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t(locale, TextKey::BrowserTabHint)));
         let focus_handle = cx.focus_handle();
         let composer_subscription =
             crate::views::composer::subscribe(&textarea, window, cx, |this, intent, cx| {
                 this.handle_composer_intent(intent, cx);
             });
+        // The address bar has no per-key hook of its own: `PressEnter` arrives as an input event.
+        let browser_subscription = cx.subscribe_in(
+            &browser_address_input,
+            window,
+            |this: &mut Self, state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let typed = state.read(cx).value().to_string();
+                    if !typed.trim().is_empty() {
+                        let parent = window_parent_hwnd(window);
+                        this.navigate_browser(&typed, parent, cx);
+                    }
+                }
+            },
+        );
         let search_subscription = cx.subscribe_in(
             &search_input,
             window,
@@ -501,11 +544,13 @@ impl QuenchApp {
             filter_input,
             settings_inputs,
             commit_message_input,
+            browser_address_input,
             focus_handle,
             _composer_subscription: composer_subscription,
             _search_subscription: search_subscription,
             _filter_subscription: filter_subscription,
             _key_interceptor: key_interceptor,
+            _browser_subscription: browser_subscription,
             pump: None,
             rendered_items: 0,
             startup_error,
@@ -2090,8 +2135,96 @@ impl QuenchApp {
     fn close_preview(&mut self, cx: &mut Context<Self>) {
         self.workbench.close_preview();
         cx.notify();
+        cx.notify();
+    }
+    /// Loads an address in the embedded browser panel, opening the drawer on its tab.
+    fn navigate_browser(&mut self, address: &str, parent: Option<isize>, cx: &mut Context<Self>) {
+        self.workbench.browser_address = address.to_string();
+        self.workbench.open_drawer(WorkDrawerTab::Browser);
+        match self.workbench.submit_browser_address() {
+            Some(url) => {
+                self.dispatch(
+                    BridgeCommand::BrowserNavigate {
+                        address: url,
+                        parent,
+                    },
+                    cx,
+                );
+                self.sync_browser_visibility(cx);
+            }
+            None => {
+                let message = self
+                    .workbench
+                    .browser_error
+                    .clone()
+                    .unwrap_or_else(|| "unsupported browser address".to_string());
+                self.notify_error_text(message, cx);
+            }
+        }
+        cx.notify();
     }
 
+    /// Moves the embedded browser back (`-1`), forward (`1`) or reloads it (`0`).
+    fn browser_step(&mut self, delta: i32, _window: &mut Window, cx: &mut Context<Self>) {
+        let target = match delta {
+            -1 => self.workbench.browser_back(),
+            1 => self.workbench.browser_forward(),
+            _ => self.workbench.browser_current.clone(),
+        };
+        if delta == 0 {
+            self.dispatch(BridgeCommand::BrowserReload, cx);
+        } else if let Some(url) = target {
+            self.dispatch(
+                BridgeCommand::BrowserNavigate {
+                    address: url,
+                    parent: None,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Shows the embedded page only while its drawer tab is on screen.
+    fn sync_browser_visibility(&mut self, cx: &mut Context<Self>) {
+        let visible = self.workbench.browser_panel_visible();
+        self.dispatch(BridgeCommand::BrowserSetVisible { visible }, cx);
+    }
+    /// Pushes the panel's on-screen rectangle to the WebView2 host.
+    ///
+    /// The host is a child of the GPUI window, so its coordinates are content-relative: the top
+    /// left of the reading column is `DRAWER_WIDTH` from the right edge of the window's content
+    /// box, directly under the header strip.
+    fn sync_browser_bounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.workbench.browser_panel_visible() {
+            return;
+        }
+        if self.workbench.browser_host_hwnd == 0 {
+            return;
+        }
+        let size = window.bounds().size;
+        let width = f32::from(size.width);
+        let height = f32::from(size.height);
+        let panel = f32::from(px(DRAWER_WIDTH));
+        if width <= panel {
+            return;
+        }
+        // Below the title bar and the drawer header (tab row + padding).
+        let y = BROWSER_PANEL_TOP_PX as i32;
+        let panel_height = (height as i32 - y).max(0);
+        if panel_height <= 0 {
+            return;
+        }
+        self.dispatch(
+            BridgeCommand::BrowserSetBounds {
+                x: (width - panel) as i32,
+                y,
+                width: panel as i32,
+                height: panel_height,
+            },
+            cx,
+        );
+    }
     fn toggle_timeline_item(&mut self, key: TimelineToggleKey, cx: &mut Context<Self>) {
         let Some(state) = self.workbench.active_state_mut() else {
             return;
@@ -2875,6 +3008,22 @@ impl QuenchApp {
             close_preview: Some(callback(weak.clone(), |app, _window, cx| {
                 app.close_preview(cx);
             })),
+            browser_navigate: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |address: String, window: &mut Window, cx: &mut App| {
+                    let parent = window_parent_hwnd(window);
+                    let _ = weak.update(cx, |app, cx| app.navigate_browser(&address, parent, cx));
+                }
+            })),
+            browser_back: Some(callback(weak.clone(), |app, window, cx| {
+                app.browser_step(-1, window, cx);
+            })),
+            browser_forward: Some(callback(weak.clone(), |app, window, cx| {
+                app.browser_step(1, window, cx);
+            })),
+            browser_reload: Some(callback(weak.clone(), |app, window, cx| {
+                app.browser_step(0, window, cx);
+            })),
         }
     }
 
@@ -3080,6 +3229,7 @@ impl QuenchApp {
                 self.workbench.preview_path.clone(),
                 self.workbench.preview.clone(),
                 self.commit_message_input.clone(),
+                self.browser_address_input.clone(),
                 self.worktree_actions(weak),
                 tokens,
             )
@@ -3102,6 +3252,13 @@ impl Render for QuenchApp {
             self.pending_placeholder_sync = false;
             self.sync_input_placeholders(window, cx);
         }
+        if let Some(current) = self.workbench.browser_current.clone() {
+            let input = self.browser_address_input.clone();
+            if input.read(cx).value().trim() != current.trim() {
+                input.update(cx, |state, cx| state.set_value(current, window, cx));
+            }
+        }
+        self.sync_browser_bounds(window, cx);
         if self.pending_settings_sync && self.workbench.settings_open {
             self.pending_settings_sync = false;
             self.load_settings_fields(window, cx);

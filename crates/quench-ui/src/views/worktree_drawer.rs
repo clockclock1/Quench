@@ -165,6 +165,7 @@ type StrategyHandler = Rc<dyn Fn(MergeStrategy, &mut Window, &mut App)>;
 type TabHandler = Rc<dyn Fn(WorkDrawerTab, &mut Window, &mut App)>;
 type OpenHandler = Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
 type PreviewHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type BrowserHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 /// Actions emitted by the right Worktree & Files inspector drawer.
 #[derive(Clone, Default)]
@@ -184,6 +185,14 @@ pub struct WorktreePanelActions {
     pub preview_file: Option<PreviewHandler>,
     /// Closes the read-only preview.
     pub close_preview: Option<Handler>,
+    /// Load an address typed into the browser panel.
+    pub browser_navigate: Option<BrowserHandler>,
+    /// Move the browser panel back one entry.
+    pub browser_back: Option<Handler>,
+    /// Move the browser panel forward one entry.
+    pub browser_forward: Option<Handler>,
+    /// Reload the current page.
+    pub browser_reload: Option<Handler>,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -203,6 +212,7 @@ pub fn render(
     preview_path: Option<String>,
     preview: Option<PreviewState>,
     commit_message: Entity<InputState>,
+    browser_address: Entity<InputState>,
     actions: WorktreePanelActions,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -233,6 +243,7 @@ pub fn render(
                 .bg(tokens.surface_deep)
                 .child(drawer_tab_button(
                     WorkDrawerTab::Worktree,
+                    "drawer-tab-worktree",
                     {
                         let base = i18n::t(locale, TextKey::WorktreeTab);
                         if wt_count > 0 {
@@ -247,6 +258,7 @@ pub fn render(
                 ))
                 .child(drawer_tab_button(
                     WorkDrawerTab::Files,
+                    "drawer-tab-files",
                     {
                         let base = i18n::t(locale, TextKey::FilesTab);
                         if files_count > 0 {
@@ -256,6 +268,14 @@ pub fn render(
                         }
                     },
                     active_tab == WorkDrawerTab::Files,
+                    &actions,
+                    tokens,
+                ))
+                .child(drawer_tab_button(
+                    WorkDrawerTab::Browser,
+                    "drawer-tab-browser",
+                    i18n::t(locale, TextKey::BrowserTab).to_string(),
+                    active_tab == WorkDrawerTab::Browser,
                     &actions,
                     tokens,
                 )),
@@ -286,6 +306,9 @@ pub fn render(
             tokens,
         )
         .into_any_element(),
+        WorkDrawerTab::Browser => {
+            render_browser_tab(locale, browser_address, &actions, tokens).into_any_element()
+        }
     };
 
     div()
@@ -306,6 +329,7 @@ pub fn render(
 
 fn drawer_tab_button(
     tab: WorkDrawerTab,
+    id: &'static str,
     label: String,
     selected: bool,
     actions: &Rc<WorktreePanelActions>,
@@ -324,7 +348,7 @@ fn drawer_tab_button(
     };
     let hover_bg = tokens.hover;
     div()
-        .id(SharedString::from(format!("drawer-tab-{:?}", tab)))
+        .id(id)
         .flex()
         .flex_row()
         .items_center()
@@ -343,12 +367,111 @@ fn drawer_tab_button(
         .child(match tab {
             WorkDrawerTab::Worktree => Icons::branch(12.0, fg),
             WorkDrawerTab::Files => Icons::files(12.0, fg),
+            WorkDrawerTab::Browser => Icons::globe(12.0, fg),
         })
         .child(
             Label::new(SharedString::from(label))
-                .id(SharedString::from(format!("drawer-tab-label-{tab:?}")))
+                .id(SharedString::from(format!("{id}-label")))
                 .text_size(px(TEXT_SMALL_PX))
                 .text_color(fg),
+        )
+}
+
+/// Draws the browser tab body.
+///
+/// The page itself is a native WebView2 child window the app positions over this area, so the
+/// element only reserves that space and shows the hint text underneath it.
+fn render_browser_tab(
+    locale: Locale,
+    address: Entity<InputState>,
+    actions: &Rc<WorktreePanelActions>,
+    _tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let forward = actions.clone();
+    let reload = actions.clone();
+    let go = actions.clone();
+    let back = actions.clone();
+    let submit = actions.clone();
+    let address_go = address.clone();
+
+    div()
+        .id("drawer-browser-body")
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .w_full()
+        .h_full()
+        .child(
+            div()
+                .id("drawer-browser-address")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .w_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(Input::new(&address))
+                        .on_key_down({
+                            let submit = submit.clone();
+                            move |event: &gpui_kit::KeyDownEvent, window, cx| {
+                                if event.keystroke.key != "enter" {
+                                    return;
+                                }
+                                if let Some(cb) = &submit.browser_navigate {
+                                    let typed = address.read(cx).value().to_string();
+                                    if !typed.trim().is_empty() {
+                                        cb(typed, window, cx);
+                                    }
+                                }
+                            }
+                        }),
+                ),
+        )
+        .child(div().flex_1().w_full())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    Button::new("drawer-browser-back")
+                        .label(i18n::t(locale, TextKey::BrowserBack).to_string())
+                        .small()
+                        .ghost()
+                        .on_click(move |_, window, cx| call(&back.browser_back, window, cx)),
+                )
+                .child(
+                    Button::new("drawer-browser-forward")
+                        .label(i18n::t(locale, TextKey::BrowserForward).to_string())
+                        .small()
+                        .ghost()
+                        .on_click(move |_, window, cx| call(&forward.browser_forward, window, cx)),
+                )
+                .child(
+                    Button::new("drawer-browser-reload")
+                        .label(i18n::t(locale, TextKey::BrowserReload).to_string())
+                        .small()
+                        .ghost()
+                        .on_click(move |_, window, cx| call(&reload.browser_reload, window, cx)),
+                )
+                .child(
+                    Button::new("drawer-browser-go")
+                        .label(i18n::t(locale, TextKey::BrowserOpen).to_string())
+                        .small()
+                        .on_click(move |_, window, cx| {
+                            let url = address_go.read(cx).value().to_string();
+                            if url.trim().is_empty() {
+                                return;
+                            }
+                            if let Some(navigate) = go.browser_navigate.as_ref() {
+                                navigate(url, window, cx);
+                            }
+                        }),
+                ),
         )
 }
 

@@ -1478,6 +1478,8 @@ pub enum WorkDrawerTab {
     Worktree,
     /// Files read, edited or created during the active session.
     Files,
+    /// Embedded WebView2 browser panel (Windows only; elsewhere the system browser opens).
+    Browser,
 }
 
 impl WorkDrawerTab {
@@ -1486,10 +1488,10 @@ impl WorkDrawerTab {
         match self {
             Self::Worktree => "Worktree",
             Self::Files => "Files",
+            Self::Browser => "Browser",
         }
     }
 }
-
 /// Welcome screen quick-start prompt chips (clicking inserts into composer).
 pub const WELCOME_SUGGESTIONS: [&str; 3] = [
     "Explain this codebase",
@@ -1948,6 +1950,18 @@ pub struct WorkbenchState {
     pub preview_path: Option<String>,
     /// Load state of [`Self::preview_path`].
     pub preview: Option<PreviewState>,
+    /// Native handle of the running browser host window, `0` before it starts.
+    pub browser_host_hwnd: isize,
+    /// Address typed into the embedded browser panel.
+    pub browser_address: String,
+    /// Last address the panel actually loaded successfully.
+    pub browser_current: Option<String>,
+    /// Back/forward history of the embedded browser panel.
+    pub browser_history: quench_core::browser::BrowserHistory,
+    /// Why the browser panel failed to start or load, if it did.
+    pub browser_error: Option<String>,
+    /// Untranslated error the browser panel reported, kept for the next toast.
+    pub browser_pending_message: Option<String>,
     /// Whether the plan-artifact panel is on screen.
     pub plans_open: bool,
     /// Plan artifacts found in the active workspace, newest first.
@@ -2055,6 +2069,12 @@ impl WorkbenchState {
             default_model: default_model.into(),
             sidebar_collapsed: false,
             worktree_available: false,
+            browser_address: String::new(),
+            browser_current: None,
+            browser_error: None,
+            browser_host_hwnd: 0,
+            browser_history: quench_core::browser::BrowserHistory::new(),
+            browser_pending_message: None,
             settings: AppSettings::default(),
             settings_open: false,
             settings_onboarding: false,
@@ -2767,6 +2787,47 @@ impl WorkbenchState {
             }
         }
     }
+    /// Records a browser address typed by the user and normalizes it for loading.
+    ///
+    /// Returns the URL the host should load, or an error message stored in
+    /// [`Self::browser_error`] when the input is not a loadable address.
+    pub fn submit_browser_address(&mut self) -> Option<String> {
+        let raw = self.browser_address.trim().to_string();
+        match quench_core::browser::normalize_browser_address(&raw) {
+            Ok(url) => {
+                self.browser_error = None;
+                self.browser_current = Some(url.clone());
+                self.browser_history.push(url.clone());
+                self.browser_address = url.clone();
+                Some(url)
+            }
+            Err(error) => {
+                self.browser_error = Some(error.to_string());
+                None
+            }
+        }
+    }
+
+    /// Moves the browser panel back one entry, returning the URL to load.
+    pub fn browser_back(&mut self) -> Option<String> {
+        let url = self.browser_history.back()?.to_string();
+        self.browser_current = Some(url.clone());
+        self.browser_address = url.clone();
+        Some(url)
+    }
+
+    /// Moves the browser panel forward one entry, returning the URL to load.
+    pub fn browser_forward(&mut self) -> Option<String> {
+        let url = self.browser_history.forward()?.to_string();
+        self.browser_current = Some(url.clone());
+        self.browser_address = url.clone();
+        Some(url)
+    }
+
+    /// Whether the drawer currently shows the embedded browser panel.
+    pub fn browser_panel_visible(&self) -> bool {
+        self.drawer_open && self.drawer_tab == WorkDrawerTab::Browser
+    }
 
     /// Opens the right drawer on a specific tab.
     pub fn open_drawer(&mut self, tab: WorkDrawerTab) {
@@ -3236,6 +3297,20 @@ impl WorkbenchState {
     /// Reduces one bridge event, keeping background sessions out of the active timeline.
     pub fn apply_bridge_event(&mut self, event: BridgeEvent) -> WorkbenchEffect {
         match event {
+            BridgeEvent::BrowserStarted { hwnd } => {
+                self.browser_host_hwnd = hwnd;
+                self.browser_error = None;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::BrowserLoaded { address } => {
+                self.browser_current = Some(address);
+                self.browser_error = None;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::BrowserFailed { message } => {
+                self.browser_error = Some(message);
+                WorkbenchEffect::REPAINT
+            }
             BridgeEvent::SessionsLoaded { sessions } => {
                 self.sessions = sessions;
                 if let Some(active) = self.active_session_id.clone()

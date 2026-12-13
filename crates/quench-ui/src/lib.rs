@@ -12,6 +12,10 @@
 pub mod app;
 pub mod attachments;
 pub mod bridge;
+#[cfg(windows)]
+pub mod browser_host;
+#[cfg(not(windows))]
+pub mod browser_host;
 pub mod i18n;
 pub mod icons;
 pub mod shortcuts;

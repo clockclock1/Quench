@@ -190,12 +190,48 @@ pub enum BridgeCommand {
     },
     /// Stop every session and leave the background thread.
     Shutdown,
+    /// Start the embedded browser host, or navigate it when it is already running.
+    /// Start the embedded browser host, or navigate it when it is already running.
+    BrowserNavigate {
+        /// Absolute `http(s)` address to load.
+        address: String,
+        /// Parent window the host becomes a child of, when the panel already knows it.
+        parent: Option<isize>,
+    },
+    /// Reload whatever the embedded browser currently shows.
+    BrowserReload,
+    /// Move the embedded browser back one history entry.
+    BrowserBack,
+    /// Move the embedded browser forward one history entry.
+    BrowserForward,
+    /// Show or hide the embedded browser.
+    BrowserSetVisible {
+        /// `true` to show the page, `false` to leave it hidden behind other UI.
+        visible: bool,
+    },
+    /// Re-parent the embedded browser under a new native window handle.
+    BrowserReparent {
+        /// Parent window handle, as `isize` so the command stays `Send` on every platform.
+        parent: isize,
+    },
+    /// Move and resize the embedded browser inside its parent client area.
+    BrowserSetBounds {
+        /// Left edge in parent-client pixels.
+        x: i32,
+        /// Top edge in parent-client pixels.
+        y: i32,
+        /// Width in pixels.
+        width: i32,
+        /// Height in pixels.
+        height: i32,
+    },
+    /// Destroy the embedded browser and release its `msedgewebview2.exe` processes.
+    BrowserClose,
 }
 
 /// Events the background thread sends to the GPUI layer.
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
-    /// Result of [`BridgeCommand::LoadSessions`] (newest first).
     SessionsLoaded {
         /// Persisted sessions.
         sessions: Vec<SessionMeta>,
@@ -339,6 +375,21 @@ pub enum BridgeEvent {
         session_id: SessionId,
         /// Forwarded event.
         event: AgentEvent,
+    },
+    /// The embedded browser host was created; `hwnd` is its fake-parent window.
+    BrowserStarted {
+        /// Native handle of the host window, as `isize` for platform neutrality.
+        hwnd: isize,
+    },
+    /// An address was handed to the embedded browser.
+    BrowserLoaded {
+        /// The address that was requested.
+        address: String,
+    },
+    /// The embedded browser could not start or rejected the address.
+    BrowserFailed {
+        /// Human-readable reason.
+        message: String,
     },
     /// Result of [`BridgeCommand::ListWorkspaceFiles`].
     WorkspaceFilesListed {
@@ -580,6 +631,8 @@ fn run_background_thread(
             mcp_configs: Vec::new(),
             mcp_plugin_configs: Vec::new(),
             connected_mcp: Vec::new(),
+            browser: None,
+            browser_parent: 0,
         };
         let stop = async move {
             let _ = stop_rx.await;
@@ -639,6 +692,7 @@ struct Worker {
     editor_command: Option<String>,
     events: UnboundedSender<BridgeEvent>,
     sessions: HashMap<SessionId, RunningSession>,
+
     /// MCP tools connected once for the whole app; shared by every session runtime.
     mcp: McpToolSet,
     /// MCP servers declared in the settings file, kept so a reconnect can re-merge them.
@@ -647,6 +701,10 @@ struct Worker {
     mcp_plugin_configs: Vec<McpServerConfig>,
     /// The exact list currently connected, used to skip redundant reconnects.
     connected_mcp: Vec<McpServerConfig>,
+    /// The embedded browser host, started on demand and dropped when the app exits.
+    browser: Option<crate::browser_host::BrowserHost>,
+    /// HWND of the GPUI window the browser host is parented to, or `0`.
+    browser_parent: isize,
 }
 
 /// Loads the MCP servers contributed by the plugins visible to `workspace`.
@@ -665,6 +723,91 @@ impl Worker {
     fn emit(&self, event: BridgeEvent) {
         if self.events.send(event).is_err() {
             tracing::debug!("bridge event stream is closed");
+        }
+    }
+
+    /// The remembered parent HWND as an `Option`, absent while the frontend has not reported one.
+    fn browser_parent_opt(&self) -> Option<isize> {
+        (self.browser_parent != 0).then_some(self.browser_parent)
+    }
+
+    /// Ensures the embedded browser host exists and loads `address` in it.
+    fn browser_navigate(&mut self, address: String, parent: Option<isize>) {
+        let url = match quench_core::browser::normalize_browser_address(&address) {
+            Ok(url) => url,
+            Err(error) => {
+                self.emit(BridgeEvent::BrowserFailed {
+                    message: error.to_string(),
+                });
+                return;
+            }
+        };
+        if self.browser.is_none() {
+            match crate::browser_host::BrowserHost::spawn(&url) {
+                Ok(host) => {
+                    let hwnd = host.hwnd();
+                    if let Some(parent) = parent {
+                        host.reparent(parent);
+                    }
+                    self.browser = Some(host);
+                    self.emit(BridgeEvent::BrowserStarted { hwnd });
+                }
+                Err(message) => {
+                    self.emit(BridgeEvent::BrowserFailed { message });
+                    return;
+                }
+            }
+        } else if let Some(host) = self.browser.as_ref() {
+            if let Some(parent) = parent {
+                host.reparent(parent);
+            }
+            host.navigate(url);
+        }
+        self.emit(BridgeEvent::BrowserLoaded { address });
+    }
+
+    /// Reloads the page currently shown by the embedded browser.
+    fn browser_reload(&mut self) {
+        if let Some(host) = self.browser.as_ref() {
+            host.reload();
+        }
+    }
+
+    /// Moves the embedded browser history; the panel keeps the authoritative cursor.
+    fn browser_go(&mut self, delta: i32) {
+        tracing::debug!(delta, "embedded browser history move requested");
+    }
+
+    /// Shows or hides the embedded browser without destroying it.
+    fn browser_set_visible(&mut self, visible: bool) {
+        if let Some(host) = self.browser.as_ref() {
+            host.set_visible(visible);
+        }
+    }
+
+    /// Re-parents the embedded browser under the app window.
+    fn browser_reparent(&mut self, parent: isize) {
+        if let Some(host) = self.browser.as_ref() {
+            host.reparent(parent);
+        }
+    }
+
+    /// Moves and resizes the embedded browser inside its parent.
+    fn browser_set_bounds(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        if let Some(host) = self.browser.as_ref() {
+            host.set_bounds(crate::browser_host::HostRect {
+                x,
+                y,
+                width,
+                height,
+            });
+        }
+    }
+
+    /// Destroys the embedded browser and its WebView2 processes.
+    fn browser_close(&mut self) {
+        if self.browser.take().is_some() {
+            tracing::debug!("embedded browser host released");
         }
     }
 
@@ -711,6 +854,24 @@ impl Worker {
                 self.query_worktree_diff(session_id).await;
             }
             BridgeCommand::OpenInEditor { path, line } => self.open_in_editor(path, line).await,
+            BridgeCommand::BrowserNavigate { address, parent } => {
+                if let Some(parent) = parent {
+                    self.browser_parent = parent;
+                }
+                self.browser_navigate(address, self.browser_parent_opt());
+            }
+            BridgeCommand::BrowserReload => self.browser_reload(),
+            BridgeCommand::BrowserBack => self.browser_go(-1),
+            BridgeCommand::BrowserForward => self.browser_go(1),
+            BridgeCommand::BrowserSetVisible { visible } => self.browser_set_visible(visible),
+            BridgeCommand::BrowserReparent { parent } => self.browser_reparent(parent),
+            BridgeCommand::BrowserSetBounds {
+                x,
+                y,
+                width,
+                height,
+            } => self.browser_set_bounds(x, y, width, height),
+            BridgeCommand::BrowserClose => self.browser_close(),
             BridgeCommand::LoadSettings => self.load_settings().await,
             BridgeCommand::SaveSettings { settings } => self.save_settings(settings).await,
             BridgeCommand::TestConnection { profile } => self.test_connection(profile),
