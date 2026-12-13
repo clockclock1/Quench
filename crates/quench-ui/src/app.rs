@@ -381,6 +381,8 @@ pub struct QuenchApp {
     _filter_subscription: Subscription,
     /// Kept alive so `Enter` in the browser address bar navigates.
     _browser_subscription: Subscription,
+    /// Last visibility pushed to the WebView2 host, so the per-frame sync only dispatches on change.
+    browser_host_visible: Option<bool>,
     /// Kept alive so the composer autocomplete panel owns arrow/Tab/Enter/Esc keys.
     _key_interceptor: Subscription,
     /// Index of the idle composer placeholder hint currently shown.
@@ -555,6 +557,7 @@ impl QuenchApp {
             rendered_items: 0,
             startup_error,
             initial_sessions_loaded: false,
+            browser_host_visible: None,
             pending_settings_sync: false,
             pending_placeholder_sync: false,
             placeholder_hint: 0,
@@ -2186,8 +2189,15 @@ impl QuenchApp {
     }
 
     /// Shows the embedded page only while its drawer tab is on screen.
+    ///
+    /// `render` calls this every frame, so it only dispatches when the desired state actually
+    /// changed; otherwise closing the drawer would leave the host window painting over the app.
     fn sync_browser_visibility(&mut self, cx: &mut Context<Self>) {
         let visible = self.workbench.browser_panel_visible();
+        if self.browser_host_visible == Some(visible) {
+            return;
+        }
+        self.browser_host_visible = Some(visible);
         self.dispatch(BridgeCommand::BrowserSetVisible { visible }, cx);
     }
     /// Pushes the panel's on-screen rectangle to the WebView2 host.
@@ -3258,6 +3268,7 @@ impl Render for QuenchApp {
                 input.update(cx, |state, cx| state.set_value(current, window, cx));
             }
         }
+        self.sync_browser_visibility(cx);
         self.sync_browser_bounds(window, cx);
         if self.pending_settings_sync && self.workbench.settings_open {
             self.pending_settings_sync = false;

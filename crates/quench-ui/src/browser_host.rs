@@ -38,7 +38,7 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_HIDE,
         SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetParent, SetWindowPos, ShowWindow,
-        TranslateMessage, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN,
+        TranslateMessage, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -249,7 +249,6 @@ mod imp {
                 return;
             }
         };
-
         let Some(mut host) = create_webview(hwnd, initial_address, ready_tx) else {
             destroy(hwnd);
             com_guard();
@@ -271,7 +270,9 @@ mod imp {
                     host.bounds = bounds;
                     host.apply_bounds();
                 }
-                Ok(HostCommand::Reparent(parent)) => host.adopt(HWND(parent as *mut _)),
+                Ok(HostCommand::Reparent(parent)) => {
+                    host.adopt(HWND(parent as *mut _));
+                }
                 Ok(HostCommand::SetVisible(visible)) => host.set_visible(visible),
                 Ok(HostCommand::Close) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -292,14 +293,19 @@ mod imp {
         }
     }
 
-    /// Creates the host window as a 1x1 hidden child; it is re-parented before becoming visible.
+    /// Creates the host window as a 1x1 hidden top-level window; it is re-parented before
+    /// becoming visible.
+    ///
+    /// It must NOT start with `WS_CHILD`: a child window without a parent is rejected by
+    /// `CreateWindowExW`, and `SetParent` turns this window into a child of the app window once
+    /// the UI reports its handle.
     fn create_host_window() -> Result<HWND, String> {
         unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("STATIC"),
                 &HSTRING::from(HOST_WINDOW_TITLE),
-                WS_CHILD | WS_CLIPCHILDREN,
+                WS_POPUP | WS_CLIPCHILDREN,
                 0,
                 0,
                 1,
@@ -418,6 +424,9 @@ mod imp {
         }
 
         let deadline = Instant::now() + CONTROLLER_TIMEOUT;
+        // The environment and controller callbacks arrive as COM callbacks, which only run
+        // while this STA thread pumps its message queue. Sleeping here without pumping is why
+        // the runtime never started in the first version of this host.
         loop {
             pump_messages();
             if let Ok(error) = failed_rx.try_recv() {

@@ -749,6 +749,7 @@ impl Worker {
                     if let Some(parent) = parent {
                         host.reparent(parent);
                     }
+                    host.navigate(url);
                     self.browser = Some(host);
                     self.emit(BridgeEvent::BrowserStarted { hwnd });
                 }
