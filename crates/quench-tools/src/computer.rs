@@ -73,6 +73,7 @@ const VK_LWIN: u8 = 0x5B;
 const KEYEVENTF_KEYUP: u32 = 0x0002;
 
 /// Prefix every Windows script runs behind so its output is UTF-8 and errors are fatal.
+#[cfg(windows)]
 const POWERSHELL_PREFIX: &str = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
      $OutputEncoding = [Console]::OutputEncoding; $ErrorActionPreference = 'Stop'; ";
 
