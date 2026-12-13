@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `quench/` worktree with its branch, base branch and creation time; the bridge registers on session
   creation and unregisters on delete and on a cleaned-up merge, and `prune_missing` drops entries whose
   directory disappeared. Registry failures never block a session.
+- **Orphan worktree recovery** — after a restart the sidebar lists the `worktrees.json` entries that no
+  session owns any more. *Recover* rebuilds a session on the existing checkout (and re-registers it),
+  *Remove* deletes the checkout and its registry record, and a checkout with uncommitted changes needs a
+  second, forced confirmation before it is discarded.
 - **Project overview document** — `docs/PROJECT_OVERVIEW.zh-CN.md`, a Chinese end-to-end walkthrough of
   the system prompt verbatim, tool contracts, runtime state machine, approval model, JSONL persistence,
   worktree isolation, desktop threading model, and the i18n design.

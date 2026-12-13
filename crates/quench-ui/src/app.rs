@@ -2345,6 +2345,44 @@ impl QuenchApp {
         cx.notify();
     }
 
+    /// Rebuilds a session on an orphaned worktree left behind by an earlier run.
+    fn adopt_orphan_worktree(&mut self, short_id: String, cx: &mut Context<Self>) {
+        let workspace = self.orphan_list_workspace();
+        self.dispatch(
+            BridgeCommand::AdoptOrphanWorktree {
+                workspace,
+                short_id,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Removes an orphaned worktree; `force` discards its uncommitted changes.
+    fn clean_orphan_worktree(&mut self, short_id: String, force: bool, cx: &mut Context<Self>) {
+        let workspace = self.orphan_list_workspace();
+        self.dispatch(
+            BridgeCommand::CleanOrphanWorktree {
+                workspace,
+                short_id,
+                force,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// The workspace the current orphan list belongs to, falling back to the active one.
+    ///
+    /// The list is computed for the launch workspace, while the *active* workspace follows the open
+    /// session; an adoption must target the registry that produced the row.
+    fn orphan_list_workspace(&self) -> PathBuf {
+        self.workbench
+            .orphan_workspace
+            .clone()
+            .unwrap_or_else(|| self.workbench.active_base_workspace_path())
+    }
+
     /// Callbacks the sidebar reports intents through.
     fn sidebar_actions(&self, weak: WeakEntity<Self>) -> SidebarActions {
         fn with(
@@ -2363,6 +2401,26 @@ impl QuenchApp {
             std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |app, cx| run(app, window, cx));
             })
+        }
+
+        fn orphan(
+            weak: WeakEntity<QuenchApp>,
+            run: impl Fn(&mut QuenchApp, String, &mut Window, &mut Context<QuenchApp>) + 'static,
+        ) -> crate::views::sidebar::OrphanCallback {
+            std::rc::Rc::new(move |short_id: String, window: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |app, cx| run(app, short_id, window, cx));
+            })
+        }
+
+        fn orphan_clean(
+            weak: WeakEntity<QuenchApp>,
+            run: impl Fn(&mut QuenchApp, String, bool, &mut Window, &mut Context<QuenchApp>) + 'static,
+        ) -> crate::views::sidebar::OrphanCleanCallback {
+            std::rc::Rc::new(
+                move |short_id: String, force: bool, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| run(app, short_id, force, window, cx));
+                },
+            )
         }
 
         let hover_weak = weak.clone();
@@ -2432,6 +2490,12 @@ impl QuenchApp {
             }),
             import_session: plain(weak.clone(), |app, window, cx| {
                 app.import_transcript(window, cx);
+            }),
+            adopt_orphan: orphan(weak.clone(), |app, short_id, _window, cx| {
+                app.adopt_orphan_worktree(short_id, cx);
+            }),
+            clean_orphan: orphan_clean(weak.clone(), |app, short_id, force, _window, cx| {
+                app.clean_orphan_worktree(short_id, force, cx);
             }),
             open_settings: plain(weak, |app, window, cx| app.toggle_settings(window, cx)),
         }

@@ -19,8 +19,9 @@ use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, CoreError, FileSessionStore,
     FileSettingsStore, McpServerConfig, McpToolSet, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode,
     PluginSet, ProviderProfile, SessionId, SessionMeta, SessionPersistence, SessionRecord,
-    SessionStore, UserCommand, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary,
-    WorktreeMergeOptions, WorktreeMergeResult, mask_api_key, rebuild_conversation, worktree,
+    SessionStore, UserCommand, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo,
+    WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, mask_api_key, rebuild_conversation,
+    worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -164,6 +165,22 @@ pub enum BridgeCommand {
         /// Workspace-relative plan path (`.quench/plans/<name>.md`).
         path: String,
     },
+    /// Attach a fresh session to a worktree that is still on disk but has no session.
+    AdoptOrphanWorktree {
+        /// Repository root whose registry holds the record.
+        workspace: PathBuf,
+        /// Short worktree id recorded in `.quench/worktrees.json`.
+        short_id: String,
+    },
+    /// Remove an orphaned worktree; `force` discards its uncommitted changes.
+    CleanOrphanWorktree {
+        /// Repository root whose registry holds the record.
+        workspace: PathBuf,
+        /// Short worktree id recorded in `.quench/worktrees.json`.
+        short_id: String,
+        /// Discard uncommitted changes instead of reporting a dirty worktree.
+        force: bool,
+    },
     /// Open a file in the user's editor; never blocks the UI.
     OpenInEditor {
         /// File to open.
@@ -213,6 +230,27 @@ pub enum BridgeEvent {
         worktree_path: PathBuf,
         /// Short `git status` output.
         status: String,
+    },
+    /// Worktrees recorded in `.quench/worktrees.json` that no session owns any more.
+    OrphanWorktreesListed {
+        /// Workspace the listing was computed for, so adoption targets the same registry.
+        workspace: PathBuf,
+        /// Records still present on disk, newest first.
+        orphans: Vec<WorktreeRecord>,
+    },
+    /// An orphaned worktree has uncommitted changes; cleaning it requires `force`.
+    OrphanWorktreeDirty {
+        /// Short id recorded in the registry.
+        short_id: String,
+        /// Worktree path.
+        path: PathBuf,
+        /// Short `git status` output.
+        status: String,
+    },
+    /// An orphaned worktree was removed and its registry record deleted.
+    OrphanWorktreeCleaned {
+        /// Short id recorded in the registry.
+        short_id: String,
     },
     /// Git status of a workspace.
     WorkspaceGitStatus {
@@ -753,6 +791,15 @@ impl Worker {
                     error,
                 });
             }
+            BridgeCommand::AdoptOrphanWorktree {
+                workspace,
+                short_id,
+            } => self.adopt_orphan_worktree(workspace, short_id).await,
+            BridgeCommand::CleanOrphanWorktree {
+                workspace,
+                short_id,
+                force,
+            } => self.clean_orphan_worktree(workspace, short_id, force).await,
             BridgeCommand::Shutdown => return ControlFlow::Stop,
         }
         ControlFlow::Continue
@@ -765,6 +812,7 @@ impl Worker {
             Err(error) => self.report(None, error.to_string()),
         }
         self.probe_git(self.base.workspace.clone()).await;
+        self.refresh_orphans(self.base.workspace.clone()).await;
     }
 
     async fn probe_git(&mut self, workspace: PathBuf) {
@@ -776,6 +824,135 @@ impl Worker {
             workspace,
             is_git_repo,
         });
+    }
+
+    /// Emits the worktrees recorded for `workspace` that no session owns any more.
+    ///
+    /// Records whose directory is gone are skipped: git already dropped the checkout, so offering
+    /// an action on them could only fail.
+    async fn refresh_orphans(&mut self, workspace: PathBuf) {
+        let store = self.store.clone();
+        let sessions = store_call(store, |store| store.list_sessions())
+            .await
+            .unwrap_or_default();
+        let owned: Vec<PathBuf> = sessions
+            .iter()
+            .filter_map(|meta| meta.worktree_path.clone())
+            .collect();
+        let root = workspace.clone();
+        let orphans: Vec<WorktreeRecord> = tokio::task::spawn_blocking(move || {
+            worktree::list_registered(&root)
+                .into_iter()
+                .filter(|record| record.path.exists() && !owned.contains(&record.path))
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        self.emit(BridgeEvent::OrphanWorktreesListed { workspace, orphans });
+    }
+
+    /// Looks one registry record up by `short_id`, off the UI thread.
+    async fn registered_worktree(repo_root: &Path, short_id: &str) -> Option<WorktreeRecord> {
+        let root = repo_root.to_path_buf();
+        let lookup = short_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            worktree::list_registered(&root)
+                .into_iter()
+                .find(|record| record.short_id == lookup)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Creates a session that reuses a worktree still on disk under `workspace`.
+    async fn adopt_orphan_worktree(&mut self, workspace: PathBuf, short_id: String) {
+        let Some(record) = Self::registered_worktree(&workspace, &short_id).await else {
+            self.report(None, format!("worktree `{short_id}` is not registered"));
+            return;
+        };
+        if !record.path.exists() {
+            self.report(None, format!("worktree `{short_id}` is no longer on disk"));
+            self.refresh_orphans(workspace).await;
+            return;
+        }
+
+        let title = record
+            .title
+            .clone()
+            .unwrap_or_else(|| DEFAULT_SESSION_TITLE.to_string());
+        let mut meta = SessionMeta::new(
+            SessionId::generate(),
+            title,
+            workspace.clone(),
+            self.base.model.clone(),
+        );
+        meta.with_worktree(&WorktreeInfo {
+            id: record.short_id,
+            branch: record.branch,
+            path: record.path,
+            base_branch: record.base_branch,
+            repo_root: workspace,
+        });
+        self.attach_new_session(meta).await;
+    }
+
+    /// Removes the checkout of an orphaned worktree and drops its registry record.
+    async fn clean_orphan_worktree(&mut self, workspace: PathBuf, short_id: String, force: bool) {
+        let Some(record) = Self::registered_worktree(&workspace, &short_id).await else {
+            self.report(None, format!("worktree `{short_id}` is not registered"));
+            return;
+        };
+
+        let repo = workspace.clone();
+        let path = record.path.clone();
+        let branch = record.branch.clone();
+        let removed =
+            worktree_call(move || worktree::remove_worktree(&repo, &path, &branch, force)).await;
+        match removed {
+            Ok(()) => {
+                let registry = workspace.clone();
+                let id = short_id.clone();
+                let _ = worktree_call(move || worktree::unregister_worktree(&registry, &id)).await;
+                self.emit(BridgeEvent::OrphanWorktreeCleaned { short_id });
+                self.refresh_orphans(workspace).await;
+            }
+            Err(CoreError::WorktreeDirty { path, status }) => {
+                self.emit(BridgeEvent::OrphanWorktreeDirty {
+                    short_id,
+                    path: path.into(),
+                    status,
+                });
+            }
+            Err(error) => self.report(
+                None,
+                format!("failed to remove worktree `{short_id}`: {error}"),
+            ),
+        }
+    }
+
+    /// Saves `meta`, spawns its runtime and announces the session to the shell.
+    async fn attach_new_session(&mut self, meta: SessionMeta) {
+        let session_id = meta.id.clone();
+        let store = self.store.clone();
+        let meta_for_store = meta.clone();
+        if let Err(error) = store_call(store, move |store| store.save_meta(&meta_for_store)).await {
+            self.report(Some(session_id), error.to_string());
+            return;
+        }
+
+        self.emit(BridgeEvent::SessionCreated { meta: meta.clone() });
+        self.refresh_plugin_mcp(&meta.primary_workspace).await;
+        if let Err(error) = self.spawn_session(&meta, &[]) {
+            self.report(Some(session_id), error.to_string());
+            return;
+        }
+        self.emit(BridgeEvent::SessionOpened {
+            meta: meta.clone(),
+            records: Vec::new(),
+        });
+        self.probe_git(meta.primary_workspace.clone()).await;
+        self.refresh_orphans(meta.primary_workspace.clone()).await;
     }
 
     async fn create_session(
@@ -817,24 +994,7 @@ impl Worker {
             }
         }
 
-        let store = self.store.clone();
-        let meta_for_store = meta.clone();
-        if let Err(error) = store_call(store, move |store| store.save_meta(&meta_for_store)).await {
-            self.report(Some(session_id), error.to_string());
-            return;
-        }
-
-        self.emit(BridgeEvent::SessionCreated { meta: meta.clone() });
-        self.refresh_plugin_mcp(&meta.primary_workspace).await;
-        if let Err(error) = self.spawn_session(&meta, &[]) {
-            self.report(Some(session_id), error.to_string());
-            return;
-        }
-        self.emit(BridgeEvent::SessionOpened {
-            meta: meta.clone(),
-            records: Vec::new(),
-        });
-        self.probe_git(meta.primary_workspace.clone()).await;
+        self.attach_new_session(meta).await;
     }
 
     async fn open_session(&mut self, session_id: SessionId) {
@@ -1292,7 +1452,7 @@ impl Worker {
             .filter(|command| !command.is_empty())
             .map(str::to_string);
         if settings.active_profile().is_some() {
-            self.base = settings.to_agent_config(PathBuf::new());
+            self.base = settings.to_agent_config(self.base.workspace.clone());
         }
         self.base.computer_use = settings.computer_use;
         self.base.agent_mode = settings.agent_mode;
@@ -1737,6 +1897,29 @@ mod tests {
             .with_max_steps(2)
     }
 
+    /// Settings with one active profile, so `LoadSettings` rebuilds the base agent config.
+    fn settings_with_active_profile() -> AppSettings {
+        AppSettings {
+            active_profile_id: Some("local".to_string()),
+            profiles: vec![ProviderProfile {
+                id: "local".to_string(),
+                name: "Local".to_string(),
+                kind: Default::default(),
+                api_base: "http://127.0.0.1:11434/v1".to_string(),
+                model: "qwen2.5-coder:14b".to_string(),
+                api_key: "ollama".to_string(),
+                max_steps: 12,
+                context_window_tokens: 32_768,
+                auto_compact_ratio: 0.75,
+                headers: Default::default(),
+                supports_vision: true,
+                supports_tools: true,
+                supports_reasoning: false,
+            }],
+            ..AppSettings::default()
+        }
+    }
+
     fn wait_for<F>(events: &mut UnboundedReceiver<BridgeEvent>, matches: F) -> BridgeEvent
     where
         F: Fn(&BridgeEvent) -> bool,
@@ -1955,6 +2138,170 @@ mod tests {
             !recorded.contains(meta.id.as_str()),
             "deleting the session drops its registry entry: {recorded}"
         );
+        bridge.send(BridgeCommand::Shutdown).expect("shutdown");
+    }
+
+    #[test]
+    fn orphaned_worktrees_are_listed_adopted_and_cleaned() {
+        if !git_available() {
+            eprintln!("skipping orphan worktree test: git is not available");
+            return;
+        }
+
+        let session_dir = tempfile::tempdir().expect("session dir");
+        let repo = session_dir.path().join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        git(&repo, &["init"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Quench Test"]);
+        fs::write(repo.join("lib.rs"), "fn main() {}").expect("seed");
+        git(&repo, &["add", "."]);
+        git(
+            &repo,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "seed"],
+        );
+
+        // An earlier run left a checkout behind: the directory is on disk and the registry still
+        // records it, but no session references it any more.
+        let orphan = worktree::create_worktree(&repo, "s-orphan").expect("orphan checkout");
+        worktree::register_worktree(&orphan, Some("leftover")).expect("orphan record");
+
+        // A record whose checkout was deleted by hand must not be offered as recoverable.
+        let ghost = WorktreeInfo {
+            id: "s-ghost".to_string(),
+            branch: "quench/s-ghost".to_string(),
+            path: repo.join(".quench-worktrees").join("s-ghost"),
+            base_branch: orphan.base_branch.clone(),
+            repo_root: repo.clone(),
+        };
+        worktree::register_worktree(&ghost, None).expect("ghost record");
+
+        let settings_store = Arc::new(FileSettingsStore::open(session_dir.path()));
+        settings_store
+            .save_settings(&settings_with_active_profile())
+            .expect("seed settings");
+        let store = Arc::new(FileSessionStore::open(session_dir.path()).expect("store"));
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_stores(test_config(&repo), store, settings_store)
+                .expect("bridge");
+
+        // A restart loads settings before anything else; that must not reset the workspace.
+        bridge
+            .send(BridgeCommand::LoadSettings)
+            .expect("load settings");
+        match wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::SettingsLoaded { .. })
+        }) {
+            BridgeEvent::SettingsLoaded { settings, .. } => assert!(
+                settings.active_profile().is_some(),
+                "the seeded profile must be active or the base config is never rebuilt"
+            ),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        bridge.send(BridgeCommand::LoadSessions).expect("load");
+        wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::SessionsLoaded { .. })
+        });
+        let (listed_workspace, listed) = match wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::OrphanWorktreesListed { .. })
+        }) {
+            BridgeEvent::OrphanWorktreesListed { workspace, orphans } => (workspace, orphans),
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert_eq!(
+            listed_workspace, repo,
+            "the listing carries the workspace it was computed for, not the process directory"
+        );
+        assert_eq!(
+            listed.len(),
+            1,
+            "only the recorded checkout that still exists is offered: {listed:?}"
+        );
+        assert_eq!(listed[0].short_id, "s-orphan");
+        assert_eq!(listed[0].path, orphan.path);
+
+        bridge
+            .send(BridgeCommand::AdoptOrphanWorktree {
+                workspace: repo.clone(),
+                short_id: "s-orphan".to_string(),
+            })
+            .expect("adopt");
+        let adopted = expect_created(&mut events);
+        assert_eq!(
+            adopted.worktree_path.as_deref(),
+            Some(orphan.path.as_path())
+        );
+        assert_eq!(
+            adopted.worktree_branch.as_deref(),
+            Some(orphan.branch.as_str())
+        );
+        assert_eq!(adopted.primary_workspace, repo);
+        match wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::OrphanWorktreesListed { .. })
+        }) {
+            BridgeEvent::OrphanWorktreesListed { orphans, .. } => assert!(
+                orphans.is_empty(),
+                "an adopted worktree is no longer an orphan: {orphans:?}"
+            ),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // A second leftover with uncommitted work: cleanup asks for force before touching it.
+        let dirty = worktree::create_worktree(&repo, "s-dirty").expect("dirty checkout");
+        worktree::register_worktree(&dirty, None).expect("dirty record");
+        fs::write(dirty.path.join("lib.rs"), "fn main() { /* dirty */ }").expect("dirty file");
+
+        bridge
+            .send(BridgeCommand::CleanOrphanWorktree {
+                workspace: repo.clone(),
+                short_id: "s-dirty".to_string(),
+                force: false,
+            })
+            .expect("clean");
+        match wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::OrphanWorktreeDirty { .. })
+        }) {
+            BridgeEvent::OrphanWorktreeDirty {
+                short_id,
+                path,
+                status,
+            } => {
+                assert_eq!(short_id, "s-dirty");
+                assert_eq!(path, dirty.path);
+                assert!(!status.trim().is_empty());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(
+            dirty.path.exists(),
+            "a dirty checkout survives a plain cleanup"
+        );
+
+        bridge
+            .send(BridgeCommand::CleanOrphanWorktree {
+                workspace: repo.clone(),
+                short_id: "s-dirty".to_string(),
+                force: true,
+            })
+            .expect("force clean");
+        match wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::OrphanWorktreeCleaned { .. })
+        }) {
+            BridgeEvent::OrphanWorktreeCleaned { short_id } => assert_eq!(short_id, "s-dirty"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(
+            !dirty.path.exists(),
+            "the forced cleanup removes the checkout"
+        );
+        let registry = fs::read_to_string(repo.join(".quench").join("worktrees.json"))
+            .expect("worktree registry");
+        assert!(
+            !registry.contains("s-dirty"),
+            "a cleaned worktree leaves the registry: {registry}"
+        );
+
         bridge.send(BridgeCommand::Shutdown).expect("shutdown");
     }
 

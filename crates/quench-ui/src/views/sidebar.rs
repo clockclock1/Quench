@@ -19,11 +19,11 @@ use gpui_kit::{
     App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled, Window, div, px,
 };
-use quench_core::{SessionId, SessionMeta};
+use quench_core::{SessionId, SessionMeta, WorktreeRecord};
 
 use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
-use crate::state::{DirtyDeletePrompt, SidebarStatus, WorkbenchState};
+use crate::state::{DirtyDeletePrompt, OrphanCleanupPrompt, SidebarStatus, WorkbenchState};
 use crate::theme::{
     CARD_RADIUS, ITEM_RADIUS, SESSION_ROW_HEIGHT, SIDEBAR_PX, SIDEBAR_WIDTH, TEXT_MICRO_PX,
     TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
@@ -75,6 +75,12 @@ pub type SessionCallback = Rc<dyn Fn(SessionId, &mut Window, &mut App)>;
 /// Hover state callback for one session row (`true` on enter, `false` on leave).
 pub type HoverCallback = Rc<dyn Fn(SessionId, bool, &mut Window, &mut App)>;
 
+/// Callback invoked by an orphan-worktree row, addressed by its registry id.
+pub type OrphanCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Cleanup callback for an orphan row; `true` asks for a forced removal.
+pub type OrphanCleanCallback = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
+
 /// Callbacks the sidebar reports user intents through.
 #[derive(Clone)]
 pub struct SidebarActions {
@@ -108,6 +114,10 @@ pub struct SidebarActions {
     pub open_settings: SidebarCallback,
     /// Bottom `Import session` row: pick a transcript file and import it as a new session.
     pub import_session: SidebarCallback,
+    /// Reuse an orphaned worktree (`short_id`) as a new session.
+    pub adopt_orphan: OrphanCallback,
+    /// Remove an orphaned worktree; the flag forces removal of a dirty checkout.
+    pub clean_orphan: OrphanCleanCallback,
 }
 
 fn status_dot(status: SidebarStatus, tokens: &ThemeTokens) -> Option<impl IntoElement> {
@@ -322,6 +332,13 @@ pub fn render(
                 .py(px(4.0))
                 .child(list),
         )
+        .child(render_orphans(
+            locale,
+            &workbench.orphan_worktrees,
+            workbench.orphan_cleanup_prompt.as_ref(),
+            &actions,
+            tokens,
+        ))
         .child(
             div()
                 .flex_none()
@@ -689,6 +706,130 @@ fn session_row(
     }
 
     row
+}
+
+/// Renders worktrees left behind by an earlier run that no session owns any more.
+///
+/// The section disappears completely when the registry holds no orphans, so the rail keeps its
+/// common-case shape.
+fn render_orphans(
+    locale: Locale,
+    orphans: &[WorktreeRecord],
+    prompt: Option<&OrphanCleanupPrompt>,
+    actions: &SidebarActions,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let mut section = div().flex_none().w_full();
+    if !orphans.is_empty() {
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .w_full()
+            .px(px(SIDEBAR_PX))
+            .py(px(4.0));
+        for record in orphans {
+            rows = rows.child(orphan_row(locale, record, prompt, actions, tokens));
+        }
+        section = section
+            .child(
+                div()
+                    .w_full()
+                    .px(px(SIDEBAR_PX))
+                    .child(section_header(t(locale, TextKey::OrphansTitle), tokens)),
+            )
+            .child(rows);
+    }
+    section
+}
+
+/// One orphan row: branch, base branch, the optional dirty excerpt and its two actions.
+fn orphan_row(
+    locale: Locale,
+    record: &WorktreeRecord,
+    prompt: Option<&OrphanCleanupPrompt>,
+    actions: &SidebarActions,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let short_id = record.short_id.clone();
+    let dirty = prompt.filter(|prompt| prompt.short_id == short_id);
+    let force = dirty.is_some();
+    let adopt = actions.adopt_orphan.clone();
+    let adopt_id = short_id.clone();
+    let clean = actions.clean_orphan.clone();
+    let clean_id = short_id.clone();
+
+    let mut card = div()
+        .id(SharedString::from(format!("orphan-{short_id}")))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .w_full()
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(ITEM_RADIUS))
+        .bg(tokens.sidebar)
+        .border_1()
+        .border_color(if force {
+            tokens.status_error.opacity(0.6)
+        } else {
+            tokens.border
+        })
+        .child(
+            Label::new(short_branch_label(&record.branch))
+                .id(SharedString::from(format!("orphan-branch-{short_id}")))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_size(px(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+        )
+        .child(
+            Label::new(SharedString::from(format!("→ {}", record.base_branch)))
+                .id(SharedString::from(format!("orphan-base-{short_id}")))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(tokens.text_muted),
+        );
+
+    if let Some(prompt) = dirty {
+        card = card.child(
+            Label::new(SharedString::from(prompt.status.clone()))
+                .id(SharedString::from(format!("orphan-dirty-{short_id}")))
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.status_error),
+        );
+    }
+
+    card.child(
+        div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .child(
+                Button::new(SharedString::from(format!("orphan-adopt-{short_id}")))
+                    .label(t(locale, TextKey::OrphanRestore))
+                    .small()
+                    .ghost()
+                    .on_click(move |_, window, cx| adopt(adopt_id.clone(), window, cx)),
+            )
+            .child(
+                Button::new(SharedString::from(format!("orphan-clean-{short_id}")))
+                    .label(t(
+                        locale,
+                        if force {
+                            TextKey::OrphanForceCleanup
+                        } else {
+                            TextKey::OrphanCleanup
+                        },
+                    ))
+                    .small()
+                    .danger()
+                    .on_click(move |_, window, cx| clean(clean_id.clone(), force, window, cx)),
+            ),
+    )
 }
 
 /// Resolves the branch badge shown for a worktree session, if any.

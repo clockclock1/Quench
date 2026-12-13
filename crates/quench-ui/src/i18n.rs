@@ -466,6 +466,14 @@ pub enum TextKey {
     PreviewBinary,
     WorkerBadge,
     ArchivedBadge,
+    /// Sidebar section listing worktrees no session owns any more.
+    OrphansTitle,
+    /// Action label: rebuild a session on an orphaned worktree.
+    OrphanRestore,
+    /// Action label: remove an orphaned worktree checkout.
+    OrphanCleanup,
+    /// Action label: remove an orphaned worktree that still has uncommitted changes.
+    OrphanForceCleanup,
 }
 
 /// Every [`TextKey`] variant, so exhaustive coverage can be asserted in tests.
@@ -710,6 +718,10 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::PreviewTruncated,
     TextKey::PreviewImageHint,
     TextKey::PreviewBinary,
+    TextKey::OrphansTitle,
+    TextKey::OrphanRestore,
+    TextKey::OrphanCleanup,
+    TextKey::OrphanForceCleanup,
 ];
 
 /// Returns the localized UI string for `locale` and `key`.
@@ -3459,6 +3471,50 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "archivado",
             Locale::Fr => "archivé",
             Locale::PtBr => "arquivado",
+        },
+        TextKey::OrphansTitle => match locale {
+            Locale::En => "Recoverable worktrees",
+            Locale::ZhCn => "可恢复的 worktree",
+            Locale::ZhTw => "可復原的 worktree",
+            Locale::Ja => "復元できる worktree",
+            Locale::Ko => "복구 가능한 worktree",
+            Locale::De => "Wiederherstellbare Worktrees",
+            Locale::Es => "Worktrees recuperables",
+            Locale::Fr => "Worktrees récupérables",
+            Locale::PtBr => "Worktrees recuperáveis",
+        },
+        TextKey::OrphanRestore => match locale {
+            Locale::En => "Recover",
+            Locale::ZhCn => "恢复",
+            Locale::ZhTw => "復原",
+            Locale::Ja => "復元",
+            Locale::Ko => "복구",
+            Locale::De => "Wiederherstellen",
+            Locale::Es => "Recuperar",
+            Locale::Fr => "Récupérer",
+            Locale::PtBr => "Recuperar",
+        },
+        TextKey::OrphanCleanup => match locale {
+            Locale::En => "Remove",
+            Locale::ZhCn => "清理",
+            Locale::ZhTw => "清理",
+            Locale::Ja => "削除",
+            Locale::Ko => "정리",
+            Locale::De => "Entfernen",
+            Locale::Es => "Eliminar",
+            Locale::Fr => "Supprimer",
+            Locale::PtBr => "Remover",
+        },
+        TextKey::OrphanForceCleanup => match locale {
+            Locale::En => "Remove anyway",
+            Locale::ZhCn => "强制清理",
+            Locale::ZhTw => "強制清理",
+            Locale::Ja => "強制削除",
+            Locale::Ko => "강제 정리",
+            Locale::De => "Trotzdem entfernen",
+            Locale::Es => "Eliminar de todos modos",
+            Locale::Fr => "Supprimer quand même",
+            Locale::PtBr => "Remover mesmo assim",
         },
     }
 }

@@ -18,7 +18,7 @@ use quench_core::{
     AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest,
     DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, MergeStrategy, PermissionMode,
     SessionId, SessionMeta, SessionRecord, TurnId, UserCommand, WorktreeDiffSummary,
-    WorktreeMergeOptions, WorktreeMergeResult,
+    WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
 };
 use serde_json::Value;
 
@@ -1283,6 +1283,17 @@ pub struct DirtyDeletePrompt {
     pub status: String,
 }
 
+/// An orphaned worktree whose cleanup needs a forced confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanCleanupPrompt {
+    /// Registry id of the worktree.
+    pub short_id: String,
+    /// Absolute checkout path.
+    pub path: PathBuf,
+    /// Short `git status` excerpt explaining why confirmation is needed.
+    pub status: String,
+}
+
 /// What the shell has to do after one workbench transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkbenchEffect {
@@ -1906,6 +1917,12 @@ pub struct WorkbenchState {
     pub open_plan: Option<(String, String)>,
     /// Reason the plan list or the previewed plan could not be loaded.
     pub plans_error: Option<String>,
+    /// Worktrees recorded under the workspace that no session owns any more.
+    pub orphan_worktrees: Vec<WorktreeRecord>,
+    /// Workspace the current orphan list was computed for.
+    pub orphan_workspace: Option<PathBuf>,
+    /// Cleanup waiting for a forced confirmation because that checkout is dirty.
+    pub orphan_cleanup_prompt: Option<OrphanCleanupPrompt>,
     /// Compatibility mirror: `true` when the Worktree tab is open in the drawer.
     pub worktree_panel_open: bool,
     /// Strategy used by the merge panel.
@@ -2011,6 +2028,9 @@ impl WorkbenchState {
             plans: Vec::new(),
             open_plan: None,
             plans_error: None,
+            orphan_worktrees: Vec::new(),
+            orphan_cleanup_prompt: None,
+            orphan_workspace: None,
             worktree_panel_open: false,
             worktree_merge_strategy: MergeStrategy::Squash,
             worktree_auto_commit: false,
@@ -2840,6 +2860,27 @@ impl WorkbenchState {
         self.open_plan = None;
     }
 
+    /// Replaces the orphan-worktree list pushed by the bridge.
+    ///
+    /// A confirmation prompt whose worktree vanished from the list is dropped: the action it
+    /// guarded can no longer be retried.
+    pub fn set_orphans(&mut self, orphans: Vec<WorktreeRecord>) {
+        let prompt_still_listed = self.orphan_cleanup_prompt.as_ref().is_none_or(|prompt| {
+            orphans
+                .iter()
+                .any(|record| record.short_id == prompt.short_id)
+        });
+        if !prompt_still_listed {
+            self.orphan_cleanup_prompt = None;
+        }
+        self.orphan_worktrees = orphans;
+    }
+
+    /// Records that removing one orphan needs a forced second confirmation.
+    pub fn set_orphan_cleanup_prompt(&mut self, prompt: OrphanCleanupPrompt) {
+        self.orphan_cleanup_prompt = Some(prompt);
+    }
+
     /// Titles of the plans known to the panel, in display order.
     pub fn plan_titles(&self) -> Vec<&str> {
         self.plans
@@ -3185,6 +3226,33 @@ impl WorkbenchState {
                     worktree_path,
                     status,
                 });
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::OrphanWorktreesListed { workspace, orphans } => {
+                self.orphan_workspace = Some(workspace);
+                self.set_orphans(orphans);
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::OrphanWorktreeDirty {
+                short_id,
+                path,
+                status,
+            } => {
+                self.set_orphan_cleanup_prompt(OrphanCleanupPrompt {
+                    short_id,
+                    path,
+                    status,
+                });
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::OrphanWorktreeCleaned { short_id } => {
+                if self
+                    .orphan_cleanup_prompt
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.short_id == short_id)
+                {
+                    self.orphan_cleanup_prompt = None;
+                }
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::WorkspaceGitStatus {
@@ -5564,6 +5632,77 @@ mod workbench_tests {
             ids,
             ["s-later", "s-parent", "s-worker-b", "s-worker-a"],
             "workers must follow their parent instead of scattering through the recents list"
+        );
+    }
+}
+
+#[cfg(test)]
+mod orphan_panel_tests {
+    use super::*;
+    use crate::bridge::BridgeEvent;
+
+    fn record(short_id: &str) -> WorktreeRecord {
+        WorktreeRecord {
+            short_id: short_id.to_string(),
+            branch: format!("quench/{short_id}"),
+            path: PathBuf::from(format!("C:/repo/.quench-worktrees/{short_id}")),
+            base_branch: "main".to_string(),
+            created_ms: 0,
+            title: None,
+        }
+    }
+
+    #[test]
+    fn orphan_listings_and_cleanup_prompts_track_the_bridge() {
+        let mut workbench = WorkbenchState::new("C:/repo", "deepseek-chat");
+
+        workbench.apply_bridge_event(BridgeEvent::OrphanWorktreesListed {
+            workspace: PathBuf::from("C:/repo"),
+            orphans: vec![record("s-aaa"), record("s-bbb")],
+        });
+        assert_eq!(workbench.orphan_worktrees.len(), 2);
+        assert!(workbench.orphan_cleanup_prompt.is_none());
+
+        workbench.apply_bridge_event(BridgeEvent::OrphanWorktreeDirty {
+            short_id: "s-bbb".to_string(),
+            path: PathBuf::from("C:/repo/.quench-worktrees/s-bbb"),
+            status: " M lib.rs".to_string(),
+        });
+        match workbench.orphan_cleanup_prompt.as_ref() {
+            Some(prompt) => {
+                assert_eq!(prompt.short_id, "s-bbb");
+                assert_eq!(prompt.status, " M lib.rs");
+            }
+            None => panic!("a dirty cleanup must ask for confirmation"),
+        }
+
+        // A refresh that still lists the worktree keeps its confirmation retryable.
+        workbench.apply_bridge_event(BridgeEvent::OrphanWorktreesListed {
+            workspace: PathBuf::from("C:/repo"),
+            orphans: vec![record("s-bbb")],
+        });
+        assert_eq!(workbench.orphan_worktrees.len(), 1);
+        assert!(workbench.orphan_cleanup_prompt.is_some());
+
+        workbench.apply_bridge_event(BridgeEvent::OrphanWorktreeCleaned {
+            short_id: "s-bbb".to_string(),
+        });
+        assert!(workbench.orphan_cleanup_prompt.is_none());
+    }
+
+    #[test]
+    fn a_vanished_orphan_drops_its_stale_confirmation() {
+        let mut workbench = WorkbenchState::new("C:/repo", "deepseek-chat");
+        workbench.set_orphan_cleanup_prompt(OrphanCleanupPrompt {
+            short_id: "s-gone".to_string(),
+            path: PathBuf::from("C:/repo/.quench-worktrees/s-gone"),
+            status: " M lib.rs".to_string(),
+        });
+
+        workbench.set_orphans(vec![record("s-other")]);
+        assert!(
+            workbench.orphan_cleanup_prompt.is_none(),
+            "a confirmation for a worktree the registry no longer lists can never be retried"
         );
     }
 }
