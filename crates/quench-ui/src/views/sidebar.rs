@@ -138,6 +138,34 @@ fn section_header(label: &'static str, tokens: &ThemeTokens) -> impl IntoElement
     )
 }
 
+/// Renders the heading that introduces one repository's sessions.
+///
+/// The heading is the last path component — the repository name — because the full path rarely
+/// fits in a 248px rail.
+fn workspace_header(workspace: &std::path::Path, tokens: &ThemeTokens) -> impl IntoElement {
+    let name = workspace
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| workspace.display().to_string());
+    div()
+        .id(SharedString::from(format!(
+            "sidebar-workspace-{}",
+            workspace.display()
+        )))
+        .px(px(8.0))
+        .pt(px(10.0))
+        .pb(px(4.0))
+        .child(
+            Label::new(SharedString::from(name))
+                .id(SharedString::from(format!(
+                    "sidebar-workspace-label-{}",
+                    workspace.display()
+                )))
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(tokens.text_muted),
+        )
+}
+
 /// Renders the serene 248px left session rail.
 pub fn render(
     workbench: &WorkbenchState,
@@ -152,7 +180,7 @@ pub fn render(
     let hovered = workbench.hovered_session.clone();
     let renaming = workbench.renaming_session.clone();
     let dirty = workbench.dirty_delete_prompt.clone();
-    let (pinned, recents) = workbench.filtered_ordered_sessions();
+    let groups = workbench.session_groups();
 
     let mut list = div()
         .id("session-list")
@@ -162,39 +190,29 @@ pub fn render(
         .gap(px(2.0))
         .overflow_y_scroll();
 
-    if !pinned.is_empty() {
-        list = list.child(section_header(t(locale, TextKey::Pinned), tokens));
-        for meta in &pinned {
-            let row_view = RowView {
-                active: active.as_ref() == Some(&meta.id),
-                hovered: hovered.as_ref() == Some(&meta.id),
-                pinned: true,
-                worker: meta.parent_session_id.is_some(),
-                status: workbench.session_status(&meta.id),
-                renaming: renaming.as_ref() == Some(&meta.id),
-                dirty: dirty
-                    .as_ref()
-                    .filter(|prompt| prompt.session_id == meta.id)
-                    .cloned(),
-            };
-            list = list.child(session_row(
-                locale,
-                meta,
-                row_view,
-                rename_input.clone(),
-                &actions,
-                tokens,
-            ));
+    let mut pinned_heading_drawn = false;
+    let mut recents_heading_drawn = false;
+    for group in &groups {
+        if group.pinned {
+            // One `Pinned` heading, then every repository's pinned sessions underneath it.
+            if !pinned_heading_drawn {
+                list = list.child(section_header(t(locale, TextKey::Pinned), tokens));
+                pinned_heading_drawn = true;
+            }
+        } else {
+            // Recents may span several repositories, so this section also carries a per-repository
+            // heading: without it a long history reads as one undifferentiated column.
+            if !recents_heading_drawn {
+                list = list.child(section_header(t(locale, TextKey::Recents), tokens));
+                recents_heading_drawn = true;
+            }
+            list = list.child(workspace_header(group.workspace, tokens));
         }
-    }
-
-    if !recents.is_empty() {
-        list = list.child(section_header(t(locale, TextKey::Recents), tokens));
-        for meta in &recents {
+        for meta in &group.sessions {
             let row_view = RowView {
                 active: active.as_ref() == Some(&meta.id),
                 hovered: hovered.as_ref() == Some(&meta.id),
-                pinned: false,
+                pinned: group.pinned,
                 worker: meta.parent_session_id.is_some(),
                 status: workbench.session_status(&meta.id),
                 renaming: renaming.as_ref() == Some(&meta.id),
@@ -223,7 +241,7 @@ pub fn render(
                     .text_color(tokens.text_muted),
             ),
         );
-    } else if pinned.is_empty() && recents.is_empty() {
+    } else if groups.is_empty() {
         list = list.child(
             div().px(px(10.0)).py(px(12.0)).child(
                 Label::new(t(locale, TextKey::NoMatchingChats))

@@ -1294,6 +1294,37 @@ pub struct OrphanCleanupPrompt {
     pub status: String,
 }
 
+/// One repository's slice of the sidebar: the sessions that started from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionGroup<'a> {
+    /// The repository the group's sessions started from, shown as the heading.
+    pub workspace: &'a Path,
+    /// Whether this group holds pinned sessions.
+    pub pinned: bool,
+    /// The group's sessions, nested workers-under-parent and newest first.
+    pub sessions: Vec<&'a SessionMeta>,
+}
+
+/// Buckets already-ordered sessions by their primary workspace.
+///
+/// `order` is preserved inside a bucket and between buckets: the first bucket to appear is the one
+/// whose leading session is newest, which keeps the "most recent work is on top" reading the flat
+/// list had.
+fn group_by_workspace(sessions: Vec<&SessionMeta>, pinned: bool) -> Vec<SessionGroup<'_>> {
+    let mut groups: Vec<SessionGroup<'_>> = Vec::new();
+    for meta in sessions {
+        let workspace = meta.primary_workspace.as_path();
+        match groups.iter_mut().find(|group| group.workspace == workspace) {
+            Some(group) => group.sessions.push(meta),
+            None => groups.push(SessionGroup {
+                workspace,
+                pinned,
+                sessions: vec![meta],
+            }),
+        }
+    }
+    groups
+}
 /// What the shell has to do after one workbench transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkbenchEffect {
@@ -2591,6 +2622,21 @@ impl WorkbenchState {
         )
     }
 
+    /// Splits matching sessions into per-workspace groups, for a sidebar that is grouped rather
+    /// than one flat list.
+    ///
+    /// Each group is headed by its `primary_workspace` — the repository a session started from,
+    /// so the worktrees of one repository stay together instead of each worktree claiming its own
+    /// heading — and carries the same nested order [`Self::filtered_ordered_sessions`] produces.
+    /// Groups are ordered by their most recent session, so the repository you touched last is on
+    /// top, and the pinned group always leads.
+    pub fn session_groups(&self) -> Vec<SessionGroup<'_>> {
+        let (pinned, recents) = self.filtered_ordered_sessions();
+        let mut groups = group_by_workspace(pinned, true);
+        groups.extend(group_by_workspace(recents, false));
+        groups
+    }
+
     /// Number of archived sessions, shown as a hint in the sidebar.
     pub fn archived_session_count(&self) -> usize {
         self.sessions.iter().filter(|meta| meta.archived).count()
@@ -3658,6 +3704,57 @@ mod tests {
             TimelineItem::ToolCallCard { command_output, .. } => command_output.clone(),
             _ => unreachable!(),
         }
+    }
+
+    fn meta(id: &str, workspace: &str, updated_at_ms: u64) -> SessionMeta {
+        let id = SessionId::new(id).expect("valid session id");
+        let mut meta = SessionMeta::new(id, "t", workspace, "m");
+        meta.updated_at_ms = updated_at_ms;
+        meta
+    }
+
+    #[test]
+    fn session_groups_bucket_by_primary_workspace() {
+        let mut workbench = WorkbenchState::new("C:/alpha", "m");
+        // Two repositories interleaved in time: the newest session is in `beta`, so `beta` has to
+        // lead even though `alpha` supplies the first two rows of the flat ordering.
+        workbench.sessions = vec![
+            meta("b1", "C:/beta", 300),
+            meta("a1", "C:/alpha", 200),
+            meta("a2", "C:/alpha", 100),
+        ];
+        workbench.active_session_id = SessionId::new("a2").ok();
+
+        let groups = workbench.session_groups();
+        let headings: Vec<_> = groups
+            .iter()
+            .map(|group| group.workspace.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(headings, vec!["C:/beta", "C:/alpha"]);
+        assert_eq!(groups[0].sessions.len(), 1);
+        // Flat newest-first order survives inside a bucket.
+        let alpha: Vec<_> = groups[1]
+            .sessions
+            .iter()
+            .map(|meta| meta.id.as_str())
+            .collect();
+        assert_eq!(alpha, vec!["a1", "a2"]);
+        assert!(groups.iter().all(|group| !group.pinned));
+    }
+
+    #[test]
+    fn session_groups_keep_pinned_ahead_of_recents() {
+        let mut workbench = WorkbenchState::new("C:/alpha", "m");
+        workbench.sessions = vec![meta("r1", "C:/alpha", 500), meta("p1", "C:/beta", 100)];
+        workbench
+            .pinned_sessions
+            .push(SessionId::new("p1").expect("valid id"));
+
+        let groups = workbench.session_groups();
+        assert!(groups[0].pinned, "the pinned group must lead");
+        assert_eq!(groups[0].sessions[0].id.as_str(), "p1");
+        assert!(!groups[1].pinned);
+        assert_eq!(groups[1].sessions[0].id.as_str(), "r1");
     }
 
     #[test]
