@@ -49,6 +49,9 @@ pub const MAX_MODES: usize = 64;
 /// Maximum number of steps a mode may request.
 pub const MAX_MODE_STEPS: usize = 200;
 
+/// Maximum number of tools a mode may allow-list.
+pub const MAX_MODE_TOOLS: usize = 32;
+
 /// Where a [`ModeDefinition`] came from; decides shadowing order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ModeSource {
@@ -56,6 +59,8 @@ pub enum ModeSource {
     User,
     /// `<workspace>/.quench/modes` — shadows the user directory.
     Workspace,
+    /// A mode document contributed by a `.quench/plugins/<name>/plugin.json` manifest.
+    Plugin,
 }
 
 impl ModeSource {
@@ -64,6 +69,7 @@ impl ModeSource {
         match self {
             Self::User => "user",
             Self::Workspace => "workspace",
+            Self::Plugin => "plugin",
         }
     }
 }
@@ -106,6 +112,8 @@ pub struct ModeDefinition {
     pub max_steps: Option<usize>,
     /// Optional approval policy overriding [`crate::AgentConfig::permission_mode`].
     pub permission: Option<PermissionMode>,
+    /// Optional allow-list of tool names; `None` keeps every built-in tool available.
+    pub tools: Option<Vec<String>>,
     /// Which directory the definition was loaded from.
     pub source: ModeSource,
 }
@@ -118,11 +126,19 @@ impl ModeDefinition {
         } else {
             ""
         };
+        let allowed = match self.tools.as_deref().filter(|tools| !tools.is_empty()) {
+            Some(tools) => format!(
+                "\nOnly these tools are available in this mode: {}.",
+                tools.join(", ")
+            ),
+            None => String::new(),
+        };
         format!(
-            "[Custom Mode — {}]\n{}{}",
+            "[Custom Mode — {}]\n{}{}{}",
             self.name,
             self.body.trim(),
-            access
+            access,
+            allowed
         )
     }
 
@@ -205,6 +221,38 @@ pub fn parse_mode(id: &str, raw: &str, source: ModeSource) -> Result<ModeDefinit
         })?),
     };
 
+    let tools = match fields.get("tools").map(String::as_str) {
+        None | Some("") => None,
+        Some(value) => {
+            let mut parsed: Vec<String> = Vec::new();
+            for entry in value
+                .split([',', ' ', '\t', ';'])
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+            {
+                let name = entry.to_ascii_lowercase();
+                if !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    return Err(CoreError::Config(format!(
+                        "mode `{trimmed_id}`: `tools` entries must be tool names, got `{entry}`"
+                    )));
+                }
+                if !parsed.contains(&name) {
+                    parsed.push(name);
+                }
+            }
+            if parsed.len() > MAX_MODE_TOOLS {
+                return Err(CoreError::Config(format!(
+                    "mode `{trimmed_id}`: at most {MAX_MODE_TOOLS} tools, got {}",
+                    parsed.len()
+                )));
+            }
+            (!parsed.is_empty()).then_some(parsed)
+        }
+    };
+
     Ok(ModeDefinition {
         id: trimmed_id.to_string(),
         name,
@@ -213,6 +261,7 @@ pub fn parse_mode(id: &str, raw: &str, source: ModeSource) -> Result<ModeDefinit
         read_only,
         max_steps,
         permission,
+        tools,
         source,
     })
 }
@@ -264,6 +313,28 @@ pub fn load_modes_in(dir: &Path, source: ModeSource) -> Vec<ModeDefinition> {
     modes
 }
 
+/// Parses one explicitly named mode document, used for plugin contributions.
+///
+/// Returns `None` when the file is unreadable or the front matter is invalid; the reason is
+/// logged so a broken plugin mode never disables the picker.
+pub fn load_mode_file(path: &Path, source: ModeSource) -> Option<ModeDefinition> {
+    let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        warn!(path = %path.display(), "skipping mode document without a file stem");
+        return None;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        warn!(path = %path.display(), "skipping unreadable mode document");
+        return None;
+    };
+    match parse_mode(id, &raw, source) {
+        Ok(mode) => Some(mode),
+        Err(error) => {
+            warn!(path = %path.display(), %error, "skipping invalid mode document");
+            None
+        }
+    }
+}
+
 /// `<workspace>/.quench/modes`.
 pub fn workspace_modes_dir(workspace: &Path) -> PathBuf {
     workspace.join(".quench").join(MODES_SUBDIR)
@@ -274,11 +345,21 @@ pub fn default_modes_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".quench").join(MODES_SUBDIR))
 }
 
-/// Loads the merged mode set: user modes first, then workspace modes shadowing by id.
+/// Loads the merged mode set, in ascending precedence: plugin modes, then user modes, then
+/// workspace modes, each shadowing the previous layer by id.
 ///
 /// The result is sorted by id so the picker has a stable order.
 pub fn load_modes(workspace: Option<&Path>) -> Vec<ModeDefinition> {
     let mut merged: BTreeMap<String, ModeDefinition> = BTreeMap::new();
+    if let Some(workspace) = workspace {
+        if let Ok(root) = quench_tools::WorkspaceRoot::new(workspace) {
+            for path in quench_tools::PluginSet::load(Some(&root)).mode_paths() {
+                if let Some(mode) = load_mode_file(&path, ModeSource::Plugin) {
+                    merged.insert(mode.id.clone(), mode);
+                }
+            }
+        }
+    }
     if let Some(dir) = default_modes_dir() {
         for mode in load_modes_in(&dir, ModeSource::User) {
             merged.insert(mode.id.clone(), mode);
@@ -468,5 +549,42 @@ mod tests {
             Some(PermissionMode::AcceptEdits)
         );
         assert_eq!(parse_permission("nope"), None);
+    }
+
+    #[test]
+    fn tools_allowlist_is_parsed_and_deduped() {
+        let raw = "---\nname: Focused\ntools: read_file, GREP_SEARCH ; read_file\n---\nbody\n";
+        let mode = parse_mode("focused", raw, ModeSource::User).expect("mode");
+        assert_eq!(
+            mode.tools,
+            Some(vec!["read_file".to_string(), "grep_search".to_string()])
+        );
+        assert!(
+            mode.system_prompt_increment()
+                .contains("Only these tools are available in this mode: read_file, grep_search.")
+        );
+    }
+
+    #[test]
+    fn modes_without_tools_keep_every_tool() {
+        let mode = parse_mode("plain", "body only", ModeSource::User).expect("mode");
+        assert_eq!(mode.tools, None);
+        assert!(!mode.system_prompt_increment().contains("Only these tools"));
+    }
+
+    #[test]
+    fn invalid_tool_names_and_overflow_are_rejected() {
+        let invalid = "---\ntools: read_file$.txt\n---\n";
+        assert!(parse_mode("bad", invalid, ModeSource::User).is_err());
+
+        let many: Vec<String> = (0..=MAX_MODE_TOOLS).map(|i| format!("tool{i}")).collect();
+        let overflow = format!("---\ntools: {}\n---\n", many.join(","));
+        assert!(parse_mode("many", &overflow, ModeSource::User).is_err());
+    }
+
+    #[test]
+    fn empty_tools_field_is_not_a_restriction() {
+        let mode = parse_mode("empty", "---\ntools:  \n---\nbody", ModeSource::User).expect("mode");
+        assert_eq!(mode.tools, None);
     }
 }

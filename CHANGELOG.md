@@ -5,6 +5,25 @@ All notable changes to **Quench** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Second LLM protocol**: native Anthropic Messages provider (`AnthropicProvider`, `AnthropicStreamParser`) selected through `ProviderKind` and a single `llm::provider_for` constructor.
+- **Model capability catalog** (`models.rs`): 28 known models, `context_window_or` may only narrow the configured window, plus vision/reasoning gates.
+- **MCP over HTTP/SSE** (`McpHttpServer`, `McpConnection`) alongside stdio, with `Mcp-Session-Id` reuse, per-server headers, and the same isolated error surface.
+- **Plugin contributions beyond skills**: markdown modes (`PluginMode`, `ModeSource::Plugin`) and MCP servers (`MAX_MCP_SERVERS_PER_PLUGIN`), merged by the bridge with user settings always winning.
+- **Per-tool permissions** (`ToolPermission::{Allow, Ask, Deny}`) enforced in `AgentRuntime`, and a configurable subagent nesting depth (`max_subagent_depth`, default 2, clamped to 1–4).
+- **Computer use grew to six tools**: `scroll` and `ui_tree` (bounded UI Automation walk) next to screenshot / click / type_text / press_key.
+- **Nine interface locales** in `quench-ui`: En, ZhCn, ZhTw, Ja, Ko, De, Es, Fr, PtBr — 233 keys, checked exhaustively at compile time.
+- **Settings rows** for tool permissions, subagent depth, and provider protocol.
+- Release artifacts for macOS arm64 / x86_64 and a `SHA256SUMS.txt` manifest.
+
+### Fixed
+
+- `AppSettings::to_agent_config` is now the only settings-to-runtime path; the previous per-field copy silently dropped custom headers and provider kind.
+- `compaction::assemble_outcome`'s verbatim self-check counted the seeded system message as kept, which failed eight compaction tests.
+
 ## [0.1.0] - 2026-12-11
 
 First `v0.1.0` desktop & CLI release covering Milestones 1–4.

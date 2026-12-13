@@ -1,10 +1,16 @@
 //! A Model Context Protocol client and its tool bridge.
 //!
-//! Quench talks to external MCP servers over stdio exactly like every other client
-//! in the ecosystem: newline-delimited JSON-RPC 2.0, an `initialize` handshake, then
-//! `tools/list` and `tools/call`. [`McpServer::connect`] performs the handshake and
-//! returns [`McpTool`] values that implement [`Tool`], so an MCP tool is
-//! indistinguishable from a built-in one for the runtime.
+//! Quench speaks MCP over both transports the specification defines:
+//!
+//! * **stdio** ([`McpServer`]) — newline-delimited JSON-RPC 2.0 over a spawned child
+//!   process, exactly like every other client in the ecosystem.
+//! * **HTTP** ([`McpHttpServer`]) — one JSON-RPC message per `POST`, for remote servers.
+//!   Responses may be a plain `application/json` document or a `text/event-stream`
+//!   frame stream, and an announced `Mcp-Session-Id` is echoed on every later request.
+//!
+//! Both transports run the same `initialize` handshake, then `tools/list` and
+//! `tools/call`, and hand back [`McpTool`] values that implement [`Tool`], so an MCP
+//! tool is indistinguishable from a built-in one for the runtime.
 //!
 //! Design rules:
 //!
@@ -14,19 +20,22 @@
 //!   MCP tools therefore still cost one click, which is the safe default.
 //! * **The server is filtered through the sandbox's display rules, never mutated.**
 //!   Arguments are forwarded verbatim; only the *summary* is localised.
-//! * **Child processes die with the runtime.** The transport sets `kill_on_drop`, so
-//!   a crashed or cancelled turn cannot leak a server process.
-//! * **Timeouts are explicit.** A hung server must not hang a turn: [`McpServer`]
+//! * **Child processes die with the runtime.** The stdio transport sets `kill_on_drop`,
+//!   so a crashed or cancelled turn cannot leak a server process.
+//! * **Timeouts are explicit.** A hung server must not hang a turn: every transport
 //!   bounds both the handshake and each individual request.
+//! * **Credentials never reach a log.** [`McpServerConfig::headers`] may carry tokens,
+//!   so each `Debug` implementation prints header *names* only, never values.
 //!
 //! Configuration is intentionally a plain Rust struct rather than a config file so
 //! the caller (CLI or desktop settings) owns the file format and can validate it
-//! before spawning anything.
+//! before spawning or dialling anything.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -52,12 +61,16 @@ pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Longest tool result forwarded back to the model.
 pub const MCP_MAX_RESULT_CHARS: usize = 64 * 1024;
 
-/// How to launch one MCP server.
+/// How to reach one MCP server.
+///
+/// A config with a [`url`](Self::url) is a remote HTTP server; a config without one is
+/// a stdio server that gets spawned. [`new`](Self::new) builds the stdio form, so every
+/// existing caller keeps working unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     /// Unique, filesystem-safe name; used as the tool-name prefix.
     pub name: String,
-    /// Executable to spawn.
+    /// Executable to spawn (stdio transport only; may be empty for HTTP servers).
     pub command: String,
     /// Arguments passed to `command`.
     #[serde(default)]
@@ -65,6 +78,17 @@ pub struct McpServerConfig {
     /// Extra environment variables layered over the inherited environment.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// HTTP endpoint of a remote MCP server (`http://` or `https://`).
+    ///
+    /// `None` selects the stdio transport.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Extra request headers for the HTTP transport, e.g. an `authorization` token.
+    ///
+    /// Values are treated as credentials: they are never logged and never rendered by
+    /// the `Debug` implementations in this module.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 impl McpServerConfig {
@@ -79,16 +103,57 @@ impl McpServerConfig {
             command: command.into(),
             args: args.into_iter().map(Into::into).collect(),
             env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
         }
     }
 
-    /// Adds an environment variable.
+    /// Builds a remote HTTP server description; `command` stays empty and unused.
+    pub fn http(
+        name: impl Into<String>,
+        url: impl Into<String>,
+        headers: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(url.into()),
+            headers: headers
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
+        }
+    }
+
+    /// Adds an environment variable (stdio transport).
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.insert(key.into(), value.into());
         self
     }
 
-    /// Validates the name and command before anything is spawned.
+    /// Switches this config to the HTTP transport.
+    pub fn with_url(mut self, url: impl Into<String>) -> Self {
+        self.url = Some(url.into());
+        self
+    }
+
+    /// Adds one HTTP request header (HTTP transport).
+    pub fn with_header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(key.into(), value.into());
+        self
+    }
+
+    /// `true` when this config describes a remote HTTP server.
+    pub fn is_http(&self) -> bool {
+        self.url.is_some()
+    }
+
+    /// Validates the name and the transport before anything is spawned or dialled.
+    ///
+    /// With a `url`, the endpoint must be an `http://` or `https://` URL and `command`
+    /// may stay empty. Without a `url`, `command` must be non-empty.
     pub fn validate(&self) -> Result<(), ToolError> {
         if !is_valid_server_name(&self.name) {
             return Err(ToolError::InvalidInput(format!(
@@ -96,13 +161,36 @@ impl McpServerConfig {
                 self.name, MAX_SERVER_NAME_LEN
             )));
         }
-        if self.command.trim().is_empty() {
-            return Err(ToolError::InvalidInput(format!(
+        match self.url.as_deref() {
+            Some(url) => validate_http_url(&self.name, url),
+            None if self.command.trim().is_empty() => Err(ToolError::InvalidInput(format!(
                 "MCP server `{}` has an empty command",
                 self.name
-            )));
+            ))),
+            None => Ok(()),
         }
-        Ok(())
+    }
+}
+
+/// Checks that `url` is an absolute `http://` or `https://` endpoint with a host.
+fn validate_http_url(server: &str, url: &str) -> Result<(), ToolError> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(ToolError::InvalidInput(format!(
+            "MCP server `{server}` has an unsupported url `{url}`: only http:// and https:// endpoints are supported"
+        )));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|error| {
+        ToolError::InvalidInput(format!(
+            "MCP server `{server}` has an invalid url `{url}`: {error}"
+        ))
+    })?;
+    match parsed.scheme() {
+        "http" | "https" if parsed.host_str().is_some() => Ok(()),
+        _ => Err(ToolError::InvalidInput(format!(
+            "MCP server `{server}` has an invalid url `{url}`: only http:// and https:// endpoints are supported"
+        ))),
     }
 }
 
@@ -225,29 +313,7 @@ impl McpServer {
     /// Lists the server's tools.
     pub async fn list_tools(&self) -> Result<Vec<McpToolInfo>, ToolError> {
         let result = self.request("tools/list", json!({})).await?;
-        let tools = result
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        Ok(tools
-            .into_iter()
-            .filter_map(|tool| {
-                let name = tool.get("name").and_then(Value::as_str)?.to_string();
-                Some(McpToolInfo {
-                    name,
-                    description: tool
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    input_schema: tool
-                        .get("inputSchema")
-                        .cloned()
-                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
-                })
-            })
-            .collect())
+        Ok(tool_infos_from(&result))
     }
 
     /// Calls one tool and flattens its content blocks into text.
@@ -262,13 +328,7 @@ impl McpServer {
                 json!({ "name": tool, "arguments": arguments }),
             )
             .await?;
-        Ok(McpCallResult {
-            content: flatten_content(result.get("content")),
-            is_error: result
-                .get("isError")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        })
+        Ok(call_result_from(&result))
     }
 
     /// Sends a request and waits for the matching response id.
@@ -348,6 +408,354 @@ impl McpServer {
     }
 }
 
+/// A live HTTP connection to one remote MCP server.
+///
+/// Every request is one JSON-RPC message posted to the endpoint. The server may answer
+/// with a single `application/json` document or with a `text/event-stream` frame stream;
+/// both are decoded here. When the server announces an `Mcp-Session-Id` it is remembered
+/// and echoed on every later request, which is how the specification keeps a stateless
+/// transport session-scoped.
+pub struct McpHttpServer {
+    name: String,
+    url: String,
+    headers: BTreeMap<String, String>,
+    client: reqwest::Client,
+    session_id: StdMutex<Option<String>>,
+    next_id: AtomicU64,
+}
+
+impl std::fmt::Debug for McpHttpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Header values are credentials (`authorization`, cookies): print names only.
+        f.debug_struct("McpHttpServer")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpHttpServer {
+    /// Validates the config, performs the `initialize` handshake and returns the live
+    /// connection.
+    ///
+    /// Fails when [`McpServerConfig::url`] is absent (that is a stdio server) or when the
+    /// endpoint does not answer within [`MCP_HANDSHAKE_TIMEOUT`].
+    pub async fn connect(config: &McpServerConfig) -> Result<Self, ToolError> {
+        config.validate()?;
+        let url = config
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| {
+                ToolError::InvalidInput(format!(
+                    "MCP server `{}` has no url: use McpServer::connect for stdio servers",
+                    config.name
+                ))
+            })?;
+        let client = reqwest::Client::builder().build().map_err(|error| {
+            ToolError::Execution(format!(
+                "could not build an HTTP client for MCP server `{}`: {error}",
+                config.name
+            ))
+        })?;
+
+        let server = Self {
+            name: config.name.clone(),
+            url: url.to_string(),
+            headers: config.headers.clone(),
+            client,
+            session_id: StdMutex::new(None),
+            next_id: AtomicU64::new(1),
+        };
+
+        timeout(MCP_HANDSHAKE_TIMEOUT, server.initialize())
+            .await
+            .map_err(|_| {
+                ToolError::InvalidInput(format!(
+                    "MCP server `{}` did not answer `initialize` within {}s",
+                    config.name,
+                    MCP_HANDSHAKE_TIMEOUT.as_secs()
+                ))
+            })??;
+
+        Ok(server)
+    }
+
+    /// Server name used as the tool-name prefix.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Endpoint every request is posted to.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Session id announced by the server, if it uses sessions.
+    pub fn session_id(&self) -> Option<String> {
+        match self.session_id.lock() {
+            Ok(slot) => slot.clone(),
+            // A poisoned lock only means a reader panicked; the id is still valid.
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Lists the server's tools.
+    pub async fn list_tools(&self) -> Result<Vec<McpToolInfo>, ToolError> {
+        let result = self.request("tools/list", json!({})).await?;
+        Ok(tool_infos_from(&result))
+    }
+
+    /// Calls one tool and flattens its content blocks into text.
+    pub async fn call_tool(
+        &self,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<McpCallResult, ToolError> {
+        let result = self
+            .request(
+                "tools/call",
+                json!({ "name": tool, "arguments": arguments }),
+            )
+            .await?;
+        Ok(call_result_from(&result))
+    }
+
+    /// Ends the session.
+    ///
+    /// Nothing needs killing: HTTP owns no child process and no long-lived socket, and
+    /// every in-flight request dies with its own timeout. The method exists so
+    /// [`connect_all`] can shut both transports down uniformly.
+    pub async fn shutdown(&self) {}
+
+    /// Performs the `initialize` / `notifications/initialized` handshake.
+    async fn initialize(&self) -> Result<Value, ToolError> {
+        let result = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "quench", "version": env!("CARGO_PKG_VERSION") },
+                }),
+            )
+            .await?;
+        // The spec requires this notification before any other request.
+        self.notify("notifications/initialized", json!({})).await;
+        Ok(result)
+    }
+
+    /// Posts one JSON-RPC request and returns its `result`, bounded by
+    /// [`MCP_REQUEST_TIMEOUT`].
+    async fn request(&self, method: &str, params: Value) -> Result<Value, ToolError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let payload = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        match timeout(MCP_REQUEST_TIMEOUT, async {
+            let response = self.post(&payload, method).await?;
+            self.decode(response, id, method).await
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(ToolError::Execution(format!(
+                "MCP server `{}` did not answer `{method}` within {}s",
+                self.name,
+                MCP_REQUEST_TIMEOUT.as_secs()
+            ))),
+        }
+    }
+
+    /// Posts a notification: no id, and the answer body is irrelevant.
+    ///
+    /// Servers answer with `202 Accepted` or with an empty body, and a server that
+    /// rejects the notification outright is not fatal, so failures are only logged.
+    async fn notify(&self, method: &str, params: Value) {
+        let payload = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        match self.post(&payload, method).await {
+            Ok(response) => {
+                let status = response.status();
+                if !status.is_success() {
+                    tracing::debug!(
+                        server = %self.name,
+                        %method,
+                        status = status.as_u16(),
+                        "MCP server did not accept the notification"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::debug!(server = %self.name, %method, %error, "MCP notification failed");
+            }
+        }
+    }
+
+    /// Posts `payload` and returns the raw response, remembering any session id.
+    async fn post(&self, payload: &Value, method: &str) -> Result<reqwest::Response, ToolError> {
+        let body = serde_json::to_string(payload).map_err(|error| {
+            ToolError::InvalidInput(format!("could not encode an MCP request: {error}"))
+        })?;
+        let mut request = self
+            .client
+            .post(&self.url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", MCP_PROTOCOL_VERSION)
+            .body(body);
+        for (key, value) in &self.headers {
+            request = request.header(key.as_str(), value.as_str());
+        }
+        if let Some(session) = self.session_id() {
+            request = request.header("mcp-session-id", session);
+        }
+
+        let response = request.send().await.map_err(|error| {
+            ToolError::Execution(format!(
+                "MCP server `{}` is unreachable for `{method}`: {error}",
+                self.name
+            ))
+        })?;
+
+        // Servers that use sessions announce the id once; later requests must echo it.
+        let announced = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        if let Some(session) = announced {
+            self.remember_session(session);
+        }
+        Ok(response)
+    }
+
+    /// Stores the session id announced by the server.
+    fn remember_session(&self, session: String) {
+        match self.session_id.lock() {
+            Ok(mut slot) => *slot = Some(session),
+            Err(poisoned) => *poisoned.into_inner() = Some(session),
+        }
+    }
+
+    /// Decodes one response, honouring `text/event-stream` framing.
+    async fn decode(
+        &self,
+        mut response: reqwest::Response,
+        id: u64,
+        method: &str,
+    ) -> Result<Value, ToolError> {
+        let status = response.status();
+        let event_stream = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.to_ascii_lowercase())
+            .is_some_and(|value| value.contains("text/event-stream"));
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ToolError::Execution(format!(
+                "MCP server `{}` answered `{method}` with HTTP {}: {}",
+                self.name,
+                status.as_u16(),
+                clamp_result(body.trim())
+            )));
+        }
+        if event_stream {
+            self.read_event_stream(&mut response, id, method).await
+        } else {
+            self.read_json_body(response, method).await
+        }
+    }
+
+    /// Reads a plain `application/json` response body.
+    async fn read_json_body(
+        &self,
+        response: reqwest::Response,
+        method: &str,
+    ) -> Result<Value, ToolError> {
+        let body = response.text().await.map_err(|error| {
+            ToolError::Execution(format!(
+                "MCP server `{}` broke the `{method}` response body: {error}",
+                self.name
+            ))
+        })?;
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return Err(ToolError::Execution(format!(
+                "MCP server `{}` sent an empty `{method}` response",
+                self.name
+            )));
+        }
+        let message: Value = serde_json::from_str(trimmed).map_err(|error| {
+            ToolError::Execution(format!(
+                "MCP server `{}` sent a malformed `{method}` response: {error}",
+                self.name
+            ))
+        })?;
+        frame_result(&message, &self.name, method)
+    }
+
+    /// Reads a `text/event-stream` body line by line and keeps the last frame that
+    /// answers `id`.
+    ///
+    /// Servers interleave notifications with the answer, so frames are matched by id.
+    /// The stream is abandoned as soon as an answer arrives: a server that keeps the
+    /// connection open would otherwise hang the turn.
+    async fn read_event_stream(
+        &self,
+        response: &mut reqwest::Response,
+        id: u64,
+        method: &str,
+    ) -> Result<Value, ToolError> {
+        let mut buffer = String::new();
+        let mut matched: Option<Value> = None;
+        loop {
+            let chunk = response.chunk().await.map_err(|error| {
+                ToolError::Execution(format!(
+                    "MCP server `{}` broke the `{method}` event stream: {error}",
+                    self.name
+                ))
+            })?;
+            let Some(bytes) = chunk else {
+                break;
+            };
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(newline) = buffer.find('\n') {
+                let line: String = buffer.drain(..=newline).collect();
+                matched = self.event_frame(&line, id, method)?.or(matched);
+            }
+            if let Some(value) = matched.take() {
+                return Ok(value);
+            }
+        }
+        // A stream may end without a trailing newline.
+        if !buffer.trim().is_empty() {
+            let line = std::mem::take(&mut buffer);
+            matched = self.event_frame(&line, id, method)?.or(matched);
+        }
+        matched.ok_or_else(|| {
+            ToolError::Execution(format!(
+                "MCP server `{}` closed the `{method}` event stream without answering",
+                self.name
+            ))
+        })
+    }
+
+    /// Interprets one event-stream line, yielding the result when it answers `id`.
+    fn event_frame(&self, line: &str, id: u64, method: &str) -> Result<Option<Value>, ToolError> {
+        let Some(message) = sse_frame(line) else {
+            return Ok(None);
+        };
+        // Notifications carry no id and are skipped.
+        if message.get("id").and_then(Value::as_u64) != Some(id) {
+            return Ok(None);
+        }
+        frame_result(&message, &self.name, method).map(Some)
+    }
+}
+
 /// Result of one MCP tool call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpCallResult {
@@ -355,6 +763,65 @@ pub struct McpCallResult {
     pub content: String,
     /// Whether the server flagged the result as an error.
     pub is_error: bool,
+}
+
+/// Builds [`McpToolInfo`] values from a `tools/list` result.
+fn tool_infos_from(result: &Value) -> Vec<McpToolInfo> {
+    let Some(tools) = result.get("tools").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let name = tool.get("name").and_then(Value::as_str)?.to_string();
+            Some(McpToolInfo {
+                name,
+                description: tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                input_schema: tool
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+            })
+        })
+        .collect()
+}
+
+/// Builds an [`McpCallResult`] from a `tools/call` result.
+fn call_result_from(result: &Value) -> McpCallResult {
+    McpCallResult {
+        content: flatten_content(result.get("content")),
+        is_error: result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+/// Turns one JSON-RPC response message into its `result` or the server's error.
+fn frame_result(message: &Value, server: &str, method: &str) -> Result<Value, ToolError> {
+    if let Some(error) = message.get("error") {
+        let text = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        return Err(ToolError::Execution(format!(
+            "MCP server `{server}` rejected `{method}`: {text}"
+        )));
+    }
+    Ok(message.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// Extracts the JSON payload of one `data:` line of an event stream.
+fn sse_frame(line: &str) -> Option<Value> {
+    let data = line.trim_end().strip_prefix("data:")?.trim();
+    if data.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Value>(data).ok()
 }
 
 /// Flattens MCP content blocks into model-readable text.
@@ -408,9 +875,67 @@ pub fn mcp_tool_name(server: &str, tool: &str) -> String {
     format!("mcp_{server}_{sanitised}")
 }
 
+/// One live MCP connection, whichever transport it uses.
+#[derive(Clone, Debug)]
+pub enum McpConnection {
+    /// Newline-delimited JSON-RPC over a spawned child process.
+    Stdio(Arc<McpServer>),
+    /// JSON-RPC over HTTP `POST`.
+    Http(Arc<McpHttpServer>),
+}
+
+impl McpConnection {
+    /// Server name, used as the `mcp_<server>_<tool>` prefix.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Stdio(server) => server.name(),
+            Self::Http(server) => server.name(),
+        }
+    }
+
+    /// Transport label used in approvals and logs.
+    ///
+    /// The approval dialog is the only place a user learns that a tool call leaves the
+    /// machine, so the label never lies about it.
+    pub fn transport(&self) -> &'static str {
+        match self {
+            Self::Stdio(_) => "stdio",
+            Self::Http(_) => "http",
+        }
+    }
+
+    /// Lists the tools the server announces.
+    pub async fn list_tools(&self) -> Result<Vec<McpToolInfo>, ToolError> {
+        match self {
+            Self::Stdio(server) => server.list_tools().await,
+            Self::Http(server) => server.list_tools().await,
+        }
+    }
+
+    /// Calls one tool on the server.
+    pub async fn call_tool(
+        &self,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<McpCallResult, ToolError> {
+        match self {
+            Self::Stdio(server) => server.call_tool(tool, arguments).await,
+            Self::Http(server) => server.call_tool(tool, arguments).await,
+        }
+    }
+
+    /// Closes the connection: kills the child process, or nothing for HTTP.
+    pub async fn shutdown(&self) {
+        match self {
+            Self::Stdio(server) => server.shutdown().await,
+            Self::Http(server) => server.shutdown().await,
+        }
+    }
+}
+
 /// An MCP tool exposed through the [`Tool`] trait.
 pub struct McpTool {
-    server: Arc<McpServer>,
+    connection: McpConnection,
     info: McpToolInfo,
     name: String,
 }
@@ -419,22 +944,37 @@ impl std::fmt::Debug for McpTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpTool")
             .field("name", &self.name)
-            .field("server", &self.server.name())
+            .field("server", &self.connection.name())
+            .field("transport", &self.connection.transport())
             .finish()
     }
 }
 
 impl McpTool {
-    /// Wraps one server tool.
+    /// Wraps one stdio server tool.
     pub fn new(server: Arc<McpServer>, info: McpToolInfo) -> Self {
-        let name = mcp_tool_name(server.name(), &info.name);
-        Self { server, info, name }
+        Self::with_connection(McpConnection::Stdio(server), info)
+    }
+
+    /// Wraps one remote (HTTP) server tool.
+    pub fn from_http(server: Arc<McpHttpServer>, info: McpToolInfo) -> Self {
+        Self::with_connection(McpConnection::Http(server), info)
+    }
+
+    /// Wraps one server tool over an already established connection.
+    pub fn with_connection(connection: McpConnection, info: McpToolInfo) -> Self {
+        let name = mcp_tool_name(connection.name(), &info.name);
+        Self {
+            connection,
+            info,
+            name,
+        }
     }
 
     /// Model-facing description, prefixed with its origin so the model can tell two
     /// similarly named tools apart.
     fn described(&self) -> String {
-        let origin = format!("[MCP: {}] ", self.server.name());
+        let origin = format!("[MCP: {}] ", self.connection.name());
         if self.info.description.trim().is_empty() {
             origin.trim_end().to_string()
         } else {
@@ -462,7 +1002,8 @@ impl Tool for McpTool {
         Ok(ToolPreparation::NeedsExecutionApproval {
             summary: format!("{} `{}`", self.name, self.info.name),
             detail: json!({
-                "server": self.server.name(),
+                "server": self.connection.name(),
+                "transport": self.connection.transport(),
                 "tool": self.info.name,
                 "arguments": input,
             }),
@@ -475,12 +1016,14 @@ impl Tool for McpTool {
         _preparation: ToolPreparation,
         _ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let result = timeout(
-            MCP_REQUEST_TIMEOUT,
-            self.server.call_tool(&self.info.name, input),
-        )
-        .await
-        .map_err(|_| {
+        // Dispatch on the transport; the approval contract above is transport agnostic.
+        let call = async move {
+            match &self.connection {
+                McpConnection::Stdio(server) => server.call_tool(&self.info.name, input).await,
+                McpConnection::Http(server) => server.call_tool(&self.info.name, input).await,
+            }
+        };
+        let result = timeout(MCP_REQUEST_TIMEOUT, call).await.map_err(|_| {
             ToolError::InvalidInput(format!(
                 "MCP tool `{}` did not answer within {}s",
                 self.name,
@@ -497,8 +1040,9 @@ impl Tool for McpTool {
             content,
             is_error: result.is_error,
             metadata: Some(json!({
-                "mcp_server": self.server.name(),
+                "mcp_server": self.connection.name(),
                 "mcp_tool": self.info.name,
+                "mcp_transport": self.connection.transport(),
             })),
         })
     }
@@ -506,39 +1050,51 @@ impl Tool for McpTool {
 
 /// Connects every configured server and returns all of their tools.
 ///
-/// A server that fails to start is reported in the returned error list instead of
-/// aborting the whole batch, so one broken configuration cannot disable every other
-/// MCP tool.
+/// The transport follows the config: a [`McpServerConfig::url`] selects HTTP, otherwise
+/// the server is spawned over stdio. A server that fails to connect is reported in the
+/// returned error list instead of aborting the whole batch, so one broken configuration
+/// cannot disable every other MCP tool.
 pub async fn connect_all(
     configs: &[McpServerConfig],
-) -> (Vec<Arc<McpServer>>, Vec<McpTool>, Vec<(String, ToolError)>) {
-    let mut servers = Vec::new();
+) -> (Vec<McpConnection>, Vec<McpTool>, Vec<(String, ToolError)>) {
+    let mut connections = Vec::new();
     let mut tools = Vec::new();
     let mut failures = Vec::new();
 
     for config in configs {
-        let server = match McpServer::connect(config).await {
-            Ok(server) => Arc::new(server),
+        let connection = match connect_one(config).await {
+            Ok(connection) => connection,
             Err(error) => {
                 failures.push((config.name.clone(), error));
                 continue;
             }
         };
-        match server.list_tools().await {
+        match connection.list_tools().await {
             Ok(infos) => {
                 for info in infos {
-                    tools.push(McpTool::new(Arc::clone(&server), info));
+                    tools.push(McpTool::with_connection(connection.clone(), info));
                 }
-                servers.push(server);
+                connections.push(connection);
             }
             Err(error) => {
                 failures.push((config.name.clone(), error));
-                server.shutdown().await;
+                connection.shutdown().await;
             }
         }
     }
 
-    (servers, tools, failures)
+    (connections, tools, failures)
+}
+
+/// Connects one config over the transport its fields describe.
+async fn connect_one(config: &McpServerConfig) -> Result<McpConnection, ToolError> {
+    if config.is_http() {
+        let server = McpHttpServer::connect(config).await?;
+        Ok(McpConnection::Http(Arc::new(server)))
+    } else {
+        let server = McpServer::connect(config).await?;
+        Ok(McpConnection::Stdio(Arc::new(server)))
+    }
 }
 
 #[cfg(test)]
@@ -546,6 +1102,8 @@ mod tests {
     use super::*;
 
     use tempfile::TempDir;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
 
     use crate::sandbox::WorkspaceRoot;
 
@@ -786,5 +1344,393 @@ for line in sys.stdin:
         );
         let error = McpServer::connect(&config).await.expect_err("must fail");
         assert!(matches!(error, ToolError::InvalidInput(_)));
+    }
+    /// One canned HTTP response for [`FakeHttp`].
+    struct CannedResponse {
+        content_type: &'static str,
+        body: String,
+        session_id: Option<String>,
+    }
+
+    impl CannedResponse {
+        /// A plain `application/json` response.
+        fn json(body: Value) -> Self {
+            Self {
+                content_type: "application/json",
+                body: body.to_string(),
+                session_id: None,
+            }
+        }
+
+        /// A `text/event-stream` response holding one `data:` frame per message.
+        fn sse(frames: &[Value]) -> Self {
+            let mut body = String::new();
+            for frame in frames {
+                body.push_str("data: ");
+                body.push_str(&frame.to_string());
+                body.push_str("\n\n");
+            }
+            Self {
+                content_type: "text/event-stream",
+                body,
+                session_id: None,
+            }
+        }
+
+        /// Announces a session id in the response headers.
+        fn with_session(mut self, session_id: &str) -> Self {
+            self.session_id = Some(session_id.to_string());
+            self
+        }
+    }
+
+    /// A fake remote MCP server: a local TCP listener answering each `POST` with a canned
+    /// response picked from the request body. No network access is required.
+    struct FakeHttp {
+        url: String,
+        /// Lowercased header blocks of every request received, in order.
+        seen: Arc<StdMutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl FakeHttp {
+        async fn start<F>(respond: F) -> Self
+        where
+            F: Fn(usize, &Value) -> CannedResponse + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("fake server address");
+            let seen = Arc::new(StdMutex::new(Vec::new()));
+            let recorded = Arc::clone(&seen);
+            let task = tokio::spawn(async move {
+                let mut index = 0;
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let Some((headers, body)) = read_http_request(&mut socket).await else {
+                        continue;
+                    };
+                    let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let canned = respond(index, &message);
+                    index += 1;
+                    recorded
+                        .lock()
+                        .expect("record requests")
+                        .push(headers.to_ascii_lowercase());
+                    let _ = socket.write_all(render_response(&canned).as_bytes()).await;
+                    let _ = socket.flush().await;
+                }
+            });
+            Self {
+                url: format!("http://{addr}/mcp"),
+                seen,
+                task,
+            }
+        }
+
+        fn url(&self) -> &str {
+            &self.url
+        }
+
+        /// Lowercased header block of request `index`, or an empty string.
+        fn request_headers(&self, index: usize) -> String {
+            self.seen
+                .lock()
+                .expect("seen")
+                .get(index)
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for FakeHttp {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// Renders a `200 OK` HTTP/1.1 response that closes the connection afterwards.
+    fn render_response(canned: &CannedResponse) -> String {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n",
+            canned.content_type,
+            canned.body.len()
+        );
+        if let Some(session) = &canned.session_id {
+            response.push_str(&format!("mcp-session-id: {session}\r\n"));
+        }
+        response.push_str("\r\n");
+        response.push_str(&canned.body);
+        response
+    }
+
+    /// Reads one HTTP/1.1 request: its header block and its body bytes.
+    async fn read_http_request(socket: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut reader = BufReader::new(socket);
+        let mut headers = String::new();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.ok()? == 0 {
+                return None;
+            }
+            let trimmed = line.trim_end();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some(value) = trimmed.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+            headers.push_str(&line);
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body).await.ok()?;
+        }
+        Some((headers, body))
+    }
+
+    /// A remote HTTP server config; `command` stays empty on purpose.
+    fn http_config(name: &str, url: &str) -> McpServerConfig {
+        McpServerConfig::new(name, "", Vec::<String>::new()).with_url(url)
+    }
+
+    /// The replies of a minimal remote MCP server announcing one `echo` tool.
+    fn echo_tool_reply(request: &Value) -> CannedResponse {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        match request.get("method").and_then(Value::as_str) {
+            Some("initialize") => CannedResponse::json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "fake-http", "version": "1.0" },
+                },
+            })),
+            Some("tools/list") => CannedResponse::json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": [
+                    { "name": "echo", "description": "Echo text back",
+                      "inputSchema": { "type": "object",
+                                       "properties": { "text": { "type": "string" } } } },
+                ] },
+            })),
+            Some("tools/call") => {
+                let text = request
+                    .get("params")
+                    .and_then(|params| params.get("arguments"))
+                    .and_then(|arguments| arguments.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                CannedResponse::json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "content": [
+                        { "type": "text", "text": format!("echo: {text}") },
+                        { "type": "image", "data": "..." },
+                    ] },
+                }))
+            }
+            _ => CannedResponse::json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http_server_handshakes_and_lists_tools() {
+        let fake = FakeHttp::start(|_index, request| echo_tool_reply(request)).await;
+
+        let live = McpHttpServer::connect(&http_config("remote", fake.url()))
+            .await
+            .expect("handshake");
+        assert_eq!(live.name(), "remote");
+        assert_eq!(live.url(), fake.url());
+
+        let infos = live.list_tools().await.expect("tools/list");
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].name, "echo");
+        assert_eq!(infos[0].description, "Echo text back");
+        assert_eq!(infos[0].input_schema["type"], "object");
+
+        // The handshake must advertise the protocol revision and accept SSE answers.
+        let initialize = fake.request_headers(0);
+        assert!(
+            initialize.contains("mcp-protocol-version: 2024-11-05"),
+            "missing protocol version: {initialize}"
+        );
+        assert!(
+            initialize.contains("content-type: application/json"),
+            "missing content type: {initialize}"
+        );
+        assert!(
+            initialize.contains("text/event-stream"),
+            "missing stream accept header: {initialize}"
+        );
+        assert!(
+            initialize.contains("/mcp"),
+            "wrong request target: {initialize}"
+        );
+
+        live.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_http_tool_call_flattens_content_and_echoes_the_session_id() {
+        let fake = FakeHttp::start(|_index, request| {
+            if request.get("method").and_then(Value::as_str) == Some("initialize") {
+                echo_tool_reply(request).with_session("sess-1")
+            } else {
+                echo_tool_reply(request)
+            }
+        })
+        .await;
+
+        let live = McpHttpServer::connect(&http_config("remote", fake.url()))
+            .await
+            .expect("handshake");
+        assert_eq!(live.session_id().as_deref(), Some("sess-1"));
+
+        let result = live
+            .call_tool("echo", json!({ "text": "hello" }))
+            .await
+            .expect("tools/call");
+        assert_eq!(result.content, "echo: hello\n[image content omitted]");
+        assert!(!result.is_error);
+
+        // 0 = initialize, 1 = notifications/initialized, 2 = tools/call.
+        let call = fake.request_headers(2);
+        assert!(
+            call.contains("mcp-session-id: sess-1"),
+            "the announced session id must be echoed: {call}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_http_event_stream_response_is_parsed() {
+        let fake = FakeHttp::start(|_index, request| {
+            let id = request.get("id").cloned().unwrap_or(Value::Null);
+            match request.get("method").and_then(Value::as_str) {
+                Some("initialize") => CannedResponse::sse(&[
+                    // Servers may interleave notifications with the answer; only the
+                    // frame carrying our id may be taken.
+                    json!({ "jsonrpc": "2.0", "method": "notifications/message",
+                            "params": { "level": "info" } }),
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "fake-http" },
+                    } }),
+                ]),
+                Some("tools/call") => CannedResponse::sse(&[json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "content": [ { "type": "text", "text": "streamed" } ] },
+                })]),
+                _ => CannedResponse::json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+            }
+        })
+        .await;
+
+        let live = McpHttpServer::connect(&http_config("remote", fake.url()))
+            .await
+            .expect("handshake over event stream");
+        let result = live
+            .call_tool("echo", json!({ "text": "ignored" }))
+            .await
+            .expect("streamed tools/call");
+        assert_eq!(result.content, "streamed");
+        assert!(!result.is_error);
+    }
+
+    #[test]
+    fn http_urls_are_validated_and_stdio_still_needs_a_command() {
+        assert!(
+            http_config("remote", "https://mcp.example.com/rpc")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            http_config("remote", "http://127.0.0.1:8080/mcp")
+                .validate()
+                .is_ok()
+        );
+
+        let https = http_config("remote", "https://mcp.example.com/rpc");
+        assert!(https.command.is_empty(), "an HTTP server needs no command");
+        assert!(https.is_http());
+        assert!(!McpServerConfig::new("local", "python", Vec::<String>::new()).is_http());
+
+        let ftp = http_config("remote", "ftp://mcp.example.com/rpc");
+        let error = ftp
+            .validate()
+            .expect_err("ftp is not an MCP transport")
+            .to_string();
+        assert!(
+            error.contains("unsupported url"),
+            "unexpected error: {error}"
+        );
+
+        // A url without a host is rejected before a single request is made.
+        assert!(http_config("remote", "https://").validate().is_err());
+
+        // No url means stdio, which still requires a command.
+        assert!(matches!(
+            McpServerConfig::new("local", "   ", Vec::<String>::new()).validate(),
+            Err(ToolError::InvalidInput(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_http_tool_is_namespaced_and_still_requires_approval() {
+        let fake = FakeHttp::start(|_index, request| echo_tool_reply(request)).await;
+
+        let (connections, tools, failures) =
+            connect_all(&[http_config("remote", fake.url())]).await;
+        assert!(failures.is_empty(), "unexpected failures: {failures:?}");
+        assert_eq!(connections.len(), 1);
+        assert_eq!(connections[0].transport(), "http");
+        assert_eq!(tools.len(), 1);
+
+        let spec = tools[0].spec();
+        assert_eq!(spec.name, "mcp_remote_echo");
+        assert!(spec.description.starts_with("[MCP: remote]"));
+
+        let temp = TempDir::new().expect("temp");
+        let workspace = WorkspaceRoot::new(temp.path()).expect("root");
+        let ctx = ToolContext {
+            call_id: "c1".to_string(),
+            workspace,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            output_tx: None,
+        };
+
+        let preparation = tools[0]
+            .prepare(&json!({ "text": "hi" }), &ctx)
+            .await
+            .expect("prepare");
+        match preparation {
+            ToolPreparation::NeedsExecutionApproval { detail, .. } => {
+                assert_eq!(detail["server"], "remote");
+                assert_eq!(detail["transport"], "http");
+                assert_eq!(detail["tool"], "echo");
+                assert_eq!(detail["arguments"]["text"], "hi");
+            }
+            other => panic!("HTTP MCP calls must never auto-run: {other:?}"),
+        }
+
+        let output = tools[0]
+            .execute(json!({ "text": "hi" }), ToolPreparation::Ready, &ctx)
+            .await
+            .expect("execute");
+        assert_eq!(output.content, "echo: hi\n[image content omitted]");
+        let metadata = output.metadata.as_ref().expect("metadata");
+        assert_eq!(metadata["mcp_server"], "remote");
+        assert_eq!(metadata["mcp_transport"], "http");
+
+        let direct = connections[0]
+            .call_tool("echo", json!({ "text": "x" }))
+            .await
+            .expect("direct call");
+        assert_eq!(direct.content, "echo: x\n[image content omitted]");
+        connections[0].shutdown().await;
     }
 }

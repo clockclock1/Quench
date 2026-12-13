@@ -2,16 +2,19 @@
 //!
 //! Quench stores sessions as line-delimited [`SessionRecord`] JSON. Other agents
 //! store their own dialect: Claude Code writes `~/.claude/projects/<slug>/<id>.jsonl`,
-//! Codex writes `~/.codex/sessions/**/rollout-*.jsonl`, and most chat exports are a
-//! single `{"messages": [...]}` object. This module normalises all of them into the
-//! one shape the kernel replays, so an imported conversation is
-//! indistinguishable from a native one: `rebuild_conversation` can rebuild it and the
+//! Codex writes `~/.codex/sessions/**/rollout-*.jsonl`, Pi-Desktop appends branch entries
+//! to `<agentDir>/sessions/**/*.jsonl`, OpenCode keeps a `role` beside a `parts` array, and
+//! most chat exports are a single `{"messages": [...]}` object. This module normalises
+//! every one of them into the shape the kernel replays, so an imported conversation is
+//! indistinguishable from a native one: [`rebuild_conversation`] can rebuild it and the
 //! next provider request continues from it.
 //!
 //! Design rules:
 //!
 //! * **Never invent content.** A line that cannot be understood is counted in
-//!   [`ImportedTranscript::skipped_lines`] instead of being guessed at.
+//!   [`ImportedTranscript::skipped_lines`] instead of being guessed at. The Pi and OpenCode
+//!   readers classify every line by its own record kind, so their metadata entries are not
+//!   counted as unreadable input.
 //! * **Turn ids are assigned, not copied.** Foreign formats have no turn concept, so
 //!   each user message opens a new turn and everything after it inherits that id.
 //! * **No new dependencies.** ISO-8601 parsing is hand written (see
@@ -41,6 +44,10 @@ pub enum TranscriptFormat {
     ClaudeCode,
     /// Codex rollout transcripts.
     Codex,
+    /// Pi-Desktop branch transcripts (`{"type": "message", "parentId": ...}` lines).
+    Pi,
+    /// OpenCode session storage and export JSON (`role` plus `parts`).
+    OpenCode,
     /// `{"role": ..., "content": ...}` chat exports.
     Generic,
 }
@@ -52,6 +59,8 @@ impl TranscriptFormat {
             Self::Quench => "quench",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
+            Self::Pi => "pi",
+            Self::OpenCode => "opencode",
             Self::Generic => "generic",
         }
     }
@@ -128,6 +137,27 @@ pub fn parse_transcript(raw: &str) -> ImportedTranscript {
         }
     }
 
+    // Pi and OpenCode records are structural (branch pointers and part arrays), so
+    // they get dedicated readers instead of the generic `role`/`content` heuristic.
+    // Those readers classify every line by its own record kind, so lines that carry
+    // no conversation text (session headers, model changes, ...) are metadata rather
+    // than unreadable input: `skipped_lines` stays 0 for them.
+    let dedicated = match format {
+        TranscriptFormat::Pi => Some(parse_pi_transcript(raw)),
+        TranscriptFormat::OpenCode => Some(parse_opencode_transcript(raw)),
+        TranscriptFormat::Quench
+        | TranscriptFormat::ClaudeCode
+        | TranscriptFormat::Codex
+        | TranscriptFormat::Generic => None,
+    };
+    if let Some(records) = dedicated {
+        return ImportedTranscript {
+            format,
+            records,
+            skipped_lines: 0,
+        };
+    }
+
     let mut entries = Vec::new();
     let mut skipped_lines = 0;
     for line in raw.lines() {
@@ -154,10 +184,15 @@ pub fn parse_transcript(raw: &str) -> ImportedTranscript {
 }
 
 /// Detects the transcript dialect, defaulting to [`TranscriptFormat::Generic`].
+///
+/// Quench is checked first and wins outright: its sessions are line-delimited JSON too,
+/// so a foreign detector must never claim a native stream.
 pub fn sniff_format(raw: &str) -> TranscriptFormat {
     let mut claude = false;
     let mut codex = false;
     let mut quench = false;
+    let mut pi = false;
+    let mut opencode = false;
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -173,6 +208,13 @@ pub fn sniff_format(raw: &str) -> TranscriptFormat {
         if serde_json::from_str::<SessionRecord>(line).is_ok() {
             quench = true;
         }
+        if (!pi || !opencode)
+            && looks_structural(line)
+            && let Ok(Value::Object(object)) = serde_json::from_str::<Value>(line)
+        {
+            pi = pi || is_pi_entry(&object);
+            opencode = opencode || is_opencode_message(&object);
+        }
     }
     if quench {
         return TranscriptFormat::Quench;
@@ -183,7 +225,440 @@ pub fn sniff_format(raw: &str) -> TranscriptFormat {
     if codex {
         return TranscriptFormat::Codex;
     }
+    if pi {
+        return TranscriptFormat::Pi;
+    }
+    if opencode {
+        return TranscriptFormat::OpenCode;
+    }
     TranscriptFormat::Generic
+}
+
+/// Cheap pre-filter so that only plausible Pi/OpenCode lines are parsed a second time.
+fn looks_structural(line: &str) -> bool {
+    line.contains("\"parentId\"")
+        || line.contains("\"customType\"")
+        || line.contains("\"toolResult\"")
+        || line.contains("\"parts\"")
+        || (line.contains("\"type\"") && line.contains("\"cwd\""))
+}
+
+/// True when `object` is a Pi-Desktop session header or one of its branch entries.
+///
+/// Pi writes `{"type":"session","version":3,"cwd":...}` as the first line and then branch
+/// entries that carry their position as `parentId`:
+/// `{"type":"message","id":...,"parentId":...,"timestamp":"<ISO-8601>","message":{...}}`,
+/// alongside metadata entries such as `model_change`, `thinking_level_change`, `custom`,
+/// `label` and `compaction`. Message roles are `user`, `assistant` and `toolResult`.
+fn is_pi_entry(object: &Map<String, Value>) -> bool {
+    match object.get("type").and_then(Value::as_str) {
+        Some("session") => object.contains_key("version") && object.contains_key("cwd"),
+        Some(_) => object.contains_key("parentId"),
+        None => message_role(object) == Some("toolResult"),
+    }
+}
+
+/// Role of the chat message nested under `message`, when the line has one.
+fn message_role(object: &Map<String, Value>) -> Option<&str> {
+    object
+        .get("message")
+        .and_then(Value::as_object)?
+        .get("role")?
+        .as_str()
+}
+
+/// True when `object` is an OpenCode message carrying a `parts` array.
+///
+/// OpenCode keeps the role on the message and the content in parts, so `parts` next to a
+/// `role` (or next to an export `info` block) is the fingerprint.
+fn is_opencode_message(object: &Map<String, Value>) -> bool {
+    if object.get("parts").and_then(Value::as_array).is_some()
+        && (object.contains_key("role") || object.contains_key("info"))
+    {
+        return true;
+    }
+    object
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                let parts = message.as_object().and_then(|object| object.get("parts"));
+                parts.and_then(Value::as_array).is_some()
+            })
+        })
+}
+
+/// Parses a Pi-Desktop session file (`<agentDir>/sessions/**/*.jsonl`).
+///
+/// Only `message` entries carry conversation text, so the session header and the metadata
+/// entries (`model_change`, `thinking_level_change`, `label`, `custom`, `compaction`,
+/// `branch_summary`, ...) are dropped instead of being reported as unreadable lines.
+/// Assistant tool calls ride in the content array as
+/// `{"type":"toolCall","id","name","arguments"}` and their results arrive as a separate
+/// `toolResult` message keyed by `toolCallId`/`toolName`/`isError`.
+fn parse_pi_transcript(raw: &str) -> Vec<SessionRecord> {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(Value::Object(object)) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(message) = object.get("message").and_then(Value::as_object) else {
+            continue;
+        };
+        let timestamp_ms = pi_timestamp(&object, message);
+        collect_pi_message(message, timestamp_ms, &mut entries);
+    }
+    entries_into_records(entries)
+}
+
+/// Normalises one Pi `message` object (`user`, `assistant` or `toolResult`).
+fn collect_pi_message(message: &Map<String, Value>, timestamp_ms: u64, out: &mut Vec<Entry>) {
+    let role = message
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match role {
+        "user" => {
+            let text = text_of_content(message.get("content"));
+            if !text.trim().is_empty() {
+                out.push(Entry::User {
+                    text: text.trim().to_string(),
+                    timestamp_ms,
+                });
+            }
+        }
+        "assistant" => {
+            let text = text_of_content(message.get("content"));
+            let mut calls = Vec::new();
+            for block in message
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(block) = block.as_object() else {
+                    continue;
+                };
+                if block.get("type").and_then(Value::as_str) != Some("toolCall") {
+                    continue;
+                }
+                let Some(name) = block.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
+                let arguments = block
+                    .get("arguments")
+                    .map(arguments_string)
+                    .unwrap_or_else(|| "{}".to_string());
+                calls.push(ToolCall::new(id.to_string(), name.to_string(), arguments));
+            }
+            if !text.trim().is_empty() || !calls.is_empty() {
+                out.push(Entry::Assistant {
+                    text: text.trim().to_string(),
+                    tool_calls: calls,
+                    timestamp_ms,
+                });
+            }
+        }
+        "toolResult" => {
+            let call_id = message
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let output = text_of_content(message.get("content"));
+            // An empty result that also lost its call id has nothing left to import, but a
+            // result with a call id is kept so the call/result pairing stays replayable.
+            if output.trim().is_empty() && call_id.is_empty() {
+                return;
+            }
+            out.push(Entry::ToolResult {
+                call_id,
+                tool_name: message
+                    .get("toolName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string(),
+                output,
+                is_error: message
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                timestamp_ms,
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Parses an OpenCode session into normalised Quench records.
+///
+/// OpenCode stores message info and parts as separate files on disk, so there is no single
+/// canonical document to read; this reader accepts the shapes those files (and their
+/// exports) use in practice:
+///
+/// * one message per JSON object/line: `{"id","role","sessionID","time":{"created":...},
+///   "parts":[{"type":"text","text":...}]}`
+/// * an export wrapper: `{"messages":[{"info":{...},"parts":[...]}]}`, or a bare array of
+///   message objects
+/// * the loose `{"role","content"}` pair as a last resort
+///
+/// Text parts, assistant `tool` parts (`{"type":"tool","callID","tool","state":{...}}`) and
+/// their `state.output` are preserved; `reasoning`, `step-start`, `snapshot` and `patch`
+/// parts carry no conversation text and are dropped.
+fn parse_opencode_transcript(raw: &str) -> Vec<SessionRecord> {
+    let mut entries = Vec::new();
+    if let Ok(value) = serde_json::from_str::<Value>(raw) {
+        collect_opencode(&value, &mut entries);
+    }
+    if entries.is_empty() {
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
+                collect_opencode(&value, &mut entries);
+            }
+        }
+    }
+    entries_into_records(entries)
+}
+
+/// Walks one parsed OpenCode value and appends the messages it contains.
+fn collect_opencode(value: &Value, out: &mut Vec<Entry>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_opencode(item, out);
+            }
+        }
+        Value::Object(object) => {
+            if let Some(items) = object.get("messages").and_then(Value::as_array) {
+                for item in items {
+                    collect_opencode(item, out);
+                }
+                return;
+            }
+            // An export item keeps the role in `info` next to the `parts`.
+            let message = match object.get("info").and_then(Value::as_object) {
+                Some(info) => {
+                    let mut merged = info.clone();
+                    if let Some(parts) = object.get("parts") {
+                        merged.insert("parts".to_string(), parts.clone());
+                    }
+                    merged
+                }
+                None => object.clone(),
+            };
+            if message.contains_key("parts") || message.contains_key("role") {
+                collect_opencode_message(&message, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Normalises one OpenCode message (`role` plus `parts`) into an entry.
+fn collect_opencode_message(message: &Map<String, Value>, out: &mut Vec<Entry>) {
+    let role = message
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let timestamp_ms = opencode_timestamp(message);
+    let parts = message.get("parts").and_then(Value::as_array);
+    let text = match parts {
+        Some(parts) => opencode_parts_text(parts),
+        None => text_of_content(message.get("content")),
+    };
+    match role.as_str() {
+        "user" | "human" => {
+            if !text.trim().is_empty() {
+                out.push(Entry::User {
+                    text: text.trim().to_string(),
+                    timestamp_ms,
+                });
+            }
+        }
+        "assistant" | "ai" | "model" => {
+            let mut calls = Vec::new();
+            let mut results = Vec::new();
+            for part in parts.into_iter().flatten() {
+                let Some(part) = part.as_object() else {
+                    continue;
+                };
+                if part.get("type").and_then(Value::as_str) != Some("tool") {
+                    continue;
+                }
+                let Some(state) = part.get("state").and_then(Value::as_object) else {
+                    continue;
+                };
+                let name = part
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let call_id = part
+                    .get("callID")
+                    .or_else(|| part.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let arguments = state
+                    .get("input")
+                    .map(arguments_string)
+                    .unwrap_or_else(|| "{}".to_string());
+                calls.push(ToolCall::new(call_id.clone(), name.clone(), arguments));
+                let status = state
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if status != "completed" && status != "error" {
+                    continue;
+                }
+                let output = state
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .or_else(|| state.get("error").and_then(Value::as_str))
+                    .unwrap_or_default()
+                    .to_string();
+                results.push(Entry::ToolResult {
+                    call_id,
+                    tool_name: name,
+                    output,
+                    is_error: status == "error",
+                    timestamp_ms,
+                });
+            }
+            // OpenAI-style `tool_calls` still show up in exported sessions.
+            for call in message
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(call) = tool_call_from_openai(call) {
+                    calls.push(call);
+                }
+            }
+            if !text.trim().is_empty() || !calls.is_empty() {
+                out.push(Entry::Assistant {
+                    text: text.trim().to_string(),
+                    tool_calls: calls,
+                    timestamp_ms,
+                });
+            }
+            out.extend(results);
+        }
+        _ => {}
+    }
+}
+
+/// Joins the `text` parts of an OpenCode message.
+fn opencode_parts_text(parts: &[Value]) -> String {
+    let mut pieces = Vec::new();
+    for part in parts {
+        if let Some(raw) = part.as_str() {
+            pieces.push(raw.to_string());
+            continue;
+        }
+        let Some(part) = part.as_object() else {
+            continue;
+        };
+        if part.get("type").and_then(Value::as_str) != Some("text") {
+            continue;
+        }
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            pieces.push(text.to_string());
+        }
+    }
+    pieces.join("\n")
+}
+
+/// Joins the text of a `content` field that is either a string or a block array.
+fn text_of_content(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(raw)) => raw.clone(),
+        Some(Value::Array(blocks)) => {
+            let mut pieces = Vec::new();
+            for block in blocks {
+                if let Some(raw) = block.as_str() {
+                    pieces.push(raw.to_string());
+                    continue;
+                }
+                let Some(block) = block.as_object() else {
+                    continue;
+                };
+                let kind = block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !matches!(kind, "text" | "input_text" | "output_text") {
+                    continue;
+                }
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    pieces.push(text.to_string());
+                }
+            }
+            pieces.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// Renders a JSON argument value in the string form [`ToolCall`] stores.
+fn arguments_string(value: &Value) -> String {
+    match value {
+        Value::String(raw) => raw.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Reads a Pi entry timestamp: the ISO-8601 `timestamp` first, then the numeric one.
+fn pi_timestamp(entry: &Map<String, Value>, message: &Map<String, Value>) -> u64 {
+    if let Some(raw) = entry.get("timestamp").and_then(Value::as_str)
+        && let Some(ms) = parse_timestamp_ms(raw)
+    {
+        return ms;
+    }
+    entry
+        .get("timestamp")
+        .and_then(Value::as_u64)
+        .or_else(|| message.get("timestamp").and_then(Value::as_u64))
+        .map(normalize_epoch_ms)
+        .unwrap_or_else(now_ms)
+}
+
+/// Reads an OpenCode `time.created`/`time.completed` epoch stamp.
+fn opencode_timestamp(message: &Map<String, Value>) -> u64 {
+    if let Some(time) = message.get("time").and_then(Value::as_object) {
+        for key in ["created", "completed", "updated"] {
+            if let Some(value) = time.get(key).and_then(Value::as_u64) {
+                return normalize_epoch_ms(value);
+            }
+        }
+    }
+    timestamp_of(message)
+}
+
+/// Normalises an epoch stamp to milliseconds (anything before ~1973 is seconds).
+fn normalize_epoch_ms(value: u64) -> u64 {
+    if value < 100_000_000_000 {
+        value.saturating_mul(1000)
+    } else {
+        value
+    }
 }
 
 /// Pulls every normalisable entry out of one parsed line.
@@ -416,12 +891,7 @@ fn timestamp_of(object: &Map<String, Value>) -> u64 {
         match object.get(key) {
             Some(Value::Number(number)) => {
                 if let Some(value) = number.as_u64() {
-                    // Anything below ~1973 is a seconds-based stamp.
-                    return if value < 100_000_000_000 {
-                        value.saturating_mul(1000)
-                    } else {
-                        value
-                    };
+                    return normalize_epoch_ms(value);
                 }
             }
             Some(Value::String(raw)) => {
@@ -938,5 +1408,316 @@ mod tests {
         assert!(!title.contains('\n'));
         assert_eq!(title.chars().count(), MAX_IMPORTED_TITLE_CHARS + 1);
         assert!(title.ends_with('…'));
+    }
+
+    /// A Pi-Desktop session file as `~/.pi/agent/sessions` stores it: a `session` header, a
+    /// `model_change` metadata entry, then branch entries whose `message` objects carry
+    /// `text`/`thinking`/`toolCall` blocks and one `toolResult` reply.
+    fn pi_fixture() -> String {
+        [
+            r#"{"type":"session","version":3,"id":"pi-1","timestamp":"2025-03-01T10:00:00.000Z","cwd":"/work"}"#,
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2025-03-01T10:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"Fix the failing test"}],"timestamp":1740823201000}}"#,
+            r#"{"type":"model_change","id":"m1","parentId":"u1","timestamp":"2025-03-01T10:00:02.000Z","provider":"anthropic","modelId":"claude-sonnet"}"#,
+            r#"{"type":"message","id":"a1","parentId":"m1","timestamp":"2025-03-01T10:00:03.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"look first"},{"type":"text","text":"I will run the suite."},{"type":"toolCall","id":"call_1","name":"Bash","arguments":{"command":"cargo test"}}],"stopReason":"toolUse","timestamp":1740823203000}}"#,
+            r#"{"type":"message","id":"r1","parentId":"a1","timestamp":"2025-03-01T10:00:04.000Z","message":{"role":"toolResult","toolCallId":"call_1","toolName":"Bash","content":[{"type":"text","text":"1 passed"}],"isError":false,"timestamp":1740823204000}}"#,
+            r#"{"type":"message","id":"a2","parentId":"r1","timestamp":"2025-03-01T10:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"All green."}],"stopReason":"stop","timestamp":1740823205000}}"#,
+        ]
+        .join("\n")
+    }
+
+    /// OpenCode storage JSON: the role sits on the message and the content in `parts`, with
+    /// tool activity flattened into a `tool` part carrying its `state`.
+    fn opencode_fixture() -> String {
+        [
+            r#"{"id":"msg_1","sessionID":"ses_1","role":"user","time":{"created":1740823200000},"parts":[{"id":"prt_1","type":"text","text":"Count the words"}]}"#,
+            r#"{"id":"msg_2","sessionID":"ses_1","role":"assistant","time":{"created":1740823200500},"parts":[{"id":"prt_2","type":"text","text":"Reading the file."},{"id":"prt_3","type":"tool","callID":"call_9","tool":"read","state":{"status":"completed","input":{"path":"a.txt"},"output":"hello world"}}]}"#,
+            r#"{"id":"msg_3","sessionID":"ses_1","role":"assistant","time":{"created":1740823201000},"parts":[{"id":"prt_4","type":"text","text":"It has two words."}]}"#,
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn native_quench_records_are_never_sniffed_as_pi_or_opencode() {
+        let records = [
+            SessionRecord::UserMessage {
+                timestamp_ms: 10,
+                turn_id: 1,
+                // A native record may quote foreign field names inside its own text.
+                content: r#"a quoted fragment {"parentId":null,"parts":[{"type":"text"}]}"#.into(),
+                images: Vec::new(),
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 11,
+                turn_id: 1,
+                content: "starting".into(),
+                reasoning_content: None,
+                tool_calls: vec![ToolCall::new("call_1", "read_file", "{}")],
+            },
+            SessionRecord::ToolCallRequested {
+                timestamp_ms: 12,
+                turn_id: 1,
+                call_id: "call_1".into(),
+                tool_name: "read_file".into(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+            },
+            SessionRecord::ToolCallFinished {
+                timestamp_ms: 13,
+                turn_id: 1,
+                call_id: "call_1".into(),
+                tool_name: "read_file".into(),
+                output: "done".into(),
+                is_error: false,
+            },
+        ];
+        let raw = records
+            .iter()
+            .map(|record| serde_json::to_string(record).expect("record json"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert_eq!(sniff_format(&raw), TranscriptFormat::Quench);
+        let transcript = parse_transcript(&raw);
+        assert_eq!(transcript.format, TranscriptFormat::Quench);
+        assert_eq!(transcript.records.len(), 4);
+        assert_eq!(transcript.records[0].turn_id(), Some(1));
+        assert!(parse_pi_transcript(&raw).is_empty());
+        assert!(parse_opencode_transcript(&raw).is_empty());
+    }
+
+    #[test]
+    fn pi_messages_tool_calls_and_results_are_imported() {
+        let raw = pi_fixture();
+        let transcript = parse_transcript(&raw);
+        assert_eq!(transcript.format, TranscriptFormat::Pi);
+        assert_eq!(transcript.format.as_str(), "pi");
+        assert_eq!(transcript.title().as_deref(), Some("Fix the failing test"));
+        // user, assistant(+tool_calls), tool_call_requested, tool_call_finished, assistant.
+        assert_eq!(transcript.records.len(), 5);
+        assert_eq!(parse_pi_transcript(&raw).len(), 5);
+
+        assert!(matches!(
+            transcript.records[0],
+            SessionRecord::UserMessage { turn_id: 1, .. }
+        ));
+        match &transcript.records[1] {
+            SessionRecord::AssistantMessage {
+                turn_id,
+                content,
+                tool_calls,
+                ..
+            } => {
+                assert_eq!(*turn_id, 1);
+                assert_eq!(content, "I will run the suite.");
+                assert_eq!(tool_calls.len(), 1);
+                assert_eq!(tool_calls[0].id, "call_1");
+                assert_eq!(tool_calls[0].name, "Bash");
+                assert_eq!(tool_calls[0].arguments, r#"{"command":"cargo test"}"#);
+            }
+            other => panic!("expected an assistant message, got {other:?}"),
+        }
+        assert!(matches!(
+            transcript.records[2],
+            SessionRecord::ToolCallRequested { turn_id: 1, .. }
+        ));
+        match &transcript.records[3] {
+            SessionRecord::ToolCallFinished {
+                turn_id,
+                call_id,
+                tool_name,
+                output,
+                is_error,
+                ..
+            } => {
+                assert_eq!(*turn_id, 1);
+                assert_eq!(call_id, "call_1");
+                assert_eq!(tool_name, "Bash", "the result inherits the call name");
+                assert_eq!(output, "1 passed");
+                assert!(!is_error);
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+        match &transcript.records[4] {
+            SessionRecord::AssistantMessage { content, .. } => assert_eq!(content, "All green."),
+            other => panic!("expected a closing assistant message, got {other:?}"),
+        }
+        assert_eq!(
+            rebuild_conversation("[sys]", &transcript.records).len(),
+            5,
+            "the import replays as system + user + assistant + tool + assistant"
+        );
+    }
+
+    #[test]
+    fn opencode_parts_and_tool_state_are_imported() {
+        let raw = opencode_fixture();
+        let transcript = parse_transcript(&raw);
+        assert_eq!(transcript.format, TranscriptFormat::OpenCode);
+        assert_eq!(transcript.format.as_str(), "opencode");
+        assert_eq!(transcript.title().as_deref(), Some("Count the words"));
+        assert_eq!(transcript.records.len(), 5);
+        assert_eq!(parse_opencode_transcript(&raw).len(), 5);
+
+        match &transcript.records[1] {
+            SessionRecord::AssistantMessage {
+                content,
+                tool_calls,
+                ..
+            } => {
+                assert_eq!(content, "Reading the file.");
+                assert_eq!(tool_calls.len(), 1);
+                assert_eq!(tool_calls[0].id, "call_9");
+                assert_eq!(tool_calls[0].name, "read");
+                assert_eq!(tool_calls[0].arguments, r#"{"path":"a.txt"}"#);
+            }
+            other => panic!("expected an assistant message, got {other:?}"),
+        }
+        match &transcript.records[3] {
+            SessionRecord::ToolCallFinished {
+                output,
+                tool_name,
+                is_error,
+                ..
+            } => {
+                assert_eq!(output, "hello world");
+                assert_eq!(tool_name, "read");
+                assert!(!is_error);
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+        match &transcript.records[4] {
+            SessionRecord::AssistantMessage {
+                content, turn_id, ..
+            } => {
+                assert_eq!(content, "It has two words.");
+                assert_eq!(*turn_id, 1, "one user message means one turn");
+            }
+            other => panic!("expected a closing assistant message, got {other:?}"),
+        }
+
+        // The export wrapper (`{"messages":[{"info":..., "parts":[...]}]}`) reads the same way.
+        let export = serde_json::json!({
+            "session": {"id": "ses_1"},
+            "messages": [
+                {
+                    "info": {
+                        "id": "msg_1",
+                        "role": "user",
+                        "time": {"created": 1_740_823_200_000_u64}
+                    },
+                    "parts": [{"type": "text", "text": "Count the words"}]
+                },
+                {
+                    "info": {
+                        "id": "msg_2",
+                        "role": "assistant",
+                        "time": {"created": 1_740_823_201_000_u64}
+                    },
+                    "parts": [{"type": "text", "text": "It has two words."}]
+                }
+            ]
+        })
+        .to_string();
+        let exported = parse_opencode_transcript(&export);
+        assert_eq!(exported.len(), 2);
+        assert!(matches!(exported[0], SessionRecord::UserMessage { .. }));
+        assert_eq!(exported[0].timestamp_ms(), 1_740_823_200_000);
+    }
+
+    #[test]
+    fn pi_and_opencode_garbage_is_not_guessed() {
+        assert!(parse_pi_transcript("").is_empty());
+        assert!(parse_opencode_transcript("").is_empty());
+        assert!(parse_pi_transcript("not json\n{\"broken\":\n").is_empty());
+        assert!(parse_opencode_transcript("not json at all").is_empty());
+        assert!(
+            parse_pi_transcript(r#"{"type":"message","id":"x"}"#).is_empty(),
+            "a Pi entry without a message body carries nothing"
+        );
+        assert!(parse_opencode_transcript(r#"{"parts":44}"#).is_empty());
+        assert!(
+            parse_opencode_transcript(
+                r#"{"role":"assistant","parts":[{"type":"text","text":"   "}]}"#
+            )
+            .is_empty(),
+            "blank text is dropped"
+        );
+
+        let generic = parse_transcript("plain text, not a transcript");
+        assert_eq!(generic.format, TranscriptFormat::Generic);
+        assert!(generic.is_empty());
+
+        let empty = parse_transcript("");
+        assert_eq!(empty.format, TranscriptFormat::Generic);
+        assert!(empty.is_empty());
+
+        // A lone Pi header is recognised but has nothing to import.
+        let header = parse_transcript(
+            r#"{"type":"session","version":3,"id":"s1","timestamp":"2025-03-01T10:00:00.000Z","cwd":"/work"}"#,
+        );
+        assert_eq!(header.format, TranscriptFormat::Pi);
+        assert!(header.is_empty());
+    }
+
+    #[test]
+    fn pi_and_opencode_timestamps_come_from_the_records() {
+        let pi = parse_pi_transcript(&pi_fixture());
+        assert_eq!(
+            pi[0].timestamp_ms(),
+            parse_timestamp_ms("2025-03-01T10:00:01.000Z").expect("ISO stamp"),
+            "the ISO column on the entry wins over the numeric one"
+        );
+        assert_eq!(pi[1].timestamp_ms(), 1_740_823_203_000);
+        assert_eq!(pi[3].timestamp_ms(), 1_740_823_204_000);
+
+        let opencode = parse_opencode_transcript(&opencode_fixture());
+        assert_eq!(opencode[0].timestamp_ms(), 1_740_823_200_000);
+        assert_eq!(opencode[4].timestamp_ms(), 1_740_823_201_000);
+
+        // A message without any stamp still imports, falling back to the clock.
+        let fallback = parse_pi_transcript(
+            r#"{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"no stamp"}}"#,
+        );
+        assert_eq!(fallback.len(), 1);
+        assert!(fallback[0].timestamp_ms() > 0);
+    }
+
+    #[test]
+    fn pi_and_opencode_imports_use_the_claude_code_title_rules() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = FileSessionStore::open(temp.path()).expect("store");
+
+        let pi = import_transcript(
+            &store,
+            Path::new("/work"),
+            "m",
+            None,
+            &parse_transcript(&pi_fixture()),
+        )
+        .expect("pi import");
+        assert_eq!(pi.title, "Fix the failing test");
+        assert_eq!(pi.workspace, std::path::PathBuf::from("/work"));
+
+        let opencode = import_transcript(
+            &store,
+            Path::new("/work"),
+            "m",
+            None,
+            &parse_transcript(&opencode_fixture()),
+        )
+        .expect("opencode import");
+        assert_eq!(opencode.title, "Count the words");
+
+        // A long first message is clamped exactly like every other imported transcript.
+        let long = "é".repeat(MAX_IMPORTED_TITLE_CHARS + 5);
+        let raw = format!(
+            r#"{{"type":"message","id":"u1","parentId":null,"timestamp":"2025-03-01T10:00:00.000Z","message":{{"role":"user","content":[{{"type":"text","text":"{long}"}}]}}}}"#
+        );
+        let transcript = parse_transcript(&raw);
+        assert_eq!(transcript.format, TranscriptFormat::Pi);
+        let meta =
+            import_transcript(&store, Path::new("/work"), "m", None, &transcript).expect("import");
+        assert_eq!(meta.title.chars().count(), MAX_IMPORTED_TITLE_CHARS + 1);
+        assert!(meta.title.ends_with('…'));
+        assert_eq!(store.list_sessions().expect("list").len(), 3);
     }
 }

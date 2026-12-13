@@ -9,12 +9,27 @@ use quench_tools::ToolSpec;
 use crate::conversation::{Message, ToolCall};
 use crate::error::LlmError;
 
+pub mod anthropic;
 pub mod openai;
 
+pub use anthropic::{AnthropicEvent, AnthropicProvider, AnthropicStreamParser};
 pub use openai::{
     OpenAiCompatibleProvider, OpenAiStreamParser, ParsedEvent, RetryPolicy, chat_completions_url,
     is_local_endpoint,
 };
+
+/// Builds the provider that `config` describes, so the runtime never hard-codes one wire
+/// protocol.
+pub fn provider_for(config: &crate::config::AgentConfig) -> std::sync::Arc<dyn LlmProvider> {
+    match config.provider_kind {
+        crate::config::ProviderKind::OpenAi => {
+            std::sync::Arc::new(OpenAiCompatibleProvider::from(config))
+        }
+        crate::config::ProviderKind::Anthropic => {
+            std::sync::Arc::new(AnthropicProvider::from(config))
+        }
+    }
+}
 
 /// One chat-completions request.
 #[derive(Debug, Clone)]

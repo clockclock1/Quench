@@ -34,15 +34,18 @@ pub use computer::{
 pub use error::ToolError;
 pub use mcp::{
     MAX_SERVER_NAME_LEN, MCP_HANDSHAKE_TIMEOUT, MCP_MAX_RESULT_CHARS, MCP_PROTOCOL_VERSION,
-    MCP_REQUEST_TIMEOUT, McpCallResult, McpServer, McpServerConfig, McpTool, McpToolInfo,
-    connect_all, is_valid_server_name, mcp_tool_name,
+    MCP_REQUEST_TIMEOUT, McpCallResult, McpConnection, McpHttpServer, McpServer, McpServerConfig,
+    McpTool, McpToolInfo, connect_all, is_valid_server_name, mcp_tool_name,
 };
+
 pub use plugins::{
-    MAX_PLUGINS, MAX_SKILL_BYTES, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS,
-    MAX_SKILLS_PER_PLUGIN, PLUGIN_MANIFEST, PLUGIN_SCHEMA_VERSION, PLUGINS_SUBDIR, Plugin,
-    PluginManifest, PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME, SKILLS_HEADER,
-    SkillTool, default_plugins_dir, load_plugin, load_plugins_in, read_skill_document,
+    MAX_MCP_SERVERS_PER_PLUGIN, MAX_MODES_PER_PLUGIN, MAX_PLUGIN_MODE_BYTES, MAX_PLUGINS,
+    MAX_SKILL_BYTES, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILLS_PER_PLUGIN,
+    PLUGIN_MANIFEST, PLUGIN_SCHEMA_VERSION, PLUGINS_SUBDIR, Plugin, PluginManifest, PluginMode,
+    PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME, SKILLS_HEADER, SkillTool,
+    default_plugins_dir, load_plugin, load_plugins_in, read_skill_document,
 };
+
 pub use registry::ToolRegistry;
 pub use sandbox::{
     WORKSPACE_PREVIEW_MAX_BYTES, WORKSPACE_PREVIEW_MAX_IMAGE_BYTES, WorkspacePreview,
@@ -56,4 +59,25 @@ pub use tool::{
 /// Convenience: a registry pre-populated with every built-in tool.
 pub fn builtin_registry() -> ToolRegistry {
     ToolRegistry::with_builtin()
+}
+
+/// Names of every built-in tool, in registration order, for permission editors and docs.
+pub fn builtin_tool_names() -> Vec<String> {
+    builtin_registry().names()
+}
+
+#[cfg(test)]
+mod builtin_names_tests {
+    use super::builtin_tool_names;
+
+    #[test]
+    fn the_builtin_name_list_matches_the_registry() {
+        let names = builtin_tool_names();
+        assert!(names.contains(&"read_file".to_string()));
+        assert!(names.contains(&"run_command".to_string()));
+        assert!(
+            !names.contains(&"computer_use".to_string()),
+            "desktop control is opt-in and must not be listed by default"
+        );
+    }
 }

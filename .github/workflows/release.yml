@@ -25,6 +25,14 @@ jobs:
           - os: ubuntu-latest
             target: linux-x86_64
             ext: tar.gz
+          # macOS entries ship unsigned and unnotarized; they exist so Apple Silicon users do
+          # not have to build from source. Drop these two rows if they ever fail.
+          - os: macos-latest
+            target: macos-arm64
+            ext: tar.gz
+          - os: macos-13
+            target: macos-x86_64
+            ext: tar.gz
 
     steps:
       - name: Checkout repository
@@ -77,6 +85,15 @@ jobs:
         run: |
           mkdir -p dist/stage
           cp target/release/quench target/release/quench-ui README.md README.zh-CN.md CHANGELOG.md LICENSE dist/stage/
+          tar -czf "dist/quench-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C dist/stage .
+
+      - name: Package macOS release archive
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist/stage
+          cp target/release/quench target/release/quench-ui README.md README.zh-CN.md CHANGELOG.md LICENSE dist/stage/
+          # Unsigned and unnotarized on purpose: signing needs an Apple Developer identity that
+          # this repository does not own. Gatekeeper will warn until a maintainer adds one.
           tar -czf "dist/quench-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C dist/stage .
 
       - name: Upload packaged archive

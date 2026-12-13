@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    AgentConfig, AgentMode, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_MAX_STEPS, PermissionMode,
+    AgentConfig, AgentMode, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_MAX_STEPS,
+    DEFAULT_MAX_SUBAGENT_DEPTH, PermissionMode, ProviderKind, ToolPermission,
 };
 use crate::error::{CoreError, LlmError};
 use crate::llm::chat_completions_url;
@@ -45,6 +46,9 @@ pub struct ProviderProfile {
     pub id: String,
     /// Human readable display name.
     pub name: String,
+    /// Wire protocol this endpoint speaks (`openai` or `anthropic`).
+    #[serde(default)]
+    pub kind: ProviderKind,
     /// OpenAI-compatible API base URL (for example `https://api.openai.com/v1`).
     pub api_base: String,
     /// Model identifier sent with each request.
@@ -109,6 +113,7 @@ impl fmt::Debug for ProviderProfile {
             .field("supports_vision", &self.supports_vision)
             .field("supports_tools", &self.supports_tools)
             .field("supports_reasoning", &self.supports_reasoning)
+            .field("kind", &self.kind)
             .finish()
     }
 }
@@ -121,9 +126,14 @@ impl ProviderProfile {
             .with_api_key(self.api_key.as_str())
             .with_model(self.model.as_str())
             .with_max_steps(self.max_steps)
-            .with_context_window_tokens(self.context_window_tokens)
+            .with_context_window_tokens(
+                // The catalog can only lower the user's ceiling: a model with a smaller real
+                // window than the configured default would otherwise be rejected by the API.
+                crate::models::context_window_or(&self.model, 0).min(self.context_window_tokens),
+            )
             .with_auto_compact_ratio(self.auto_compact_ratio)
             .with_headers(self.header_pairs())
+            .with_provider_kind(self.kind)
     }
 
     /// Returns the header list as `(name, value)` pairs, skipping blank entries.
@@ -169,6 +179,15 @@ pub struct AppSettings {
     /// Whether agents may drive this desktop (screenshot, click, type) instead of only files.
     #[serde(default)]
     pub computer_use: bool,
+    /// Maximum nested sub-agent depth for `task` calls; `None` uses the built-in default.
+    #[serde(default)]
+    pub max_subagent_depth: Option<usize>,
+    /// Per-tool approval overrides persisted across launches; `ask` entries are inert.
+    #[serde(default)]
+    pub tool_permissions: std::collections::BTreeMap<String, ToolPermission>,
+    /// User overrides for built-in shortcuts, keyed by command id, valued by keystroke.
+    #[serde(default)]
+    pub keybindings: std::collections::BTreeMap<String, String>,
 }
 
 impl fmt::Debug for AppSettings {
@@ -184,11 +203,32 @@ impl fmt::Debug for AppSettings {
             .field("permission_mode", &self.permission_mode)
             .field("mcp_servers", &self.mcp_servers)
             .field("computer_use", &self.computer_use)
+            .field("max_subagent_depth", &self.max_subagent_depth)
+            .field("tool_permissions", &self.tool_permissions)
+            .field("keybindings", &self.keybindings)
             .finish()
     }
 }
 
 impl AppSettings {
+    /// Builds the runtime configuration for `workspace`: the active provider profile with the
+    /// app-wide policy (subagent nesting depth, per-tool permissions) layered on top.
+    ///
+    /// With no profile configured this still returns the defaults with the same policy applied,
+    /// so a half-configured install honours saved tool permissions.
+    pub fn to_agent_config(&self, workspace: impl Into<PathBuf>) -> AgentConfig {
+        let max_depth = self
+            .max_subagent_depth
+            .unwrap_or(DEFAULT_MAX_SUBAGENT_DEPTH);
+        let config = match self.active_profile() {
+            Some(profile) => profile.to_agent_config(workspace),
+            None => AgentConfig::new(workspace),
+        };
+        config
+            .with_max_subagent_depth(max_depth)
+            .with_tool_permissions(self.tool_permissions.clone())
+    }
+
     /// Returns the active profile when [`Self::active_profile_id`] resolves to one.
     pub fn active_profile(&self) -> Option<&ProviderProfile> {
         let id = self.active_profile_id.as_deref()?;
@@ -226,6 +266,7 @@ impl AppSettings {
         }
         let config = AgentConfig::from_env();
         let profile = ProviderProfile {
+            kind: ProviderKind::OpenAi,
             id: "default".to_string(),
             name: "Default".to_string(),
             api_base: config.api_base,
@@ -250,6 +291,7 @@ impl AppSettings {
     pub fn preset_templates() -> Vec<ProviderProfile> {
         vec![
             ProviderProfile {
+                kind: ProviderKind::OpenAi,
                 id: "openai".to_string(),
                 name: "OpenAI".to_string(),
                 api_base: "https://api.openai.com/v1".to_string(),
@@ -264,6 +306,7 @@ impl AppSettings {
                 supports_reasoning: false,
             },
             ProviderProfile {
+                kind: ProviderKind::OpenAi,
                 id: "deepseek".to_string(),
                 name: "DeepSeek".to_string(),
                 api_base: "https://api.deepseek.com/v1".to_string(),
@@ -278,6 +321,7 @@ impl AppSettings {
                 supports_reasoning: true,
             },
             ProviderProfile {
+                kind: ProviderKind::OpenAi,
                 id: "openrouter".to_string(),
                 name: "OpenRouter".to_string(),
                 api_base: "https://openrouter.ai/api/v1".to_string(),
@@ -292,6 +336,7 @@ impl AppSettings {
                 supports_reasoning: true,
             },
             ProviderProfile {
+                kind: ProviderKind::OpenAi,
                 id: "ollama".to_string(),
                 name: "Ollama (local)".to_string(),
                 api_base: "http://127.0.0.1:11434/v1".to_string(),
@@ -547,6 +592,7 @@ mod tests {
 
     fn profile_with_key(key: &str) -> ProviderProfile {
         ProviderProfile {
+            kind: ProviderKind::OpenAi,
             id: "test".to_string(),
             name: "Test".to_string(),
             api_base: "https://api.example.com/v1".to_string(),
@@ -629,6 +675,15 @@ mod tests {
             permission_mode: PermissionMode::AcceptEdits,
             mcp_servers: vec![McpServerConfig::new("docs", "npx", ["-y", "docs-server"])],
             computer_use: true,
+            max_subagent_depth: Some(3),
+            tool_permissions: std::collections::BTreeMap::from([(
+                "run_command".to_string(),
+                ToolPermission::Deny,
+            )]),
+            keybindings: std::collections::BTreeMap::from([(
+                "search".to_string(),
+                "ctrl+f".to_string(),
+            )]),
         };
         store.save_settings(&settings).expect("save");
         assert!(store.path().exists());
@@ -893,6 +948,7 @@ mod tests {
     #[test]
     fn missing_api_key_is_rejected_for_remote_endpoints() {
         let profile = ProviderProfile {
+            kind: ProviderKind::OpenAi,
             api_key: String::new(),
             ..profile_with_key("")
         };

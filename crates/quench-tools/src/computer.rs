@@ -45,6 +45,12 @@ pub const TYPE_TEXT_TOOL_NAME: &str = "type_text";
 /// Name of the `press_key` tool.
 pub const PRESS_KEY_TOOL_NAME: &str = "press_key";
 
+/// Name of the `scroll` tool.
+pub const SCROLL_TOOL_NAME: &str = "scroll";
+
+/// Name of the `ui_tree` tool.
+pub const UI_TREE_TOOL_NAME: &str = "ui_tree";
+
 /// Maximum number of characters one `type_text` call may synthesise.
 pub const MAX_TYPE_TEXT_CHARS: usize = 4000;
 
@@ -56,6 +62,27 @@ pub const SCREENSHOT_TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Maximum number of clicks a single `click` call may synthesise.
 pub const MAX_CLICKS: u8 = 3;
+
+/// Maximum wheel ticks one `scroll` call may synthesise.
+pub const MAX_SCROLL_TICKS: u8 = 15;
+
+/// Wall clock allowed for one accessibility-tree capture.
+const UI_TREE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum nodes one `ui_tree` call reports.
+pub const MAX_UI_TREE_NODES: u32 = 400;
+
+/// Maximum depth one `ui_tree` call descends to.
+pub const MAX_UI_TREE_DEPTH: u32 = 12;
+
+/// `MOUSEEVENTF_WHEEL` flag for vertical wheel events.
+const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+
+/// `MOUSEEVENTF_HWHEEL` flag for horizontal wheel events.
+const MOUSEEVENTF_HWHEEL: u32 = 0x0100;
+
+/// Wheel delta Windows reports for one tick.
+const MOUSE_WHEEL_DELTA: i64 = 120;
 
 /// Wall clock allowed for one input-synthesis call (click, typing, key chord).
 const INPUT_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -391,7 +418,7 @@ using System;
 using System.Runtime.InteropServices;
 public static class QMouse {
     [DllImport("user32.dll", SetLastError = true)] public static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll", SetLastError = true)] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+    [DllImport("user32.dll", SetLastError = true)] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
 }
 '@
 Add-Type -TypeDefinition $interop
@@ -507,6 +534,132 @@ fn press_key_script(chord: &KeyChord) -> Result<String, ToolError> {
     }
     script.push_str("'pressed'\n");
     Ok(script)
+}
+
+/// Which way one `scroll` call turns the wheel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollDirection {
+    /// Away from the user.
+    Up,
+    /// Towards the user.
+    Down,
+    /// Towards the left.
+    Left,
+    /// Towards the right.
+    Right,
+}
+
+impl ScrollDirection {
+    /// Stable lowercase identifier used in output and metadata.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// Parses a model-supplied direction, rejecting anything else.
+    pub fn from_id(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "up" => Some(Self::Up),
+            "down" => Some(Self::Down),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    /// `(mouse_event flag, signed per-tick delta)`.
+    const fn tick(self) -> (u32, i64) {
+        match self {
+            Self::Up => (MOUSEEVENTF_WHEEL, MOUSE_WHEEL_DELTA),
+            Self::Down => (MOUSEEVENTF_WHEEL, -MOUSE_WHEEL_DELTA),
+            Self::Left => (MOUSEEVENTF_HWHEEL, -MOUSE_WHEEL_DELTA),
+            Self::Right => (MOUSEEVENTF_HWHEEL, MOUSE_WHEEL_DELTA),
+        }
+    }
+}
+
+/// Builds the wheel script: optional pointer move, then one event per tick.
+fn scroll_script(direction: ScrollDirection, ticks: u8, at: Option<(i32, i32)>) -> String {
+    let (flag, delta) = direction.tick();
+    let mut script = String::from(MOUSE_SIGNATURE);
+    if let Some((x, y)) = at {
+        script.push_str(&format!("[QMouse]::SetCursorPos({x}, {y}) | Out-Null\n"));
+        script.push_str("Start-Sleep -Milliseconds 30\n");
+    }
+    for _ in 0..ticks {
+        script.push_str(&format!(
+            "[QMouse]::mouse_event(0x{flag:04X}, 0, 0, {delta}, [UIntPtr]::Zero)\n"
+        ));
+        script.push_str("Start-Sleep -Milliseconds 25\n");
+    }
+    script.push_str("'scrolled'\n");
+    script
+}
+
+/// `Add-Type` interop block exposing `GetForegroundWindow`.
+const FOCUS_SIGNATURE: &str = r#"$interop = @'
+using System;
+using System.Runtime.InteropServices;
+public static class QFocus {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}
+'@
+Add-Type -TypeDefinition $interop
+"#;
+
+/// Bounded depth-first UI Automation walk, appended after the budget variables.
+const UI_TREE_WALK: &str = r#"$script:count = 0
+$script:sb = New-Object System.Text.StringBuilder
+function Walk($node, $depth) {
+    if ($script:count -ge $maxNodes) { return }
+    if ($depth -gt $maxDepth) { return }
+    $script:count = $script:count + 1
+    $name = ''
+    $type = 'Unknown'
+    $auto = ''
+    $flags = ''
+    try { $name = ([string]$node.Current.Name) -replace '\s+', ' ' } catch { }
+    try { $type = ([string]$node.Current.ControlType.ProgrammaticName) -replace '^ControlType\.', '' } catch { }
+    try { $auto = [string]$node.Current.AutomationId } catch { }
+    try { if ($node.Current.IsPassword) { $flags = $flags + ' [password]' } } catch { }
+    try { if (-not $node.Current.IsEnabled) { $flags = $flags + ' [disabled]' } } catch { }
+    $line = ('  ' * $depth) + $type + ' "' + $name + '"'
+    if ($auto) { $line = $line + ' #' + $auto }
+    $line = $line + $flags
+    [void]$script:sb.AppendLine($line)
+    try { $child = $walker.GetFirstChild($node) } catch { $child = $null }
+    while ($child -ne $null) {
+        Walk $child ($depth + 1)
+        if ($script:count -ge $maxNodes) { return }
+        try { $next = $walker.GetNextSibling($child) } catch { $next = $null }
+        $child = $next
+    }
+}
+"#;
+
+/// Builds the accessibility-tree script for one window (or the foreground one).
+fn ui_tree_script(window: Option<u64>, max_nodes: u32, max_depth: u32) -> String {
+    let mut script = String::new();
+    script.push_str("Add-Type -AssemblyName UIAutomationClient\n");
+    script.push_str("Add-Type -AssemblyName UIAutomationTypes\n");
+    script.push_str(FOCUS_SIGNATURE);
+    match window {
+        Some(id) => script.push_str(&format!("$hwnd = [IntPtr]([int64]{id})\n")),
+        None => script.push_str("$hwnd = [QFocus]::GetForegroundWindow()\n"),
+    }
+    script.push_str("if ($hwnd -eq [IntPtr]::Zero) { throw 'no foreground window to describe' }\n");
+    script.push_str("$rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)\n");
+    script.push_str("$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker\n");
+    script.push_str(&format!("$maxNodes = {max_nodes}\n"));
+    script.push_str(&format!("$maxDepth = {max_depth}\n"));
+    script.push_str(UI_TREE_WALK);
+    script.push_str("Walk $rootEl 0\n");
+    script.push_str("$script:sb.ToString()\n");
+    script
 }
 
 /// Wraps `script` in the platform shell.
@@ -1125,6 +1278,239 @@ impl Tool for PressKeyTool {
     }
 }
 
+/// `(direction, ticks, optional pointer position)` parsed from `scroll` input.
+type ScrollInput = (ScrollDirection, u8, Option<(i32, i32)>);
+
+/// Parses `scroll` input into its validated parts.
+fn parse_scroll(input: &Value) -> Result<ScrollInput, ToolError> {
+    let raw_direction = required_str(input, "direction")?;
+    let Some(direction) = ScrollDirection::from_id(raw_direction) else {
+        return Err(ToolError::InvalidInput(format!(
+            "`direction` must be one of up, down, left, right; got `{raw_direction}`"
+        )));
+    };
+    let ticks = match optional_u64(input, "amount")? {
+        None => 3u8,
+        Some(0) => {
+            return Err(ToolError::InvalidInput(
+                "`amount` must be at least 1".to_string(),
+            ));
+        }
+        Some(raw) if raw > u64::from(MAX_SCROLL_TICKS) => {
+            return Err(ToolError::InvalidInput(format!(
+                "`amount` must be at most {MAX_SCROLL_TICKS}, got {raw}"
+            )));
+        }
+        Some(raw) => raw as u8,
+    };
+    let pointer = match (optional_u64(input, "x")?, optional_u64(input, "y")?) {
+        (None, None) => None,
+        (Some(x), Some(y)) => Some((coordinate(x, "x")?, coordinate(y, "y")?)),
+        _ => {
+            return Err(ToolError::InvalidInput(
+                "`x` and `y` must be given together".to_string(),
+            ));
+        }
+    };
+    Ok((direction, ticks, pointer))
+}
+
+/// Narrows a JSON number to a signed screen coordinate.
+fn coordinate(value: u64, key: &str) -> Result<i32, ToolError> {
+    i32::try_from(value)
+        .map_err(|_| ToolError::InvalidInput(format!("`{key}` is outside the screen range")))
+}
+
+/// Parses `ui_tree` input into `(window handle, node budget, depth budget)`.
+fn parse_ui_tree(input: &Value) -> Result<(Option<u64>, u32, u32), ToolError> {
+    let window = optional_u64(input, "window")?;
+    let nodes = match optional_u64(input, "max_nodes")? {
+        None => MAX_UI_TREE_NODES,
+        Some(0) => {
+            return Err(ToolError::InvalidInput(
+                "`max_nodes` must be at least 1".to_string(),
+            ));
+        }
+        Some(raw) if raw > u64::from(MAX_UI_TREE_NODES) => {
+            return Err(ToolError::InvalidInput(format!(
+                "`max_nodes` must be at most {MAX_UI_TREE_NODES}, got {raw}"
+            )));
+        }
+        Some(raw) => raw as u32,
+    };
+    let depth = match optional_u64(input, "max_depth")? {
+        None => MAX_UI_TREE_DEPTH,
+        Some(0) => {
+            return Err(ToolError::InvalidInput(
+                "`max_depth` must be at least 1".to_string(),
+            ));
+        }
+        Some(raw) if raw > u64::from(MAX_UI_TREE_DEPTH) => {
+            return Err(ToolError::InvalidInput(format!(
+                "`max_depth` must be at most {MAX_UI_TREE_DEPTH}, got {raw}"
+            )));
+        }
+        Some(raw) => raw as u32,
+    };
+    Ok((window, nodes, depth))
+}
+
+/// `scroll` -turns the wheel on the real desktop so the model can reach off-screen UI.
+pub struct ScrollTool;
+
+#[async_trait]
+impl Tool for ScrollTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: SCROLL_TOOL_NAME.to_string(),
+            description:
+                "Turn the mouse wheel on the real desktop. Pass `x`/`y` to move the pointer \
+                          onto the pane that should scroll first. Windows only."
+                    .to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string",
+                        "enum": ["up", "down", "left", "right"],
+                        "description": "Wheel direction."
+                    },
+                    "amount": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SCROLL_TICKS,
+                        "description": "Wheel ticks to synthesise; defaults to 3."
+                    },
+                    "x": { "type": "integer", "description": "Optional pointer X, in screen pixels." },
+                    "y": { "type": "integer", "description": "Optional pointer Y, in screen pixels." }
+                },
+                "required": ["direction"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        input: &Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolPreparation, ToolError> {
+        parse_scroll(input)?;
+        ensure_windows(SCROLL_TOOL_NAME)?;
+        Ok(ToolPreparation::Ready)
+    }
+
+    async fn execute(
+        &self,
+        input: Value,
+        _preparation: ToolPreparation,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        ensure_windows(SCROLL_TOOL_NAME)?;
+        let (direction, ticks, pointer) = parse_scroll(&input)?;
+        let script = scroll_script(direction, ticks, pointer);
+        let stdout = run_script(&script, ctx, INPUT_TOOL_TIMEOUT, SCROLL_TOOL_NAME).await?;
+        if !stdout.contains("scrolled") {
+            return Err(ToolError::Execution(format!(
+                "`scroll` produced no confirmation: {}",
+                stdout.trim()
+            )));
+        }
+        tracing::debug!(direction = direction.as_str(), ticks, "wheel events sent");
+        Ok(ToolOutput {
+            content: format!("scrolled {} by {ticks} tick(s)", direction.as_str()),
+            is_error: false,
+            metadata: Some(json!({
+                "direction": direction.as_str(),
+                "ticks": ticks,
+                "x": pointer.map(|(x, _)| x),
+                "y": pointer.map(|(_, y)| y),
+            })),
+        })
+    }
+}
+
+/// `ui_tree` -dumps a bounded accessibility tree so the model can address controls by name.
+pub struct UiTreeTool;
+
+#[async_trait]
+impl Tool for UiTreeTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: UI_TREE_TOOL_NAME.to_string(),
+            description: "Describe the windows accessibility tree (UI Automation control view) as \
+                          indented `ControlType \"Name\" #AutomationId` lines. Defaults to the \
+                          foreground window; pass `window` (HWND) for a specific one. Use it \
+                          before `click` when pixel targets are ambiguous. Output is capped at \
+                          8 KiB. Windows only."
+                .to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "window": {
+                        "type": "integer",
+                        "description": "Optional HWND; defaults to the foreground window."
+                    },
+                    "max_nodes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_UI_TREE_NODES,
+                        "description": "Node budget; defaults to the maximum."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_UI_TREE_DEPTH,
+                        "description": "Depth budget; defaults to the maximum."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        input: &Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolPreparation, ToolError> {
+        parse_ui_tree(input)?;
+        ensure_windows(UI_TREE_TOOL_NAME)?;
+        Ok(ToolPreparation::Ready)
+    }
+
+    async fn execute(
+        &self,
+        input: Value,
+        _preparation: ToolPreparation,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        ensure_windows(UI_TREE_TOOL_NAME)?;
+        let (window, nodes, depth) = parse_ui_tree(&input)?;
+        let script = ui_tree_script(window, nodes, depth);
+        let stdout = run_script(&script, ctx, UI_TREE_TIMEOUT, UI_TREE_TOOL_NAME).await?;
+        let tree = stdout.trim_end();
+        if tree.trim().is_empty() {
+            return Err(ToolError::Execution(
+                "`ui_tree` returned no accessibility nodes; the window may be \
+                 unelevated-invisible or use a custom-drawn surface"
+                    .to_string(),
+            ));
+        }
+        let reported = tree.lines().count();
+        Ok(ToolOutput {
+            content: tree.to_string(),
+            is_error: false,
+            metadata: Some(json!({
+                "window": window,
+                "lines": reported,
+                "max_nodes": nodes,
+                "max_depth": depth,
+            })),
+        })
+    }
+}
+
 /// Every desktop-control tool, in a stable order: screenshot, click, type, press.
 pub fn computer_tools() -> Vec<Arc<dyn Tool>> {
     vec![
@@ -1132,6 +1518,8 @@ pub fn computer_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(ClickTool),
         Arc::new(TypeTextTool),
         Arc::new(PressKeyTool),
+        Arc::new(ScrollTool),
+        Arc::new(UiTreeTool),
     ]
 }
 
@@ -1422,6 +1810,8 @@ mod tests {
                 CLICK_TOOL_NAME.to_string(),
                 TYPE_TEXT_TOOL_NAME.to_string(),
                 PRESS_KEY_TOOL_NAME.to_string(),
+                SCROLL_TOOL_NAME.to_string(),
+                UI_TREE_TOOL_NAME.to_string(),
             ]
         );
         for tool in &tools {
@@ -1441,5 +1831,89 @@ mod tests {
         );
         assert_eq!(parse_capture_report(""), None);
         assert_eq!(parse_capture_report("1920x1080\n"), None);
+    }
+
+    #[test]
+    fn scroll_directions_map_to_signed_wheel_deltas() {
+        assert_eq!(ScrollDirection::Up.tick(), (MOUSEEVENTF_WHEEL, 120));
+        assert_eq!(ScrollDirection::Down.tick(), (MOUSEEVENTF_WHEEL, -120));
+        assert_eq!(ScrollDirection::Left.tick(), (MOUSEEVENTF_HWHEEL, -120));
+        assert_eq!(ScrollDirection::Right.tick(), (MOUSEEVENTF_HWHEEL, 120));
+        assert_eq!(
+            ScrollDirection::from_id(" DoWn "),
+            Some(ScrollDirection::Down)
+        );
+        assert_eq!(ScrollDirection::from_id("sideways"), None);
+    }
+
+    #[test]
+    fn scroll_input_is_validated_before_any_script_runs() {
+        assert!(matches!(
+            parse_scroll(&json!({ "direction": "sideways" })),
+            Err(ToolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parse_scroll(&json!({ "direction": "up", "amount": 0 })),
+            Err(ToolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parse_scroll(&json!({ "direction": "up", "amount": MAX_SCROLL_TICKS as u64 + 1 })),
+            Err(ToolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parse_scroll(&json!({ "direction": "up", "x": 10 })),
+            Err(ToolError::InvalidInput(_))
+        ));
+        assert_eq!(
+            parse_scroll(&json!({ "direction": "down" })).expect("defaults"),
+            (ScrollDirection::Down, 3, None)
+        );
+        assert_eq!(
+            parse_scroll(&json!({ "direction": "right", "amount": 5, "x": 7, "y": 9 }))
+                .expect("explicit"),
+            (ScrollDirection::Right, 5, Some((7, 9)))
+        );
+    }
+
+    #[test]
+    fn a_scroll_script_moves_the_pointer_then_turns_the_wheel() {
+        let script = scroll_script(ScrollDirection::Down, 2, Some((40, 50)));
+        assert!(script.contains("[QMouse]::SetCursorPos(40, 50)"));
+        assert_eq!(script.matches("mouse_event(0x0800").count(), 2);
+        assert_eq!(script.matches(", -120,").count(), 2);
+        assert!(script.trim_end().ends_with("'scrolled'"));
+    }
+
+    #[test]
+    fn ui_tree_input_is_bounded_to_the_declared_limits() {
+        assert!(matches!(
+            parse_ui_tree(&json!({ "max_nodes": 0 })),
+            Err(ToolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parse_ui_tree(&json!({ "max_depth": MAX_UI_TREE_DEPTH as u64 + 1 })),
+            Err(ToolError::InvalidInput(_))
+        ));
+        assert_eq!(
+            parse_ui_tree(&json!({})).expect("defaults"),
+            (None, MAX_UI_TREE_NODES, MAX_UI_TREE_DEPTH)
+        );
+        assert_eq!(
+            parse_ui_tree(&json!({ "window": 4321, "max_nodes": 20, "max_depth": 4 }))
+                .expect("explicit"),
+            (Some(4321), 20, 4)
+        );
+    }
+
+    #[test]
+    fn a_ui_tree_script_uses_the_requested_window_and_budgets() {
+        let script = ui_tree_script(Some(4321), 20, 4);
+        assert!(script.contains("$hwnd = [IntPtr]([int64]4321)"));
+        assert!(script.contains("$maxNodes = 20"));
+        assert!(script.contains("$maxDepth = 4"));
+        assert!(script.contains("TreeWalker]::ControlViewWalker"));
+        assert!(script.contains("Walk $rootEl 0"));
+        let foreground = ui_tree_script(None, MAX_UI_TREE_NODES, MAX_UI_TREE_DEPTH);
+        assert!(foreground.contains("[QFocus]::GetForegroundWindow()"));
     }
 }

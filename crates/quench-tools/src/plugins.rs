@@ -50,6 +50,7 @@ use serde_json::{Value, json};
 use tracing::{debug, warn};
 
 use crate::error::ToolError;
+use crate::mcp::McpServerConfig;
 use crate::sandbox::WorkspaceRoot;
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolPreparation, ToolSpec};
 
@@ -76,6 +77,15 @@ pub const MAX_SKILL_DESCRIPTION_CHARS: usize = 240;
 
 /// Maximum number of skill bytes injected in one system prompt.
 pub const MAX_SKILL_CATALOG_BYTES: usize = 24 * 1024;
+
+/// Maximum number of mode documents a single plugin may contribute.
+pub const MAX_MODES_PER_PLUGIN: usize = 16;
+
+/// Maximum size of one plugin-contributed mode document, in bytes.
+pub const MAX_PLUGIN_MODE_BYTES: usize = 32 * 1024;
+
+/// Maximum number of MCP servers a single plugin may contribute.
+pub const MAX_MCP_SERVERS_PER_PLUGIN: usize = 8;
 
 /// Header that opens the injected catalog.
 pub const SKILLS_HEADER: &str = "[Skills]";
@@ -121,6 +131,12 @@ pub struct PluginManifest {
     /// Skill document paths, relative to the plugin root.
     #[serde(default)]
     pub skills: Vec<String>,
+    /// Agent-mode document paths (`.md`), relative to the plugin root.
+    #[serde(default)]
+    pub modes: Vec<String>,
+    /// MCP servers contributed by the plugin, merged into the runtime MCP set.
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 fn default_schema_version() -> u32 {
@@ -142,7 +158,18 @@ pub struct PluginSkill {
     pub path: PathBuf,
 }
 
-/// A validated plugin and the skills it contributes.
+/// One plugin-contributed agent mode: an id plus the validated document path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginMode {
+    /// Mode id, derived from the document file stem.
+    pub id: String,
+    /// Plugin that contributed the mode.
+    pub plugin: String,
+    /// Absolute path of the document, already validated.
+    pub path: PathBuf,
+}
+
+/// A validated plugin and the skills and modes it contributes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plugin {
     /// Declared (or directory-derived) plugin name.
@@ -157,6 +184,10 @@ pub struct Plugin {
     pub source: PluginSource,
     /// Skills declared by the manifest, already validated and deduplicated.
     pub skills: Vec<PluginSkill>,
+    /// Mode documents contributed by the manifest, already validated.
+    pub modes: Vec<PluginMode>,
+    /// MCP servers contributed by the manifest, already validated and deduplicated.
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 /// Every plugin found for one workspace, sorted by name.
@@ -211,9 +242,54 @@ impl PluginSet {
         skills
     }
 
+    /// Every plugin-contributed mode, sorted by id.
+    pub fn modes(&self) -> Vec<&PluginMode> {
+        let mut modes: Vec<&PluginMode> = self
+            .plugins
+            .iter()
+            .flat_map(|plugin| plugin.modes.iter())
+            .collect();
+        modes.sort_by(|a, b| a.id.cmp(&b.id));
+        modes
+    }
+
+    /// Absolute paths of every plugin-contributed mode document, sorted by id.
+    pub fn mode_paths(&self) -> Vec<PathBuf> {
+        self.modes()
+            .into_iter()
+            .map(|mode| mode.path.clone())
+            .collect()
+    }
+
+    /// Every MCP server contributed by a plugin, deduplicated by server name.
+    ///
+    /// Returns `(plugin name, config)` pairs sorted by server name. The first plugin
+    /// (alphabetically, since [`PluginSet`] is name-sorted) wins a duplicate name, so a
+    /// single manifest cannot silently retarget a server another plugin already declared.
+    pub fn mcp_servers(&self) -> Vec<(String, McpServerConfig)> {
+        let mut merged: Vec<(String, McpServerConfig)> = Vec::new();
+        for plugin in &self.plugins {
+            for config in &plugin.mcp_servers {
+                if merged.iter().any(|(_, known)| known.name == config.name) {
+                    debug!(
+                        plugin = %plugin.name,
+                        server = %config.name,
+                        "MCP server name already claimed by an earlier plugin"
+                    );
+                    continue;
+                }
+                merged.push((plugin.name.clone(), config.clone()));
+            }
+        }
+        merged.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+        merged
+    }
+
     /// Whether no plugin contributes anything.
     pub fn is_empty(&self) -> bool {
-        self.plugins.iter().all(|plugin| plugin.skills.is_empty())
+        self.plugins.iter().all(|plugin| {
+            plugin.skills.is_empty() && plugin.modes.is_empty() && plugin.mcp_servers.is_empty()
+        })
     }
 
     /// Looks a skill up by its exact id.
@@ -465,6 +541,75 @@ pub fn load_plugin(
         });
     }
 
+    let mut modes: Vec<PluginMode> = Vec::new();
+    for declared in manifest.modes.iter().take(MAX_MODES_PER_PLUGIN) {
+        let Some(path) = resolve_skill_path(&canonical_root, declared, workspace)? else {
+            debug!(
+                plugin = %name,
+                path = %declared,
+                "mode document is missing or escapes its plugin directory"
+            );
+            continue;
+        };
+        if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+            warn!(
+                plugin = %name,
+                path = %path.display(),
+                "mode document must be a `.md` file"
+            );
+            continue;
+        }
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_PLUGIN_MODE_BYTES as u64 => {
+                warn!(
+                    plugin = %name,
+                    path = %path.display(),
+                    "mode document exceeds the size limit"
+                );
+                continue;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                debug!(
+                    plugin = %name,
+                    path = %path.display(),
+                    %error,
+                    "skipping unreadable mode"
+                );
+                continue;
+            }
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("mode");
+        if modes.iter().any(|known| known.id == stem) {
+            continue;
+        }
+        modes.push(PluginMode {
+            id: stem.to_string(),
+            plugin: name.clone(),
+            path,
+        });
+    }
+
+    let mut mcp_servers: Vec<McpServerConfig> = Vec::new();
+    for declared in manifest.mcp_servers.iter().take(MAX_MCP_SERVERS_PER_PLUGIN) {
+        if let Err(error) = declared.validate() {
+            warn!(
+                plugin = %name,
+                server = %declared.name,
+                %error,
+                "skipping an invalid MCP server declaration"
+            );
+            continue;
+        }
+        if mcp_servers.iter().any(|known| known.name == declared.name) {
+            continue;
+        }
+        mcp_servers.push(declared.clone());
+    }
+
     Ok(Some(Plugin {
         name,
         description: manifest.description,
@@ -472,6 +617,8 @@ pub fn load_plugin(
         root: canonical_root,
         source,
         skills,
+        modes,
+        mcp_servers,
     }))
 }
 
@@ -1006,6 +1153,8 @@ mod tests {
             root: PathBuf::from("."),
             source: PluginSource::Workspace,
             skills,
+            modes: Vec::new(),
+            mcp_servers: Vec::new(),
         }];
         let set = PluginSet::from_plugins(plugins);
         let catalog = set.render_catalog().expect("catalog");
@@ -1071,5 +1220,101 @@ mod tests {
         };
         let entry = format_skill_entry(&skill);
         assert!(entry.chars().filter(|ch| *ch == 'd').count() <= MAX_SKILL_DESCRIPTION_CHARS);
+    }
+
+    #[test]
+    fn a_plugin_can_contribute_mode_documents() {
+        let (_dir, root) = workspace_with(&[
+            (
+                ".quench/plugins/p/plugin.json",
+                r#"{"name":"p","modes":["modes/review.md","modes/notes.txt","modes/missing.md"]}"#,
+            ),
+            (
+                ".quench/plugins/p/modes/review.md",
+                "---\nname: Review\n---\ntext\n",
+            ),
+            (".quench/plugins/p/modes/notes.txt", "not markdown\n"),
+        ]);
+        let set = PluginSet::load(Some(&root));
+        assert_eq!(set.plugins().len(), 1);
+        assert_eq!(set.modes().len(), 1, "only the `.md` document is kept");
+        let mode = set.modes()[0];
+        assert_eq!(mode.id, "review");
+        assert_eq!(mode.plugin, "p");
+        assert!(mode.path.ends_with("review.md"));
+        assert!(
+            !set.is_empty(),
+            "a mode-only plugin is still a contribution"
+        );
+        assert_eq!(set.mode_paths(), vec![mode.path.clone()]);
+    }
+
+    #[test]
+    fn a_mode_only_plugin_renders_no_skill_catalog() {
+        let (_dir, root) = workspace_with(&[
+            (
+                ".quench/plugins/p/plugin.json",
+                r#"{"name":"p","modes":["review.md"]}"#,
+            ),
+            (".quench/plugins/p/review.md", "body\n"),
+        ]);
+        let set = PluginSet::load(Some(&root));
+        assert_eq!(set.modes().len(), 1);
+        assert!(
+            set.render_catalog().is_none(),
+            "a plugin with no skills must not inject a catalog"
+        );
+    }
+
+    #[test]
+    fn an_oversized_mode_document_is_skipped() {
+        let big = "x".repeat(MAX_PLUGIN_MODE_BYTES + 1);
+        let (_dir, root) = workspace_with(&[
+            (
+                ".quench/plugins/p/plugin.json",
+                r#"{"name":"p","modes":["big.md","small.md"]}"#,
+            ),
+            (".quench/plugins/p/big.md", big.as_str()),
+            (".quench/plugins/p/small.md", "ok\n"),
+        ]);
+        let set = PluginSet::load(Some(&root));
+        assert_eq!(set.modes().len(), 1);
+        assert_eq!(set.modes()[0].id, "small");
+    }
+    #[test]
+    fn a_plugin_can_contribute_mcp_servers() {
+        let (_dir, root) = workspace_with(&[(
+            ".quench/plugins/p/plugin.json",
+            r#"{"name":"p","mcp_servers":[{"name":"files","command":"mcp-files","args":["--root","."]},{"name":"","command":"broken"}]}"#,
+        )]);
+        let set = PluginSet::load(Some(&root));
+        assert_eq!(set.plugins().len(), 1);
+        let servers = set.mcp_servers();
+        assert_eq!(servers.len(), 1, "the invalid declaration is skipped");
+        assert_eq!(servers[0].0, "p");
+        assert_eq!(servers[0].1.name, "files");
+        assert_eq!(servers[0].1.command, "mcp-files");
+        assert_eq!(servers[0].1.args, vec!["--root", "."]);
+        assert!(!set.is_empty(), "an MCP-only plugin is a contribution");
+    }
+
+    #[test]
+    fn an_earlier_plugin_wins_a_duplicate_mcp_server_name() {
+        let (_dir, root) = workspace_with(&[
+            (
+                ".quench/plugins/alpha/plugin.json",
+                r#"{"name":"alpha","mcp_servers":[{"name":"shared","command":"alpha-cmd"}]}"#,
+            ),
+            (
+                ".quench/plugins/beta/plugin.json",
+                r#"{"name":"beta","mcp_servers":[{"name":"shared","command":"beta-cmd"},{"name":"own","command":"beta-own"}]}"#,
+            ),
+        ]);
+        let set = PluginSet::load(Some(&root));
+        let servers = set.mcp_servers();
+        assert_eq!(servers.len(), 2, "the duplicate name is claimed once");
+        assert_eq!(servers[0].1.name, "own");
+        assert_eq!(servers[1].1.name, "shared");
+        assert_eq!(servers[1].1.command, "alpha-cmd");
     }
 }

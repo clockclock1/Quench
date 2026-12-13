@@ -53,8 +53,8 @@ use crate::views::sidebar::SidebarActions;
 use crate::views::top_bar::TokenUsage;
 use crate::views::worktree_drawer::{WorktreePanelActions, WorktreePanelView};
 use quench_core::{
-    AgentConfig, AgentEvent, AgentMode, AgentState, MergeStrategy, PermissionMode, ProviderProfile,
-    SessionId,
+    AgentConfig, AgentEvent, AgentMode, AgentState, MergeStrategy, PermissionMode, ProviderKind,
+    ProviderProfile, SessionId, ToolPermission,
 };
 
 actions!(
@@ -815,10 +815,14 @@ impl QuenchApp {
     /// A profile that never declared `supports_vision` would silently drop the images, so the
     /// UI refuses to stage them instead of sending a request the model cannot read.
     pub(crate) fn active_profile_accepts_images(&self) -> bool {
-        self.workbench
-            .settings
-            .active_profile()
-            .is_none_or(|profile| profile.supports_vision)
+        match self.workbench.settings.active_profile() {
+            // A persisted capability flag wins; otherwise the built-in model catalog decides,
+            // so a fresh profile for a vision model works without hand-editing settings.json.
+            Some(profile) => {
+                profile.supports_vision || quench_core::supports_vision(&profile.model)
+            }
+            None => true,
+        }
     }
 
     /// Attaches an image already sitting on the clipboard, if there is one.
@@ -1607,6 +1611,58 @@ impl QuenchApp {
         cx.notify();
     }
 
+    /// Stores one built-in tool's approval policy and persists the whole settings document.
+    fn set_tool_permission(
+        &mut self,
+        name: &str,
+        permission: ToolPermission,
+        cx: &mut Context<Self>,
+    ) {
+        let mut settings = self.workbench.settings.clone();
+        settings
+            .tool_permissions
+            .insert(name.to_string(), permission);
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    /// Sets how many levels of `task` subagents may nest and persists the choice.
+    fn set_subagent_depth(&mut self, depth: usize, cx: &mut Context<Self>) {
+        let mut settings = self.workbench.settings.clone();
+        settings.max_subagent_depth = Some(depth.clamp(1, 4));
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    /// Switches the wire protocol of the profile being edited and persists it.
+    fn set_provider_kind(&mut self, kind: ProviderKind, cx: &mut Context<Self>) {
+        let Some(id) = self
+            .workbench
+            .editing_profile_id
+            .clone()
+            .or_else(|| self.workbench.settings.active_profile_id.clone())
+        else {
+            return;
+        };
+        let mut settings = self.workbench.settings.clone();
+        let Some(profile) = settings
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == id)
+        else {
+            return;
+        };
+        if profile.kind == kind {
+            return;
+        }
+        profile.kind = kind;
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
     /// Switches the active Settings modal section tab.
     fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.workbench.set_settings_tab(tab);
@@ -1972,6 +2028,7 @@ impl QuenchApp {
         let profile = self.stored_profile().unwrap_or_else(|| ProviderProfile {
             id: "default".to_string(),
             name: "Default".to_string(),
+            kind: quench_core::ProviderKind::OpenAi,
             api_base: quench_core::DEFAULT_API_BASE.to_string(),
             model: quench_core::DEFAULT_MODEL.to_string(),
             api_key: String::new(),
@@ -2008,6 +2065,7 @@ impl QuenchApp {
         let mut profile = self.stored_profile().unwrap_or_else(|| ProviderProfile {
             id: "default".to_string(),
             name: "Default".to_string(),
+            kind: quench_core::ProviderKind::OpenAi,
             api_base: quench_core::DEFAULT_API_BASE.to_string(),
             model: quench_core::DEFAULT_MODEL.to_string(),
             api_key: String::new(),
@@ -2329,6 +2387,26 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |enabled: bool, _window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| app.set_computer_use(enabled, cx));
+                }
+            })),
+            set_tool_permission: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |name: &str, permission: ToolPermission, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.set_tool_permission(name, permission, cx);
+                    });
+                }
+            })),
+            set_subagent_depth: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |depth: usize, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.set_subagent_depth(depth, cx));
+                }
+            })),
+            set_provider_kind: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |kind: ProviderKind, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.set_provider_kind(kind, cx));
                 }
             })),
             save: Some(callback(weak.clone(), |app, window, cx| {

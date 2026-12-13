@@ -20,7 +20,7 @@ use quench_tools::{
 use crate::compaction::{
     DEFAULT_KEEP_RECENT_TURNS, compact_with_fallback, estimate_context_budget,
 };
-use crate::config::{AgentConfig, AgentMode, PermissionMode};
+use crate::config::{AgentConfig, AgentMode, PermissionMode, ToolPermission};
 use crate::conversation::{Conversation, Message, Role, ToolCall};
 use crate::error::CoreError;
 use crate::event::{
@@ -555,6 +555,26 @@ impl TurnRunner {
     }
 
     async fn invoke_tool(&mut self, call: &ToolCall, workspace: &WorkspaceRoot) -> ToolOutcome {
+        // A custom mode may narrow the tool surface; enforcing it here (and not only in the
+        // prompt) keeps a hostile model from calling tools the user explicitly excluded.
+        if let Some(allowed) = self.config.effective_tool_allowlist()
+            && !allowed.iter().any(|name| name == &call.name)
+        {
+            return ToolOutcome::Output(ToolOutput {
+                content: format!(
+                    "error: tool `{}` is not available in custom mode `{}`; allowed tools: {}",
+                    call.name,
+                    self.config
+                        .custom_mode
+                        .as_ref()
+                        .map(|mode| mode.name.as_str())
+                        .unwrap_or("custom"),
+                    allowed.join(", ")
+                ),
+                is_error: true,
+                metadata: None,
+            });
+        }
         let Some(tool) = self.tools.get(&call.name) else {
             return ToolOutcome::Output(ToolOutput {
                 content: format!(
@@ -585,6 +605,22 @@ impl TurnRunner {
             Err(ToolError::Cancelled) => return ToolOutcome::Cancelled,
             Err(error) => return ToolOutcome::Output(error_output(&error)),
         };
+        // A saved per-tool policy overrides the coarse permission ladder; an explicit deny
+        // never reaches the approval prompt, so the model learns the refusal immediately.
+        match self.config.tool_permission(&call.name) {
+            ToolPermission::Deny => {
+                return ToolOutcome::Output(ToolOutput {
+                    content: format!(
+                        "error: tool `{}` is denied by the saved permission policy (Settings -> Tools)",
+                        call.name
+                    ),
+                    is_error: true,
+                    metadata: None,
+                });
+            }
+            ToolPermission::Ask | ToolPermission::Allow => {}
+        }
+        let forced_allow = self.config.tool_permission(&call.name) == ToolPermission::Allow;
 
         let approval = match &preparation {
             ToolPreparation::Ready => None,
@@ -598,6 +634,7 @@ impl TurnRunner {
                 }
                 let auto_exec = self.config.agent_mode == AgentMode::Goal
                     || self.config.permission_mode == PermissionMode::Auto
+                    || forced_allow
                     || self
                         .session_approvals
                         .lock()
@@ -622,6 +659,7 @@ impl TurnRunner {
                     });
                 }
                 let auto_edit = self.config.agent_mode == AgentMode::Goal
+                    || forced_allow
                     || matches!(
                         self.config.permission_mode,
                         PermissionMode::AcceptEdits | PermissionMode::Auto
@@ -854,7 +892,7 @@ impl AgentRuntime {
         CoreError,
     > {
         let conversation = Conversation::new(config.system_prompt.clone());
-        let provider = Arc::new(crate::llm::OpenAiCompatibleProvider::from(&config));
+        let provider = crate::llm::provider_for(&config);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let runtime = Self::assemble(
@@ -887,7 +925,7 @@ impl AgentRuntime {
         ),
         CoreError,
     > {
-        let provider = Arc::new(crate::llm::OpenAiCompatibleProvider::from(&config));
+        let provider = crate::llm::provider_for(&config);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let runtime = Self::assemble(
@@ -922,7 +960,7 @@ impl AgentRuntime {
         ),
         CoreError,
     > {
-        let provider = Arc::new(crate::llm::OpenAiCompatibleProvider::from(&config));
+        let provider = crate::llm::provider_for(&config);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let runtime = Self::assemble(
@@ -1106,7 +1144,7 @@ impl AgentRuntime {
         let rebuild_provider = !self.custom_llm;
         self.config = config;
         if rebuild_provider {
-            self.llm = Arc::new(crate::llm::OpenAiCompatibleProvider::from(&self.config));
+            self.llm = crate::llm::provider_for(&self.config);
         }
         {
             let mut conversation = self.conversation.lock().await;

@@ -40,6 +40,7 @@ pub(crate) fn mime_for_extension(extension: &str) -> &'static str {
         "webp" => "image/webp",
         "gif" => "image/gif",
         "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
         _ => "image/png",
     }
 }

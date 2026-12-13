@@ -275,7 +275,7 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            max_retries: 8,
+            max_retries: 10,
             base_delay: Duration::from_millis(500),
             max_delay: Duration::from_secs(16),
             max_retry_after: Duration::from_secs(30),

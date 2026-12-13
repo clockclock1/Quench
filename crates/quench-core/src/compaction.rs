@@ -5,7 +5,9 @@
 //! itself, keeping the system prompt and the most recent turns verbatim.
 //!
 //! Splitting is only ever allowed on a `user` message boundary, so a tool call batch and its
-//! results are never separated.
+//! results are never separated. Repeated compactions roll the previous summary forward instead of
+//! summarizing it again, and the hidden reasoning of the kept assistant messages is cloned through
+//! untouched.
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +33,18 @@ pub const SUMMARY_PREFIX: &str = "[Conversation Summary]";
 
 /// Assistant acknowledgement that follows the synthetic summary message.
 pub const SUMMARY_ACK: &str = "Understood. Continuing from the compacted conversation summary.";
+
+/// Longest rolling summary kept across compactions, counted in characters.
+///
+/// The limit applies to everything rendered under the [`SUMMARY_PREFIX`] line, so a rendered
+/// summary is at most this many characters plus the length of the prefix.
+pub const MAX_ROLLING_SUMMARY_CHARS: usize = 6_000;
+
+/// Character budget for the summary body rendered under [`SUMMARY_PREFIX`].
+///
+/// One character is reserved for the newline that ends the prefix line, which keeps a rendered
+/// summary within `SUMMARY_PREFIX` plus [`MAX_ROLLING_SUMMARY_CHARS`] characters.
+const SUMMARY_BODY_BUDGET: usize = MAX_ROLLING_SUMMARY_CHARS - 1;
 
 /// Estimated context usage of a transcript.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,36 +104,217 @@ pub fn estimate_context_budget(
     }
 }
 
-/// Finds the index where the transcript may be split so that `keep_recent_turns` user turns stay
+/// Finds the first index a transcript may be split at while keeping `keep_recent_turns` user turns
 /// verbatim.
 ///
-/// `messages[0]` is the system prompt and is never dropped. Every user message starts a new turn
-/// and every tool call batch plus its results lives between two user messages, so a split on a
-/// user index can never separate a tool call from its result.
+/// A split point is a `user` message that starts a new turn, meaning the message before it is an
+/// `assistant` or `tool` message. A tool call batch therefore always ends up on the same side of
+/// the split as the `tool` results that answer it. `messages[0]` is the system prompt and is never
+/// dropped.
 ///
-/// Returns `None` when there is nothing worth compacting.
-pub fn find_safe_compaction_split(messages: &[Message], keep_recent_turns: usize) -> Option<usize> {
-    if messages.len() < 2 || messages[0].role != Role::System {
+/// Resolution order: the turn boundary that keeps exactly `keep_recent_turns` turns is preferred.
+/// When that boundary is not safe the nearest earlier turn boundary is used instead, which drops
+/// less history and is always correct. `None` is returned when no safe boundary exists, when the
+/// split would drop nothing, or when the transcript has no system prompt.
+///
+/// `keep_recent_turns` never drops the whole history: zero is treated like one, so the most recent
+/// turn always stays verbatim.
+pub fn find_turn_boundary_split(messages: &[Message], keep_recent_turns: usize) -> Option<usize> {
+    let turn_starts = user_turn_starts(messages);
+    let keep = keep_recent_turns.max(1);
+    let position = turn_starts.len().checked_sub(keep)?;
+    // Position zero would split at the very first turn, leaving nothing to summarize.
+    if position == 0 {
         return None;
     }
-    let user_indices: Vec<usize> = messages
+    turn_starts[..=position]
+        .iter()
+        .rev()
+        .copied()
+        .find(|index| is_safe_turn_boundary(messages, *index))
+}
+
+/// Indices of the user messages that start a turn, oldest first.
+///
+/// `messages[0]` is the system prompt, so the system prompt itself is never returned.
+fn user_turn_starts(messages: &[Message]) -> Vec<usize> {
+    messages
         .iter()
         .enumerate()
         .skip(1)
         .filter(|(_, message)| message.role == Role::User)
         .map(|(index, _)| index)
+        .collect()
+}
+
+/// Whether `index` is a turn boundary that keeps every tool call next to its results.
+fn is_safe_turn_boundary(messages: &[Message], index: usize) -> bool {
+    if index < 2 || index >= messages.len() || messages[0].role != Role::System {
+        return false;
+    }
+    if messages[index].role != Role::User {
+        return false;
+    }
+    if !matches!(messages[index - 1].role, Role::Assistant | Role::Tool) {
+        return false;
+    }
+    !splits_tool_pairs(messages, index)
+}
+
+/// Whether splitting at `index` would leave a `tool` result behind without its `assistant` call.
+///
+/// The wire format requires every `tool` message to be preceded by the assistant message that
+/// requested it, so such a split is never taken even when the transcript is malformed.
+fn splits_tool_pairs(messages: &[Message], index: usize) -> bool {
+    let Some((dropped, kept)) = messages.split_at_checked(index) else {
+        return true;
+    };
+    let dropped_calls: Vec<&str> = dropped
+        .iter()
+        .flat_map(|message| message.tool_calls.iter())
+        .map(|call| call.id.as_str())
         .collect();
-    let keep = keep_recent_turns.max(1);
-    if user_indices.len() <= keep {
+    kept.iter().any(|message| {
+        message.role == Role::Tool
+            && message
+                .tool_call_id
+                .as_deref()
+                .is_some_and(|id| dropped_calls.contains(&id))
+    })
+}
+
+/// Finds the index where the transcript may be split so that `keep_recent_turns` user turns stay
+/// verbatim.
+///
+/// Split priority: a `user` turn boundary as returned by [`find_turn_boundary_split`] is preferred
+/// because it is the only safe split point; when no such boundary exists there is no safe split
+/// point left and the function returns `None`. Both entry points share one implementation, this one
+/// exists for callers that only need the index.
+///
+/// Returns `None` when there is nothing worth compacting.
+pub fn find_safe_compaction_split(messages: &[Message], keep_recent_turns: usize) -> Option<usize> {
+    find_turn_boundary_split(messages, keep_recent_turns)
+}
+
+/// Splits `messages` into the history that should be summarized and the turns kept verbatim.
+///
+/// The result is `(to_summarize, kept)`. `to_summarize` starts after the system prompt, which is
+/// never summarized away, and `kept` starts with a `user` message, so it never begins with an
+/// orphaned `tool` result. Both halves are verbatim clones of the input, which is what keeps every
+/// `reasoning_content` field of the kept assistant messages intact.
+///
+/// Returns `None` when [`find_turn_boundary_split`] finds no safe split point.
+pub fn split_at_turn_boundary(
+    messages: &[Message],
+    keep_recent_turns: usize,
+) -> Option<(Vec<Message>, Vec<Message>)> {
+    let split = find_turn_boundary_split(messages, keep_recent_turns)?;
+    let (head, kept) = messages.split_at_checked(split)?;
+    let to_summarize = head.get(1..)?.to_vec();
+    if to_summarize.is_empty() {
         return None;
     }
-    let split = user_indices[user_indices.len() - keep];
-    // There must be real history between the system prompt and the split point.
-    if split <= 1 {
-        return None;
+    debug_assert_eq!(
+        kept.first().map(|message| message.role),
+        Some(Role::User),
+        "the kept segment always starts a new user turn"
+    );
+    Some((to_summarize, kept.to_vec()))
+}
+
+/// Separates a summary left behind by an earlier compaction from the rest of the dropped history.
+///
+/// Returns the previous summary body (without the [`SUMMARY_PREFIX`] header) plus the messages that
+/// still have to be summarized. The synthetic [`SUMMARY_ACK`] that always follows a summary message
+/// is skipped as well, because it carries no information.
+fn split_previous_summary(dropped: &[Message]) -> (Option<String>, &[Message]) {
+    let Some(first) = dropped.first() else {
+        return (None, dropped);
+    };
+    if first.role != Role::User {
+        return (None, dropped);
     }
-    debug_assert_eq!(messages[split].role, Role::User);
-    Some(split)
+    let Some(body) = first.content.strip_prefix(SUMMARY_PREFIX) else {
+        return (None, dropped);
+    };
+    let previous = body.trim().to_string();
+    let rest = &dropped[1..];
+    let rest = match rest.first() {
+        Some(message) if message.role == Role::Assistant && message.content == SUMMARY_ACK => {
+            &rest[1..]
+        }
+        _ => rest,
+    };
+    (Some(previous), rest)
+}
+
+/// Truncates `text` from the head until `"…"` plus the remaining suffix fits in `budget`
+/// characters.
+///
+/// The cut is taken on a `char_indices` boundary, so the result is always valid UTF-8.
+fn truncate_head(text: &str, budget: usize) -> String {
+    let room = budget.saturating_sub(1);
+    let total = text.chars().count();
+    if total <= room {
+        return format!("…{text}");
+    }
+    let skip = total - room;
+    let start = text
+        .char_indices()
+        .nth(skip)
+        .map_or(text.len(), |(index, _)| index);
+    format!("…{}", &text[start..])
+}
+
+/// Keeps at most `budget` characters of `text` and marks a cut with a trailing `…`.
+///
+/// Returns `text` unchanged when it already fits; the cut always lands on a character boundary.
+fn truncate_tail(text: &str, budget: usize) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= budget {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(budget - 1).collect();
+    format!("{kept}…")
+}
+
+/// Rolls the previous summary and the newest one into a single body of at most
+/// [`MAX_ROLLING_SUMMARY_CHARS`] characters.
+///
+/// The oldest characters are dropped first: the head of `previous` is trimmed and marked with a
+/// leading `…`, while `fresh` is kept intact unless it alone overflows the budget.
+fn roll_body(previous: &str, fresh: &str) -> String {
+    let budget = SUMMARY_BODY_BUDGET;
+    let previous = previous.trim();
+    let fresh = fresh.trim();
+    if previous.is_empty() {
+        return truncate_tail(fresh, budget);
+    }
+    let body = format!("{previous}\n\n{fresh}");
+    if body.chars().count() <= budget {
+        return body;
+    }
+    let tail = format!("\n\n{fresh}");
+    let tail_chars = tail.chars().count();
+    if tail_chars + 1 > budget {
+        // The newest summary alone fills the budget, so the older one cannot be kept at all.
+        return truncate_tail(fresh, budget);
+    }
+    format!("{}{tail}", truncate_head(previous, budget - tail_chars))
+}
+
+/// Merges the previous rolling summary with `fresh` into one `[Conversation Summary]` message.
+///
+/// The rendered text is `[Conversation Summary]\n<previous>\n\n<fresh>`; with no previous summary
+/// it is the single prefixed segment `[Conversation Summary]\n<fresh>`. When both parts together
+/// exceed [`MAX_ROLLING_SUMMARY_CHARS`] characters, characters are dropped from the head of
+/// `<previous>` and marked with `…`, so the oldest history is forgotten first. Truncation always
+/// lands on a character boundary, so the result is valid UTF-8.
+pub fn carry_summary_forward(previous: Option<&str>, fresh: &str) -> String {
+    let body = roll_body(previous.unwrap_or_default(), fresh);
+    format!("{SUMMARY_PREFIX}\n{body}")
 }
 
 /// Result of compacting a conversation.
@@ -309,6 +504,9 @@ async fn summarize_dropped(
 }
 
 /// Rebuilds a conversation around `summary`, keeping `kept` verbatim.
+///
+/// The kept messages are cloned, never rebuilt, so the hidden reasoning of a thinking model —
+/// including the first kept assistant message — survives compaction byte for byte.
 fn assemble_outcome(
     system_prompt: &str,
     summary: String,
@@ -316,11 +514,25 @@ fn assemble_outcome(
     before_messages: usize,
 ) -> CompactionOutcome {
     let mut compacted_conversation = Conversation::new(system_prompt.to_string());
-    compacted_conversation.push(Message::user(format!("{SUMMARY_PREFIX}\n\n{summary}")));
+    compacted_conversation.push(Message::user(format!("{SUMMARY_PREFIX}\n{summary}")));
     compacted_conversation.push(Message::assistant(SUMMARY_ACK, Vec::new()));
     for message in &kept_messages {
         compacted_conversation.push(message.clone());
     }
+    debug_assert!(
+        {
+            // `Conversation::new` seeds the system prompt, then the summary pair is
+            // pushed, so the first kept message lands at index 3 — not 2.
+            const SUMMARY_PAIR: usize = 3;
+            let stored = compacted_conversation.messages();
+            stored.len() == kept_messages.len() + SUMMARY_PAIR
+                && kept_messages
+                    .iter()
+                    .enumerate()
+                    .all(|(index, message)| stored.get(index + SUMMARY_PAIR) == Some(message))
+        },
+        "compaction must keep every kept message verbatim, reasoning included"
+    );
     let after_messages = compacted_conversation.len();
     let summary_preview: String = summary.chars().take(PREVIEW_CHARS).collect();
     CompactionOutcome {
@@ -333,10 +545,15 @@ fn assemble_outcome(
     }
 }
 
-/// Summarizes the older half of `conversation` and returns the compacted transcript.
+/// Summarizes the turns that fall outside the kept window and returns the compacted transcript.
 ///
-/// Returns `Ok(None)` when the conversation is too short to compact. Long dropped
-/// histories are summarized in chunks and merged.
+/// Splitting happens on a turn boundary (see [`split_at_turn_boundary`]) and long dropped histories
+/// are summarized in chunks and merged. When the dropped history still starts with the summary left
+/// by an earlier compaction, that summary is rolled forward with [`carry_summary_forward`] instead
+/// of being summarized again.
+///
+/// Returns `Ok(None)` when the conversation is too short to compact, or when nothing but the
+/// previous summary would be dropped.
 pub async fn compact_conversation(
     conversation: &Conversation,
     llm: &dyn LlmProvider,
@@ -345,15 +562,22 @@ pub async fn compact_conversation(
     keep_recent_turns: usize,
 ) -> Result<Option<CompactionOutcome>, LlmError> {
     let messages = conversation.messages();
-    let Some(split) = find_safe_compaction_split(messages, keep_recent_turns) else {
+    let Some((dropped, kept)) = split_at_turn_boundary(messages, keep_recent_turns) else {
         return Ok(None);
     };
 
-    let summary = summarize_dropped(&messages[1..split], llm, model, cancel).await?;
+    // A previous compaction already left its summary at the head of the dropped history.
+    let (previous, fresh_history) = split_previous_summary(&dropped);
+    if fresh_history.is_empty() {
+        // Only the old summary would be dropped, so compacting again cannot shrink anything.
+        return Ok(None);
+    }
+    let fresh = summarize_dropped(fresh_history, llm, model, cancel).await?;
+    let summary = roll_body(previous.as_deref().unwrap_or_default(), &fresh);
     Ok(Some(assemble_outcome(
         &messages[0].content,
         summary,
-        messages[split..].to_vec(),
+        kept,
         messages.len(),
     )))
 }
@@ -362,15 +586,19 @@ pub async fn compact_conversation(
 ///
 /// The fallback exists so a failing summarizer never strands a turn at the context
 /// limit: it records the user requests, the files touched and the failed tool
-/// calls verbatim, which is enough for the model to keep working.
+/// calls verbatim, which is enough for the model to keep working. A summary left by an
+/// earlier compaction is rolled forward instead of being recorded as a user request.
 pub fn hard_trim(messages: &[Message], keep_recent_turns: usize) -> Option<CompactionOutcome> {
-    let split = find_safe_compaction_split(messages, keep_recent_turns)?;
-    let dropped = &messages[1..split];
+    let (dropped, kept) = split_at_turn_boundary(messages, keep_recent_turns)?;
+    let (previous, fresh_history) = split_previous_summary(&dropped);
+    if fresh_history.is_empty() {
+        return None;
+    }
 
     let mut requests = Vec::new();
     let mut files = Vec::new();
     let mut failures = Vec::new();
-    for message in dropped {
+    for message in fresh_history {
         match message.role {
             Role::User => requests.push(clamp_line(&message.content)),
             Role::Assistant => {
@@ -391,7 +619,7 @@ pub fn hard_trim(messages: &[Message], keep_recent_turns: usize) -> Option<Compa
     let mut summary = String::from(HARD_TRIM_PREFIX);
     summary.push_str(&format!(
         "\n{} older messages were dropped.\n",
-        dropped.len()
+        fresh_history.len()
     ));
     summary.push_str("\n### User requests\n");
     if requests.is_empty() {
@@ -416,8 +644,8 @@ pub fn hard_trim(messages: &[Message], keep_recent_turns: usize) -> Option<Compa
 
     Some(assemble_outcome(
         &messages[0].content,
-        summary,
-        messages[split..].to_vec(),
+        roll_body(previous.as_deref().unwrap_or_default(), &summary),
+        kept,
         messages.len(),
     ))
 }
@@ -794,5 +1022,308 @@ mod tests {
         ));
         assert!(matches!(result, Err(LlmError::Cancelled)));
         assert_eq!(calls.load(Ordering::SeqCst), 0, "the model is never called");
+    }
+
+    /// Transcript whose turns have unequal lengths, so a message-count split lands mid-turn.
+    fn conversation_with_uneven_turns() -> Conversation {
+        let mut conversation = Conversation::new("system prompt");
+        conversation.push(Message::user("turn zero"));
+        let first = ToolCall::new("call_0a", "read_file", "{\"path\":\"a.txt\"}");
+        let second = ToolCall::new("call_0b", "read_file", "{\"path\":\"b.txt\"}");
+        conversation.push(Message::assistant("", vec![first.clone(), second.clone()]));
+        conversation.push(Message::tool(&first, "a body"));
+        conversation.push(Message::tool(&second, "b body"));
+        conversation.push(Message::assistant("zero done", Vec::new()));
+        conversation.push(Message::user("turn one"));
+        conversation.push(Message::assistant("one done", Vec::new()));
+        conversation.push(Message::user("turn two"));
+        conversation.push(Message::assistant("two done", Vec::new()));
+        conversation
+    }
+
+    /// Asserts that no kept `tool` result lost the assistant message that requested it.
+    fn assert_no_orphan_tool_results(kept: &[Message]) {
+        let mut seen_calls = std::collections::HashSet::new();
+        for message in kept {
+            match message.role {
+                Role::Assistant => {
+                    for call in &message.tool_calls {
+                        seen_calls.insert(call.id.clone());
+                    }
+                }
+                Role::Tool => {
+                    let id = message
+                        .tool_call_id
+                        .clone()
+                        .expect("a tool message always carries its call id");
+                    assert!(seen_calls.contains(&id), "orphan tool result for {id}");
+                }
+                Role::System | Role::User => {}
+            }
+        }
+    }
+
+    #[test]
+    fn turn_boundary_split_prefers_the_user_turn_boundary() {
+        let conversation = conversation_with_uneven_turns();
+        let messages = conversation.messages();
+        assert_eq!(messages.len(), 10);
+        // A message-count split would land around index five, inside turn zero.
+        let split = find_turn_boundary_split(messages, 1).expect("split expected");
+        assert_eq!(
+            split, 8,
+            "the split lands on a user turn, not on a message count"
+        );
+        assert_eq!(messages[split].role, Role::User);
+        assert_eq!(messages[split].content, "turn two");
+        assert!(matches!(
+            messages[split - 1].role,
+            Role::Assistant | Role::Tool
+        ));
+        assert_eq!(find_safe_compaction_split(messages, 1), Some(8));
+        // Keeping two turns moves the boundary one turn earlier.
+        assert_eq!(find_turn_boundary_split(messages, 2), Some(6));
+    }
+
+    #[test]
+    fn turn_boundaries_never_separate_tool_calls_from_results() {
+        let conversation = conversation_with_turns(4);
+        let messages = conversation.messages();
+        let mut splits = 0;
+        for keep in 0..=5 {
+            if let Some((summarized, kept)) = split_at_turn_boundary(messages, keep) {
+                splits += 1;
+                assert_eq!(summarized.len() + kept.len() + 1, messages.len());
+                assert_no_orphan_tool_results(&kept);
+                assert_no_orphan_tool_results(&summarized);
+                for message in &summarized {
+                    assert_ne!(message.role, Role::System, "the system prompt is dropped");
+                }
+            }
+        }
+        assert!(
+            splits >= 3,
+            "the fixture must split for several keep values"
+        );
+    }
+
+    #[test]
+    fn kept_segment_never_starts_with_an_orphan_tool_result() {
+        let conversation = conversation_with_turns(3);
+        let messages = conversation.messages();
+        for keep in 0..=2 {
+            let (_, kept) = split_at_turn_boundary(messages, keep).expect("split expected");
+            assert_eq!(kept.first().map(|message| message.role), Some(Role::User));
+        }
+
+        // A malformed transcript is never split between a tool call and its late result.
+        let call = ToolCall::new("call_x", "read_file", "{}");
+        let malformed = vec![
+            Message::system("system prompt"),
+            Message::user("first"),
+            Message::assistant("", vec![call.clone()]),
+            Message::user("second"),
+            Message::tool(&call, "late result"),
+            Message::assistant("done", Vec::new()),
+        ];
+        assert_eq!(find_turn_boundary_split(&malformed, 1), None);
+        assert_eq!(split_at_turn_boundary(&malformed, 1), None);
+    }
+
+    #[test]
+    fn keep_zero_clamps_and_an_oversized_keep_refuses() {
+        let conversation = conversation_with_turns(4);
+        let messages = conversation.messages();
+        assert_eq!(
+            find_turn_boundary_split(messages, 0),
+            find_turn_boundary_split(messages, 1),
+            "zero keeps the most recent turn instead of dropping all history"
+        );
+        assert_eq!(find_turn_boundary_split(messages, usize::MAX), None);
+        assert_eq!(split_at_turn_boundary(messages, usize::MAX), None);
+        assert_eq!(find_turn_boundary_split(&[], 1), None);
+        assert_eq!(find_turn_boundary_split(&[Message::user("only")], 1), None);
+    }
+
+    #[test]
+    fn carry_summary_forward_without_previous_is_a_single_prefixed_segment() {
+        assert_eq!(
+            carry_summary_forward(None, "x"),
+            format!("{SUMMARY_PREFIX}\nx")
+        );
+        assert_eq!(
+            carry_summary_forward(Some("   "), "x"),
+            format!("{SUMMARY_PREFIX}\nx"),
+            "a blank previous summary counts as absent"
+        );
+    }
+
+    #[test]
+    fn carry_summary_forward_orders_previous_before_fresh() {
+        let merged = carry_summary_forward(Some("older work"), "newer work");
+        assert_eq!(
+            merged,
+            format!("{SUMMARY_PREFIX}\nolder work\n\nnewer work")
+        );
+        let older_at = merged.find("older work").expect("older part kept");
+        let newer_at = merged.find("newer work").expect("newer part kept");
+        assert!(older_at < newer_at, "chronology must be preserved");
+    }
+
+    #[test]
+    fn carry_summary_forward_truncates_on_char_boundaries() {
+        let previous = "旧的历史记录🚀".repeat(1_000);
+        let fresh = "最新总结🧪".repeat(50);
+        let merged = carry_summary_forward(Some(&previous), &fresh);
+        assert!(
+            std::str::from_utf8(merged.as_bytes()).is_ok(),
+            "the rolling summary must stay valid UTF-8"
+        );
+        assert!(merged.starts_with(SUMMARY_PREFIX));
+        assert!(
+            merged.chars().count() <= MAX_ROLLING_SUMMARY_CHARS + SUMMARY_PREFIX.chars().count(),
+            "the rolling summary overflows its budget: {} chars",
+            merged.chars().count()
+        );
+        assert!(merged.ends_with(&fresh), "the newest summary is kept whole");
+        let body = merged
+            .split_once('\n')
+            .expect("the summary always has a header line")
+            .1;
+        assert!(
+            body.starts_with('…'),
+            "the oldest previous text is dropped first"
+        );
+        let keeps_recent = body.contains('旧') || body.contains('🚀');
+        assert!(keeps_recent, "the recent previous text survives");
+    }
+
+    /// Transcript where every turn starts with a reasoning-carrying assistant tool call.
+    fn conversation_with_reasoning(turns: usize) -> Conversation {
+        let mut conversation = Conversation::new("system prompt");
+        for turn in 0..turns {
+            conversation.push(Message::user(format!("user turn {turn}")));
+            let call = ToolCall::new(format!("call_{turn}"), "read_file", "{\"path\":\"a.txt\"}");
+            conversation.push(Message::assistant_with_reasoning(
+                "",
+                Some(format!("thinking about turn {turn}")),
+                vec![call.clone()],
+            ));
+            conversation.push(Message::tool(&call, "file body"));
+            conversation.push(Message::assistant("done", Vec::new()));
+        }
+        conversation
+    }
+
+    #[test]
+    fn compaction_keeps_the_reasoning_of_the_first_kept_assistant() {
+        let conversation = conversation_with_reasoning(3);
+        let messages = conversation.messages();
+
+        let (_, kept) = split_at_turn_boundary(messages, 1).expect("split expected");
+        let first_kept_assistant = kept
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .expect("the kept turn has an assistant message");
+        assert_eq!(
+            first_kept_assistant.reasoning_content.as_deref(),
+            Some("thinking about turn 2")
+        );
+
+        let outcome = hard_trim(messages, 1).expect("trimmable");
+        let compacted = outcome.compacted_conversation.messages();
+        let first_assistant = compacted
+            .iter()
+            .skip(3)
+            .find(|message| message.role == Role::Assistant)
+            .expect("the kept turn is rebuilt");
+        assert_eq!(
+            first_assistant.reasoning_content.as_deref(),
+            Some("thinking about turn 2"),
+            "the hidden reasoning must survive compaction"
+        );
+        assert!(!first_assistant.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn a_second_compaction_rolls_the_previous_summary_forward() {
+        let (llm, calls) = ScriptedLlm::new("carried summary");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let first = runtime
+            .block_on(compact_conversation(
+                &conversation_with_turns(3),
+                &llm,
+                "test-model",
+                CancellationToken::new(),
+                1,
+            ))
+            .expect("compaction succeeds")
+            .expect("compaction is possible");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!first.summary.starts_with(SUMMARY_PREFIX));
+
+        let mut conversation = Conversation::from_messages(first.compacted_conversation.snapshot());
+        conversation.push(Message::user("newer request"));
+        conversation.push(Message::assistant("newer answer", Vec::new()));
+
+        let second = runtime
+            .block_on(compact_conversation(
+                &conversation,
+                &llm,
+                "test-model",
+                CancellationToken::new(),
+                1,
+            ))
+            .expect("compaction succeeds")
+            .expect("compaction is possible");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one more model call");
+        assert!(
+            second.summary.starts_with("carried summary"),
+            "the previous summary is carried forward: {}",
+            second.summary
+        );
+        assert_eq!(
+            second.summary.matches("carried summary").count(),
+            2,
+            "the fresh summary is appended after the previous one"
+        );
+        assert_eq!(
+            second.compacted_conversation.messages()[0].role,
+            Role::System
+        );
+    }
+
+    #[test]
+    fn compacting_only_the_old_summary_is_a_no_op() {
+        let messages = vec![
+            Message::system("system prompt"),
+            Message::user(format!("{SUMMARY_PREFIX}\n\nold summary body")),
+            Message::assistant(SUMMARY_ACK, Vec::new()),
+            Message::user("recent request"),
+            Message::assistant("recent answer", Vec::new()),
+        ];
+        let (llm, calls) = ScriptedLlm::new("unused");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let outcome = runtime
+            .block_on(compact_conversation(
+                &Conversation::from_messages(messages.clone()),
+                &llm,
+                "test-model",
+                CancellationToken::new(),
+                1,
+            ))
+            .expect("no error");
+        assert!(
+            outcome.is_none(),
+            "only the old summary would be dropped, so nothing shrinks"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "the model is never called");
+        assert_eq!(hard_trim(&messages, 1), None);
     }
 }

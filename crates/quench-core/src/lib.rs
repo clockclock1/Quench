@@ -11,6 +11,7 @@ pub mod import;
 pub mod instructions;
 pub mod llm;
 pub mod mcp;
+pub mod models;
 pub mod modes;
 pub mod paths;
 pub mod plans;
@@ -29,6 +30,7 @@ pub use config::{
     DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_STEPS, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT,
     ENV_API_BASE, ENV_API_KEY, ENV_MODEL, PermissionMode,
 };
+pub use config::{DEFAULT_MAX_SUBAGENT_DEPTH, ProviderKind, ToolPermission};
 pub use conversation::{Conversation, Message, Role, ToolCall};
 pub use error::{CoreError, LlmError};
 pub use event::{
@@ -43,15 +45,20 @@ pub use instructions::{
     MAX_TOTAL_INSTRUCTION_BYTES, ProjectInstruction, ProjectInstructions,
 };
 pub use llm::{
-    LlmProvider, LlmRequest, LlmStreamEvent, OpenAiCompatibleProvider, OpenAiStreamParser,
-    RetryPolicy, is_local_endpoint,
+    AnthropicEvent, AnthropicProvider, AnthropicStreamParser, LlmProvider, LlmRequest,
+    LlmStreamEvent, OpenAiCompatibleProvider, OpenAiStreamParser, RetryPolicy, is_local_endpoint,
+    provider_for,
 };
 pub use mcp::{
     McpToolSet, parse_server_configs, register_mcp_tools, registry_with_mcp, render_server_configs,
 };
+pub use models::{
+    CATALOG, DEFAULT_CAPABILITIES, ModelCapabilities, context_window_or, lookup, resolve,
+    supports_reasoning, supports_vision,
+};
 pub use modes::{
-    DEFAULT_MODES, ModeDefinition, ModeSource, default_modes_dir, load_modes, load_modes_in,
-    parse_mode, workspace_modes_dir,
+    DEFAULT_MODES, ModeDefinition, ModeSource, default_modes_dir, load_mode_file, load_modes,
+    load_modes_in, parse_mode, workspace_modes_dir,
 };
 pub use paths::{
     PORTABLE_DATA_DIR, PORTABLE_MARKER, data_root, platform_data_root, portable_data_root,
@@ -64,7 +71,7 @@ pub use quench_tools::{
     DiffPreview, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS, McpServerConfig,
     OutputStream, Plugin, PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME, SkillTool,
     TodoItem, TodoStatus, ToolRegistry, WorkspacePreview, WorkspaceRoot, builtin_registry,
-    computer_tools, default_plugins_dir, render_todo_list,
+    builtin_tool_names, computer_tools, default_plugins_dir, render_todo_list,
 };
 pub use runtime::{AgentHandle, AgentRuntime, SessionPersistence};
 pub use session::{

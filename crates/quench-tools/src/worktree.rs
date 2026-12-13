@@ -752,6 +752,224 @@ pub fn merge_worktree_to_base(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Worktree registry
+// ---------------------------------------------------------------------------
+
+/// File inside [`REGISTRY_SUBDIR`] that persists the worktree registry.
+pub const REGISTRY_FILE: &str = "worktrees.json";
+/// Directory created inside the repository root to hold Quench bookkeeping files.
+pub const REGISTRY_SUBDIR: &str = ".quench";
+/// Registry schema version written by this build.
+///
+/// Files carrying another version are ignored instead of migrated: a newer Quench may have written
+/// fields this build does not know about and would silently drop.
+pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
+
+/// One worktree remembered by the registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeRecord {
+    /// Short identifier, validated by [`validate_short_id`] when the worktree was created.
+    pub short_id: String,
+    /// Branch checked out in the worktree, normally `quench/<short_id>`.
+    pub branch: String,
+    /// Absolute worktree root as it was when the record was written.
+    pub path: PathBuf,
+    /// Branch the worktree was forked from.
+    pub base_branch: String,
+    /// Creation timestamp in milliseconds since the Unix epoch.
+    pub created_ms: u64,
+    /// Human readable label shown by the UI, when the session had one.
+    pub title: Option<String>,
+}
+
+/// Persisted list of worktrees Quench created for one repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeRegistry {
+    /// On-disk layout version; this build always writes [`REGISTRY_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// Registered worktrees, in the order the last writer produced.
+    pub worktrees: Vec<WorktreeRecord>,
+}
+
+impl Default for WorktreeRegistry {
+    fn default() -> Self {
+        Self {
+            schema_version: REGISTRY_SCHEMA_VERSION,
+            worktrees: Vec::new(),
+        }
+    }
+}
+
+/// Whether a [`WorktreeRecord`] still has a directory on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeRecordStatus {
+    /// The recorded path exists.
+    Present,
+    /// The worktree was deleted or moved after it was registered.
+    Missing,
+}
+
+impl std::fmt::Display for WorktreeRecordStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::Present => "present",
+            Self::Missing => "missing",
+        };
+        formatter.write_str(label)
+    }
+}
+
+/// Reports whether `record` still points at a directory on disk.
+pub fn record_status(record: &WorktreeRecord) -> WorktreeRecordStatus {
+    if record.path.exists() {
+        WorktreeRecordStatus::Present
+    } else {
+        WorktreeRecordStatus::Missing
+    }
+}
+
+/// Returns `<repo_root>/.quench/worktrees.json`.
+pub fn registry_path(repo_root: &Path) -> PathBuf {
+    repo_root.join(REGISTRY_SUBDIR).join(REGISTRY_FILE)
+}
+
+/// Loads the worktree registry of `repo_root`.
+///
+/// A missing file, unparsable JSON or an unsupported [`WorktreeRegistry::schema_version`] all
+/// degrade to an empty registry (logged at `debug`), so damaged bookkeeping can never break
+/// worktree creation.
+pub fn load_registry(repo_root: &Path) -> WorktreeRegistry {
+    let path = registry_path(repo_root);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) => {
+            tracing::debug!(%error, path = %path.display(), "no readable worktree registry; starting empty");
+            return WorktreeRegistry::default();
+        }
+    };
+
+    match serde_json::from_str::<WorktreeRegistry>(&raw) {
+        Ok(registry) if registry.schema_version == REGISTRY_SCHEMA_VERSION => registry,
+        Ok(registry) => {
+            tracing::debug!(
+                path = %path.display(),
+                found = registry.schema_version,
+                expected = REGISTRY_SCHEMA_VERSION,
+                "worktree registry schema mismatch; starting empty"
+            );
+            WorktreeRegistry::default()
+        }
+        Err(error) => {
+            tracing::debug!(%error, path = %path.display(), "worktree registry is not valid JSON; starting empty");
+            WorktreeRegistry::default()
+        }
+    }
+}
+
+/// Writes `registry` to [`registry_path`], replacing the previous file atomically.
+///
+/// The payload is written to `worktrees.json.tmp` first and then renamed over the target, so an
+/// interrupted write leaves the previous registry intact instead of a half-written JSON file.
+pub fn save_registry(repo_root: &Path, registry: &WorktreeRegistry) -> Result<(), ToolError> {
+    let directory = repo_root.join(REGISTRY_SUBDIR);
+    std::fs::create_dir_all(&directory).map_err(|error| ToolError::io(&directory, error))?;
+
+    let path = registry_path(repo_root);
+    let payload = serde_json::to_vec_pretty(registry)
+        .map_err(|error| ToolError::io(&path, std::io::Error::other(error)))?;
+    let temporary = directory.join(format!("{REGISTRY_FILE}.tmp"));
+    std::fs::write(&temporary, payload).map_err(|error| ToolError::io(&temporary, error))?;
+    std::fs::rename(&temporary, &path).map_err(|error| {
+        // Never leave a stale temp file behind when the rename is refused.
+        let _ = std::fs::remove_file(&temporary);
+        ToolError::io(&path, error)
+    })?;
+    Ok(())
+}
+
+/// Records `info` in the registry of `repo_root` and returns the stored record.
+///
+/// Registering a `short_id` that is already known updates that entry in place (branch, path, base
+/// branch and title) instead of appending a duplicate, and keeps the original
+/// [`WorktreeRecord::created_ms`] so listings stay ordered across re-registrations.
+pub fn register_worktree(
+    repo_root: &Path,
+    info: &WorktreeInfo,
+    base_branch: &str,
+    title: Option<&str>,
+    now_ms: u64,
+) -> Result<WorktreeRecord, ToolError> {
+    let mut registry = load_registry(repo_root);
+    let mut record = WorktreeRecord {
+        short_id: info.id.clone(),
+        branch: info.branch.clone(),
+        path: info.path.clone(),
+        base_branch: base_branch.to_string(),
+        created_ms: now_ms,
+        title: title.map(str::to_string),
+    };
+
+    let known = registry
+        .worktrees
+        .iter()
+        .position(|entry| entry.short_id == record.short_id);
+    match known {
+        Some(index) => {
+            // Re-registration updates the entry in place and keeps its original creation time.
+            record.created_ms = registry.worktrees[index].created_ms;
+            registry.worktrees[index].clone_from(&record);
+        }
+        None => registry.worktrees.push(record.clone()),
+    }
+
+    save_registry(repo_root, &registry)?;
+    Ok(record)
+}
+
+/// Removes the record for `short_id`; returns `true` when an entry was actually deleted.
+pub fn unregister_worktree(repo_root: &Path, short_id: &str) -> Result<bool, ToolError> {
+    let mut registry = load_registry(repo_root);
+    let before = registry.worktrees.len();
+    registry
+        .worktrees
+        .retain(|record| record.short_id != short_id);
+    let removed = before != registry.worktrees.len();
+    if removed {
+        save_registry(repo_root, &registry)?;
+    }
+    Ok(removed)
+}
+
+/// Drops every record whose [`WorktreeRecord::path`] no longer exists.
+///
+/// Returns how many records were removed; the registry is only rewritten when something was
+/// actually pruned.
+pub fn prune_missing(repo_root: &Path) -> Result<usize, ToolError> {
+    let mut registry = load_registry(repo_root);
+    let before = registry.worktrees.len();
+    registry
+        .worktrees
+        .retain(|record| record_status(record) == WorktreeRecordStatus::Present);
+    let removed = before - registry.worktrees.len();
+    if removed > 0 {
+        save_registry(repo_root, &registry)?;
+    }
+    Ok(removed)
+}
+
+/// Lists the registered worktrees of `repo_root`, newest first.
+pub fn list_registered(repo_root: &Path) -> Vec<WorktreeRecord> {
+    let mut records = load_registry(repo_root).worktrees;
+    records.sort_by(|left, right| {
+        right
+            .created_ms
+            .cmp(&left.created_ms)
+            .then_with(|| left.short_id.cmp(&right.short_id))
+    });
+    records
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1235,6 +1453,227 @@ mod tests {
         assert_eq!(
             manual_merge_command("main", "quench/x", MergeStrategy::MergeCommit),
             "git checkout main && git merge --no-ff quench/x"
+        );
+    }
+
+    /// Reads the stored record for `short_id`, failing the test when it is absent.
+    fn registered(repo: &Path, short_id: &str) -> WorktreeRecord {
+        load_registry(repo)
+            .worktrees
+            .into_iter()
+            .find(|record| record.short_id == short_id)
+            .unwrap_or_else(|| panic!("`{short_id}` should be registered"))
+    }
+
+    #[test]
+    fn registered_worktree_roundtrips_through_disk() {
+        let repo = init_repo();
+        let worktrees = tempfile::tempdir().expect("worktree parent");
+        let info =
+            create_worktree_in(repo.path(), worktrees.path(), "reg1").expect("create worktree");
+
+        let record = register_worktree(
+            repo.path(),
+            &info,
+            &info.base_branch,
+            Some("first task"),
+            1_700_000_000_000,
+        )
+        .expect("register worktree");
+        assert_eq!(record.short_id, "reg1");
+        assert_eq!(record.branch, "quench/reg1");
+        assert_eq!(record.path, info.path);
+        assert_eq!(record.base_branch, info.base_branch);
+        assert_eq!(record.created_ms, 1_700_000_000_000);
+        assert_eq!(record.title.as_deref(), Some("first task"));
+
+        let path = registry_path(repo.path());
+        assert_eq!(path, repo.path().join(REGISTRY_SUBDIR).join(REGISTRY_FILE));
+        assert!(path.is_file(), "registry must be persisted at {path:?}");
+        assert_eq!(
+            record_status(&registered(repo.path(), "reg1")),
+            WorktreeRecordStatus::Present
+        );
+
+        let registry = load_registry(repo.path());
+        assert_eq!(registry.schema_version, REGISTRY_SCHEMA_VERSION);
+        assert_eq!(registry.worktrees, vec![record.clone()]);
+        assert_eq!(list_registered(repo.path()), vec![record]);
+        assert_eq!(
+            WorktreeRegistry::default().schema_version,
+            REGISTRY_SCHEMA_VERSION
+        );
+        assert!(WorktreeRegistry::default().worktrees.is_empty());
+    }
+
+    #[test]
+    fn re_registering_updates_in_place_and_keeps_creation_time() {
+        let repo = init_repo();
+        let worktrees = tempfile::tempdir().expect("worktree parent");
+        let info =
+            create_worktree_in(repo.path(), worktrees.path(), "again").expect("create worktree");
+
+        let first = register_worktree(repo.path(), &info, &info.base_branch, Some("old"), 1_000)
+            .expect("first registration");
+        let second = register_worktree(repo.path(), &info, &info.base_branch, Some("new"), 2_000)
+            .expect("second registration");
+
+        assert_eq!(second.short_id, "again");
+        assert_eq!(second.title.as_deref(), Some("new"));
+        assert_eq!(
+            second.created_ms, first.created_ms,
+            "re-registration must keep the original creation time"
+        );
+
+        let registry = load_registry(repo.path());
+        assert_eq!(
+            registry.worktrees.len(),
+            1,
+            "re-registration must not append a duplicate: {:?}",
+            registry.worktrees
+        );
+        assert_eq!(registry.worktrees[0], second);
+    }
+
+    #[test]
+    fn prune_missing_drops_worktrees_deleted_from_disk() {
+        let repo = init_repo();
+        let worktrees = tempfile::tempdir().expect("worktree parent");
+        let keep =
+            create_worktree_in(repo.path(), worktrees.path(), "keep").expect("worktree keep");
+        let gone =
+            create_worktree_in(repo.path(), worktrees.path(), "gone").expect("worktree gone");
+        register_worktree(repo.path(), &keep, &keep.base_branch, None, 10).expect("register keep");
+        register_worktree(repo.path(), &gone, &gone.base_branch, None, 20).expect("register gone");
+
+        remove_worktree(repo.path(), &gone.path, &gone.branch, true).expect("remove worktree");
+        assert_eq!(
+            record_status(&registered(repo.path(), "gone")),
+            WorktreeRecordStatus::Missing
+        );
+        assert_eq!(
+            record_status(&registered(repo.path(), "keep")),
+            WorktreeRecordStatus::Present
+        );
+
+        assert_eq!(prune_missing(repo.path()).expect("prune"), 1);
+        assert_eq!(list_registered(repo.path()).len(), 1);
+        assert_eq!(registered(repo.path(), "keep").short_id, "keep");
+        assert_eq!(prune_missing(repo.path()).expect("second prune"), 0);
+    }
+
+    #[test]
+    fn corrupt_registry_loads_as_empty_instead_of_panicking() {
+        let repo = init_repo();
+        let path = registry_path(repo.path());
+        std::fs::create_dir_all(path.parent().expect("registry parent")).expect("create .quench");
+
+        std::fs::write(&path, "{ this is not json").expect("write garbage");
+        assert_eq!(load_registry(repo.path()), WorktreeRegistry::default());
+        assert!(load_registry(repo.path()).worktrees.is_empty());
+
+        // A file written by another schema version is ignored rather than half-understood.
+        let future = format!(
+            "{{\"schema_version\": {}, \"worktrees\": []}}",
+            REGISTRY_SCHEMA_VERSION + 1
+        );
+        std::fs::write(&path, future).expect("write future schema");
+        let registry = load_registry(repo.path());
+        assert_eq!(registry.schema_version, REGISTRY_SCHEMA_VERSION);
+        assert!(registry.worktrees.is_empty());
+
+        // Structurally valid JSON that lacks the registry fields.
+        std::fs::write(&path, "{}").expect("write empty object");
+        assert!(load_registry(repo.path()).worktrees.is_empty());
+
+        // A missing file is not an error either.
+        std::fs::remove_file(&path).expect("remove registry");
+        assert!(load_registry(repo.path()).worktrees.is_empty());
+    }
+
+    #[test]
+    fn save_registry_replaces_atomically_and_leaves_no_temp_file() {
+        let repo = init_repo();
+        let registry = WorktreeRegistry {
+            schema_version: REGISTRY_SCHEMA_VERSION,
+            worktrees: vec![WorktreeRecord {
+                short_id: "one".to_string(),
+                branch: "quench/one".to_string(),
+                path: repo.path().join("one"),
+                base_branch: "main".to_string(),
+                created_ms: 42,
+                title: None,
+            }],
+        };
+
+        save_registry(repo.path(), &registry).expect("save registry");
+        let path = registry_path(repo.path());
+        assert!(path.is_file());
+        let temporary = path.with_file_name(format!("{REGISTRY_FILE}.tmp"));
+        assert!(
+            !temporary.exists(),
+            "`{}` must not survive an atomic replace",
+            temporary.display()
+        );
+
+        let raw = std::fs::read_to_string(&path).expect("read registry");
+        assert!(
+            raw.contains('\n') && raw.contains("  "),
+            "registry must be pretty printed: {raw}"
+        );
+        assert_eq!(load_registry(repo.path()), registry);
+
+        // A second save replaces the existing target instead of failing on it.
+        save_registry(repo.path(), &WorktreeRegistry::default()).expect("overwrite registry");
+        assert!(load_registry(repo.path()).worktrees.is_empty());
+        assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn list_registered_returns_newest_first() {
+        let repo = init_repo();
+        let worktrees = tempfile::tempdir().expect("worktree parent");
+        let plan = [("oldest", 1_000_u64), ("newest", 3_000), ("middle", 2_000)];
+        for (short_id, created_ms) in plan {
+            let info = create_worktree_in(repo.path(), worktrees.path(), short_id)
+                .expect("create worktree");
+            register_worktree(repo.path(), &info, &info.base_branch, None, created_ms)
+                .expect("register worktree");
+        }
+
+        let ids: Vec<String> = list_registered(repo.path())
+            .into_iter()
+            .map(|record| record.short_id)
+            .collect();
+        assert_eq!(ids, vec!["newest", "middle", "oldest"]);
+    }
+
+    #[test]
+    fn unregister_reports_whether_a_record_was_removed() {
+        let repo = init_repo();
+        let worktrees = tempfile::tempdir().expect("worktree parent");
+        let info =
+            create_worktree_in(repo.path(), worktrees.path(), "drop").expect("create worktree");
+        register_worktree(repo.path(), &info, &info.base_branch, None, 7).expect("register");
+
+        assert!(
+            !unregister_worktree(repo.path(), "missing-id").expect("unknown id"),
+            "an unknown short id must report false"
+        );
+        assert_eq!(
+            load_registry(repo.path()).worktrees.len(),
+            1,
+            "an unknown short id must not touch the registry"
+        );
+
+        assert!(
+            unregister_worktree(repo.path(), "drop").expect("known id"),
+            "a known short id must report true"
+        );
+        assert!(load_registry(repo.path()).worktrees.is_empty());
+        assert!(
+            !unregister_worktree(repo.path(), "drop").expect("already removed"),
+            "a second removal must report false"
         );
     }
 }

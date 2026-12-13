@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use quench_core::{
     AppSettings, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_STEPS,
-    ProviderProfile,
+    ProviderKind, ProviderProfile, ToolPermission,
 };
 
 use crate::i18n::{
@@ -219,6 +219,9 @@ type ThemeHandler = Rc<dyn Fn(UiThemeMode, &mut Window, &mut App)>;
 type LanguageHandler = Rc<dyn Fn(LanguageSetting, &mut Window, &mut App)>;
 type FontScaleHandler = Rc<dyn Fn(FontScale, &mut Window, &mut App)>;
 type BoolHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+type ToolPermissionHandler = Rc<dyn Fn(&str, ToolPermission, &mut Window, &mut App)>;
+type DepthHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+type ProviderKindHandler = Rc<dyn Fn(ProviderKind, &mut Window, &mut App)>;
 
 /// Intents emitted by the Settings modal.
 #[derive(Clone, Default)]
@@ -235,6 +238,12 @@ pub struct SettingsActions {
     pub set_font_scale: Option<FontScaleHandler>,
     /// Toggles the opt-in screen-control tools.
     pub set_computer_use: Option<BoolHandler>,
+    /// Sets the per-tool permission (`allow` / `ask` / `deny`) for one built-in tool.
+    pub set_tool_permission: Option<ToolPermissionHandler>,
+    /// Sets how many levels of `task` subagents may nest (1–4).
+    pub set_subagent_depth: Option<DepthHandler>,
+    /// Switches the wire protocol (`OpenAI` / `Anthropic`) of the profile being edited.
+    pub set_provider_kind: Option<ProviderKindHandler>,
     /// Saves the edited settings through the bridge.
     pub save: Option<Handler>,
     /// Probes the profile on screen.
@@ -400,9 +409,17 @@ pub fn render(
             render_editor_tab(locale, &inputs, &actions, tokens).into_any_element()
         }
         SettingsTab::Shortcuts => render_shortcuts_tab(locale, tokens).into_any_element(),
-        SettingsTab::Tools => {
-            render_tools_tab(locale, computer_use, &actions, tokens).into_any_element()
-        }
+        SettingsTab::Tools => render_tools_tab(
+            locale,
+            computer_use,
+            &settings.tool_permissions,
+            settings
+                .max_subagent_depth
+                .unwrap_or(quench_core::DEFAULT_MAX_SUBAGENT_DEPTH),
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
     };
 
     div()
@@ -544,6 +561,29 @@ fn render_providers_tab(
         );
     }
 
+    // Wire protocol of the profile on screen: OpenAI-compatible chat completions or Anthropic Messages.
+    let current_kind = editing_profile(settings, editing_profile_id)
+        .map(|profile| profile.kind)
+        .unwrap_or_default();
+    let mut kind_chips = div().flex().flex_row().gap(px(6.0));
+    for (kind, label) in [
+        (ProviderKind::OpenAi, "OpenAI 兼容"),
+        (ProviderKind::Anthropic, "Anthropic Messages"),
+    ] {
+        let actions_ref = actions.clone();
+        kind_chips = kind_chips.child(tool_choice_chip(
+            SharedString::from(format!("settings-provider-kind-{}", kind.as_str())),
+            SharedString::from(label),
+            kind == current_kind,
+            tokens,
+            move |window, cx| {
+                if let Some(cb) = &actions_ref.set_provider_kind {
+                    cb(kind, window, cx);
+                }
+            },
+        ));
+    }
+
     let compact_percent = (auto_compact_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
     let can_delete = settings.profiles.len() > 1 && editing_profile_id.is_some();
 
@@ -567,6 +607,14 @@ fn render_providers_tab(
                 )
                 .child(profile_chips)
                 .child(presets)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(kind_chips),
+                )
                 .child(
                     Label::new(SharedString::from(fmt_active_budget(
                         locale,
@@ -1140,6 +1188,8 @@ fn render_shortcuts_tab(locale: Locale, tokens: &ThemeTokens) -> impl IntoElemen
 fn render_tools_tab(
     locale: Locale,
     computer_use: bool,
+    tool_permissions: &std::collections::BTreeMap<String, ToolPermission>,
+    subagent_depth: usize,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -1194,6 +1244,66 @@ fn render_tools_tab(
         );
     }
 
+    // One row per built-in tool: its name on the left, the three policies on the right.
+    let mut permission_rows = div().flex().flex_col().gap(px(6.0)).w_full();
+    for name in quench_core::builtin_tool_names() {
+        let current = tool_permissions
+            .get(&name)
+            .copied()
+            .unwrap_or(ToolPermission::Ask);
+        let mut choices = div().flex().flex_row().flex_wrap().gap(px(6.0));
+        for (choice, key) in [
+            (ToolPermission::Allow, TextKey::Allow),
+            (ToolPermission::Ask, TextKey::PermissionAsk),
+            (ToolPermission::Deny, TextKey::Deny),
+        ] {
+            let actions_ref = actions.clone();
+            let tool = name.clone();
+            choices = choices.child(tool_choice_chip(
+                SharedString::from(format!("settings-tool-{}-{}", name, choice.as_str())),
+                SharedString::from(t(locale, key)),
+                choice == current,
+                tokens,
+                move |window, cx| {
+                    if let Some(cb) = &actions_ref.set_tool_permission {
+                        cb(&tool, choice, window, cx);
+                    }
+                },
+            ));
+        }
+        permission_rows = permission_rows.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    Label::new(SharedString::from(name.clone()))
+                        .id(SharedString::from(format!("settings-tool-name-{name}")))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary),
+                )
+                .child(choices),
+        );
+    }
+
+    let mut depth_chips = div().flex().flex_row().gap(px(6.0));
+    for depth in 1..=3usize {
+        let actions_ref = actions.clone();
+        depth_chips = depth_chips.child(tool_choice_chip(
+            SharedString::from(format!("settings-subagent-depth-{depth}")),
+            SharedString::from(depth.to_string()),
+            depth == subagent_depth,
+            tokens,
+            move |window, cx| {
+                if let Some(cb) = &actions_ref.set_subagent_depth {
+                    cb(depth, window, cx);
+                }
+            },
+        ));
+    }
+
     div()
         .flex()
         .flex_col()
@@ -1220,6 +1330,84 @@ fn render_tools_tab(
                 .id("settings-computer-use-hint")
                 .text_size(px(TEXT_SMALL_PX))
                 .text_color(tokens.text_muted),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface_deep)
+                .child(
+                    Label::new(t(locale, TextKey::ToolsPermissionsTitle))
+                        .id("settings-tool-permissions-title")
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(permission_rows),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .p(px(12.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface_deep)
+                .child(
+                    Label::new(t(locale, TextKey::ToolsSubagentDepthTitle))
+                        .id("settings-subagent-depth-title")
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(depth_chips),
+        )
+}
+
+/// One pill-shaped choice in the Tools tab, mirroring the computer-use chips.
+fn tool_choice_chip(
+    id: SharedString,
+    label: SharedString,
+    selected: bool,
+    tokens: &ThemeTokens,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover_bg = tokens.hover;
+    let bg = if selected {
+        tokens.active
+    } else {
+        tokens.surface_deep
+    };
+    let border = if selected {
+        tokens.accent
+    } else {
+        tokens.border
+    };
+    let text_color = if selected {
+        tokens.text_primary
+    } else {
+        tokens.text_secondary
+    };
+    div()
+        .id(id.clone())
+        .flex()
+        .items_center()
+        .h(px(30.0))
+        .px(px(12.0))
+        .rounded(px(PILL_RADIUS))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .hover(move |s| s.bg(hover_bg))
+        .cursor_pointer()
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(
+            Label::new(label)
+                .id(id)
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(text_color),
         )
 }
 
@@ -1252,6 +1440,7 @@ mod tests {
         ProviderProfile {
             id: id.to_string(),
             name: format!("P {id}"),
+            kind: quench_core::ProviderKind::OpenAi,
             api_base: "https://api.example.com/v1".to_string(),
             model: "test-model".to_string(),
             api_key: "sk-secret".to_string(),

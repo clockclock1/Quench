@@ -1,8 +1,9 @@
 //! Internationalization (i18n) catalog and automatic OS locale detection.
 //!
 //! Keeps all user-facing desktop strings in a single compile-time checked match
-//! across five shipped languages (`English`, `简体中文`, `繁體中文`, `日本語`,
-//! `한국어`), defaulting to [`LanguageSetting::Auto`] resolved from the host OS.
+//! across nine shipped languages (`English`, `简体中文`, `繁體中文`, `日本語`,
+//! `한국어`, `Deutsch`, `Español`, `Français`, `Português (Brasil)`), defaulting to
+//! [`LanguageSetting::Auto`] resolved from the host OS.
 
 /// Supported desktop UI languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -12,15 +13,23 @@ pub enum Locale {
     ZhTw,
     Ja,
     Ko,
+    De,
+    Es,
+    Fr,
+    PtBr,
 }
 
 /// Every shipped UI language in display order.
-pub const ALL_LOCALES: [Locale; 5] = [
+pub const ALL_LOCALES: [Locale; 9] = [
     Locale::En,
     Locale::ZhCn,
     Locale::ZhTw,
     Locale::Ja,
     Locale::Ko,
+    Locale::De,
+    Locale::Es,
+    Locale::Fr,
+    Locale::PtBr,
 ];
 
 impl Locale {
@@ -32,6 +41,10 @@ impl Locale {
             Self::ZhTw => "zh-TW",
             Self::Ja => "ja",
             Self::Ko => "ko",
+            Self::De => "de",
+            Self::Es => "es",
+            Self::Fr => "fr",
+            Self::PtBr => "pt-BR",
         }
     }
 
@@ -43,6 +56,10 @@ impl Locale {
             Self::ZhTw => "繁體中文",
             Self::Ja => "日本語",
             Self::Ko => "한국어",
+            Self::De => "Deutsch",
+            Self::Es => "Español",
+            Self::Fr => "Français",
+            Self::PtBr => "Português (Brasil)",
         }
     }
 }
@@ -84,7 +101,7 @@ impl LanguageSetting {
     }
 }
 
-/// Maps a BCP-47 or POSIX locale tag (e.g. `zh-CN`, `zh_TW.UTF-8`, `ja-JP`) to [`Locale`].
+/// Maps a BCP-47 or POSIX locale tag (e.g. `zh-CN`, `zh_TW.UTF-8`, `ja-JP`, `pt_BR`) to [`Locale`].
 pub fn resolve_locale(tag: &str) -> Locale {
     let cleaned = tag
         .split('.')
@@ -115,6 +132,18 @@ pub fn resolve_locale(tag: &str) -> Locale {
     }
     if cleaned == "ko" || cleaned.starts_with("ko-") {
         return Locale::Ko;
+    }
+    if cleaned == "de" || cleaned.starts_with("de-") {
+        return Locale::De;
+    }
+    if cleaned == "es" || cleaned.starts_with("es-") {
+        return Locale::Es;
+    }
+    if cleaned == "fr" || cleaned.starts_with("fr-") {
+        return Locale::Fr;
+    }
+    if cleaned == "pt" || cleaned.starts_with("pt-") {
+        return Locale::PtBr;
     }
     Locale::En
 }
@@ -413,6 +442,9 @@ pub enum TextKey {
     ComputerUseHint,
     ComputerUseOn,
     ComputerUseOff,
+    ToolsPermissionsTitle,
+    ToolsSubagentDepthTitle,
+    PermissionAsk,
     PreviewClose,
     PreviewLoading,
     PreviewTruncated,
@@ -647,6 +679,9 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::ComputerUseHint,
     TextKey::ComputerUseOn,
     TextKey::ComputerUseOff,
+    TextKey::ToolsPermissionsTitle,
+    TextKey::ToolsSubagentDepthTitle,
+    TextKey::PermissionAsk,
     TextKey::WorkerBadge,
     TextKey::ArchivedBadge,
     TextKey::PreviewClose,
@@ -665,6 +700,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "今天想一起完成什麼開發任務？",
             Locale::Ja => "今日は何に取り組みますか？",
             Locale::Ko => "오늘 어떤 작업을 도와드릴까요?",
+            Locale::De => "Woran möchtest du arbeiten?",
+            Locale::Es => "¿En qué quieres trabajar?",
+            Locale::Fr => "Sur quoi voulez-vous travailler ?",
+            Locale::PtBr => "No que você quer trabalhar?",
         },
         TextKey::ChipExplain => match locale {
             Locale::En => "Explain this codebase",
@@ -672,6 +711,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "解釋這個程式碼庫結構",
             Locale::Ja => "このコードベースを説明",
             Locale::Ko => "이 코드베이스 설명",
+            Locale::De => "Dieses Projekt erklären",
+            Locale::Es => "Explicar este código",
+            Locale::Fr => "Expliquer ce code",
+            Locale::PtBr => "Explicar este código",
         },
         TextKey::ChipTests => match locale {
             Locale::En => "Run tests & fix failures",
@@ -679,6 +722,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "執行測試並修復失敗項目",
             Locale::Ja => "テスト実行と失敗の修正",
             Locale::Ko => "테스트 실행 및 오류 수정",
+            Locale::De => "Tests ausführen & Fehler beheben",
+            Locale::Es => "Ejecutar tests y corregir fallos",
+            Locale::Fr => "Lancer les tests et corriger",
+            Locale::PtBr => "Rodar testes e corrigir falhas",
         },
         TextKey::ChipGitDiff => match locale {
             Locale::En => "Review git diff",
@@ -686,6 +733,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "審查目前 git diff",
             Locale::Ja => "git diff をレビュー",
             Locale::Ko => "git diff 리뷰",
+            Locale::De => "git diff prüfen",
+            Locale::Es => "Revisar el git diff",
+            Locale::Fr => "Relire le git diff",
+            Locale::PtBr => "Revisar o git diff",
         },
         TextKey::ToggleSidebarTip => match locale {
             Locale::En => "Toggle sidebar (Ctrl+B)",
@@ -693,6 +744,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "切換側邊欄 (Ctrl+B)",
             Locale::Ja => "サイドバー切替 (Ctrl+B)",
             Locale::Ko => "사이드바 전환 (Ctrl+B)",
+            Locale::De => "Seitenleiste umschalten (Ctrl+B)",
+            Locale::Es => "Alternar barra lateral (Ctrl+B)",
+            Locale::Fr => "Afficher/masquer la barre latérale (Ctrl+B)",
+            Locale::PtBr => "Alternar barra lateral (Ctrl+B)",
         },
         TextKey::SearchCommandsTip => match locale {
             Locale::En => "Search & Commands (Ctrl+K)",
@@ -700,6 +755,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "搜尋與命令面板 (Ctrl+K)",
             Locale::Ja => "検索・コマンド (Ctrl+K)",
             Locale::Ko => "검색 및 명령 팔레트 (Ctrl+K)",
+            Locale::De => "Suche & Befehle (Ctrl+K)",
+            Locale::Es => "Búsqueda y comandos (Ctrl+K)",
+            Locale::Fr => "Recherche et commandes (Ctrl+K)",
+            Locale::PtBr => "Busca e comandos (Ctrl+K)",
         },
         TextKey::ToggleDrawerTip => match locale {
             Locale::En => "Toggle Worktree & Files drawer",
@@ -707,6 +766,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "切換 Worktree 與檔案抽屜",
             Locale::Ja => "Worktree・ファイルドロワー切替",
             Locale::Ko => "Worktree 및 파일 서랍 전환",
+            Locale::De => "Worktree- & Dateien-Leiste umschalten",
+            Locale::Es => "Alternar panel Worktree y archivos",
+            Locale::Fr => "Afficher/masquer le panneau Worktree et fichiers",
+            Locale::PtBr => "Alternar painel Worktree e arquivos",
         },
         TextKey::ContextWindowTitle => match locale {
             Locale::En => "Context Window",
@@ -714,6 +777,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "上下文視窗",
             Locale::Ja => "コンテキストウィンドウ",
             Locale::Ko => "컨텍스트 창",
+            Locale::De => "Kontextfenster",
+            Locale::Es => "Ventana de contexto",
+            Locale::Fr => "Fenêtre de contexte",
+            Locale::PtBr => "Janela de contexto",
         },
         TextKey::ContextUsedSuffix => match locale {
             Locale::En => "used",
@@ -721,6 +788,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "已佔用",
             Locale::Ja => "使用中",
             Locale::Ko => "사용됨",
+            Locale::De => "belegt",
+            Locale::Es => "usado",
+            Locale::Fr => "utilisé",
+            Locale::PtBr => "usado",
         },
         TextKey::ContextPromptTokens => match locale {
             Locale::En => "Prompt tokens",
@@ -728,6 +799,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "輸入 Token",
             Locale::Ja => "入力トークン",
             Locale::Ko => "프롬프트 토큰",
+            Locale::De => "Prompt-Token",
+            Locale::Es => "Tokens de prompt",
+            Locale::Fr => "Tokens de prompt",
+            Locale::PtBr => "Tokens do prompt",
         },
         TextKey::ContextCompletionTokens => match locale {
             Locale::En => "Completion tokens",
@@ -735,6 +810,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "輸出 Token",
             Locale::Ja => "出力トークン",
             Locale::Ko => "완료 토큰",
+            Locale::De => "Antwort-Token",
+            Locale::Es => "Tokens de salida",
+            Locale::Fr => "Tokens de réponse",
+            Locale::PtBr => "Tokens de conclusão",
         },
         TextKey::ContextTotalTurnUsage => match locale {
             Locale::En => "Total turn usage",
@@ -742,6 +821,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "本輪總消耗",
             Locale::Ja => "ターン合計",
             Locale::Ko => "총 턴 사용량",
+            Locale::De => "Gesamt im Turn",
+            Locale::Es => "Total del turno",
+            Locale::Fr => "Total du tour",
+            Locale::PtBr => "Total do turno",
         },
         TextKey::ContextAutoCompactTrigger => match locale {
             Locale::En => "Auto-compact trigger",
@@ -749,6 +832,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "自動壓縮閾值",
             Locale::Ja => "自動圧縮しきい値",
             Locale::Ko => "자동 압축 임계값",
+            Locale::De => "Auto-Kompakt-Schwelle",
+            Locale::Es => "Umbral de autocompactación",
+            Locale::Fr => "Seuil d'auto-compactage",
+            Locale::PtBr => "Limite de compactação automática",
         },
         TextKey::ContextCompactNow => match locale {
             Locale::En => "Compact conversation now",
@@ -756,6 +843,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "立即壓縮對話上下文",
             Locale::Ja => "今すぐコンテキストを圧縮",
             Locale::Ko => "지금 대화 컨텍스트 압축",
+            Locale::De => "Konversation jetzt komprimieren",
+            Locale::Es => "Compactar la conversación ahora",
+            Locale::Fr => "Compacter la conversation maintenant",
+            Locale::PtBr => "Compactar a conversa agora",
         },
         TextKey::NewChat => match locale {
             Locale::En => "New chat",
@@ -763,6 +854,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "新增對話",
             Locale::Ja => "新しいチャット",
             Locale::Ko => "새 채팅",
+            Locale::De => "Neuer Chat",
+            Locale::Es => "Nuevo chat",
+            Locale::Fr => "Nouveau chat",
+            Locale::PtBr => "Novo chat",
         },
         TextKey::SessionPlaceholderTitle => match locale {
             Locale::En => "New Session",
@@ -770,6 +865,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "新工作階段",
             Locale::Ja => "新しいセッション",
             Locale::Ko => "새 세션",
+            Locale::De => "Neue Sitzung",
+            Locale::Es => "Nueva sesión",
+            Locale::Fr => "Nouvelle session",
+            Locale::PtBr => "Nova sessão",
         },
         TextKey::NewWorktreeTip => match locale {
             Locale::En => "New isolated Worktree session",
@@ -777,6 +876,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "新增隔離 Git Worktree 工作階段",
             Locale::Ja => "新規 Worktree 分離セッション",
             Locale::Ko => "새 격리 Worktree 세션",
+            Locale::De => "Neue isolierte Worktree-Sitzung",
+            Locale::Es => "Nueva sesión Worktree aislada",
+            Locale::Fr => "Nouvelle session Worktree isolée",
+            Locale::PtBr => "Nova sessão Worktree isolada",
         },
         TextKey::Pinned => match locale {
             Locale::En => "Pinned",
@@ -784,6 +887,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "已釘選",
             Locale::Ja => "ピン留め",
             Locale::Ko => "고정됨",
+            Locale::De => "Angeheftet",
+            Locale::Es => "Fijados",
+            Locale::Fr => "Épinglés",
+            Locale::PtBr => "Fixados",
         },
         TextKey::Recents => match locale {
             Locale::En => "Recents",
@@ -791,6 +898,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "最近對話",
             Locale::Ja => "最近の履歴",
             Locale::Ko => "최근 대화",
+            Locale::De => "Zuletzt",
+            Locale::Es => "Recientes",
+            Locale::Fr => "Récents",
+            Locale::PtBr => "Recentes",
         },
         TextKey::NoConversationsYet => match locale {
             Locale::En => "No conversations yet",
@@ -798,6 +909,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "尚無對話紀錄",
             Locale::Ja => "まだ会話がありません",
             Locale::Ko => "아직 대화가 없습니다",
+            Locale::De => "Noch keine Unterhaltungen",
+            Locale::Es => "Aún no hay conversaciones",
+            Locale::Fr => "Aucune conversation pour l'instant",
+            Locale::PtBr => "Nenhuma conversa ainda",
         },
         TextKey::FilterChatsPlaceholder => match locale {
             Locale::En => "Filter chats...",
@@ -805,6 +920,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "篩選對話…",
             Locale::Ja => "チャットを絞り込む…",
             Locale::Ko => "대화 필터…",
+            Locale::De => "Chats filtern…",
+            Locale::Es => "Filtrar chats…",
+            Locale::Fr => "Filtrer les chats…",
+            Locale::PtBr => "Filtrar conversas…",
         },
         TextKey::NoMatchingChats => match locale {
             Locale::En => "No matching chats",
@@ -812,6 +931,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "沒有符合的對話",
             Locale::Ja => "一致するチャットがありません",
             Locale::Ko => "일치하는 대화가 없습니다",
+            Locale::De => "Keine passenden Chats",
+            Locale::Es => "No hay chats coincidentes",
+            Locale::Fr => "Aucun chat correspondant",
+            Locale::PtBr => "Nenhuma conversa encontrada",
         },
         TextKey::Settings => match locale {
             Locale::En => "Settings",
@@ -819,6 +942,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "設定",
             Locale::Ja => "設定",
             Locale::Ko => "설정",
+            Locale::De => "Einstellungen",
+            Locale::Es => "Ajustes",
+            Locale::Fr => "Paramètres",
+            Locale::PtBr => "Configurações",
         },
         TextKey::RenameChatTip => match locale {
             Locale::En => "Rename",
@@ -826,6 +953,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "重新命名",
             Locale::Ja => "名前変更",
             Locale::Ko => "이름 바꾸기",
+            Locale::De => "Umbenennen",
+            Locale::Es => "Renombrar",
+            Locale::Fr => "Renommer",
+            Locale::PtBr => "Renomear",
         },
         TextKey::DeleteChatTip => match locale {
             Locale::En => "Delete",
@@ -833,6 +964,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "刪除",
             Locale::Ja => "削除",
             Locale::Ko => "삭제",
+            Locale::De => "Löschen",
+            Locale::Es => "Eliminar",
+            Locale::Fr => "Supprimer",
+            Locale::PtBr => "Excluir",
         },
         TextKey::PinChatTip => match locale {
             Locale::En => "Pin session",
@@ -840,6 +975,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "釘選對話",
             Locale::Ja => "ピン留め",
             Locale::Ko => "세션 고정",
+            Locale::De => "Sitzung anheften",
+            Locale::Es => "Fijar sesión",
+            Locale::Fr => "Épingler la session",
+            Locale::PtBr => "Fixar sessão",
         },
         TextKey::UnpinChatTip => match locale {
             Locale::En => "Unpin session",
@@ -847,6 +986,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "取消釘選",
             Locale::Ja => "ピン解除",
             Locale::Ko => "고정 해제",
+            Locale::De => "Sitzung lösen",
+            Locale::Es => "Soltar sesión",
+            Locale::Fr => "Désépingler la session",
+            Locale::PtBr => "Desafixar sessão",
         },
         TextKey::ArchiveChatTip => match locale {
             Locale::En => "Archive session",
@@ -854,6 +997,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "封存對話",
             Locale::Ja => "セッションをアーカイブ",
             Locale::Ko => "세션 보관",
+            Locale::De => "Sitzung archivieren",
+            Locale::Es => "Archivar sesión",
+            Locale::Fr => "Archiver la session",
+            Locale::PtBr => "Arquivar sessão",
         },
         TextKey::UnarchiveChatTip => match locale {
             Locale::En => "Unarchive session",
@@ -861,6 +1008,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "取消封存",
             Locale::Ja => "アーカイブを解除",
             Locale::Ko => "보관 취소",
+            Locale::De => "Archivierung aufheben",
+            Locale::Es => "Desarchivar sesión",
+            Locale::Fr => "Désarchiver la session",
+            Locale::PtBr => "Desarquivar sessão",
         },
         TextKey::AttachImageTip => match locale {
             Locale::En => "Attach an image",
@@ -868,6 +1019,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "附加圖片",
             Locale::Ja => "画像を添付",
             Locale::Ko => "이미지 첨부",
+            Locale::De => "Bild anhängen",
+            Locale::Es => "Adjuntar una imagen",
+            Locale::Fr => "Joindre une image",
+            Locale::PtBr => "Anexar uma imagem",
         },
         TextKey::AttachImageTitle => match locale {
             Locale::En => "Choose images",
@@ -875,6 +1030,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "選擇圖片",
             Locale::Ja => "画像を選択",
             Locale::Ko => "이미지 선택",
+            Locale::De => "Bilder auswählen",
+            Locale::Es => "Elegir imágenes",
+            Locale::Fr => "Choisir des images",
+            Locale::PtBr => "Escolher imagens",
         },
         TextKey::AttachImageFailed => match locale {
             Locale::En => "That image could not be attached (empty or too large)",
@@ -882,6 +1041,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "無法附加該圖片（為空或超出大小限制）",
             Locale::Ja => "画像を添付できませんでした（空、またはサイズ超過）",
             Locale::Ko => "이미지를 첨부할 수 없습니다(비었거나 너무 큼)",
+            Locale::De => "Bild konnte nicht angehängt werden (leer oder zu groß)",
+            Locale::Es => "No se pudo adjuntar la imagen (vacía o demasiado grande)",
+            Locale::Fr => "Impossible de joindre l'image (vide ou trop volumineuse)",
+            Locale::PtBr => "Não foi possível anexar a imagem (vazia ou grande demais)",
         },
         TextKey::AttachImageLimitReached => match locale {
             Locale::En => "Too many images in one message",
@@ -889,6 +1052,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "單條訊息的圖片數量已達上限",
             Locale::Ja => "1 通に添付できる画像の上限に達しました",
             Locale::Ko => "한 메시지에 첨부할 수 있는 이미지 수를 초과했습니다",
+            Locale::De => "Zu viele Bilder in einer Nachricht",
+            Locale::Es => "Demasiadas imágenes en un mensaje",
+            Locale::Fr => "Trop d'images dans un seul message",
+            Locale::PtBr => "Imagens demais em uma mensagem",
         },
         TextKey::AttachImageCount => match locale {
             Locale::En => "images",
@@ -896,6 +1063,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "張圖片",
             Locale::Ja => "枚の画像",
             Locale::Ko => "개 이미지",
+            Locale::De => "Bilder",
+            Locale::Es => "imágenes",
+            Locale::Fr => "images",
+            Locale::PtBr => "imagens",
         },
         TextKey::AttachImageUnsupported => match locale {
             Locale::En => "This model does not accept images",
@@ -903,6 +1074,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "目前模型不支援圖片輸入",
             Locale::Ja => "このモデルは画像入力に対応していません",
             Locale::Ko => "이 모델은 이미지 입력을 지원하지 않습니다",
+            Locale::De => "Dieses Modell akzeptiert keine Bilder",
+            Locale::Es => "Este modelo no acepta imágenes",
+            Locale::Fr => "Ce modèle n'accepte pas les images",
+            Locale::PtBr => "Este modelo não aceita imagens",
         },
         TextKey::ForkChatTip => match locale {
             Locale::En => "Fork session",
@@ -910,6 +1085,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "分岔對話",
             Locale::Ja => "セッションを分岐",
             Locale::Ko => "세션 분기",
+            Locale::De => "Sitzung forken",
+            Locale::Es => "Bifurcar sesión",
+            Locale::Fr => "Dupliquer la session",
+            Locale::PtBr => "Bifurcar sessão",
         },
         TextKey::SaveTitleTip => match locale {
             Locale::En => "Save title",
@@ -917,6 +1096,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "儲存標題",
             Locale::Ja => "タイトルを保存",
             Locale::Ko => "제목 저장",
+            Locale::De => "Titel speichern",
+            Locale::Es => "Guardar título",
+            Locale::Fr => "Enregistrer le titre",
+            Locale::PtBr => "Salvar título",
         },
         TextKey::CancelRenameTip => match locale {
             Locale::En => "Cancel rename",
@@ -924,6 +1107,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "取消重新命名",
             Locale::Ja => "名前変更をキャンセル",
             Locale::Ko => "이름 바꾸기 취소",
+            Locale::De => "Umbenennen abbrechen",
+            Locale::Es => "Cancelar renombrado",
+            Locale::Fr => "Annuler le renommage",
+            Locale::PtBr => "Cancelar renomeação",
         },
         TextKey::DirtyWorktreeTitle => match locale {
             Locale::En => "Uncommitted worktree changes",
@@ -931,6 +1118,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "Worktree 有未提交變更",
             Locale::Ja => "未コミットの変更があります",
             Locale::Ko => "커밋되지 않은 변경 사항이 있습니다",
+            Locale::De => "Nicht committete Worktree-Änderungen",
+            Locale::Es => "Cambios sin confirmar en el worktree",
+            Locale::Fr => "Modifications non validées du worktree",
+            Locale::PtBr => "Alterações não commitadas no worktree",
         },
         TextKey::ForceDelete => match locale {
             Locale::En => "Force delete",
@@ -938,6 +1129,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "強制刪除",
             Locale::Ja => "強制削除",
             Locale::Ko => "강제 삭제",
+            Locale::De => "Endgültig löschen",
+            Locale::Es => "Forzar eliminación",
+            Locale::Fr => "Supprimer de force",
+            Locale::PtBr => "Forçar exclusão",
         },
         TextKey::Cancel => match locale {
             Locale::En => "Cancel",
@@ -945,6 +1140,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "取消",
             Locale::Ja => "キャンセル",
             Locale::Ko => "취소",
+            Locale::De => "Abbrechen",
+            Locale::Es => "Cancelar",
+            Locale::Fr => "Annuler",
+            Locale::PtBr => "Cancelar",
         },
         TextKey::ComposerPlaceholder => match locale {
             Locale::En => "Ask Quench, @mention files, or type / commands...",
@@ -952,6 +1151,12 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "輸入指令、@ 引用工作區檔案或輸入 / 命令…",
             Locale::Ja => "指示を入力、@ でファイル参照、/ でコマンド…",
             Locale::Ko => "메시지 입력, @로 파일 참조, /로 명령어…",
+            Locale::De => "Frag Quench, @-erwähne Dateien oder tippe / Befehle…",
+            Locale::Es => "Pregunta a Quench, usa @archivos o escribe / comandos…",
+            Locale::Fr => {
+                "Demandez à Quench, @mentionnez des fichiers ou tapez / pour les commandes…"
+            }
+            Locale::PtBr => "Pergunte ao Quench, @mencione arquivos ou digite / para comandos…",
         },
         TextKey::ComposerPlaceholderBusy => match locale {
             Locale::En => "Type a follow-up to queue while Quench works...",
@@ -959,6 +1164,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "執行中可繼續輸入，按 Enter 加入佇列…",
             Locale::Ja => "実行中に追加入力してキューに追加できます…",
             Locale::Ko => "실행 중 후속 메시지를 입력해 대기열에 추가…",
+            Locale::De => "Folgenachricht eingeben, um sie einzuplanen…",
+            Locale::Es => "Escribe un seguimiento para encolar mientras Quench trabaja…",
+            Locale::Fr => "Écrivez un suivi à mettre en file pendant que Quench travaille…",
+            Locale::PtBr => "Digite um acompanhamento para enfileirar enquanto o Quench trabalha…",
         },
         TextKey::ComposerPlaceholderHint => match locale {
             Locale::En => "Type / for commands · @ for files",
@@ -966,6 +1175,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "輸入 / 查看指令 · @ 引用檔案",
             Locale::Ja => "/ でコマンド · @ でファイル参照",
             Locale::Ko => "/ 로 명령어 · @ 로 파일 참조",
+            Locale::De => "/ für Befehle · @ für Dateien",
+            Locale::Es => "/ para comandos · @ para archivos",
+            Locale::Fr => "/ pour les commandes · @ pour les fichiers",
+            Locale::PtBr => "/ para comandos · @ para arquivos",
         },
         TextKey::ComposerPlaceholderShortcut => match locale {
             Locale::En => "Shift+Enter for newline · Send to submit",
@@ -973,6 +1186,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "Shift+Enter 換行 · 點擊傳送提交",
             Locale::Ja => "Shift+Enter で改行 · 送信で実行",
             Locale::Ko => "Shift+Enter 줄바꿈 · 전송으로 제출",
+            Locale::De => "Shift+Enter für Zeilenumbruch · Senden zum Abschicken",
+            Locale::Es => "Shift+Enter para salto de línea · Enviar para enviar",
+            Locale::Fr => "Maj+Entrée pour un saut de ligne · Envoyer pour valider",
+            Locale::PtBr => "Shift+Enter para nova linha · Enviar para enviar",
         },
         TextKey::AttachFilesTip => match locale {
             Locale::En => "Attach workspace files",
@@ -980,6 +1197,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "附加工作區檔案",
             Locale::Ja => "ワークスペースファイルを添付",
             Locale::Ko => "워크스페이스 파일 첨부",
+            Locale::De => "Workspace-Dateien anhängen",
+            Locale::Es => "Adjuntar archivos del workspace",
+            Locale::Fr => "Joindre des fichiers du workspace",
+            Locale::PtBr => "Anexar arquivos do workspace",
         },
         TextKey::SwitchWorkspaceTip => match locale {
             Locale::En => "Switch workspace folder",
@@ -987,6 +1208,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "切換工作區目錄",
             Locale::Ja => "ワークスペースフォルダ切替",
             Locale::Ko => "워크스페이스 폴더 전환",
+            Locale::De => "Workspace-Ordner wechseln",
+            Locale::Es => "Cambiar carpeta del workspace",
+            Locale::Fr => "Changer de dossier de travail",
+            Locale::PtBr => "Trocar a pasta do workspace",
         },
         TextKey::SelectModelTip => match locale {
             Locale::En => "Switch active provider / model",
@@ -994,6 +1219,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "切換目前模型設定",
             Locale::Ja => "モデル・プロファイルを切替",
             Locale::Ko => "활성 모델 프로필 전환",
+            Locale::De => "Aktiven Provider / Modell wechseln",
+            Locale::Es => "Cambiar proveedor / modelo activo",
+            Locale::Fr => "Changer de fournisseur / modèle actif",
+            Locale::PtBr => "Trocar provedor / modelo ativo",
         },
         TextKey::SendTip => match locale {
             Locale::En => "Send message (Enter)",
@@ -1001,6 +1230,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "傳送訊息 (Enter)",
             Locale::Ja => "送信 (Enter)",
             Locale::Ko => "보내기 (Enter)",
+            Locale::De => "Nachricht senden (Enter)",
+            Locale::Es => "Enviar mensaje (Enter)",
+            Locale::Fr => "Envoyer le message (Entrée)",
+            Locale::PtBr => "Enviar mensagem (Enter)",
         },
         TextKey::QueuePromptTip => match locale {
             Locale::En => "Queue follow-up message (Enter)",
@@ -1008,6 +1241,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "加入傳送佇列 (Enter)",
             Locale::Ja => "キューに追加 (Enter)",
             Locale::Ko => "대기열에 추가 (Enter)",
+            Locale::De => "Folgenachricht einreihen (Enter)",
+            Locale::Es => "Encolar mensaje de seguimiento (Enter)",
+            Locale::Fr => "Mettre le suivi en file (Entrée)",
+            Locale::PtBr => "Enfileirar mensagem de acompanhamento (Enter)",
         },
         TextKey::StopTip => match locale {
             Locale::En => "Stop turn (Esc)",
@@ -1015,6 +1252,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "立即停止目前輪次 (Esc)",
             Locale::Ja => "実行を停止 (Esc)",
             Locale::Ko => "현재 턴 중지 (Esc)",
+            Locale::De => "Turn stoppen (Esc)",
+            Locale::Es => "Detener turno (Esc)",
+            Locale::Fr => "Arrêter le tour (Échap)",
+            Locale::PtBr => "Parar turno (Esc)",
         },
         TextKey::EscToStop => match locale {
             Locale::En => "Esc to stop",
@@ -1022,6 +1263,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "按 Esc 停止",
             Locale::Ja => "Esc で停止",
             Locale::Ko => "Esc로 중지",
+            Locale::De => "Esc zum Stoppen",
+            Locale::Es => "Esc para detener",
+            Locale::Fr => "Échap pour arrêter",
+            Locale::PtBr => "Esc para parar",
         },
         TextKey::ManageModelsInSettings => match locale {
             Locale::En => "Manage models in Settings...",
@@ -1029,6 +1274,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "在設定中管理模型設定…",
             Locale::Ja => "設定でモデルを管理…",
             Locale::Ko => "설정에서 모델 관리…",
+            Locale::De => "Modelle in den Einstellungen verwalten…",
+            Locale::Es => "Gestiona los modelos en Ajustes…",
+            Locale::Fr => "Gérer les modèles dans les paramètres…",
+            Locale::PtBr => "Gerenciar modelos nas Configurações…",
         },
         TextKey::NoSavedProfilesYet => match locale {
             Locale::En => "No saved profiles yet",
@@ -1036,6 +1285,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "尚未儲存模型設定",
             Locale::Ja => "保存済みプロファイルがありません",
             Locale::Ko => "저장된 프로필이 없습니다",
+            Locale::De => "Noch keine Profile gespeichert",
+            Locale::Es => "Aún no hay perfiles guardados",
+            Locale::Fr => "Aucun profil enregistré",
+            Locale::PtBr => "Nenhum perfil salvo ainda",
         },
         TextKey::QueuedPromptsLabel => match locale {
             Locale::En => "Queued",
@@ -1043,6 +1296,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "待傳送佇列",
             Locale::Ja => "待機中",
             Locale::Ko => "대기열",
+            Locale::De => "In Warteschlange",
+            Locale::Es => "En cola",
+            Locale::Fr => "En file",
+            Locale::PtBr => "Na fila",
         },
         TextKey::MoveQueuedUpTip => match locale {
             Locale::En => "Move up in queue",
@@ -1050,6 +1307,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "上移優先順序",
             Locale::Ja => "上へ移動",
             Locale::Ko => "위로 이동",
+            Locale::De => "In der Warteschlange nach oben",
+            Locale::Es => "Subir en la cola",
+            Locale::Fr => "Monter dans la file",
+            Locale::PtBr => "Subir na fila",
         },
         TextKey::EditQueuedTip => match locale {
             Locale::En => "Edit in composer",
@@ -1057,6 +1318,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "放回輸入框編輯",
             Locale::Ja => "入力欄へ戻して編集",
             Locale::Ko => "입력창으로 가져와 편집",
+            Locale::De => "Im Eingabefeld bearbeiten",
+            Locale::Es => "Editar en el compositor",
+            Locale::Fr => "Modifier dans le composeur",
+            Locale::PtBr => "Editar no compositor",
         },
         TextKey::RemoveQueuedTip => match locale {
             Locale::En => "Remove from queue",
@@ -1064,6 +1329,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "移出佇列",
             Locale::Ja => "キューから削除",
             Locale::Ko => "대기열에서 제거",
+            Locale::De => "Aus der Warteschlange entfernen",
+            Locale::Es => "Quitar de la cola",
+            Locale::Fr => "Retirer de la file",
+            Locale::PtBr => "Remover da fila",
         },
         TextKey::MoveQueuedDownTip => match locale {
             Locale::En => "Move down in queue",
@@ -1071,6 +1340,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "下移優先順序",
             Locale::Ja => "下へ移動",
             Locale::Ko => "아래로 이동",
+            Locale::De => "In der Warteschlange nach unten",
+            Locale::Es => "Bajar en la cola",
+            Locale::Fr => "Descendre dans la file",
+            Locale::PtBr => "Descer na fila",
         },
         TextKey::SendQueuedNowTip => match locale {
             Locale::En => "Send now",
@@ -1078,6 +1351,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "立即傳送",
             Locale::Ja => "今すぐ送信",
             Locale::Ko => "지금 보내기",
+            Locale::De => "Jetzt senden",
+            Locale::Es => "Enviar ahora",
+            Locale::Fr => "Envoyer maintenant",
+            Locale::PtBr => "Enviar agora",
         },
         TextKey::EmptyDraftAttachmentLabel => match locale {
             Locale::En => "(attachments only)",
@@ -1085,6 +1362,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "（僅附件）",
             Locale::Ja => "（添付のみ）",
             Locale::Ko => "(첨부 파일만)",
+            Locale::De => "(nur Anhänge)",
+            Locale::Es => "(solo adjuntos)",
+            Locale::Fr => "(pièces jointes uniquement)",
+            Locale::PtBr => "(somente anexos)",
         },
         TextKey::ModeLabel => match locale {
             Locale::En => "Mode",
@@ -1092,6 +1373,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "模式",
             Locale::Ja => "モード",
             Locale::Ko => "모드",
+            Locale::De => "Modus",
+            Locale::Es => "Modo",
+            Locale::Fr => "Mode",
+            Locale::PtBr => "Modo",
         },
         TextKey::ModeAgent => match locale {
             Locale::En => "Agent",
@@ -1099,6 +1384,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "代理",
             Locale::Ja => "エージェント",
             Locale::Ko => "에이전트",
+            Locale::De => "Agent",
+            Locale::Es => "Agente",
+            Locale::Fr => "Agent",
+            Locale::PtBr => "Agente",
         },
         TextKey::ModeAgentDesc => match locale {
             Locale::En => "Standard coding agent with configured approval rules",
@@ -1106,6 +1395,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "標準編碼協作模式，依權限策略執行",
             Locale::Ja => "通常の開発エージェント（権限ルールに従う）",
             Locale::Ko => "권한 정책을 따르는 표준 코딩 에이전트",
+            Locale::De => "Standard-Coding-Agent mit den konfigurierten Freigaberegeln",
+            Locale::Es => "Agente de código estándar con las reglas de aprobación configuradas",
+            Locale::Fr => "Agent de code standard avec les règles d'approbation configurées",
+            Locale::PtBr => "Agente de código padrão com as regras de aprovação configuradas",
         },
         TextKey::ModePlan => match locale {
             Locale::En => "Plan",
@@ -1113,6 +1406,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "規劃",
             Locale::Ja => "プラン",
             Locale::Ko => "계획",
+            Locale::De => "Plan",
+            Locale::Es => "Plan",
+            Locale::Fr => "Plan",
+            Locale::PtBr => "Plano",
         },
         TextKey::ModePlanDesc => match locale {
             Locale::En => "Read-only inspection and planning; blocks edits and shell",
@@ -1120,6 +1417,12 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "唯讀分析與規劃方案，禁止改寫檔案與執行命令",
             Locale::Ja => "読み取り専用の設計・計画モード（変更・実行を禁止）",
             Locale::Ko => "읽기 전용 분석/계획 모드 (편집 및 명령 차단)",
+            Locale::De => "Nur-Lesen-Prüfung und Planung; blockiert Bearbeitungen und Shell",
+            Locale::Es => "Inspección y planificación de solo lectura; bloquea ediciones y shell",
+            Locale::Fr => {
+                "Inspection et planification en lecture seule ; bloque les éditions et le shell"
+            }
+            Locale::PtBr => "Inspeção e planejamento somente leitura; bloqueia edições e shell",
         },
         TextKey::ModeGoal => match locale {
             Locale::En => "Goal",
@@ -1127,6 +1430,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "目標",
             Locale::Ja => "ゴール",
             Locale::Ko => "목표",
+            Locale::De => "Ziel",
+            Locale::Es => "Objetivo",
+            Locale::Fr => "Objectif",
+            Locale::PtBr => "Objetivo",
         },
         TextKey::ModeGoalDesc => match locale {
             Locale::En => "Autonomous execution with higher step budget until verified",
@@ -1134,6 +1441,12 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "高步數自主閉環執行，直到目標通過驗收",
             Locale::Ja => "達成・検証まで自律的に完遂（ステップ上限拡張）",
             Locale::Ko => "목표 검증까지 자율 연속 실행 (스텝 확장)",
+            Locale::De => "Autonome Ausführung mit höherem Schrittbudget bis zur Verifikation",
+            Locale::Es => "Ejecución autónoma con más pasos hasta verificar el resultado",
+            Locale::Fr => {
+                "Exécution autonome avec un budget d'étapes plus élevé jusqu'à vérification"
+            }
+            Locale::PtBr => "Execução autônoma com orçamento de passos maior até a verificação",
         },
         TextKey::PermissionLabel => match locale {
             Locale::En => "Permissions",
@@ -1141,6 +1454,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "權限",
             Locale::Ja => "権限",
             Locale::Ko => "권한",
+            Locale::De => "Berechtigungen",
+            Locale::Es => "Permisos",
+            Locale::Fr => "Autorisations",
+            Locale::PtBr => "Permissões",
         },
         TextKey::PermAsk => match locale {
             Locale::En => "Ask",
@@ -1148,6 +1465,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "詢問",
             Locale::Ja => "確認する",
             Locale::Ko => "확인",
+            Locale::De => "Nachfragen",
+            Locale::Es => "Preguntar",
+            Locale::Fr => "Demander",
+            Locale::PtBr => "Perguntar",
         },
         TextKey::PermAskDesc => match locale {
             Locale::En => "Approve every file change and shell command",
@@ -1155,6 +1476,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "每次寫檔與執行命令皆須人工審批",
             Locale::Ja => "すべての編集・コマンド実行を確認",
             Locale::Ko => "모든 파일 변경 및 명령 실행 확인",
+            Locale::De => "Jede Dateiänderung und jeden Shell-Befehl bestätigen",
+            Locale::Es => "Aprobar cada cambio de archivo y comando de shell",
+            Locale::Fr => "Approuver chaque modification de fichier et chaque commande shell",
+            Locale::PtBr => "Aprovar cada alteração de arquivo e comando de shell",
         },
         TextKey::PermAcceptEdits => match locale {
             Locale::En => "Accept Edits",
@@ -1162,6 +1487,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "自動編輯",
             Locale::Ja => "編集を自動許可",
             Locale::Ko => "편집 자동 허용",
+            Locale::De => "Änderungen annehmen",
+            Locale::Es => "Aceptar ediciones",
+            Locale::Fr => "Accepter les éditions",
+            Locale::PtBr => "Aceitar edições",
         },
         TextKey::PermAcceptEditsDesc => match locale {
             Locale::En => "Auto-apply file edits; still ask before running commands",
@@ -1169,6 +1498,16 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "自動套用檔案修改，執行 Shell 命令前仍詢問",
             Locale::Ja => "ファイル編集は自動承認、コマンド実行のみ確認",
             Locale::Ko => "파일 편집은 자동 승인, 명령 실행만 확인",
+            Locale::De => "Dateiänderungen automatisch anwenden; vor Befehlen weiterhin nachfragen",
+            Locale::Es => {
+                "Aplicar ediciones automáticamente; seguir preguntando antes de ejecutar comandos"
+            }
+            Locale::Fr => {
+                "Appliquer les éditions automatiquement ; demander avant d'exécuter des commandes"
+            }
+            Locale::PtBr => {
+                "Aplicar edições automaticamente; ainda perguntar antes de executar comandos"
+            }
         },
         TextKey::PermAuto => match locale {
             Locale::En => "Auto",
@@ -1176,6 +1515,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "全自動",
             Locale::Ja => "すべて自動",
             Locale::Ko => "모두 자동",
+            Locale::De => "Automatisch",
+            Locale::Es => "Automático",
+            Locale::Fr => "Auto",
+            Locale::PtBr => "Automático",
         },
         TextKey::PermAutoDesc => match locale {
             Locale::En => "Auto-approve edits and commands inside workspace sandbox",
@@ -1183,6 +1526,16 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "在工作區沙盒內自動放行編輯與命令",
             Locale::Ja => "サンドボックス内の編集・コマンドを自動承認",
             Locale::Ko => "워크스페이스 샌드박스 내 편집 및 명령 자동 승인",
+            Locale::De => "Änderungen und Befehle in der Workspace-Sandbox automatisch genehmigen",
+            Locale::Es => {
+                "Aprobar automáticamente ediciones y comandos dentro del sandbox del workspace"
+            }
+            Locale::Fr => {
+                "Approuver automatiquement les éditions et commandes dans le bac à sable du workspace"
+            }
+            Locale::PtBr => {
+                "Aprovar automaticamente edições e comandos dentro do sandbox do workspace"
+            }
         },
         TextKey::PermLockedInGoal => match locale {
             Locale::En => "Permissions are automatically full-auto in Goal mode",
@@ -1190,6 +1543,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "目標模式下自動啟用全自動沙盒權限",
             Locale::Ja => "ゴールモードでは自動的にすべて自動になります",
             Locale::Ko => "목표 모드에서는 자동으로 전체 허용됩니다",
+            Locale::De => "Im Ziel-Modus sind Berechtigungen automatisch vollautomatisch",
+            Locale::Es => "En modo Objetivo los permisos son siempre automáticos",
+            Locale::Fr => "En mode Objectif, les autorisations sont toujours automatiques",
+            Locale::PtBr => "No modo Objetivo as permissões são sempre automáticas",
         },
         TextKey::SlashCompactDesc => match locale {
             Locale::En => "Summarize older turns to free context budget",
@@ -1197,6 +1554,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "摘要較早對話以釋放上下文額度",
             Locale::Ja => "古い会話を要約してコンテキストを節約",
             Locale::Ko => "이전 대화를 요약하여 컨텍스트 확보",
+            Locale::De => "Ältere Turns zusammenfassen, um Kontextbudget freizugeben",
+            Locale::Es => "Resumir turnos antiguos para liberar contexto",
+            Locale::Fr => "Résumer les tours anciens pour libérer du contexte",
+            Locale::PtBr => "Resumir turnos antigos para liberar o contexto",
         },
         TextKey::SlashNewDesc => match locale {
             Locale::En => "Start a new chat session",
@@ -1204,6 +1565,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "新增一般對話",
             Locale::Ja => "新しいチャットを開始",
             Locale::Ko => "새 채팅 세션 시작",
+            Locale::De => "Neue Chat-Sitzung starten",
+            Locale::Es => "Iniciar una nueva sesión de chat",
+            Locale::Fr => "Démarrer une nouvelle session de chat",
+            Locale::PtBr => "Iniciar uma nova sessão de chat",
         },
         TextKey::SlashWorktreeDesc => match locale {
             Locale::En => "Start an isolated git worktree session",
@@ -1211,6 +1576,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "新增隔離 Git Worktree 工作階段",
             Locale::Ja => "分離された Git Worktree セッションを開始",
             Locale::Ko => "격리된 Git Worktree 세션 시작",
+            Locale::De => "Isolierte git-Worktree-Sitzung starten",
+            Locale::Es => "Iniciar una sesión aislada en git worktree",
+            Locale::Fr => "Démarrer une session git worktree isolée",
+            Locale::PtBr => "Iniciar uma sessão git worktree isolada",
         },
         TextKey::SlashDrawerDesc => match locale {
             Locale::En => "Toggle the right Worktree & Files drawer",
@@ -1218,6 +1587,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "展開或收合右側 Worktree 與檔案抽屜",
             Locale::Ja => "右側の Worktree・ファイルドロワーを切替",
             Locale::Ko => "오른쪽 Worktree 및 파일 서랍 토글",
+            Locale::De => "Rechte Worktree- & Dateien-Leiste umschalten",
+            Locale::Es => "Alternar el panel derecho Worktree y archivos",
+            Locale::Fr => "Afficher/masquer le panneau Worktree et fichiers",
+            Locale::PtBr => "Alternar o painel direito Worktree e arquivos",
         },
         TextKey::SlashThemeDesc => match locale {
             Locale::En => "Switch between Warm Dark and Warm Light",
@@ -1225,6 +1598,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "切換暖炭黑與暖米白主題",
             Locale::Ja => "Warm Dark と Warm Light を切替",
             Locale::Ko => "Warm Dark와 Warm Light 테마 전환",
+            Locale::De => "Zwischen Warm Dark und Warm Light wechseln",
+            Locale::Es => "Cambiar entre Warm Dark y Warm Light",
+            Locale::Fr => "Basculer entre Warm Dark et Warm Light",
+            Locale::PtBr => "Alternar entre Warm Dark e Warm Light",
         },
         TextKey::SlashExportDesc => match locale {
             Locale::En => "Copy conversation transcript as Markdown",
@@ -1232,6 +1609,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "將目前對話匯出並複製為 Markdown",
             Locale::Ja => "会話を Markdown としてコピー",
             Locale::Ko => "대화를 Markdown으로 복사",
+            Locale::De => "Konversation als Markdown kopieren",
+            Locale::Es => "Copiar la conversación como Markdown",
+            Locale::Fr => "Copier la conversation en Markdown",
+            Locale::PtBr => "Copiar a conversa como Markdown",
         },
         TextKey::SlashSettingsDesc => match locale {
             Locale::En => "Open Settings modal",
@@ -1239,6 +1620,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "開啟設定面板",
             Locale::Ja => "設定を開く",
             Locale::Ko => "설정 열기",
+            Locale::De => "Einstellungen öffnen",
+            Locale::Es => "Abrir Ajustes",
+            Locale::Fr => "Ouvrir les paramètres",
+            Locale::PtBr => "Abrir as Configurações",
         },
         TextKey::SlashClearDesc => match locale {
             Locale::En => "Clear the composer draft",
@@ -1246,6 +1631,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "清空目前輸入草稿",
             Locale::Ja => "入力中の下書きを消去",
             Locale::Ko => "입력 초안 지우기",
+            Locale::De => "Eingabefeld leeren",
+            Locale::Es => "Borrar el borrador del compositor",
+            Locale::Fr => "Vider le brouillon du composeur",
+            Locale::PtBr => "Limpar o rascunho do compositor",
         },
         TextKey::SlashRevokeDesc => match locale {
             Locale::En => "Revoke approvals granted for this session",
@@ -1253,6 +1642,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "撤銷本工作階段內已授予的許可",
             Locale::Ja => "このセッションで許可した内容を取り消す",
             Locale::Ko => "이 세션에서 허용한 항목 취소",
+            Locale::De => "Für diese Sitzung erteilte Freigaben widerrufen",
+            Locale::Es => "Revocar las aprobaciones dadas en esta sesión",
+            Locale::Fr => "Révoquer les approbations accordées à cette session",
+            Locale::PtBr => "Revogar as aprovações concedidas nesta sessão",
         },
         TextKey::SlashRevokeNone => match locale {
             Locale::En => "No session-wide approvals to revoke",
@@ -1260,6 +1653,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "目前沒有可撤銷的工作階段內許可",
             Locale::Ja => "取り消せるセッション許可はありません",
             Locale::Ko => "취소할 세션 허용이 없습니다",
+            Locale::De => "Keine sitzungsweiten Freigaben zu widerrufen",
+            Locale::Es => "No hay aprobaciones de sesión que revocar",
+            Locale::Fr => "Aucune approbation de session à révoquer",
+            Locale::PtBr => "Nenhuma aprovação de sessão para revogar",
         },
         TextKey::SlashImportDesc => match locale {
             Locale::En => "Import a transcript file as a new session",
@@ -1267,6 +1664,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "匯入對話記錄檔為新工作階段",
             Locale::Ja => "記録ファイルを新しいセッションとして取り込む",
             Locale::Ko => "기록 파일을 새 세션으로 가져오기",
+            Locale::De => "Transkriptdatei als neue Sitzung importieren",
+            Locale::Es => "Importar un archivo de transcripción como sesión nueva",
+            Locale::Fr => "Importer un fichier de transcription comme nouvelle session",
+            Locale::PtBr => "Importar um arquivo de transcrição como nova sessão",
         },
         TextKey::ImportTranscriptTitle => match locale {
             Locale::En => "Import a transcript",
@@ -1274,6 +1675,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "匯入對話記錄",
             Locale::Ja => "記録を取り込む",
             Locale::Ko => "기록 가져오기",
+            Locale::De => "Transkript importieren",
+            Locale::Es => "Importar una transcripción",
+            Locale::Fr => "Importer une transcription",
+            Locale::PtBr => "Importar uma transcrição",
         },
         TextKey::ImportTranscriptFailed => match locale {
             Locale::En => "Import failed",
@@ -1281,6 +1686,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "匯入失敗",
             Locale::Ja => "取り込みに失敗しました",
             Locale::Ko => "가져오기 실패",
+            Locale::De => "Import fehlgeschlagen",
+            Locale::Es => "Error al importar",
+            Locale::Fr => "Échec de l'import",
+            Locale::PtBr => "Falha na importação",
         },
         TextKey::ImportTranscriptEmpty => match locale {
             Locale::En => "The file contains no messages to import",
@@ -1288,6 +1697,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "檔案中沒有可匯入的訊息",
             Locale::Ja => "取り込めるメッセージがありません",
             Locale::Ko => "가져올 메시지가 없습니다",
+            Locale::De => "Die Datei enthält keine Nachrichten",
+            Locale::Es => "El archivo no contiene mensajes",
+            Locale::Fr => "Le fichier ne contient aucun message",
+            Locale::PtBr => "O arquivo não contém mensagens",
         },
         TextKey::MentionFilesHeader => match locale {
             Locale::En => "Workspace files",
@@ -1295,6 +1708,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "引用工作區檔案",
             Locale::Ja => "ワークスペースファイル",
             Locale::Ko => "워크스페이스 파일",
+            Locale::De => "Workspace-Dateien",
+            Locale::Es => "Archivos del workspace",
+            Locale::Fr => "Fichiers du workspace",
+            Locale::PtBr => "Arquivos do workspace",
         },
         TextKey::MentionNoMatches => match locale {
             Locale::En => "No matching files",
@@ -1302,6 +1719,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "找不到符合的檔案",
             Locale::Ja => "一致するファイルがありません",
             Locale::Ko => "일치하는 파일 없음",
+            Locale::De => "Keine passenden Dateien",
+            Locale::Es => "No hay archivos coincidentes",
+            Locale::Fr => "Aucun fichier correspondant",
+            Locale::PtBr => "Nenhum arquivo encontrado",
         },
         TextKey::SuggestionHint => match locale {
             Locale::En => "Tab to accept · Esc to ignore",
@@ -1309,6 +1730,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "Tab 採用 · Esc 忽略",
             Locale::Ja => "Tab で確定 · Esc で閉じる",
             Locale::Ko => "Tab으로 선택 · Esc로 닫기",
+            Locale::De => "Tab zum Übernehmen · Esc zum Verwerfen",
+            Locale::Es => "Tab para aceptar · Esc para ignorar",
+            Locale::Fr => "Tab pour accepter · Échap pour ignorer",
+            Locale::PtBr => "Tab para aceitar · Esc para ignorar",
         },
         TextKey::Copy => match locale {
             Locale::En => "Copy",
@@ -1316,6 +1741,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "複製",
             Locale::Ja => "コピー",
             Locale::Ko => "복사",
+            Locale::De => "Kopieren",
+            Locale::Es => "Copiar",
+            Locale::Fr => "Copier",
+            Locale::PtBr => "Copiar",
         },
         TextKey::Copied => match locale {
             Locale::En => "Copied",
@@ -1323,6 +1752,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "已複製",
             Locale::Ja => "コピー済み",
             Locale::Ko => "복사됨",
+            Locale::De => "Kopiert",
+            Locale::Es => "Copiado",
+            Locale::Fr => "Copié",
+            Locale::PtBr => "Copiado",
         },
         TextKey::ScrollToBottom => match locale {
             Locale::En => "Scroll to bottom",
@@ -1330,6 +1763,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "捲動到底部",
             Locale::Ja => "最下部へ",
             Locale::Ko => "맨 아래로",
+            Locale::De => "Nach unten scrollen",
+            Locale::Es => "Ir al final",
+            Locale::Fr => "Aller en bas",
+            Locale::PtBr => "Ir para o fim",
         },
         TextKey::StreamingLabel => match locale {
             Locale::En => "Streaming…",
@@ -1337,6 +1774,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "正在輸出…",
             Locale::Ja => "出力中…",
             Locale::Ko => "출력 중…",
+            Locale::De => "Empfängt…",
+            Locale::Es => "Recibiendo…",
+            Locale::Fr => "Réception…",
+            Locale::PtBr => "Recebendo…",
         },
         TextKey::LiveOutputLabel => match locale {
             Locale::En => "Live output (last 12 lines)",
@@ -1344,6 +1785,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "即時輸出（最近 12 行）",
             Locale::Ja => "ライブ出力（直近12行）",
             Locale::Ko => "실시간 출력 (최근 12줄)",
+            Locale::De => "Live-Ausgabe (letzte 12 Zeilen)",
+            Locale::Es => "Salida en vivo (últimas 12 líneas)",
+            Locale::Fr => "Sortie en direct (12 dernières lignes)",
+            Locale::PtBr => "Saída ao vivo (últimas 12 linhas)",
         },
         TextKey::ArgumentsLabel => match locale {
             Locale::En => "Arguments",
@@ -1351,6 +1796,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "參數",
             Locale::Ja => "引数",
             Locale::Ko => "인수",
+            Locale::De => "Argumente",
+            Locale::Es => "Argumentos",
+            Locale::Fr => "Arguments",
+            Locale::PtBr => "Argumentos",
         },
         TextKey::ConsoleLabel => match locale {
             Locale::En => "Console",
@@ -1358,6 +1807,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "主控台輸出",
             Locale::Ja => "コンソール",
             Locale::Ko => "콘솔",
+            Locale::De => "Konsole",
+            Locale::Es => "Consola",
+            Locale::Fr => "Console",
+            Locale::PtBr => "Console",
         },
         TextKey::OutputLabel => match locale {
             Locale::En => "Output",
@@ -1365,6 +1818,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "回傳結果",
             Locale::Ja => "出力結果",
             Locale::Ko => "출력",
+            Locale::De => "Ausgabe",
+            Locale::Es => "Salida",
+            Locale::Fr => "Sortie",
+            Locale::PtBr => "Saída",
         },
         TextKey::OpenInEditor => match locale {
             Locale::En => "Open in Editor",
@@ -1372,6 +1829,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "在編輯器中開啟",
             Locale::Ja => "エディタで開く",
             Locale::Ko => "에디터에서 열기",
+            Locale::De => "Im Editor öffnen",
+            Locale::Es => "Abrir en el editor",
+            Locale::Fr => "Ouvrir dans l'éditeur",
+            Locale::PtBr => "Abrir no editor",
         },
         TextKey::ContextCompactedLabel => match locale {
             Locale::En => "Context compacted",
@@ -1379,6 +1840,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "上下文已壓縮",
             Locale::Ja => "コンテキスト圧縮済み",
             Locale::Ko => "컨텍스트 압축됨",
+            Locale::De => "Kontext komprimiert",
+            Locale::Es => "Contexto compactado",
+            Locale::Fr => "Contexte compacté",
+            Locale::PtBr => "Contexto compactado",
         },
         TextKey::CloseTip => match locale {
             Locale::En => "Close (Esc)",
@@ -1386,6 +1851,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "關閉 (Esc)",
             Locale::Ja => "閉じる (Esc)",
             Locale::Ko => "닫기 (Esc)",
+            Locale::De => "Schließen (Esc)",
+            Locale::Es => "Cerrar (Esc)",
+            Locale::Fr => "Fermer (Échap)",
+            Locale::PtBr => "Fechar (Esc)",
         },
         TextKey::DisplayTruncated => match locale {
             Locale::En => "[display truncated]",
@@ -1393,6 +1862,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "[顯示已截斷]",
             Locale::Ja => "[表示を省略]",
             Locale::Ko => "[표시 생략됨]",
+            Locale::De => "[Anzeige gekürzt]",
+            Locale::Es => "[visualización truncada]",
+            Locale::Fr => "[affichage tronqué]",
+            Locale::PtBr => "[exibição truncada]",
         },
         TextKey::PlanArtifactSaved => match locale {
             Locale::En => "Plan saved to",
@@ -1400,6 +1873,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "計畫已儲存到",
             Locale::Ja => "プランを保存しました:",
             Locale::Ko => "계획을 저장했습니다:",
+            Locale::De => "Plan gespeichert unter",
+            Locale::Es => "Plan guardado en",
+            Locale::Fr => "Plan enregistré dans",
+            Locale::PtBr => "Plano salvo em",
         },
         TextKey::TodoStripTitle => match locale {
             Locale::En => "Tasks",
@@ -1407,6 +1884,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "任務進度",
             Locale::Ja => "タスク",
             Locale::Ko => "작업",
+            Locale::De => "Aufgaben",
+            Locale::Es => "Tareas",
+            Locale::Fr => "Tâches",
+            Locale::PtBr => "Tarefas",
         },
         TextKey::TodoHidden => match locale {
             Locale::En => "more",
@@ -1414,6 +1895,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "更多",
             Locale::Ja => "件を省略",
             Locale::Ko => "개 더",
+            Locale::De => "weitere",
+            Locale::Es => "más",
+            Locale::Fr => "de plus",
+            Locale::PtBr => "mais",
         },
         TextKey::ConsoleLimitReached => match locale {
             Locale::En => "[console output limit reached]",
@@ -1421,6 +1906,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "[已達主控台輸出上限]",
             Locale::Ja => "[コンソール出力の上限に達しました]",
             Locale::Ko => "[콘솔 출력 한도에 도달했습니다]",
+            Locale::De => "[Konsolen-Ausgabelimit erreicht]",
+            Locale::Es => "[límite de salida de consola alcanzado]",
+            Locale::Fr => "[limite de sortie console atteinte]",
+            Locale::PtBr => "[limite de saída do console atingido]",
         },
         TextKey::EditFileTitle => match locale {
             Locale::En => "Edit file",
@@ -1428,6 +1917,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "修改檔案",
             Locale::Ja => "ファイル編集",
             Locale::Ko => "파일 편집",
+            Locale::De => "Datei bearbeiten",
+            Locale::Es => "Editar archivo",
+            Locale::Fr => "Modifier le fichier",
+            Locale::PtBr => "Editar arquivo",
         },
         TextKey::CreateFileTitle => match locale {
             Locale::En => "Create file",
@@ -1435,6 +1928,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "新增檔案",
             Locale::Ja => "ファイル作成",
             Locale::Ko => "파일 생성",
+            Locale::De => "Datei erstellen",
+            Locale::Es => "Crear archivo",
+            Locale::Fr => "Créer un fichier",
+            Locale::PtBr => "Criar arquivo",
         },
         TextKey::RunCommandTitle => match locale {
             Locale::En => "Run command",
@@ -1442,6 +1939,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "執行命令",
             Locale::Ja => "コマンド実行",
             Locale::Ko => "명령 실행",
+            Locale::De => "Befehl ausführen",
+            Locale::Es => "Ejecutar comando",
+            Locale::Fr => "Exécuter une commande",
+            Locale::PtBr => "Executar comando",
         },
         TextKey::ConfirmMergeHint => match locale {
             Locale::En => "Click Confirm to merge back into base branch.",
@@ -1449,6 +1950,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "點擊確認以合併回基礎分支。",
             Locale::Ja => "確認をクリックしてベースブランチにマージします。",
             Locale::Ko => "확인을 클릭해 기본 브랜치로 병합하세요.",
+            Locale::De => "Zum Zurückmergen in den Basisbranch auf Bestätigen klicken.",
+            Locale::Es => "Pulsa Confirmar para fusionar en la rama base.",
+            Locale::Fr => "Cliquez sur Confirmer pour fusionner dans la branche de base.",
+            Locale::PtBr => "Clique em Confirmar para mesclar na branch base.",
         },
         TextKey::MergedWorktreeRemoved => match locale {
             Locale::En => " (worktree removed)",
@@ -1456,6 +1961,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "（worktree 已刪除）",
             Locale::Ja => "（worktree を削除しました）",
             Locale::Ko => " (worktree 제거됨)",
+            Locale::De => " (Worktree entfernt)",
+            Locale::Es => " (worktree eliminado)",
+            Locale::Fr => " (worktree supprimé)",
+            Locale::PtBr => " (worktree removido)",
         },
         TextKey::ExecuteToolTitle => match locale {
             Locale::En => "Execute tool",
@@ -1463,6 +1972,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "執行工具",
             Locale::Ja => "ツール実行",
             Locale::Ko => "도구 실행",
+            Locale::De => "Tool ausführen",
+            Locale::Es => "Ejecutar herramienta",
+            Locale::Fr => "Exécuter l'outil",
+            Locale::PtBr => "Executar ferramenta",
         },
         TextKey::StopTurnTip => match locale {
             Locale::En => "Stop turn (Esc)",
@@ -1470,6 +1983,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "終止本輪（Esc）",
             Locale::Ja => "このターンを停止 (Esc)",
             Locale::Ko => "이 턴 중지 (Esc)",
+            Locale::De => "Turn stoppen (Esc)",
+            Locale::Es => "Detener turno (Esc)",
+            Locale::Fr => "Arrêter le tour (Échap)",
+            Locale::PtBr => "Parar turno (Esc)",
         },
         TextKey::RejectFeedbackPlaceholder => match locale {
             Locale::En => "Reject with feedback (optional)...",
@@ -1477,6 +1994,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "輸入拒絕理由（可選）…",
             Locale::Ja => "却下理由を入力（任意）…",
             Locale::Ko => "거절 사유 입력 (선택 사항)…",
+            Locale::De => "Mit Feedback ablehnen (optional)…",
+            Locale::Es => "Rechazar con comentarios (opcional)…",
+            Locale::Fr => "Refuser avec un commentaire (facultatif)…",
+            Locale::PtBr => "Rejeitar com comentário (opcional)…",
         },
         TextKey::Deny => match locale {
             Locale::En => "Deny",
@@ -1484,6 +2005,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "拒絕",
             Locale::Ja => "拒否",
             Locale::Ko => "거절",
+            Locale::De => "Ablehnen",
+            Locale::Es => "Denegar",
+            Locale::Fr => "Refuser",
+            Locale::PtBr => "Negar",
         },
         TextKey::Allow => match locale {
             Locale::En => "Allow",
@@ -1491,6 +2016,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "允許",
             Locale::Ja => "許可",
             Locale::Ko => "허용",
+            Locale::De => "Zulassen",
+            Locale::Es => "Permitir",
+            Locale::Fr => "Autoriser",
+            Locale::PtBr => "Permitir",
         },
         TextKey::AllowForSession => match locale {
             Locale::En => "Allow for session",
@@ -1498,6 +2027,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "本工作階段內允許",
             Locale::Ja => "このセッションで許可",
             Locale::Ko => "이 세션에서 허용",
+            Locale::De => "Für Sitzung zulassen",
+            Locale::Es => "Permitir en la sesión",
+            Locale::Fr => "Autoriser pour la session",
+            Locale::PtBr => "Permitir nesta sessão",
         },
         TextKey::WorktreeTab => match locale {
             Locale::En => "Worktree",
@@ -1505,6 +2038,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "分支隔離",
             Locale::Ja => "Worktree",
             Locale::Ko => "Worktree",
+            Locale::De => "Worktree",
+            Locale::Es => "Worktree",
+            Locale::Fr => "Worktree",
+            Locale::PtBr => "Worktree",
         },
         TextKey::FilesTab => match locale {
             Locale::En => "Files",
@@ -1512,6 +2049,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "檔案",
             Locale::Ja => "ファイル",
             Locale::Ko => "파일",
+            Locale::De => "Dateien",
+            Locale::Es => "Archivos",
+            Locale::Fr => "Fichiers",
+            Locale::PtBr => "Arquivos",
         },
         TextKey::PrimaryWorkspaceSession => match locale {
             Locale::En => "Primary workspace session",
@@ -1519,6 +2060,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "主工作區工作階段",
             Locale::Ja => "メインワークスペース",
             Locale::Ko => "기본 워크스페이스 세션",
+            Locale::De => "Haupt-Workspace-Sitzung",
+            Locale::Es => "Sesión del workspace principal",
+            Locale::Fr => "Session du workspace principal",
+            Locale::PtBr => "Sessão do workspace principal",
         },
         TextKey::WorktreeRequiresGit => match locale {
             Locale::En => "Worktree isolation requires a Git repository.",
@@ -1526,6 +2071,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "Worktree 隔離需要目前目錄為 Git 儲存庫。",
             Locale::Ja => "Worktree 分離には Git リポジトリが必要です。",
             Locale::Ko => "Worktree 격리는 Git 저장소가 필요합니다.",
+            Locale::De => "Worktree-Isolation erfordert ein Git-Repository.",
+            Locale::Es => "El aislamiento Worktree requiere un repositorio Git.",
+            Locale::Fr => "L'isolation Worktree nécessite un dépôt Git.",
+            Locale::PtBr => "O isolamento Worktree exige um repositório Git.",
         },
         TextKey::WorktreeCreateReady => match locale {
             Locale::En => {
@@ -1543,6 +2092,18 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Ko => {
                 "이 대화는 기본 작업 공간에서 실행됩니다. 임시 브랜치로 분리하려면 Worktree 세션을 시작하세요."
             }
+            Locale::De => {
+                "Dieser Chat läuft direkt in deinem Workspace. Starte eine Worktree-Sitzung, um Änderungen auf einem temporären Branch zu isolieren und danach sicher zurückzumergen."
+            }
+            Locale::Es => {
+                "Este chat se ejecuta directamente en tu workspace. Inicia una sesión Worktree para aislar los cambios en una rama temporal y fusionarlos después de forma segura."
+            }
+            Locale::Fr => {
+                "Ce chat s'exécute directement dans votre workspace. Démarrez une session Worktree pour isoler les modifications sur une branche temporaire, puis les fusionner en toute sécurité."
+            }
+            Locale::PtBr => {
+                "Este chat roda direto no seu workspace. Inicie uma sessão Worktree para isolar as alterações em uma branch temporária e mesclar com segurança depois."
+            }
         },
         TextKey::CreateWorktreeSession => match locale {
             Locale::En => "Create Worktree session",
@@ -1550,6 +2111,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "建立 Worktree 工作階段",
             Locale::Ja => "Worktree セッションを作成",
             Locale::Ko => "Worktree 세션 만들기",
+            Locale::De => "Worktree-Sitzung erstellen",
+            Locale::Es => "Crear sesión Worktree",
+            Locale::Fr => "Créer une session Worktree",
+            Locale::PtBr => "Criar sessão Worktree",
         },
         TextKey::NoFilesTouchedYet => match locale {
             Locale::En => "Files read or edited in this session will appear here.",
@@ -1557,6 +2122,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "本對話中讀取或編輯過的檔案會顯示在此處。",
             Locale::Ja => "このセッションで参照・編集したファイルが表示されます。",
             Locale::Ko => "이 세션에서 읽거나 편집한 파일이 여기에 표시됩니다.",
+            Locale::De => "In dieser Sitzung gelesene oder bearbeitete Dateien erscheinen hier.",
+            Locale::Es => "Los archivos leídos o editados en esta sesión aparecerán aquí.",
+            Locale::Fr => "Les fichiers lus ou modifiés dans cette session apparaîtront ici.",
+            Locale::PtBr => "Os arquivos lidos ou editados nesta sessão aparecerão aqui.",
         },
         TextKey::NoFileChangesAhead => match locale {
             Locale::En => "No file changes ahead of base branch",
@@ -1564,6 +2133,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "相對於基準分支尚無檔案變更",
             Locale::Ja => "ベースブランチからの変更はありません",
             Locale::Ko => "기준 브랜치 대비 파일 변경 없음",
+            Locale::De => "Keine Änderungen gegenüber dem Basisbranch",
+            Locale::Es => "Sin cambios respecto a la rama base",
+            Locale::Fr => "Aucune modification par rapport à la branche de base",
+            Locale::PtBr => "Nenhuma alteração em relação à branch base",
         },
         TextKey::LoadingDiff => match locale {
             Locale::En => "Loading diff…",
@@ -1571,6 +2144,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "正在載入變更…",
             Locale::Ja => "差分を読み込み中…",
             Locale::Ko => "변경 사항 로딩 중…",
+            Locale::De => "Diff wird geladen…",
+            Locale::Es => "Cargando diff…",
+            Locale::Fr => "Chargement du diff…",
+            Locale::PtBr => "Carregando diff…",
         },
         TextKey::DiffPending => match locale {
             Locale::En => "Diff pending",
@@ -1578,6 +2155,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "待重新整理變更",
             Locale::Ja => "差分未取得",
             Locale::Ko => "차이 대기 중",
+            Locale::De => "Diff ausstehend",
+            Locale::Es => "Diff pendiente",
+            Locale::Fr => "Diff en attente",
+            Locale::PtBr => "Diff pendente",
         },
         TextKey::Refresh => match locale {
             Locale::En => "Refresh",
@@ -1585,6 +2166,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "重新整理",
             Locale::Ja => "更新",
             Locale::Ko => "새로고침",
+            Locale::De => "Aktualisieren",
+            Locale::Es => "Actualizar",
+            Locale::Fr => "Actualiser",
+            Locale::PtBr => "Atualizar",
         },
         TextKey::SquashIntoOneCommit => match locale {
             Locale::En => "Squash into one commit",
@@ -1592,6 +2177,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "壓縮為單次提交 (Squash)",
             Locale::Ja => "1コミットに Squash",
             Locale::Ko => "하나의 커밋으로 Squash",
+            Locale::De => "Zu einem Commit squashen",
+            Locale::Es => "Squash en un solo commit",
+            Locale::Fr => "Squasher en un seul commit",
+            Locale::PtBr => "Squash em um único commit",
         },
         TextKey::CreateMergeCommit => match locale {
             Locale::En => "Create merge commit",
@@ -1599,6 +2188,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "保留合併提交 (Merge)",
             Locale::Ja => "マージコミットを作成",
             Locale::Ko => "병합 커밋 생성",
+            Locale::De => "Merge-Commit erstellen",
+            Locale::Es => "Crear commit de fusión",
+            Locale::Fr => "Créer un commit de fusion",
+            Locale::PtBr => "Criar commit de merge",
         },
         TextKey::AutoCommitDirtyWorktree => match locale {
             Locale::En => "Auto-commit dirty worktree",
@@ -1606,6 +2199,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "合併前自動提交 Worktree 變更",
             Locale::Ja => "未コミット変更を自動コミット",
             Locale::Ko => "변경 사항 자동 커밋",
+            Locale::De => "Änderungen im Worktree automatisch committen",
+            Locale::Es => "Confirmar automáticamente el worktree sucio",
+            Locale::Fr => "Valider automatiquement le worktree modifié",
+            Locale::PtBr => "Commitar automaticamente o worktree sujo",
         },
         TextKey::CleanUpAfterMerge => match locale {
             Locale::En => "Clean up worktree after merge",
@@ -1613,6 +2210,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "合併成功後自動清理 Worktree",
             Locale::Ja => "マージ後に Worktree を削除",
             Locale::Ko => "병합 후 Worktree 정리",
+            Locale::De => "Worktree nach dem Merge aufräumen",
+            Locale::Es => "Limpiar el worktree tras la fusión",
+            Locale::Fr => "Nettoyer le worktree après la fusion",
+            Locale::PtBr => "Limpar o worktree após o merge",
         },
         TextKey::CommitMessage => match locale {
             Locale::En => "Commit message",
@@ -1620,6 +2221,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "提交訊息",
             Locale::Ja => "コミットメッセージ",
             Locale::Ko => "커밋 메시지",
+            Locale::De => "Commit-Nachricht",
+            Locale::Es => "Mensaje del commit",
+            Locale::Fr => "Message de commit",
+            Locale::PtBr => "Mensagem do commit",
         },
         TextKey::MergeToBasePrefix => match locale {
             Locale::En => "Merge to",
@@ -1627,6 +2232,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "合併到",
             Locale::Ja => "マージ先:",
             Locale::Ko => "병합 대상:",
+            Locale::De => "Mergen nach",
+            Locale::Es => "Fusionar en",
+            Locale::Fr => "Fusionner dans",
+            Locale::PtBr => "Mesclar em",
         },
         TextKey::ConfirmMergePrefix => match locale {
             Locale::En => "Confirm merge",
@@ -1634,6 +2243,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "確認合併",
             Locale::Ja => "マージを確定",
             Locale::Ko => "병합 확인",
+            Locale::De => "Merge bestätigen",
+            Locale::Es => "Confirmar fusión",
+            Locale::Fr => "Confirmer la fusion",
+            Locale::PtBr => "Confirmar merge",
         },
         TextKey::CopyGitCommand => match locale {
             Locale::En => "Copy git command",
@@ -1641,6 +2254,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "複製 Git 指令",
             Locale::Ja => "Git コマンドをコピー",
             Locale::Ko => "Git 명령 복사",
+            Locale::De => "git-Befehl kopieren",
+            Locale::Es => "Copiar comando git",
+            Locale::Fr => "Copier la commande git",
+            Locale::PtBr => "Copiar comando git",
         },
         TextKey::CloseDrawer => match locale {
             Locale::En => "Close drawer",
@@ -1648,6 +2265,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "關閉側欄",
             Locale::Ja => "ドロワーを閉じる",
             Locale::Ko => "서랍 닫기",
+            Locale::De => "Leiste schließen",
+            Locale::Es => "Cerrar panel",
+            Locale::Fr => "Fermer le panneau",
+            Locale::PtBr => "Fechar painel",
         },
         TextKey::SwitchMergeStrategy => match locale {
             Locale::En => "Switch merge strategy",
@@ -1655,6 +2276,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "切換合併策略",
             Locale::Ja => "マージ戦略を切り替え",
             Locale::Ko => "병합 전략 전환",
+            Locale::De => "Merge-Strategie wechseln",
+            Locale::Es => "Cambiar estrategia de fusión",
+            Locale::Fr => "Changer de stratégie de fusion",
+            Locale::PtBr => "Trocar estratégia de merge",
         },
         TextKey::TouchRead => match locale {
             Locale::En => "Read",
@@ -1662,6 +2287,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "讀取",
             Locale::Ja => "参照",
             Locale::Ko => "읽기",
+            Locale::De => "Lesen",
+            Locale::Es => "Leer",
+            Locale::Fr => "Lecture",
+            Locale::PtBr => "Ler",
         },
         TextKey::TouchEdit => match locale {
             Locale::En => "Edit",
@@ -1669,6 +2298,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "編輯",
             Locale::Ja => "編集",
             Locale::Ko => "편집",
+            Locale::De => "Bearbeiten",
+            Locale::Es => "Editar",
+            Locale::Fr => "Édition",
+            Locale::PtBr => "Editar",
         },
         TextKey::TouchWrite => match locale {
             Locale::En => "Write",
@@ -1676,6 +2309,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "寫入",
             Locale::Ja => "書き込み",
             Locale::Ko => "쓰기",
+            Locale::De => "Schreiben",
+            Locale::Es => "Escribir",
+            Locale::Fr => "Écriture",
+            Locale::PtBr => "Escrever",
         },
         TextKey::TouchSearch => match locale {
             Locale::En => "Search",
@@ -1683,6 +2320,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "搜尋",
             Locale::Ja => "検索",
             Locale::Ko => "검색",
+            Locale::De => "Suchen",
+            Locale::Es => "Buscar",
+            Locale::Fr => "Recherche",
+            Locale::PtBr => "Buscar",
         },
         TextKey::TouchRun => match locale {
             Locale::En => "Run",
@@ -1690,6 +2331,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "執行",
             Locale::Ja => "実行",
             Locale::Ko => "실행",
+            Locale::De => "Ausführen",
+            Locale::Es => "Ejecutar",
+            Locale::Fr => "Exécution",
+            Locale::PtBr => "Executar",
         },
         TextKey::TouchTool => match locale {
             Locale::En => "Tool",
@@ -1697,6 +2342,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "工具",
             Locale::Ja => "ツール",
             Locale::Ko => "도구",
+            Locale::De => "Tool",
+            Locale::Es => "Herramienta",
+            Locale::Fr => "Outil",
+            Locale::PtBr => "Ferramenta",
         },
         TextKey::SearchPlaceholder => match locale {
             Locale::En => "Search conversations or commands...",
@@ -1704,6 +2353,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "搜尋歷史對話或命令…",
             Locale::Ja => "会話やコマンドを検索…",
             Locale::Ko => "대화 또는 명령 검색…",
+            Locale::De => "Unterhaltungen oder Befehle suchen…",
+            Locale::Es => "Buscar conversaciones o comandos…",
+            Locale::Fr => "Rechercher des conversations ou des commandes…",
+            Locale::PtBr => "Buscar conversas ou comandos…",
         },
         TextKey::CommandsSection => match locale {
             Locale::En => "Commands",
@@ -1711,6 +2364,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "命令",
             Locale::Ja => "コマンド",
             Locale::Ko => "명령어",
+            Locale::De => "Befehle",
+            Locale::Es => "Comandos",
+            Locale::Fr => "Commandes",
+            Locale::PtBr => "Comandos",
         },
         TextKey::ConversationsSection => match locale {
             Locale::En => "Conversations",
@@ -1718,6 +2375,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "對話",
             Locale::Ja => "会話一覧",
             Locale::Ko => "대화",
+            Locale::De => "Unterhaltungen",
+            Locale::Es => "Conversaciones",
+            Locale::Fr => "Conversations",
+            Locale::PtBr => "Conversas",
         },
         TextKey::NoMatchingResults => match locale {
             Locale::En => "No matching conversations or commands",
@@ -1725,6 +2386,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "沒有符合的對話或命令",
             Locale::Ja => "一致する結果がありません",
             Locale::Ko => "일치하는 대화나 명령이 없습니다",
+            Locale::De => "Keine passenden Unterhaltungen oder Befehle",
+            Locale::Es => "Sin conversaciones ni comandos coincidentes",
+            Locale::Fr => "Aucune conversation ni commande correspondante",
+            Locale::PtBr => "Nenhuma conversa ou comando encontrado",
         },
         TextKey::CmdNewChat => match locale {
             Locale::En => "New chat",
@@ -1732,6 +2397,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "新增對話",
             Locale::Ja => "新しいチャット",
             Locale::Ko => "새 채팅",
+            Locale::De => "Neuer Chat",
+            Locale::Es => "Nuevo chat",
+            Locale::Fr => "Nouveau chat",
+            Locale::PtBr => "Novo chat",
         },
         TextKey::CmdNewWorktree => match locale {
             Locale::En => "New isolated Worktree session",
@@ -1739,6 +2408,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "新增隔離 Git Worktree 工作階段",
             Locale::Ja => "新規 Worktree 分離セッション",
             Locale::Ko => "새 격리 Worktree 세션",
+            Locale::De => "Neue isolierte Worktree-Sitzung",
+            Locale::Es => "Nueva sesión Worktree aislada",
+            Locale::Fr => "Nouvelle session Worktree isolée",
+            Locale::PtBr => "Nova sessão Worktree isolada",
         },
         TextKey::CmdToggleSidebar => match locale {
             Locale::En => "Toggle left sidebar",
@@ -1746,6 +2419,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "展開 / 收合左側邊欄",
             Locale::Ja => "左サイドバーを切替",
             Locale::Ko => "왼쪽 사이드바 전환",
+            Locale::De => "Linke Seitenleiste umschalten",
+            Locale::Es => "Alternar la barra lateral izquierda",
+            Locale::Fr => "Afficher/masquer la barre latérale gauche",
+            Locale::PtBr => "Alternar a barra lateral esquerda",
         },
         TextKey::CmdToggleDrawer => match locale {
             Locale::En => "Toggle Worktree & Files drawer",
@@ -1753,6 +2430,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "展開 / 收合 Worktree 與檔案抽屜",
             Locale::Ja => "Worktree・ファイルドロワー切替",
             Locale::Ko => "Worktree 및 파일 서랍 전환",
+            Locale::De => "Worktree- & Dateien-Leiste umschalten",
+            Locale::Es => "Alternar panel Worktree y archivos",
+            Locale::Fr => "Afficher/masquer le panneau Worktree et fichiers",
+            Locale::PtBr => "Alternar painel Worktree e arquivos",
         },
         TextKey::CmdCompact => match locale {
             Locale::En => "Compact conversation context",
@@ -1760,6 +2441,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "壓縮目前對話上下文",
             Locale::Ja => "会話コンテキストを圧縮",
             Locale::Ko => "대화 컨텍스트 압축",
+            Locale::De => "Kontext der Unterhaltung komprimieren",
+            Locale::Es => "Compactar el contexto de la conversación",
+            Locale::Fr => "Compacter le contexte de la conversation",
+            Locale::PtBr => "Compactar o contexto da conversa",
         },
         TextKey::CmdExportMarkdown => match locale {
             Locale::En => "Export conversation as Markdown",
@@ -1767,6 +2452,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "匯出並複製目前對話為 Markdown",
             Locale::Ja => "会話を Markdown としてコピー",
             Locale::Ko => "대화를 Markdown으로 내보내기",
+            Locale::De => "Unterhaltung als Markdown exportieren",
+            Locale::Es => "Exportar la conversación como Markdown",
+            Locale::Fr => "Exporter la conversation en Markdown",
+            Locale::PtBr => "Exportar a conversa como Markdown",
         },
         TextKey::CmdToggleTheme => match locale {
             Locale::En => "Switch Warm Dark / Warm Light theme",
@@ -1774,6 +2463,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "切換暖炭黑 / 暖米白主題",
             Locale::Ja => "Warm Dark / Warm Light を切替",
             Locale::Ko => "Warm Dark / Warm Light 테마 전환",
+            Locale::De => "Warm Dark / Warm Light wechseln",
+            Locale::Es => "Cambiar tema Warm Dark / Warm Light",
+            Locale::Fr => "Basculer le thème Warm Dark / Warm Light",
+            Locale::PtBr => "Alternar tema Warm Dark / Warm Light",
         },
         TextKey::CmdOpenSettings => match locale {
             Locale::En => "Open Settings",
@@ -1781,6 +2474,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "開啟設定",
             Locale::Ja => "設定を開く",
             Locale::Ko => "설정 열기",
+            Locale::De => "Einstellungen öffnen",
+            Locale::Es => "Abrir Ajustes",
+            Locale::Fr => "Ouvrir les paramètres",
+            Locale::PtBr => "Abrir Configurações",
         },
         TextKey::WelcomeConfigureProvider => match locale {
             Locale::En => "Welcome to Quench — configure a provider",
@@ -1788,6 +2485,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "歡迎使用 Quench — 請先設定模型介面",
             Locale::Ja => "Quench へようこそ — プロバイダーを設定",
             Locale::Ko => "Quench 시작 — 공급자를 설정하세요",
+            Locale::De => "Willkommen bei Quench — Provider einrichten",
+            Locale::Es => "Bienvenido a Quench — configura un proveedor",
+            Locale::Fr => "Bienvenue dans Quench — configurez un fournisseur",
+            Locale::PtBr => "Bem-vindo ao Quench — configure um provedor",
         },
         TextKey::TabProviders => match locale {
             Locale::En => "Providers",
@@ -1795,6 +2496,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "模型介面",
             Locale::Ja => "プロバイダー",
             Locale::Ko => "공급자",
+            Locale::De => "Provider",
+            Locale::Es => "Proveedores",
+            Locale::Fr => "Fournisseurs",
+            Locale::PtBr => "Provedores",
         },
         TextKey::TabAppearance => match locale {
             Locale::En => "Appearance",
@@ -1802,6 +2507,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "外觀與語言",
             Locale::Ja => "外観・言語",
             Locale::Ko => "외관 및 언어",
+            Locale::De => "Darstellung",
+            Locale::Es => "Apariencia",
+            Locale::Fr => "Apparence",
+            Locale::PtBr => "Aparência",
         },
         TextKey::TabEditor => match locale {
             Locale::En => "Editor",
@@ -1809,6 +2518,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "編輯器",
             Locale::Ja => "エディタ",
             Locale::Ko => "에디터",
+            Locale::De => "Editor",
+            Locale::Es => "Editor",
+            Locale::Fr => "Éditeur",
+            Locale::PtBr => "Editor",
         },
         TextKey::TabShortcuts => match locale {
             Locale::En => "Shortcuts",
@@ -1816,6 +2529,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "快捷鍵",
             Locale::Ja => "ショートカット",
             Locale::Ko => "단축키",
+            Locale::De => "Tastenkürzel",
+            Locale::Es => "Atajos",
+            Locale::Fr => "Raccourcis",
+            Locale::PtBr => "Atalhos",
         },
         TextKey::SavedProfiles => match locale {
             Locale::En => "Saved profiles",
@@ -1823,6 +2540,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "已儲存設定",
             Locale::Ja => "保存済みプロファイル",
             Locale::Ko => "저장된 프로필",
+            Locale::De => "Gespeicherte Profile",
+            Locale::Es => "Perfiles guardados",
+            Locale::Fr => "Profils enregistrés",
+            Locale::PtBr => "Perfis salvos",
         },
         TextKey::DisplayName => match locale {
             Locale::En => "Display name",
@@ -1830,6 +2551,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "名稱",
             Locale::Ja => "表示名",
             Locale::Ko => "표시 이름",
+            Locale::De => "Anzeigename",
+            Locale::Es => "Nombre visible",
+            Locale::Fr => "Nom affiché",
+            Locale::PtBr => "Nome de exibição",
         },
         TextKey::ModelLabel => match locale {
             Locale::En => "Model",
@@ -1837,6 +2562,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "模型 ID",
             Locale::Ja => "モデル",
             Locale::Ko => "모델",
+            Locale::De => "Modell",
+            Locale::Es => "Modelo",
+            Locale::Fr => "Modèle",
+            Locale::PtBr => "Modelo",
         },
         TextKey::ApiBaseUrlLabel => match locale {
             Locale::En => "OpenAI-compatible API base URL",
@@ -1844,6 +2573,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "OpenAI 相容介面位址 (Base URL)",
             Locale::Ja => "OpenAI 互換 API ベース URL",
             Locale::Ko => "OpenAI 호환 API 기본 URL",
+            Locale::De => "OpenAI-kompatible API-Basis-URL",
+            Locale::Es => "URL base de API compatible con OpenAI",
+            Locale::Fr => "URL de base d'API compatible OpenAI",
+            Locale::PtBr => "URL base da API compatível com OpenAI",
         },
         TextKey::ApiKeyLabel => match locale {
             Locale::En => "API key",
@@ -1851,6 +2584,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "API 金鑰",
             Locale::Ja => "API キー",
             Locale::Ko => "API 키",
+            Locale::De => "API-Schlüssel",
+            Locale::Es => "Clave de API",
+            Locale::Fr => "Clé API",
+            Locale::PtBr => "Chave de API",
         },
         TextKey::TestConnection => match locale {
             Locale::En => "Test Connection",
@@ -1858,6 +2595,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "測試連線",
             Locale::Ja => "接続テスト",
             Locale::Ko => "연결 테스트",
+            Locale::De => "Verbindung testen",
+            Locale::Es => "Probar conexión",
+            Locale::Fr => "Tester la connexion",
+            Locale::PtBr => "Testar conexão",
         },
         TextKey::TestingConnection => match locale {
             Locale::En => "Testing connection…",
@@ -1865,6 +2606,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "正在測試連線…",
             Locale::Ja => "接続テスト中…",
             Locale::Ko => "연결 테스트 중…",
+            Locale::De => "Verbindung wird getestet…",
+            Locale::Es => "Probando conexión…",
+            Locale::Fr => "Test de la connexion…",
+            Locale::PtBr => "Testando conexão…",
         },
         TextKey::MaxStepsLabel => match locale {
             Locale::En => "Max steps",
@@ -1872,6 +2617,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "最大步數",
             Locale::Ja => "最大ステップ",
             Locale::Ko => "최대 스텝",
+            Locale::De => "Max. Schritte",
+            Locale::Es => "Pasos máximos",
+            Locale::Fr => "Étapes max.",
+            Locale::PtBr => "Passos máximos",
         },
         TextKey::ContextWindowLabel => match locale {
             Locale::En => "Context window",
@@ -1879,6 +2628,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "上下文視窗",
             Locale::Ja => "コンテキスト長",
             Locale::Ko => "컨텍스트 크기",
+            Locale::De => "Kontextfenster",
+            Locale::Es => "Ventana de contexto",
+            Locale::Fr => "Fenêtre de contexte",
+            Locale::PtBr => "Janela de contexto",
         },
         TextKey::AutoCompactPctLabel => match locale {
             Locale::En => "Auto-compact %",
@@ -1886,6 +2639,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "自動壓縮比例 %",
             Locale::Ja => "自動圧縮 %",
             Locale::Ko => "자동 압축 %",
+            Locale::De => "Auto-Kompakt %",
+            Locale::Es => "Autocompactar %",
+            Locale::Fr => "Auto-compactage %",
+            Locale::PtBr => "Compactação automática %",
         },
         TextKey::ProviderHeadersLabel => match locale {
             Locale::En => "Extra request headers",
@@ -1893,6 +2650,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "額外請求標頭",
             Locale::Ja => "追加リクエストヘッダー",
             Locale::Ko => "추가 요청 헤더",
+            Locale::De => "Zusätzliche Request-Header",
+            Locale::Es => "Cabeceras de petición extra",
+            Locale::Fr => "En-têtes de requête supplémentaires",
+            Locale::PtBr => "Cabeçalhos extras da requisição",
         },
         TextKey::McpServersLabel => match locale {
             Locale::En => "MCP servers (JSON)",
@@ -1900,6 +2661,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "MCP 伺服器（JSON）",
             Locale::Ja => "MCP サーバー（JSON）",
             Locale::Ko => "MCP 서버 (JSON)",
+            Locale::De => "MCP-Server (JSON)",
+            Locale::Es => "Servidores MCP (JSON)",
+            Locale::Fr => "Serveurs MCP (JSON)",
+            Locale::PtBr => "Servidores MCP (JSON)",
         },
         TextKey::Delete => match locale {
             Locale::En => "Delete",
@@ -1907,6 +2672,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "刪除",
             Locale::Ja => "削除",
             Locale::Ko => "삭제",
+            Locale::De => "Löschen",
+            Locale::Es => "Eliminar",
+            Locale::Fr => "Supprimer",
+            Locale::PtBr => "Excluir",
         },
         TextKey::UseThisProfile => match locale {
             Locale::En => "Use this profile",
@@ -1914,6 +2683,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "設為目前使用",
             Locale::Ja => "この設定を使用",
             Locale::Ko => "이 프로필 사용",
+            Locale::De => "Dieses Profil verwenden",
+            Locale::Es => "Usar este perfil",
+            Locale::Fr => "Utiliser ce profil",
+            Locale::PtBr => "Usar este perfil",
         },
         TextKey::SaveAndApply => match locale {
             Locale::En => "Save & Apply",
@@ -1921,6 +2694,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "儲存並套用",
             Locale::Ja => "保存して適用",
             Locale::Ko => "저장 및 적용",
+            Locale::De => "Speichern & anwenden",
+            Locale::Es => "Guardar y aplicar",
+            Locale::Fr => "Enregistrer et appliquer",
+            Locale::PtBr => "Salvar e aplicar",
         },
         TextKey::LanguageSection => match locale {
             Locale::En => "Language",
@@ -1928,6 +2705,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "介面語言",
             Locale::Ja => "表示言語",
             Locale::Ko => "언어",
+            Locale::De => "Sprache",
+            Locale::Es => "Idioma",
+            Locale::Fr => "Langue",
+            Locale::PtBr => "Idioma",
         },
         TextKey::FollowSystem => match locale {
             Locale::En => "Auto (System)",
@@ -1935,6 +2716,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "跟隨系統",
             Locale::Ja => "システムに従う",
             Locale::Ko => "시스템 설정 따름",
+            Locale::De => "Auto (System)",
+            Locale::Es => "Auto (sistema)",
+            Locale::Fr => "Auto (système)",
+            Locale::PtBr => "Auto (sistema)",
         },
         TextKey::ThemePaletteSection => match locale {
             Locale::En => "Theme palette",
@@ -1942,6 +2727,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "主題配色",
             Locale::Ja => "カラーテーマ",
             Locale::Ko => "테마 팔레트",
+            Locale::De => "Farbpalette",
+            Locale::Es => "Paleta del tema",
+            Locale::Fr => "Palette du thème",
+            Locale::PtBr => "Paleta do tema",
         },
         TextKey::WarmDarkName => match locale {
             Locale::En => "Warm Dark",
@@ -1949,6 +2738,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "暖炭黑",
             Locale::Ja => "ウォームダーク",
             Locale::Ko => "웜 다크",
+            Locale::De => "Warm Dark",
+            Locale::Es => "Warm Dark",
+            Locale::Fr => "Warm Dark",
+            Locale::PtBr => "Warm Dark",
         },
         TextKey::WarmLightName => match locale {
             Locale::En => "Warm Light",
@@ -1956,6 +2749,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "暖米白",
             Locale::Ja => "ウォームライト",
             Locale::Ko => "웜 라이트",
+            Locale::De => "Warm Light",
+            Locale::Es => "Warm Light",
+            Locale::Fr => "Warm Light",
+            Locale::PtBr => "Warm Light",
         },
         TextKey::ActiveBadge => match locale {
             Locale::En => "Active",
@@ -1963,6 +2760,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "使用中",
             Locale::Ja => "適用中",
             Locale::Ko => "사용 중",
+            Locale::De => "Aktiv",
+            Locale::Es => "Activo",
+            Locale::Fr => "Actif",
+            Locale::PtBr => "Ativo",
         },
         TextKey::FontSizeSection => match locale {
             Locale::En => "Reading text size",
@@ -1970,6 +2771,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "閱讀字號",
             Locale::Ja => "文字サイズ",
             Locale::Ko => "글자 크기",
+            Locale::De => "Textgröße beim Lesen",
+            Locale::Es => "Tamaño del texto de lectura",
+            Locale::Fr => "Taille du texte de lecture",
+            Locale::PtBr => "Tamanho do texto de leitura",
         },
         TextKey::FontCompact => match locale {
             Locale::En => "Compact",
@@ -1977,6 +2782,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "緊湊",
             Locale::Ja => "コンパクト",
             Locale::Ko => "작게",
+            Locale::De => "Kompakt",
+            Locale::Es => "Compacto",
+            Locale::Fr => "Compact",
+            Locale::PtBr => "Compacto",
         },
         TextKey::FontDefault => match locale {
             Locale::En => "Default",
@@ -1984,6 +2793,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "標準",
             Locale::Ja => "標準",
             Locale::Ko => "기본",
+            Locale::De => "Standard",
+            Locale::Es => "Predeterminado",
+            Locale::Fr => "Par défaut",
+            Locale::PtBr => "Padrão",
         },
         TextKey::FontComfortable => match locale {
             Locale::En => "Comfortable",
@@ -1991,6 +2804,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "舒適",
             Locale::Ja => "大きめ",
             Locale::Ko => "크게",
+            Locale::De => "Komfortabel",
+            Locale::Es => "Cómodo",
+            Locale::Fr => "Confortable",
+            Locale::PtBr => "Confortável",
         },
         TextKey::EditorTitle => match locale {
             Locale::En => "External editor",
@@ -1998,6 +2815,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "外部編輯器連動",
             Locale::Ja => "外部エディタ設定",
             Locale::Ko => "외부 에디터",
+            Locale::De => "Externer Editor",
+            Locale::Es => "Editor externo",
+            Locale::Fr => "Éditeur externe",
+            Locale::PtBr => "Editor externo",
         },
         TextKey::EditorCommandLabel => match locale {
             Locale::En => "Editor command template",
@@ -2005,6 +2826,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "編輯器啟動指令",
             Locale::Ja => "起動コマンドテンプレート",
             Locale::Ko => "에디터 실행 명령",
+            Locale::De => "Editor-Befehl (Vorlage)",
+            Locale::Es => "Plantilla del comando del editor",
+            Locale::Fr => "Modèle de commande de l'éditeur",
+            Locale::PtBr => "Modelo do comando do editor",
         },
         TextKey::EditorHint => match locale {
             Locale::En => {
@@ -2022,6 +2847,18 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Ko => {
                 "비워 두면 VS Code(`code -g <file>:<line>`)를 사용합니다. `{path}` / `{line}` 지원."
             }
+            Locale::De => {
+                "Leer lassen für VS Code (`code -g <file>:<line>`). Unterstützt die Platzhalter `{path}` / `{line}`."
+            }
+            Locale::Es => {
+                "Déjalo vacío para usar VS Code (`code -g <file>:<line>`). Admite los marcadores `{path}` y `{line}`."
+            }
+            Locale::Fr => {
+                "Laisser vide pour utiliser VS Code (`code -g <file>:<line>`). Gère les jetons `{path}` et `{line}`."
+            }
+            Locale::PtBr => {
+                "Deixe vazio para usar o VS Code (`code -g <file>:<line>`). Aceita os marcadores `{path}` e `{line}`."
+            }
         },
         TextKey::SaveEditor => match locale {
             Locale::En => "Save editor",
@@ -2029,6 +2866,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "儲存設定",
             Locale::Ja => "保存",
             Locale::Ko => "저장",
+            Locale::De => "Editor speichern",
+            Locale::Es => "Guardar editor",
+            Locale::Fr => "Enregistrer l'éditeur",
+            Locale::PtBr => "Salvar editor",
         },
         TextKey::ShortcutsTitle => match locale {
             Locale::En => "Keyboard shortcuts & composer triggers",
@@ -2036,6 +2877,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "快捷鍵與輸入框觸發器",
             Locale::Ja => "ショートカットと入力トリガー",
             Locale::Ko => "단축키 및 입력 트리거",
+            Locale::De => "Tastenkürzel & Eingabe-Trigger",
+            Locale::Es => "Atajos de teclado y disparadores del compositor",
+            Locale::Fr => "Raccourcis clavier et déclencheurs du composeur",
+            Locale::PtBr => "Atalhos de teclado e gatilhos do compositor",
         },
         TextKey::ShortcutSend => match locale {
             Locale::En => "Send or queue message",
@@ -2043,6 +2888,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "傳送訊息（執行中自動排隊）",
             Locale::Ja => "送信 / 実行中はキュー追加",
             Locale::Ko => "전송 / 실행 중 대기열 추가",
+            Locale::De => "Nachricht senden oder einreihen",
+            Locale::Es => "Enviar o encolar mensaje",
+            Locale::Fr => "Envoyer ou mettre en file le message",
+            Locale::PtBr => "Enviar ou enfileirar mensagem",
         },
         TextKey::ShortcutNewline => match locale {
             Locale::En => "Insert newline",
@@ -2050,6 +2899,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "換行",
             Locale::Ja => "改行",
             Locale::Ko => "줄바꿈",
+            Locale::De => "Zeilenumbruch einfügen",
+            Locale::Es => "Insertar salto de línea",
+            Locale::Fr => "Insérer un saut de ligne",
+            Locale::PtBr => "Inserir nova linha",
         },
         TextKey::ShortcutSearch => match locale {
             Locale::En => "Search & Command Palette",
@@ -2057,6 +2910,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "全域搜尋與命令面板",
             Locale::Ja => "検索・コマンドパレット",
             Locale::Ko => "검색 및 명령 팔레트",
+            Locale::De => "Suche & Befehlspalette",
+            Locale::Es => "Búsqueda y paleta de comandos",
+            Locale::Fr => "Recherche et palette de commandes",
+            Locale::PtBr => "Busca e paleta de comandos",
         },
         TextKey::ShortcutNewChat => match locale {
             Locale::En => "New chat",
@@ -2064,6 +2921,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "新增對話",
             Locale::Ja => "新しいチャット",
             Locale::Ko => "새 채팅",
+            Locale::De => "Neuer Chat",
+            Locale::Es => "Nuevo chat",
+            Locale::Fr => "Nouveau chat",
+            Locale::PtBr => "Novo chat",
         },
         TextKey::ShortcutSidebar => match locale {
             Locale::En => "Toggle sidebar",
@@ -2071,6 +2932,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "切換側邊欄",
             Locale::Ja => "サイドバー切替",
             Locale::Ko => "사이드바 전환",
+            Locale::De => "Seitenleiste umschalten",
+            Locale::Es => "Alternar barra lateral",
+            Locale::Fr => "Afficher/masquer la barre latérale",
+            Locale::PtBr => "Alternar barra lateral",
         },
         TextKey::ShortcutSettings => match locale {
             Locale::En => "Open Settings",
@@ -2078,6 +2943,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "開啟設定",
             Locale::Ja => "設定を開く",
             Locale::Ko => "설정 열기",
+            Locale::De => "Einstellungen öffnen",
+            Locale::Es => "Abrir Ajustes",
+            Locale::Fr => "Ouvrir les paramètres",
+            Locale::PtBr => "Abrir Configurações",
         },
         TextKey::ShortcutStop => match locale {
             Locale::En => "Stop active turn / Dismiss modal",
@@ -2085,6 +2954,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "停止目前輪次 / 關閉彈窗",
             Locale::Ja => "実行停止 / モーダルを閉じる",
             Locale::Ko => "실행 중지 / 창 닫기",
+            Locale::De => "Aktiven Turn stoppen / Dialog schließen",
+            Locale::Es => "Detener el turno activo / cerrar el diálogo",
+            Locale::Fr => "Arrêter le tour actif / fermer le dialogue",
+            Locale::PtBr => "Parar o turno ativo / fechar o diálogo",
         },
         TextKey::ShortcutSlash => match locale {
             Locale::En => "Slash commands in composer",
@@ -2092,6 +2965,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "輸入框內斜線命令選單",
             Locale::Ja => "スラッシュコマンド補完",
             Locale::Ko => "슬래시 명령어 메뉴",
+            Locale::De => "Slash-Befehle im Eingabefeld",
+            Locale::Es => "Comandos con / en el compositor",
+            Locale::Fr => "Commandes / dans le composeur",
+            Locale::PtBr => "Comandos com / no compositor",
         },
         TextKey::ShortcutMention => match locale {
             Locale::En => "Mention workspace files",
@@ -2099,6 +2976,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "輸入框內 @ 引用工作區檔案",
             Locale::Ja => "@ でワークスペースファイル参照",
             Locale::Ko => "@로 워크스페이스 파일 참조",
+            Locale::De => "Workspace-Dateien erwähnen",
+            Locale::Es => "Mencionar archivos del workspace",
+            Locale::Fr => "Mentionner des fichiers du workspace",
+            Locale::PtBr => "Mencionar arquivos do workspace",
         },
         TextKey::StateIdle => match locale {
             Locale::En => "Idle",
@@ -2106,6 +2987,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "閒置",
             Locale::Ja => "待機中",
             Locale::Ko => "대기 중",
+            Locale::De => "Bereit",
+            Locale::Es => "Inactivo",
+            Locale::Fr => "Inactif",
+            Locale::PtBr => "Ocioso",
         },
         TextKey::StateThinking => match locale {
             Locale::En => "Thinking",
@@ -2113,6 +2998,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "思考中",
             Locale::Ja => "考え中",
             Locale::Ko => "생각 중",
+            Locale::De => "Denkt nach",
+            Locale::Es => "Pensando",
+            Locale::Fr => "Réflexion",
+            Locale::PtBr => "Pensando",
         },
         TextKey::StateAwaitingApproval => match locale {
             Locale::En => "Awaiting approval",
@@ -2120,6 +3009,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "等待審批",
             Locale::Ja => "承認待ち",
             Locale::Ko => "승인 대기",
+            Locale::De => "Wartet auf Freigabe",
+            Locale::Es => "Esperando aprobación",
+            Locale::Fr => "En attente d'approbation",
+            Locale::PtBr => "Aguardando aprovação",
         },
         TextKey::StateExecutingTool => match locale {
             Locale::En => "Executing tool",
@@ -2127,6 +3020,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "執行工具",
             Locale::Ja => "ツール実行中",
             Locale::Ko => "도구 실행 중",
+            Locale::De => "Tool wird ausgeführt",
+            Locale::Es => "Ejecutando herramienta",
+            Locale::Fr => "Exécution de l'outil",
+            Locale::PtBr => "Executando ferramenta",
         },
         TextKey::StateCancelling => match locale {
             Locale::En => "Cancelling",
@@ -2134,6 +3031,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "正在取消",
             Locale::Ja => "キャンセル中",
             Locale::Ko => "취소 중",
+            Locale::De => "Wird abgebrochen",
+            Locale::Es => "Cancelando",
+            Locale::Fr => "Annulation",
+            Locale::PtBr => "Cancelando",
         },
         TextKey::StatusIdle => match locale {
             Locale::En => "idle",
@@ -2141,6 +3042,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "閒置",
             Locale::Ja => "待機",
             Locale::Ko => "대기",
+            Locale::De => "bereit",
+            Locale::Es => "inactivo",
+            Locale::Fr => "inactif",
+            Locale::PtBr => "ocioso",
         },
         TextKey::StatusRunning => match locale {
             Locale::En => "running",
@@ -2148,6 +3053,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "執行中",
             Locale::Ja => "実行中",
             Locale::Ko => "실행 중",
+            Locale::De => "läuft",
+            Locale::Es => "en marcha",
+            Locale::Fr => "en cours",
+            Locale::PtBr => "executando",
         },
         TextKey::StatusError => match locale {
             Locale::En => "error",
@@ -2155,6 +3064,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "錯誤",
             Locale::Ja => "エラー",
             Locale::Ko => "오류",
+            Locale::De => "Fehler",
+            Locale::Es => "error",
+            Locale::Fr => "erreur",
+            Locale::PtBr => "erro",
         },
         TextKey::RuntimeDisconnected => match locale {
             Locale::En => "Agent runtime disconnected",
@@ -2162,6 +3075,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "Agent 執行階段已中斷連線",
             Locale::Ja => "エージェントのランタイムが切断されました",
             Locale::Ko => "에이전트 런타임 연결이 끊어졌습니다",
+            Locale::De => "Agent-Runtime getrennt",
+            Locale::Es => "Runtime del agente desconectado",
+            Locale::Fr => "Runtime de l'agent déconnecté",
+            Locale::PtBr => "Runtime do agente desconectado",
         },
         TextKey::RuntimeNotRunning => match locale {
             Locale::En => "Agent runtime is not running",
@@ -2169,6 +3086,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "Agent 執行階段未啟動",
             Locale::Ja => "エージェントのランタイムが起動していません",
             Locale::Ko => "에이전트 런타임이 실행 중이 아닙니다",
+            Locale::De => "Agent-Runtime läuft nicht",
+            Locale::Es => "El runtime del agente no está en marcha",
+            Locale::Fr => "Le runtime de l'agent n'est pas démarré",
+            Locale::PtBr => "O runtime do agente não está rodando",
         },
         TextKey::ChooseWorkspaceTitle => match locale {
             Locale::En => "Choose a workspace",
@@ -2176,6 +3097,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "選擇工作區資料夾",
             Locale::Ja => "ワークスペースを選択",
             Locale::Ko => "워크스페이스 선택",
+            Locale::De => "Workspace auswählen",
+            Locale::Es => "Elegir un workspace",
+            Locale::Fr => "Choisir un workspace",
+            Locale::PtBr => "Escolher um workspace",
         },
         TextKey::ShortcutsGroupSession => match locale {
             Locale::En => "Conversations",
@@ -2183,6 +3108,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "工作階段",
             Locale::Ja => "セッション",
             Locale::Ko => "세션",
+            Locale::De => "Unterhaltungen",
+            Locale::Es => "Conversaciones",
+            Locale::Fr => "Conversations",
+            Locale::PtBr => "Conversas",
         },
         TextKey::ShortcutsGroupNavigation => match locale {
             Locale::En => "Panels & search",
@@ -2190,6 +3119,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "面板與搜尋",
             Locale::Ja => "パネルと検索",
             Locale::Ko => "패널 및 검색",
+            Locale::De => "Panels & Suche",
+            Locale::Es => "Paneles y búsqueda",
+            Locale::Fr => "Panneaux et recherche",
+            Locale::PtBr => "Painéis e busca",
         },
         TextKey::ShortcutsGroupComposer => match locale {
             Locale::En => "Composer",
@@ -2197,6 +3130,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "輸入框",
             Locale::Ja => "入力欄",
             Locale::Ko => "입력창",
+            Locale::De => "Eingabe",
+            Locale::Es => "Compositor",
+            Locale::Fr => "Composeur",
+            Locale::PtBr => "Compositor",
         },
         TextKey::ShortcutShowShortcuts => match locale {
             Locale::En => "Show this shortcut sheet",
@@ -2204,6 +3141,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "顯示此快速鍵清單",
             Locale::Ja => "このショートカット一覧を表示",
             Locale::Ko => "이 단축키 목록 표시",
+            Locale::De => "Diese Übersicht anzeigen",
+            Locale::Es => "Mostrar esta lista de atajos",
+            Locale::Fr => "Afficher cette liste de raccourcis",
+            Locale::PtBr => "Mostrar esta lista de atalhos",
         },
         TextKey::ShortcutAttachImage => match locale {
             Locale::En => "Attach an image to the composer",
@@ -2211,6 +3152,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "附加圖片至輸入框",
             Locale::Ja => "入力欄に画像を添付",
             Locale::Ko => "입력창에 이미지 첨부",
+            Locale::De => "Bild an das Eingabefeld anhängen",
+            Locale::Es => "Adjuntar una imagen al compositor",
+            Locale::Fr => "Joindre une image au composeur",
+            Locale::PtBr => "Anexar uma imagem ao compositor",
         },
         TextKey::ShortcutPasteImage => match locale {
             Locale::En => "Paste an image from the clipboard",
@@ -2218,6 +3163,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "從剪貼簿貼上圖片",
             Locale::Ja => "クリップボードから画像を貼り付け",
             Locale::Ko => "클립보드에서 이미지 붙여넣기",
+            Locale::De => "Bild aus der Zwischenablage einfügen",
+            Locale::Es => "Pegar una imagen del portapapeles",
+            Locale::Fr => "Coller une image du presse-papiers",
+            Locale::PtBr => "Colar uma imagem da área de transferência",
         },
         TextKey::ShortcutsHint => match locale {
             Locale::En => "Press Esc to close",
@@ -2225,6 +3174,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "按 Esc 關閉",
             Locale::Ja => "Esc で閉じる",
             Locale::Ko => "Esc 로 닫기",
+            Locale::De => "Esc zum Schließen",
+            Locale::Es => "Pulsa Esc para cerrar",
+            Locale::Fr => "Appuyez sur Échap pour fermer",
+            Locale::PtBr => "Pressione Esc para fechar",
         },
         TextKey::TabTools => match locale {
             Locale::En => "Tools",
@@ -2232,6 +3185,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "工具",
             Locale::Ja => "ツール",
             Locale::Ko => "도구",
+            Locale::De => "Werkzeuge",
+            Locale::Es => "Herramientas",
+            Locale::Fr => "Outils",
+            Locale::PtBr => "Ferramentas",
         },
         TextKey::ComputerUseLabel => match locale {
             Locale::En => "Computer use",
@@ -2239,6 +3196,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "電腦使用",
             Locale::Ja => "コンピュータ操作",
             Locale::Ko => "컴퓨터 사용",
+            Locale::De => "Computer-Nutzung",
+            Locale::Es => "Uso del equipo",
+            Locale::Fr => "Utilisation de l'ordinateur",
+            Locale::PtBr => "Uso do computador",
         },
         TextKey::ComputerUseHint => match locale {
             Locale::En => {
@@ -2256,6 +3217,18 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Ko => {
                 "스크린샷·클릭·텍스트 입력·키 입력 도구는 실제 데스크톱을 조작하며 작업 공간 샌드박스를 우회합니다. 새 세션에만 적용됩니다."
             }
+            Locale::De => {
+                "Screenshot-, Klick-, Tipp- und Tastatur-Tools steuern den echten Desktop und umgehen die Workspace-Sandbox. Gilt für neue Sitzungen."
+            }
+            Locale::Es => {
+                "Las herramientas de captura, clic, escritura y teclas controlan el escritorio real y omiten el sandbox del workspace. Se aplica a las sesiones nuevas."
+            }
+            Locale::Fr => {
+                "Les outils de capture, clic, saisie et clavier pilotent le vrai bureau et contournent le bac à sable du workspace. S'applique aux nouvelles sessions."
+            }
+            Locale::PtBr => {
+                "As ferramentas de captura, clique, digitação e teclas controlam a área de trabalho real e ignoram o sandbox do workspace. Vale para novas sessões."
+            }
         },
         TextKey::ComputerUseOn => match locale {
             Locale::En => "Enabled",
@@ -2263,6 +3236,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "已啟用",
             Locale::Ja => "有効",
             Locale::Ko => "사용",
+            Locale::De => "Aktiviert",
+            Locale::Es => "Activado",
+            Locale::Fr => "Activé",
+            Locale::PtBr => "Ativado",
         },
         TextKey::ComputerUseOff => match locale {
             Locale::En => "Disabled",
@@ -2270,6 +3247,43 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "已停用",
             Locale::Ja => "無効",
             Locale::Ko => "사용 안 함",
+            Locale::De => "Deaktiviert",
+            Locale::Es => "Desactivado",
+            Locale::Fr => "Désactivé",
+            Locale::PtBr => "Desativado",
+        },
+        TextKey::ToolsPermissionsTitle => match locale {
+            Locale::En => "Tool permissions",
+            Locale::ZhCn => "工具权限",
+            Locale::ZhTw => "工具權限",
+            Locale::Ja => "ツール権限",
+            Locale::Ko => "도구 권한",
+            Locale::De => "Werkzeugrechte",
+            Locale::Es => "Permisos de herramientas",
+            Locale::Fr => "Permissions des outils",
+            Locale::PtBr => "Permissões de ferramentas",
+        },
+        TextKey::ToolsSubagentDepthTitle => match locale {
+            Locale::En => "Subagent depth",
+            Locale::ZhCn => "子代理深度",
+            Locale::ZhTw => "子代理深度",
+            Locale::Ja => "サブエージェント深度",
+            Locale::Ko => "하위 에이전트 깊이",
+            Locale::De => "Subagenten-Tiefe",
+            Locale::Es => "Profundidad de subagentes",
+            Locale::Fr => "Profondeur des sous-agents",
+            Locale::PtBr => "Profundidade de subagentes",
+        },
+        TextKey::PermissionAsk => match locale {
+            Locale::En => "Ask",
+            Locale::ZhCn => "询问",
+            Locale::ZhTw => "詢問",
+            Locale::Ja => "確認",
+            Locale::Ko => "확인",
+            Locale::De => "Fragen",
+            Locale::Es => "Preguntar",
+            Locale::Fr => "Demander",
+            Locale::PtBr => "Perguntar",
         },
         TextKey::PreviewClose => match locale {
             Locale::En => "Close preview",
@@ -2277,6 +3291,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "關閉預覽",
             Locale::Ja => "プレビューを閉じる",
             Locale::Ko => "미리보기 닫기",
+            Locale::De => "Vorschau schließen",
+            Locale::Es => "Cerrar vista previa",
+            Locale::Fr => "Fermer l'aperçu",
+            Locale::PtBr => "Fechar visualização",
         },
         TextKey::PreviewLoading => match locale {
             Locale::En => "Loading file…",
@@ -2284,6 +3302,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "正在載入檔案…",
             Locale::Ja => "ファイルを読み込み中…",
             Locale::Ko => "파일 불러오는 중…",
+            Locale::De => "Datei wird geladen…",
+            Locale::Es => "Cargando archivo…",
+            Locale::Fr => "Chargement du fichier…",
+            Locale::PtBr => "Carregando arquivo…",
         },
         TextKey::PreviewTruncated => match locale {
             Locale::En => "Truncated: the panel shows the head of a large file",
@@ -2291,6 +3313,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "檔案較大，預覽只顯示開頭部分",
             Locale::Ja => "ファイルが大きいため、先頭部分のみ表示しています",
             Locale::Ko => "파일이 커서 앞부분만 표시합니다",
+            Locale::De => "Gekürzt: Das Panel zeigt nur den Anfang einer großen Datei",
+            Locale::Es => "Truncado: el panel muestra solo el inicio de un archivo grande",
+            Locale::Fr => "Tronqué : le panneau affiche seulement le début d'un fichier volumineux",
+            Locale::PtBr => "Truncado: o painel mostra apenas o início de um arquivo grande",
         },
         TextKey::PreviewImageHint => match locale {
             Locale::En => "Attach the image to the composer to let the model see it",
@@ -2298,6 +3324,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "需要模型看圖時，請把圖片附加到輸入框",
             Locale::Ja => "モデルに画像を見せたいときは入力欄に添付してください",
             Locale::Ko => "모델이 이미지를 보게 하려면 입력창에 첨부하세요",
+            Locale::De => "Bild an das Eingabefeld anhängen, damit das Modell es sehen kann",
+            Locale::Es => "Adjunta la imagen al compositor para que el modelo pueda verla",
+            Locale::Fr => "Joignez l'image au composeur pour que le modèle puisse la voir",
+            Locale::PtBr => "Anexe a imagem ao compositor para o modelo poder vê-la",
         },
         TextKey::PreviewBinary => match locale {
             Locale::En => "Binary file",
@@ -2305,6 +3335,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "二進位檔案",
             Locale::Ja => "バイナリファイル",
             Locale::Ko => "바이너리 파일",
+            Locale::De => "Binärdatei",
+            Locale::Es => "Archivo binario",
+            Locale::Fr => "Fichier binaire",
+            Locale::PtBr => "Arquivo binário",
         },
         TextKey::WorkerBadge => match locale {
             Locale::En => "task",
@@ -2312,6 +3346,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "子任務",
             Locale::Ja => "サブタスク",
             Locale::Ko => "하위 작업",
+            Locale::De => "Aufgabe",
+            Locale::Es => "tarea",
+            Locale::Fr => "tâche",
+            Locale::PtBr => "tarefa",
         },
         TextKey::ArchivedBadge => match locale {
             Locale::En => "archived",
@@ -2319,6 +3357,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "已封存",
             Locale::Ja => "アーカイブ済み",
             Locale::Ko => "보관됨",
+            Locale::De => "archiviert",
+            Locale::Es => "archivado",
+            Locale::Fr => "archivé",
+            Locale::PtBr => "arquivado",
         },
     }
 }
@@ -2331,6 +3373,10 @@ pub fn fmt_compacted_pill(locale: Locale, before: usize, after: usize) -> String
         Locale::ZhTw => format!("上下文已壓縮 · {before} → {after} 則訊息"),
         Locale::Ja => format!("コンテキスト圧縮済み · {before} → {after} 件"),
         Locale::Ko => format!("컨텍스트 압축됨 · {before} → {after}개 메시지"),
+        Locale::De => format!("Kontext komprimiert · {before} → {after} Nachrichten"),
+        Locale::Es => format!("Contexto compactado · {before} → {after} mensajes"),
+        Locale::Fr => format!("Contexte compacté · {before} → {after} messages"),
+        Locale::PtBr => format!("Contexto compactado · {before} → {after} mensagens"),
     }
 }
 
@@ -2352,6 +3398,18 @@ pub fn fmt_active_budget(locale: Locale, compact_pct: u32, window_tokens: u32) -
         Locale::Ko => {
             format!("활성 예산: {window_tokens} tokens의 {compact_pct}% 도달 시 자동 압축")
         }
+        Locale::De => {
+            format!("Aktives Budget: Auto-Kompakt bei {compact_pct}% von {window_tokens} Token")
+        }
+        Locale::Es => {
+            format!("Presupuesto activo: autocompactar al {compact_pct}% de {window_tokens} tokens")
+        }
+        Locale::Fr => {
+            format!("Budget actif : auto-compactage à {compact_pct}% de {window_tokens} tokens")
+        }
+        Locale::PtBr => format!(
+            "Orçamento ativo: compactar automaticamente em {compact_pct}% de {window_tokens} tokens"
+        ),
     }
 }
 
@@ -2382,6 +3440,14 @@ pub fn fmt_retry_notice(
         Locale::Ko => {
             format!("{max_attempts}회 중 {attempt}번째 재시도, {delay_ms}ms 후 · {reason}")
         }
+        Locale::De => format!("Neuer Versuch {attempt}/{max_attempts} in {delay_ms}ms · {reason}"),
+        Locale::Es => format!("Reintento {attempt}/{max_attempts} en {delay_ms}ms · {reason}"),
+        Locale::Fr => {
+            format!("Nouvel essai {attempt}/{max_attempts} dans {delay_ms} ms · {reason}")
+        }
+        Locale::PtBr => {
+            format!("Nova tentativa {attempt}/{max_attempts} em {delay_ms}ms · {reason}")
+        }
     }
 }
 
@@ -2408,6 +3474,18 @@ pub fn fmt_merged_into(
         Locale::Ko => format!(
             "{source_branch}을(를) {base_branch}에 병합했습니다: 파일 {changed_files}개, 커밋 "
         ),
+        Locale::De => {
+            format!("{source_branch} in {base_branch} gemergt: {changed_files} Datei(en), Commit ")
+        }
+        Locale::Es => format!(
+            "{source_branch} fusionada en {base_branch}: {changed_files} archivo(s), commit "
+        ),
+        Locale::Fr => format!(
+            "{source_branch} fusionnée dans {base_branch} : {changed_files} fichier(s), commit "
+        ),
+        Locale::PtBr => format!(
+            "{source_branch} mesclada em {base_branch}: {changed_files} arquivo(s), commit "
+        ),
     }
 }
 
@@ -2422,6 +3500,18 @@ pub fn fmt_main_dirty(locale: Locale, path: &str) -> String {
         }
         Locale::Ko => {
             format!("{path}에 커밋되지 않은 변경 사항이 있습니다 — 먼저 커밋하거나 스태시하세요:")
+        }
+        Locale::De => {
+            format!("{path} hat nicht committete Änderungen — bitte zuerst committen oder stashen:")
+        }
+        Locale::Es => format!(
+            "{path} tiene cambios sin confirmar — confírmalos o guárdalos en stash primero:"
+        ),
+        Locale::Fr => format!(
+            "{path} contient des modifications non validées — validez-les ou remisez-les d'abord :"
+        ),
+        Locale::PtBr => {
+            format!("{path} tem alterações não commitadas — faça commit ou stash primeiro:")
         }
     }
 }
@@ -2443,6 +3533,18 @@ pub fn fmt_source_dirty(locale: Locale, path: &str) -> String {
         ),
         Locale::Ko => format!(
             "Worktree {path}에 커밋되지 않은 변경 사항이 있습니다 — 병합 전 자동 커밋을 켜거나 먼저 커밋하세요:"
+        ),
+        Locale::De => format!(
+            "Worktree {path} hat nicht committete Änderungen — Auto-Commit aktivieren oder zuerst committen:"
+        ),
+        Locale::Es => format!(
+            "El worktree {path} tiene cambios sin confirmar — activa la confirmación automática o confírmalos primero:"
+        ),
+        Locale::Fr => format!(
+            "Le worktree {path} contient des modifications non validées — activez la validation automatique ou validez-les d'abord :"
+        ),
+        Locale::PtBr => format!(
+            "O worktree {path} tem alterações não commitadas — ative o commit automático ou faça commit primeiro:"
         ),
     }
 }
@@ -2470,6 +3572,18 @@ pub fn fmt_merge_conflict(
         Locale::Ko => format!(
             "{branch}을(를) {base_branch}에 병합하는 중 충돌했습니다(안전하게 중단됨): 파일 {conflicts}개"
         ),
+        Locale::De => format!(
+            "Konflikt beim Mergen von {branch} in {base_branch} (sauber abgebrochen): {conflicts} Datei(en)"
+        ),
+        Locale::Es => format!(
+            "Conflicto al fusionar {branch} en {base_branch} (abortado limpiamente): {conflicts} archivo(s)"
+        ),
+        Locale::Fr => format!(
+            "Conflit lors de la fusion de {branch} dans {base_branch} (annulé proprement) : {conflicts} fichier(s)"
+        ),
+        Locale::PtBr => format!(
+            "Conflito ao mesclar {branch} em {base_branch} (abortado com segurança): {conflicts} arquivo(s)"
+        ),
     }
 }
 
@@ -2486,6 +3600,10 @@ pub fn fmt_diff_summary(
         Locale::ZhTw => format!("{files} 個檔案 · +{insertions} −{deletions}"),
         Locale::Ja => format!("{files} ファイル · +{insertions} −{deletions}"),
         Locale::Ko => format!("파일 {files}개 · +{insertions} −{deletions}"),
+        Locale::De => format!("{files} Datei(en) · +{insertions} −{deletions}"),
+        Locale::Es => format!("{files} archivo(s) · +{insertions} −{deletions}"),
+        Locale::Fr => format!("{files} fichier(s) · +{insertions} −{deletions}"),
+        Locale::PtBr => format!("{files} arquivo(s) · +{insertions} −{deletions}"),
     }
 }
 
@@ -2509,6 +3627,10 @@ pub fn fmt_turn_cancelled(locale: Locale, turn_id: u64) -> String {
         Locale::ZhTw => format!("第 {turn_id} 輪已取消"),
         Locale::Ja => format!("ターン {turn_id} をキャンセルしました"),
         Locale::Ko => format!("턴 {turn_id} 취소됨"),
+        Locale::De => format!("Turn {turn_id} abgebrochen"),
+        Locale::Es => format!("turno {turn_id} cancelado"),
+        Locale::Fr => format!("tour {turn_id} annulé"),
+        Locale::PtBr => format!("turno {turn_id} cancelado"),
     }
 }
 
@@ -2520,6 +3642,10 @@ pub fn fmt_turn_error(locale: Locale, turn_id: u64, message: &str) -> String {
         Locale::ZhTw => format!("第 {turn_id} 輪：{message}"),
         Locale::Ja => format!("ターン {turn_id}: {message}"),
         Locale::Ko => format!("턴 {turn_id}: {message}"),
+        Locale::De => format!("Turn {turn_id}: {message}"),
+        Locale::Es => format!("turno {turn_id}: {message}"),
+        Locale::Fr => format!("tour {turn_id} : {message}"),
+        Locale::PtBr => format!("turno {turn_id}: {message}"),
     }
 }
 
@@ -2531,6 +3657,10 @@ pub fn fmt_diff_failed(locale: Locale, message: &str) -> String {
         Locale::ZhTw => format!("無法讀取變更：{message}"),
         Locale::Ja => format!("差分を取得できません: {message}"),
         Locale::Ko => format!("변경 사항을 읽을 수 없습니다: {message}"),
+        Locale::De => format!("Diff konnte nicht gelesen werden: {message}"),
+        Locale::Es => format!("no se pudo leer el diff: {message}"),
+        Locale::Fr => format!("impossible de lire le diff : {message}"),
+        Locale::PtBr => format!("não foi possível ler o diff: {message}"),
     }
 }
 /// Formats the approval header detail for a command run, e.g.
@@ -2553,6 +3683,14 @@ pub fn fmt_run_command_summary(locale: Locale, command: &str, cwd: Option<&str>)
         (Locale::Ja, None) => format!("`{command}` を実行"),
         (Locale::Ko, Some(dir)) => format!("{dir} 에서 `{command}` 실행"),
         (Locale::Ko, None) => format!("`{command}` 실행"),
+        (Locale::De, Some(dir)) => format!("`{command}` in {dir} ausführen"),
+        (Locale::De, None) => format!("`{command}` ausführen"),
+        (Locale::Es, Some(dir)) => format!("Ejecutar `{command}` en {dir}"),
+        (Locale::Es, None) => format!("Ejecutar `{command}`"),
+        (Locale::Fr, Some(dir)) => format!("Exécuter `{command}` dans {dir}"),
+        (Locale::Fr, None) => format!("Exécuter `{command}`"),
+        (Locale::PtBr, Some(dir)) => format!("Executar `{command}` em {dir}"),
+        (Locale::PtBr, None) => format!("Executar `{command}`"),
     }
 }
 
@@ -2564,6 +3702,10 @@ pub fn fmt_diff_omitted(locale: Locale, omitted: usize) -> String {
         Locale::ZhTw => format!("… 另有 {omitted} 行差異未顯示"),
         Locale::Ja => format!("… 残り {omitted} 行の差分は省略"),
         Locale::Ko => format!("… 나머지 {omitted} 행 차이 생략됨"),
+        Locale::De => format!("… {omitted} weitere Diff-Zeilen ausgelassen"),
+        Locale::Es => format!("… {omitted} líneas de diff más omitidas"),
+        Locale::Fr => format!("… {omitted} lignes de diff supplémentaires omises"),
+        Locale::PtBr => format!("… mais {omitted} linhas de diff omitidas"),
     }
 }
 
@@ -2585,6 +3727,10 @@ pub fn fmt_todo_summary(locale: Locale, done: usize, total: usize) -> String {
         Locale::ZhTw => format!("已完成 {done}/{total}"),
         Locale::Ja => format!("完了 {done}/{total}"),
         Locale::Ko => format!("완료 {done}/{total}"),
+        Locale::De => format!("{done}/{total} erledigt"),
+        Locale::Es => format!("{done}/{total} hechas"),
+        Locale::Fr => format!("{done}/{total} faites"),
+        Locale::PtBr => format!("{done}/{total} concluídas"),
     }
 }
 
@@ -2596,6 +3742,10 @@ pub fn fmt_todo_hidden(locale: Locale, hidden: usize) -> String {
         Locale::ZhTw => format!("還有 {hidden} 項{}", t(locale, TextKey::TodoHidden)),
         Locale::Ja => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),
         Locale::Ko => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),
+        Locale::De => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),
+        Locale::Es => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),
+        Locale::Fr => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),
+        Locale::PtBr => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),
     }
 }
 
@@ -2613,6 +3763,10 @@ pub fn session_title(locale: Locale, title: &str) -> &str {
         || trimmed == "新工作階段"
         || trimmed == "新しいセッション"
         || trimmed == "새 세션"
+        || trimmed == "Neue Sitzung"
+        || trimmed == "Nueva sesión"
+        || trimmed == "Nouvelle session"
+        || trimmed == "Nova sessão"
     {
         return t(locale, TextKey::SessionPlaceholderTitle);
     }
@@ -2654,7 +3808,18 @@ mod tests {
         assert_eq!(resolve_locale("ja-JP"), Locale::Ja);
         assert_eq!(resolve_locale("ko_KR"), Locale::Ko);
         assert_eq!(resolve_locale("en-US"), Locale::En);
-        assert_eq!(resolve_locale("fr-FR"), Locale::En);
+        assert_eq!(resolve_locale("fr-FR"), Locale::Fr);
+        assert_eq!(resolve_locale("fr_CA.UTF-8"), Locale::Fr);
+        assert_eq!(resolve_locale("de-DE"), Locale::De);
+        assert_eq!(resolve_locale("de_AT.UTF-8"), Locale::De);
+        assert_eq!(resolve_locale("es-ES"), Locale::Es);
+        assert_eq!(resolve_locale("es-419"), Locale::Es);
+        assert_eq!(resolve_locale("pt-BR"), Locale::PtBr);
+        assert_eq!(resolve_locale("pt_BR.UTF-8"), Locale::PtBr);
+        assert_eq!(resolve_locale("pt-br"), Locale::PtBr);
+        assert_eq!(resolve_locale("pt"), Locale::PtBr);
+        assert_eq!(resolve_locale("pt-PT"), Locale::PtBr);
+        assert_eq!(resolve_locale(""), Locale::En);
         assert_eq!(resolve_locale(""), Locale::En);
     }
 
@@ -2695,6 +3860,65 @@ mod tests {
             for key in sample_keys {
                 assert!(!t(locale, key).trim().is_empty(), "{locale:?} / {key:?}");
             }
+        }
+    }
+    #[test]
+    fn locale_codes_are_unique_and_round_trip() {
+        assert_eq!(ALL_LOCALES.len(), 9, "nine languages must ship");
+        let mut codes: Vec<&'static str> = Vec::new();
+        for locale in ALL_LOCALES {
+            let code = locale.code();
+            assert!(!code.is_empty(), "{locale:?} must expose a stable code");
+            assert!(
+                !codes.contains(&code),
+                "{code:?} must not be shared by two locales"
+            );
+            codes.push(code);
+            assert_eq!(resolve_locale(code), locale, "{code:?} must round-trip");
+            assert_eq!(
+                LanguageSetting::from_setting(Some(code)),
+                LanguageSetting::Fixed(locale),
+                "{code:?} must persist and load"
+            );
+            assert!(!locale.native_name().is_empty());
+        }
+    }
+
+    #[test]
+    fn every_new_locale_translates_every_text_key() {
+        for locale in [Locale::De, Locale::Es, Locale::Fr, Locale::PtBr] {
+            assert!(ALL_LOCALES.contains(&locale), "{locale:?} must ship");
+            for key in ALL_TEXT_KEYS {
+                let text = t(locale, *key);
+                assert!(
+                    !text.trim().is_empty(),
+                    "{locale:?} / {key:?} must not be empty"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn new_locales_are_not_copies_of_english() {
+        // Guards against shipping a new locale whose strings were never translated.
+        for locale in [Locale::De, Locale::Es, Locale::Fr, Locale::PtBr] {
+            let translated = ALL_TEXT_KEYS
+                .iter()
+                .filter(|key| t(locale, **key) != t(Locale::En, **key))
+                .count();
+            assert!(
+                translated > ALL_TEXT_KEYS.len() / 2,
+                "{locale:?} must translate most keys, only {translated} differ from English"
+            );
+            assert_ne!(
+                t(locale, TextKey::WelcomeTitle),
+                t(Locale::En, TextKey::WelcomeTitle)
+            );
+            assert_ne!(
+                t(locale, TextKey::Settings),
+                t(Locale::En, TextKey::Settings)
+            );
+            assert_ne!(t(locale, TextKey::Cancel), t(Locale::En, TextKey::Cancel));
         }
     }
 }

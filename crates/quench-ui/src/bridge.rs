@@ -17,9 +17,10 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::settings::{SettingsStore, test_provider_connection};
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, CoreError, FileSessionStore,
-    FileSettingsStore, McpServerConfig, McpToolSet, PermissionMode, ProviderProfile, SessionId,
-    SessionMeta, SessionPersistence, SessionRecord, SessionStore, UserCommand, WorktreeDiffSummary,
-    WorktreeMergeOptions, WorktreeMergeResult, mask_api_key, rebuild_conversation, worktree,
+    FileSettingsStore, McpServerConfig, McpToolSet, PermissionMode, PluginSet, ProviderProfile,
+    SessionId, SessionMeta, SessionPersistence, SessionRecord, SessionStore, UserCommand,
+    WorkspaceRoot, WorktreeDiffSummary, WorktreeMergeOptions, WorktreeMergeResult, mask_api_key,
+    rebuild_conversation, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -511,6 +512,8 @@ fn run_background_thread(
             sessions: HashMap::new(),
             mcp: McpToolSet::default(),
             mcp_configs: Vec::new(),
+            mcp_plugin_configs: Vec::new(),
+            connected_mcp: Vec::new(),
         };
         let stop = async move {
             let _ = stop_rx.await;
@@ -572,8 +575,24 @@ struct Worker {
     sessions: HashMap<SessionId, RunningSession>,
     /// MCP tools connected once for the whole app; shared by every session runtime.
     mcp: McpToolSet,
-    /// Configurations backing `mcp`, so a settings save can detect real changes.
+    /// MCP servers declared in the settings file, kept so a reconnect can re-merge them.
     mcp_configs: Vec<McpServerConfig>,
+    /// MCP servers contributed by the plugins visible to the current workspace.
+    mcp_plugin_configs: Vec<McpServerConfig>,
+    /// The exact list currently connected, used to skip redundant reconnects.
+    connected_mcp: Vec<McpServerConfig>,
+}
+
+/// Loads the MCP servers contributed by the plugins visible to `workspace`.
+fn plugin_mcp_configs(workspace: &Path) -> Vec<McpServerConfig> {
+    let Ok(root) = WorkspaceRoot::new(workspace) else {
+        return Vec::new();
+    };
+    PluginSet::load(Some(&root))
+        .mcp_servers()
+        .into_iter()
+        .map(|(_, config)| config)
+        .collect()
 }
 
 impl Worker {
@@ -746,6 +765,7 @@ impl Worker {
         }
 
         self.emit(BridgeEvent::SessionCreated { meta: meta.clone() });
+        self.refresh_plugin_mcp(&meta.primary_workspace).await;
         if let Err(error) = self.spawn_session(&meta, &[]) {
             self.report(Some(session_id), error.to_string());
             return;
@@ -782,6 +802,7 @@ impl Worker {
         };
 
         if !self.sessions.contains_key(&session_id) {
+            self.refresh_plugin_mcp(&meta.primary_workspace).await;
             if let Err(error) = self.spawn_session(&meta, &records) {
                 self.report(Some(session_id), error.to_string());
                 return;
@@ -818,6 +839,7 @@ impl Worker {
                     return;
                 }
             };
+            self.refresh_plugin_mcp(&meta.primary_workspace).await;
             if let Err(error) = self.spawn_session(&meta, &records) {
                 self.report(Some(session_id), error.to_string());
                 return;
@@ -1028,13 +1050,14 @@ impl Worker {
                 tools.register(tool);
             }
         }
-        // A sub-agent gets the same tool set minus `task` itself, so a job can never
-        // recurse without bound.
+        // A sub-agent gets the same tool set minus `task` itself; nesting past
+        // `AgentConfig::max_subagent_depth` re-arms `task` for the child instead.
         let subagent_tools = tools.clone();
         // Each job is recorded as a worker session under this one, so the sub-agent's
         // actual transcript survives the turn instead of vanishing with it.
         let subagent = quench_core::SubagentTool::from_config(&config, subagent_tools)
-            .with_workers(self.store.clone(), meta.clone());
+            .with_workers(self.store.clone(), meta.clone())
+            .with_nesting(0, config.max_subagent_depth);
         tools.register(std::sync::Arc::new(subagent));
         let handle = AgentRuntime::spawn_handle_with_session_and_tools(
             config,
@@ -1106,7 +1129,9 @@ impl Worker {
                 AppSettings::default()
             }
         };
-        self.connect_mcp_servers(&settings.mcp_servers).await;
+        let plugins = self.mcp_plugin_configs.clone();
+        self.connect_mcp_servers(&settings.mcp_servers, &plugins)
+            .await;
         let needs_onboarding = self.apply_settings_to_base(&settings);
         self.emit(BridgeEvent::SettingsLoaded {
             settings,
@@ -1114,16 +1139,35 @@ impl Worker {
         });
     }
 
-    /// Connects the configured MCP servers, keeping any already-connected tools on failure.
+    /// Reconnects the MCP servers from settings plus plugin contributions.
     ///
-    /// A server that fails to start is reported once to the UI and then skipped; the
-    /// built-in tools and the healthy servers keep working.
-    async fn connect_mcp_servers(&mut self, configs: &[McpServerConfig]) {
-        self.mcp_configs = configs.to_vec();
-        if configs.is_empty() {
+    /// Settings always win a duplicate server name: a plugin must never shadow a server the
+    /// user configured explicitly. Nothing is torn down when the merged set is unchanged.
+    async fn connect_mcp_servers(
+        &mut self,
+        settings: &[McpServerConfig],
+        plugins: &[McpServerConfig],
+    ) {
+        self.mcp_configs = settings.to_vec();
+        self.mcp_plugin_configs = plugins.to_vec();
+        for config in plugins {
+            if settings.iter().any(|known| known.name == config.name) {
+                tracing::debug!(
+                    server = %config.name,
+                    "plugin MCP server shadowed by settings"
+                );
+            }
+        }
+        let merged = self.merged_mcp_configs();
+        if merged == self.connected_mcp {
             return;
         }
-        let (set, failures) = McpToolSet::connect(configs).await;
+        self.connected_mcp = merged.clone();
+        if merged.is_empty() {
+            self.mcp = McpToolSet::default();
+            return;
+        }
+        let (set, failures) = McpToolSet::connect(&merged).await;
         if !set.is_empty() {
             tracing::debug!(tools = set.len(), "MCP tools available to sessions");
         }
@@ -1134,6 +1178,31 @@ impl Worker {
             );
         }
         self.mcp = set;
+    }
+
+    /// Settings-declared servers first, then every plugin server whose name is still free.
+    fn merged_mcp_configs(&self) -> Vec<McpServerConfig> {
+        let mut merged = self.mcp_configs.clone();
+        for config in &self.mcp_plugin_configs {
+            if merged.iter().any(|known| known.name == config.name) {
+                continue;
+            }
+            merged.push(config.clone());
+        }
+        merged
+    }
+
+    /// Refreshes the plugin-contributed MCP servers visible to `workspace` before a spawn.
+    ///
+    /// A reconnect only happens when the plugin set actually differs from what is loaded, so
+    /// opening another session never restarts healthy server processes.
+    async fn refresh_plugin_mcp(&mut self, workspace: &Path) {
+        let plugin_configs = plugin_mcp_configs(workspace);
+        if plugin_configs == self.mcp_plugin_configs {
+            return;
+        }
+        let settings = self.mcp_configs.clone();
+        self.connect_mcp_servers(&settings, &plugin_configs).await;
     }
 
     /// Persists an environment seeded default profile when nothing was stored yet.
@@ -1157,15 +1226,8 @@ impl Worker {
             .map(str::trim)
             .filter(|command| !command.is_empty())
             .map(str::to_string);
-        if let Some(profile) = settings.active_profile() {
-            let base = std::mem::replace(&mut self.base, AgentConfig::new(PathBuf::new()));
-            self.base = base
-                .with_api_base(profile.api_base.as_str())
-                .with_api_key(profile.api_key.as_str())
-                .with_model(profile.model.as_str())
-                .with_max_steps(profile.max_steps)
-                .with_context_window_tokens(profile.context_window_tokens)
-                .with_auto_compact_ratio(profile.auto_compact_ratio);
+        if settings.active_profile().is_some() {
+            self.base = settings.to_agent_config(PathBuf::new());
         }
         self.base.computer_use = settings.computer_use;
         self.base.agent_mode = settings.agent_mode;
@@ -1193,11 +1255,10 @@ impl Worker {
                 }
                 // MCP tools are baked into each session's registry at spawn time, so a settings
                 // change only reaches sessions created afterwards if the shared tool set is
-                // refreshed. Clearing first keeps a renamed or removed server from lingering.
-                if settings.mcp_servers != self.mcp_configs {
-                    self.mcp = McpToolSet::default();
-                    self.connect_mcp_servers(&settings.mcp_servers).await;
-                }
+                // refreshed. The reconnect below is a no-op when the merged set is unchanged.
+                let plugins = self.mcp_plugin_configs.clone();
+                self.connect_mcp_servers(&settings.mcp_servers, &plugins)
+                    .await;
                 self.emit(BridgeEvent::SettingsSaved { settings });
             }
             Err(error) => self.report(None, error.to_string()),
@@ -1834,6 +1895,7 @@ mod tests {
             profiles: vec![ProviderProfile {
                 id: "local".to_string(),
                 name: "Local".to_string(),
+                kind: Default::default(),
                 api_base: "http://127.0.0.1:11434/v1".to_string(),
                 model: "qwen2.5-coder:14b".to_string(),
                 api_key: "ollama".to_string(),

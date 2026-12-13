@@ -3,8 +3,8 @@
 //! The `task` tool lets the main agent fan a self-contained job out to a nested
 //! agent loop. The nested loop is deliberately smaller than the main one:
 //!
-//! * it has no sub-agent of its own (depth is capped at one, so a runaway model can
-//!   never fork itself into an unbounded tree),
+//! * it delegates at most [`crate::config::DEFAULT_MAX_SUBAGENT_DEPTH`] levels deep by
+//!   default, so a runaway model cannot fork itself into an unbounded tree,
 //! * it runs a fixed, read-only-plus-write tool set without approvals, which makes it
 //!   safe to run without a human in the loop,
 //! * it is bounded by a step count and a wall-clock timeout,
@@ -374,6 +374,10 @@ pub struct SubagentTool {
     provider: Arc<dyn LlmProvider>,
     model: String,
     tools: ToolRegistry,
+    /// Nesting level of this tool: the main agent's `task` tool is depth 0.
+    depth: usize,
+    /// Hard cap on nesting; a `task` at `depth + 1 == max_depth` can no longer delegate.
+    max_depth: usize,
     system_prompt_cache: std::sync::Mutex<Option<String>>,
     workers: Option<WorkerSink>,
 }
@@ -389,6 +393,8 @@ impl fmt::Debug for SubagentTool {
         f.debug_struct("SubagentTool")
             .field("model", &self.model)
             .field("tools", &self.tools.names())
+            .field("depth", &self.depth)
+            .field("max_depth", &self.max_depth)
             .finish()
     }
 }
@@ -406,6 +412,8 @@ impl SubagentTool {
             tools,
             system_prompt_cache: std::sync::Mutex::new(None),
             workers: None,
+            depth: 0,
+            max_depth: 1,
         }
     }
 
@@ -421,6 +429,37 @@ impl SubagentTool {
     ) -> Self {
         self.workers = Some(WorkerSink { store, parent });
         self
+    }
+
+    /// Enables bounded nesting: a `task` at `depth` may delegate while `depth + 1 < max_depth`.
+    ///
+    /// The defaults (`0`, `1`) keep the historical single-level behaviour, so existing
+    /// callers are unaffected until they opt in through [`AgentConfig::max_subagent_depth`].
+    pub fn with_nesting(mut self, depth: usize, max_depth: usize) -> Self {
+        self.depth = depth;
+        self.max_depth = max_depth.max(1);
+        self
+    }
+
+    /// Tool set handed to a child sub-agent.
+    ///
+    /// When the depth budget allows another level the child gets its own `task` tool, so it
+    /// can delegate in turn; otherwise it is the historical leaf agent. Nested workers do not
+    /// mint their own worker sessions — the whole tree is reported under the top-level job.
+    fn child_tools(&self) -> ToolRegistry {
+        let mut tools = self.tools.clone();
+        if self.depth + 1 < self.max_depth {
+            tools.register(Arc::new(Self {
+                provider: self.provider.clone(),
+                model: self.model.clone(),
+                tools: self.tools.clone(),
+                system_prompt_cache: std::sync::Mutex::new(None),
+                workers: None,
+                depth: self.depth + 1,
+                max_depth: self.max_depth,
+            }));
+        }
+        tools
     }
 
     /// Persists `prompt` as the worker's opening record and returns its id.
@@ -571,7 +610,7 @@ impl Tool for SubagentTool {
             let outcome = run_subagent(
                 self.provider.as_ref(),
                 &self.model,
-                self.tools.clone(),
+                self.child_tools(),
                 ctx.workspace.clone(),
                 &job.prompt,
                 clamp_steps(job.max_steps),

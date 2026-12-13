@@ -4605,6 +4605,7 @@ mod workbench_tests {
         ProviderProfile {
             id: id.to_string(),
             name: "Test".to_string(),
+            kind: quench_core::ProviderKind::OpenAi,
             api_base: "https://api.example.com/v1".to_string(),
             model: model.to_string(),
             api_key: "sk-test-secret".to_string(),

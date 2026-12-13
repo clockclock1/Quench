@@ -67,6 +67,82 @@ pub enum PermissionMode {
     Auto,
 }
 
+/// Default cap on nested `task` (sub-agent) depth; the main agent is depth 0.
+pub const DEFAULT_MAX_SUBAGENT_DEPTH: usize = 2;
+
+/// Wire protocol spoken by a provider endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    /// OpenAI-compatible `POST /chat/completions` with SSE streaming.
+    #[default]
+    OpenAi,
+    /// Anthropic `POST /messages` with SSE streaming.
+    Anthropic,
+}
+
+impl ProviderKind {
+    /// Every supported wire protocol, in display order.
+    pub const ALL: [Self; 2] = [Self::OpenAi, Self::Anthropic];
+
+    /// Stable identifier used in settings files and UI labels.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+        }
+    }
+
+    /// Human-readable protocol name for settings UI rows.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI compatible",
+            Self::Anthropic => "Anthropic Messages",
+        }
+    }
+
+    /// Parses a persisted identifier, falling back to the default protocol.
+    pub fn from_id(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "anthropic" | "claude" => Self::Anthropic,
+            _ => Self::OpenAi,
+        }
+    }
+}
+
+/// Persisted per-tool approval policy, overriding [`PermissionMode`] for one tool name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolPermission {
+    /// Always allow this tool without prompting.
+    Allow,
+    /// Fall back to [`PermissionMode`] and the approval UI.
+    #[default]
+    Ask,
+    /// Always deny this tool; the model receives a refusal it can adapt to.
+    Deny,
+}
+
+impl ToolPermission {
+    /// Stable identifier used in settings files.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
+
+    /// Parses a persisted identifier, falling back to [`ToolPermission::Ask`].
+    pub fn from_id(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "allow" | "always" => Self::Allow,
+            "deny" | "never" => Self::Deny,
+            _ => Self::Ask,
+        }
+    }
+}
+
 /// Configuration of one [`crate::runtime::AgentRuntime`].
 ///
 /// `Debug` redacts the API key so configurations can be logged safely.
@@ -102,6 +178,12 @@ pub struct AgentConfig {
     /// Off by default: these tools drive the real desktop instead of staying inside the
     /// workspace sandbox, so enabling them is an explicit per-workspace decision.
     pub computer_use: bool,
+    /// Wire protocol the configured endpoint speaks; selects the streaming client.
+    pub provider_kind: ProviderKind,
+    /// Maximum nested `task` depth; the main agent is depth 0 and children add one each.
+    pub max_subagent_depth: usize,
+    /// Per-tool approval overrides, keyed by tool name. `Ask` entries are inert.
+    pub tool_permissions: std::collections::BTreeMap<String, ToolPermission>,
     pub custom_mode: Option<crate::modes::ModeDefinition>,
     /// Extra `(name, value)` headers attached to every request to this endpoint.
     pub headers: Vec<(String, String)>,
@@ -124,6 +206,9 @@ impl std::fmt::Debug for AgentConfig {
             .field("project_instructions", &self.project_instructions)
             .field("plugins", &self.plugins)
             .field("computer_use", &self.computer_use)
+            .field("provider_kind", &self.provider_kind)
+            .field("max_subagent_depth", &self.max_subagent_depth)
+            .field("tool_permissions", &self.tool_permissions)
             .field(
                 "headers",
                 &self.headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
@@ -150,6 +235,9 @@ impl AgentConfig {
             plugins: true,
             custom_mode: None,
             computer_use: false,
+            provider_kind: ProviderKind::OpenAi,
+            max_subagent_depth: DEFAULT_MAX_SUBAGENT_DEPTH,
+            tool_permissions: std::collections::BTreeMap::new(),
             headers: Vec::new(),
         }
     }
@@ -264,6 +352,45 @@ impl AgentConfig {
     pub fn with_computer_use(mut self, enabled: bool) -> Self {
         self.computer_use = enabled;
         self
+    }
+    /// Builder helper: selects the provider wire protocol (`openai` or `anthropic`).
+    pub fn with_provider_kind(mut self, kind: ProviderKind) -> Self {
+        self.provider_kind = kind;
+        self
+    }
+
+    /// Builder helper: caps nested sub-agent depth, clamped to `1..=4`.
+    pub fn with_max_subagent_depth(mut self, depth: usize) -> Self {
+        self.max_subagent_depth = depth.clamp(1, 4);
+        self
+    }
+
+    /// Builder helper: installs per-tool approval overrides.
+    pub fn with_tool_permissions(
+        mut self,
+        permissions: std::collections::BTreeMap<String, ToolPermission>,
+    ) -> Self {
+        self.tool_permissions = permissions;
+        self
+    }
+
+    /// Allow-list of tool names declared by the active custom mode, when it declares one.
+    ///
+    /// An empty list is treated as "no restriction" so a malformed `tools:` field cannot
+    /// strand the agent with zero capabilities.
+    pub fn effective_tool_allowlist(&self) -> Option<&[String]> {
+        self.custom_mode
+            .as_ref()
+            .and_then(|mode| mode.tools.as_deref())
+            .filter(|tools| !tools.is_empty())
+    }
+
+    /// Resolved approval policy for one tool name.
+    ///
+    /// A persisted per-tool override always wins over the coarse [`PermissionMode`]; `Ask`
+    /// means "no override", so the caller falls back to the mode-based ladder.
+    pub fn tool_permission(&self, tool: &str) -> ToolPermission {
+        self.tool_permissions.get(tool).copied().unwrap_or_default()
     }
 
     /// Builder helper: selects a user-defined mode from `~/.quench/modes` or `.quench/modes`.
