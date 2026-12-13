@@ -5,8 +5,9 @@
 //!   brand mark; collapses cleanly into a compact left header when the sidebar is hidden;
 //! - Center draggable canvas strip (`bg = canvas`): truncated session title (suppressed when empty)
 //!   + optional clickable Worktree pill (`[branch] <name> · +N -M`);
-//! - Right action cluster (left of native Min/Max/Close controls): Search (`Ctrl+K`), Context
-//!   occupancy pill (only when `usage > 0%`, toggles Context Inspector), and Right Drawer toggle.
+//! - Right action cluster (left of native Min/Max/Close controls): plan artifacts, Search
+//!   (`Ctrl+K`), Context occupancy pill (only when `usage > 0%`, toggles Context Inspector), and
+//!   Right Drawer toggle.
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
@@ -149,6 +150,7 @@ pub fn render(
     on_toggle_context_inspector: impl Fn(&mut Window, &mut App) + 'static,
     on_open_search: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_drawer: impl Fn(&mut Window, &mut App) + 'static,
+    on_open_plans: impl Fn(&mut Window, &mut App) + 'static,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let dot_color = state_color(state, tokens);
@@ -296,6 +298,15 @@ pub fn render(
                         ),
                 )
         }))
+        .child(
+            Button::new("open-plans")
+                .icon(Icons::files(14.0, tokens.text_secondary))
+                .small()
+                .ghost()
+                .rounded(px(ITEM_RADIUS))
+                .tooltip(t(locale, TextKey::PlansTitle))
+                .on_click(move |_, window, cx| on_open_plans(window, cx)),
+        )
         .child(
             Button::new("open-search")
                 .icon(Icons::search(14.0, tokens.text_secondary))

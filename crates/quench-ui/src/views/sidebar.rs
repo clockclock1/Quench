@@ -106,6 +106,8 @@ pub struct SidebarActions {
     pub fork: SessionCallback,
     /// Bottom fixed `Settings` footer button.
     pub open_settings: SidebarCallback,
+    /// Bottom `Import session` row: pick a transcript file and import it as a new session.
+    pub import_session: SidebarCallback,
 }
 
 fn status_dot(status: SidebarStatus, tokens: &ThemeTokens) -> Option<impl IntoElement> {
@@ -225,6 +227,7 @@ pub fn render(
     let create_normal = actions.create_normal.clone();
     let create_worktree = actions.create_worktree.clone();
     let open_settings = actions.open_settings.clone();
+    let import_session = actions.import_session.clone();
     let worktree_available = workbench.worktree_available;
     let footer_hover = tokens.hover;
 
@@ -318,6 +321,35 @@ pub fn render(
                 .px(px(SIDEBAR_PX))
                 .py(px(4.0))
                 .child(list),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w_full()
+                .px(px(SIDEBAR_PX))
+                .pt(px(6.0))
+                .child(
+                    div()
+                        .id("sidebar-import-session")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .w_full()
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(footer_hover))
+                        .on_click(move |_, window, cx| import_session(window, cx))
+                        .child(Icons::download(14.0, tokens.text_secondary))
+                        .child(
+                            Label::new(t(locale, TextKey::ImportSession))
+                                .id("sidebar-import-label")
+                                .text_size(px(TEXT_UI_PX))
+                                .text_color(tokens.text_primary),
+                        ),
+                ),
         )
         .child(
             div()

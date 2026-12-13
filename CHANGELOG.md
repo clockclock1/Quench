@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Computer use grew to six tools**: `scroll` and `ui_tree` (bounded UI Automation walk) next to screenshot / click / type_text / press_key.
 - **Nine interface locales** in `quench-ui`: En, ZhCn, ZhTw, Ja, Ko, De, Es, Fr, PtBr — 233 keys, checked exhaustively at compile time.
 - **Settings rows** for tool permissions, subagent depth, and provider protocol.
+- **Plan artifact panel** (`views/plans_panel.rs`): lists `.quench/plans`, previews the raw markdown, and can reopen a plan into the composer or execute it as a fresh session — all file access stays on the runtime thread behind `WorkspaceRoot`.
+- **Session import entry** in the sidebar: file picker → `import_transcript` → refreshed session list.
 - Release artifacts for macOS arm64 / x86_64 and a `SHA256SUMS.txt` manifest.
 
 ### Fixed

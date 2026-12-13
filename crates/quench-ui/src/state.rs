@@ -1807,6 +1807,55 @@ pub enum PreviewState {
     Failed(String),
 }
 
+/// One plan artifact saved under `<workspace>/.quench/plans`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanEntry {
+    /// Short title derived from the plan body, falling back to the file stem.
+    pub title: String,
+    /// Workspace-relative path with forward slashes.
+    pub path: String,
+    /// Last modification time in milliseconds since the Unix epoch.
+    pub modified_ms: u64,
+    /// File size in bytes.
+    pub bytes: usize,
+}
+
+/// Compact byte-size label for a plan row (`812 B`, `4 KB`, `1.2 MB`).
+pub fn plan_size_label(bytes: usize) -> String {
+    const KIB: usize = 1024;
+    const MIB: usize = KIB * 1024;
+    if bytes >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.0} KB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Coarse relative age of a plan file (`now`, `5m`, `3h`, `2d`, `3w`).
+///
+/// Only unit suffixes are rendered, so the label needs no locale-specific wording and stays
+/// compact enough for a 34px row.
+pub fn plan_age_label(modified_ms: u64, now_ms: u64) -> String {
+    let minutes = now_ms.saturating_sub(modified_ms) / 60_000;
+    if minutes < 1 {
+        return "now".to_string();
+    }
+    if minutes < 60 {
+        return format!("{minutes}m");
+    }
+    let hours = minutes / 60;
+    if hours < 24 {
+        return format!("{hours}h");
+    }
+    let days = hours / 24;
+    if days < 7 {
+        return format!("{days}d");
+    }
+    format!("{}w", days / 7)
+}
+
 /// Every session the workbench knows about plus the one shown in the main column.
 ///
 /// The shell owns exactly one of these. It is GPUI-free, so the multi-session rules (background
@@ -1849,6 +1898,14 @@ pub struct WorkbenchState {
     pub preview_path: Option<String>,
     /// Load state of [`Self::preview_path`].
     pub preview: Option<PreviewState>,
+    /// Whether the plan-artifact panel is on screen.
+    pub plans_open: bool,
+    /// Plan artifacts found in the active workspace, newest first.
+    pub plans: Vec<PlanEntry>,
+    /// Title plus body of the plan currently previewed in the panel.
+    pub open_plan: Option<(String, String)>,
+    /// Reason the plan list or the previewed plan could not be loaded.
+    pub plans_error: Option<String>,
     /// Compatibility mirror: `true` when the Worktree tab is open in the drawer.
     pub worktree_panel_open: bool,
     /// Strategy used by the merge panel.
@@ -1950,6 +2007,10 @@ impl WorkbenchState {
             drawer_tab: WorkDrawerTab::default(),
             preview_path: None,
             preview: None,
+            plans_open: false,
+            plans: Vec::new(),
+            open_plan: None,
+            plans_error: None,
             worktree_panel_open: false,
             worktree_merge_strategy: MergeStrategy::Squash,
             worktree_auto_commit: false,
@@ -2742,6 +2803,51 @@ impl WorkbenchState {
         self.search_open = false;
     }
 
+    /// Opens the plan-artifact panel, closing the other overlays it competes with.
+    pub fn open_plans(&mut self) {
+        self.plans_open = true;
+        self.settings_open = false;
+        self.close_search();
+        self.close_shortcuts();
+        self.close_context_inspector();
+        self.close_all_composer_popovers();
+    }
+
+    /// Closes the plan-artifact panel and forgets the previewed body.
+    pub fn close_plans(&mut self) {
+        self.plans_open = false;
+        self.open_plan = None;
+    }
+
+    /// Replaces the cached plan list and clears any previous list error.
+    ///
+    /// An already previewed body stays on screen: reopening the panel must not cost the reader
+    /// the plan they were reading.
+    pub fn set_plans(&mut self, plans: Vec<PlanEntry>) {
+        self.plans_error = None;
+        self.plans = plans;
+    }
+
+    /// Shows one plan body in the panel preview.
+    pub fn show_plan(&mut self, title: String, body: String) {
+        self.plans_error = None;
+        self.open_plan = Some((title, body));
+    }
+
+    /// Records why the plan list or the previewed plan could not be loaded.
+    pub fn set_plans_error(&mut self, message: String) {
+        self.plans_error = Some(message);
+        self.open_plan = None;
+    }
+
+    /// Titles of the plans known to the panel, in display order.
+    pub fn plan_titles(&self) -> Vec<&str> {
+        self.plans
+            .iter()
+            .map(|entry| entry.title.as_str())
+            .collect()
+    }
+
     /// Opens or closes the `F1` keyboard-shortcut cheat sheet.
     pub fn toggle_shortcuts(&mut self) {
         self.shortcuts_open = !self.shortcuts_open;
@@ -3246,6 +3352,37 @@ impl WorkbenchState {
                 } else {
                     WorkbenchEffect::NONE
                 }
+            }
+            BridgeEvent::PlansListed { plans } => {
+                self.set_plans(plans);
+                if self.plans_open {
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
+            BridgeEvent::PlanLoaded {
+                path,
+                content,
+                error,
+            } => {
+                match content {
+                    Some(body) => {
+                        let title = self
+                            .plans
+                            .iter()
+                            .find(|entry| entry.path == path)
+                            .map(|entry| entry.title.clone())
+                            .unwrap_or_else(|| path.clone());
+                        self.show_plan(title, body);
+                    }
+                    None => {
+                        let message = error
+                            .unwrap_or_else(|| t(self.locale, TextKey::PlansFailed).to_string());
+                        self.set_plans_error(message);
+                    }
+                }
+                WorkbenchEffect::REPAINT
             }
             BridgeEvent::Error {
                 session_id,
@@ -5428,5 +5565,71 @@ mod workbench_tests {
             ["s-later", "s-parent", "s-worker-b", "s-worker-a"],
             "workers must follow their parent instead of scattering through the recents list"
         );
+    }
+}
+
+#[cfg(test)]
+mod plan_panel_tests {
+    use super::*;
+    use crate::bridge::BridgeEvent;
+
+    #[test]
+    fn plan_size_labels_stay_readable() {
+        assert_eq!(plan_size_label(512), "512 B");
+        assert_eq!(plan_size_label(2048), "2 KB");
+        assert_eq!(plan_size_label(1024 * 1024), "1.0 MB");
+    }
+
+    #[test]
+    fn plan_age_labels_are_relative() {
+        let now = 1_700_000_000_000;
+        assert_eq!(plan_age_label(now, now), "now");
+        assert_eq!(plan_age_label(now, now + 90_000), "1m");
+        assert_eq!(plan_age_label(now, now + 3 * 3_600_000), "3h");
+        assert_eq!(plan_age_label(now, now + 2 * 86_400_000), "2d");
+        assert_eq!(plan_age_label(now, now + 10 * 86_400_000), "1w");
+        assert_eq!(
+            plan_age_label(now + 5_000, now),
+            "now",
+            "a clock skew must not produce a negative age"
+        );
+    }
+
+    #[test]
+    fn listing_and_loading_plans_drives_the_panel() {
+        let mut workbench = WorkbenchState::new("C:/work/quench", "deepseek-chat");
+        workbench.open_plans();
+        assert!(workbench.plans_open);
+
+        let entry = PlanEntry {
+            title: "1. Add the panel.".to_string(),
+            path: ".quench/plans/s-1-turn-002.md".to_string(),
+            modified_ms: 1_700_000_000_000,
+            bytes: 128,
+        };
+        let effect = workbench.apply_bridge_event(BridgeEvent::PlansListed { plans: vec![entry] });
+        assert!(effect.repaint);
+        assert_eq!(workbench.plan_titles(), vec!["1. Add the panel."]);
+
+        workbench.apply_bridge_event(BridgeEvent::PlanLoaded {
+            path: ".quench/plans/s-1-turn-002.md".to_string(),
+            content: Some("# Plan — turn 2".to_string()),
+            error: None,
+        });
+        let (title, body) = workbench.open_plan.clone().expect("preview");
+        assert_eq!(title, "1. Add the panel.", "the row title is reused");
+        assert_eq!(body, "# Plan — turn 2");
+
+        workbench.apply_bridge_event(BridgeEvent::PlanLoaded {
+            path: "missing.md".to_string(),
+            content: None,
+            error: Some("no such file".to_string()),
+        });
+        assert!(workbench.open_plan.is_none());
+        assert_eq!(workbench.plans_error.as_deref(), Some("no such file"));
+
+        workbench.close_plans();
+        assert!(!workbench.plans_open);
+        assert!(workbench.open_plan.is_none());
     }
 }

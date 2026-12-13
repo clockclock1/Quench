@@ -7,7 +7,7 @@
 
 ## 0. 先说结论
 
-- 18 个维度里：**8 项明确超越**（模式、MCP、Worktree、Provider、权限、压缩、桌面端平台、计算机使用），**7 项对齐**（多智能体、插件、会话、重试、i18n、图像、会话导入），**3 项部分对齐**（浏览器/工作面板、快捷键/搜索、计划模式产物），**0 项落后**。
+- 18 个维度里：**8 项明确超越**（模式、MCP、Worktree、Provider、权限、压缩、桌面端平台、计算机使用），**8 项对齐**（多智能体、插件、会话、重试、i18n、图像、计划产物、会话导入），**2 项部分对齐**（浏览器/工作面板、快捷键/搜索），**0 项落后**。
 - 唯一无法用代码补齐的是**插件市场与技能生态体量**——那是产品运营，不是工程能力。
 - Quench 的结构性优势来自“**单进程原生 Rust**”：没有 Electron / Node 运行时，计算机使用用纯 Win32 P/Invoke + UI Automation（零外部依赖），MCP 同时支持 stdio 与 HTTP/SSE，Provider 同时支持 OpenAI Chat Completions 与 Anthropic Messages。
 - 本轮把上一版文档里列出的 P0 缺口全部关掉：Anthropic 原生适配、MCP HTTP 传输、模型能力目录、插件贡献模式与 MCP 服务器、计算机使用 6 工具、9 语言界面、工具级权限、子代理深度、Provider 协议选择。
@@ -68,8 +68,8 @@ Electron 外壳 + React 前端 + `crates/host-core`（Rust，经 napi 桥接）+
 | 14 | 图像 | 贴图 / 拖拽 / 视觉模型 | 附件走 `Message.images` data URL；**模型能力门控**（`supports_vision` + 目录），不支持视觉时在 `attach_image` 就拒绝而不是等到 400；粘贴 / 拖拽 / 文件选择三入口；预览与读取有字节上限 | 对齐 |
 | 15 | 浏览器 / 工作面板 | 内嵌浏览器 + 页面读取 | 工作面板文件预览（文本 + 图片，`WORKSPACE_PREVIEW_MAX_BYTES` 与 `WORKSPACE_PREVIEW_MAX_IMAGE_BYTES` 双重上限）、`web_fetch` 工具；**没有内嵌 Chromium 面板** | 部分 |
 | 16 | 快捷键 / 搜索 | 全量可自定义 + 文件搜索 | `shortcuts.rs` 8 条核心快捷键 + F1 速查表 + 命令面板 + 会话搜索徽标；`AppSettings.keybindings` 字段已持久化，但**自定义 UI 尚未接**；搜索只覆盖会话与命令，不含文件命中 | 部分 |
-| 17 | 计划模式产物 | 计划产物列表、重开、执行 | `plans.rs` 持久化计划文档（`.quench/plans`、`MAX_PLAN_BYTES = 256 KiB`、`plan_filename`/`sanitize_segment`/`plan_document`/`save_plan`）；plan 模式只读生效；**产物列表 UI 尚未接** | 部分 |
-| 18 | 会话导入 | 导入外部会话 | `import.rs`：**格式嗅探**（`sniff_format`）覆盖 Claude / ChatGPT / 通用 JSONL，`parse_transcript` 容错缺失字段，`MAX_IMPORTED_TITLE_CHARS = 60`，`import_transcript` 直接落成 Quench 会话记录 | 对齐（缺 UI 入口） |
+| 17 | 计划模式产物 | 计划产物列表、重开、执行 | `plans.rs` 持久化计划文档（`.quench/plans`、`MAX_PLAN_BYTES = 256 KiB`）；plan 模式只读生效；**产物面板已接**（`views/plans_panel.rs`：列表 + 原文预览 + 重开填入输入框 + 一键执行；列目录与读文件都走 bridge 后台线程并经 `WorkspaceRoot` 沙箱，`../` 逃逸被拒） | 对齐 |
+| 18 | 会话导入 | 导入外部会话 | `import.rs`：**格式嗅探**（`sniff_format`）覆盖 Claude / ChatGPT / 通用 JSONL，`parse_transcript` 容错缺失字段，`MAX_IMPORTED_TITLE_CHARS = 60`，`import_transcript` 直接落成 Quench 会话记录；侧栏「导入会话」入口已接（系统文件对话框 → 后台导入 → 侧栏刷新） | 对齐 |
 
 ---
 
@@ -91,14 +91,12 @@ Electron 外壳 + React 前端 + `crates/host-core`（Rust，经 napi 桥接）+
 
 - **内嵌浏览器面板**（#15）：pi-desktop 能在应用内打开网页并读取页面；Quench 只能 `web_fetch` 抓取 + 本地文件预览。这是最大的单项差距。
 - **快捷键自定义 UI**（#16）：数据层（`AppSettings.keybindings`）已就绪，缺设置页的录制控件与 `KeyBinding` 从配置构建（`app.rs` 目前 8 条硬编码）。
-- **计划产物 UI**（#17）：`plans.rs` 已能落盘，缺「列出 / 预览 / 重开 / 一键转执行」的界面。
 - **会话分组**：侧栏按时间排列，未按工作区分组。
 
 ### P2 — 打磨项
 
 - 搜索结果不含**文件命中**（pi-desktop 的命令面板可直接跳文件）。
 - 工作面板的 Markdown 未做渲染（纯文本预览）。
-- 会话导入缺 UI 入口（core 侧已完成）。
 - `web_search` 工具缺失（只有 `web_fetch`）。
 - 插件市场/技能生态体量远不及 pi-desktop（非代码能力）。
 
@@ -130,6 +128,9 @@ Electron 外壳 + React 前端 + `crates/host-core`（Rust，经 napi 桥接）+
 | 计算机使用 6 工具 | `quench-tools/src/computer.rs` | `ScrollTool`、`UiTreeTool`、`MAX_SCROLL_TICKS = 15`、`MAX_UI_TREE_NODES = 400` |
 | 设置 → 运行时单入口 | `settings.rs` / `bridge.rs` | `AppSettings::to_agent_config(workspace)`（取代逐字段拷贝，修掉 headers/kind 等从未生效的缺陷） |
 | Windows-only PowerShell 前缀 | `quench-tools/src/lib.rs` | `POWERSHELL_PREFIX` 只在 Windows 编译，避免 Linux clippy `-D warnings` 失败 |
+| 计划产物面板 | `quench-ui/src/views/plans_panel.rs`（新） | `PlanEntry`、`BridgeCommand::ListPlans` / `ReadPlan`、`BridgeEvent::PlansListed` / `PlanLoaded`、重开 / 执行 |
+| 会话导入入口 | `quench-ui/src/views/sidebar.rs` + `app.rs` | `import_transcript` + 系统文件对话框 + 侧栏刷新 |
+| 双 provider / 双传输的合并接线 | `quench-ui/src/bridge.rs` | `connect_mcp_servers(settings, plugins)`、`merged_mcp_configs`、按 workspace 发现插件 MCP |
 
 ---
 
@@ -151,5 +152,5 @@ CI 为双平台矩阵（ubuntu + windows），且 `quench-ui` 用浮动 nightly 
 **未覆盖 / 不可本地验证**
 
 - Linux 与 macOS 的二进制**未在本机验证**：缺 `x86_64-linux-gnu-gcc` 与 macOS 工具链，交叉编译不可用；仅由 CI 的 ubuntu job 与 release tag 触发验证。
-- 内嵌浏览器面板、快捷键自定义 UI、计划产物 UI、文件搜索命中：仍未实现（见 §4）。
+- 内嵌浏览器面板、快捷键自定义 UI、文件搜索命中、侧栏按工作区分组：仍未实现（见 §4）。
 - pi-desktop 的私有插件市场内容不可比对，故“生态体量”只做定性判断。

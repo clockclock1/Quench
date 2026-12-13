@@ -17,15 +17,17 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::settings::{SettingsStore, test_provider_connection};
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, CoreError, FileSessionStore,
-    FileSettingsStore, McpServerConfig, McpToolSet, PermissionMode, PluginSet, ProviderProfile,
-    SessionId, SessionMeta, SessionPersistence, SessionRecord, SessionStore, UserCommand,
-    WorkspaceRoot, WorktreeDiffSummary, WorktreeMergeOptions, WorktreeMergeResult, mask_api_key,
-    rebuild_conversation, worktree,
+    FileSettingsStore, McpServerConfig, McpToolSet, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode,
+    PluginSet, ProviderProfile, SessionId, SessionMeta, SessionPersistence, SessionRecord,
+    SessionStore, UserCommand, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary,
+    WorktreeMergeOptions, WorktreeMergeResult, mask_api_key, rebuild_conversation, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle as TaskHandle;
 use tokio_util::sync::CancellationToken;
+
+use crate::state::PlanEntry;
 
 /// Name of the OS thread that owns the Tokio runtime and every agent session.
 pub const RUNTIME_THREAD_NAME: &str = "quench-tokio-runtime";
@@ -148,6 +150,18 @@ pub enum BridgeCommand {
         /// Sandbox root the path is validated against.
         workspace: PathBuf,
         /// Workspace-relative path.
+        path: String,
+    },
+    /// List the plan artifacts saved under `<workspace>/.quench/plans` for the plan panel.
+    ListPlans {
+        /// Workspace whose plan directory is scanned.
+        workspace: PathBuf,
+    },
+    /// Read one plan artifact body for the plan panel preview.
+    ReadPlan {
+        /// Workspace the path is resolved against.
+        workspace: PathBuf,
+        /// Workspace-relative plan path (`.quench/plans/<name>.md`).
         path: String,
     },
     /// Open a file in the user's editor; never blocks the UI.
@@ -304,6 +318,20 @@ pub enum BridgeEvent {
         /// Loaded preview, or `None` when the file could not be read.
         preview: Option<quench_core::WorkspacePreview>,
         /// Human-readable failure when the file could not be read.
+        error: Option<String>,
+    },
+    /// Result of [`BridgeCommand::ListPlans`], newest plan first.
+    PlansListed {
+        /// Plan artifacts found in the workspace.
+        plans: Vec<PlanEntry>,
+    },
+    /// Result of [`BridgeCommand::ReadPlan`].
+    PlanLoaded {
+        /// Workspace-relative path that was requested.
+        path: String,
+        /// Plan body, or `None` when it could not be read.
+        content: Option<String>,
+        /// Human-readable failure when the body could not be read.
         error: Option<String>,
     },
     /// A background failure that is not tied to an agent turn.
@@ -699,6 +727,29 @@ impl Worker {
                 self.emit(BridgeEvent::WorkspaceFilePreviewed {
                     path,
                     preview,
+                    error,
+                });
+            }
+            BridgeCommand::ListPlans { workspace } => {
+                let scan = workspace.clone();
+                let plans = tokio::task::spawn_blocking(move || list_plan_entries(&scan))
+                    .await
+                    .unwrap_or_default();
+                self.emit(BridgeEvent::PlansListed { plans });
+            }
+            BridgeCommand::ReadPlan { workspace, path } => {
+                let ws = workspace.clone();
+                let lookup = path.clone();
+                let loaded =
+                    tokio::task::spawn_blocking(move || read_plan_body(&ws, &lookup)).await;
+                let (content, error) = match loaded {
+                    Ok(Ok(body)) => (Some(body), None),
+                    Ok(Err(message)) => (None, Some(message)),
+                    Err(join) => (None, Some(join.to_string())),
+                };
+                self.emit(BridgeEvent::PlanLoaded {
+                    path,
+                    content,
                     error,
                 });
             }
@@ -1442,6 +1493,102 @@ where
     }
 }
 
+/// Longest plan title derived from a plan document body.
+const MAX_PLAN_TITLE_CHARS: usize = 60;
+
+/// Lists the plan artifacts saved under `<workspace>/.quench/plans`, newest first.
+///
+/// The directory is resolved through [`WorkspaceRoot::resolve_existing`], so a hostile
+/// workspace path cannot make the listing escape the sandbox. A file that cannot be read is
+/// skipped (and logged) instead of failing the whole listing.
+fn list_plan_entries(workspace: &Path) -> Vec<PlanEntry> {
+    let Ok(root) = WorkspaceRoot::new(workspace) else {
+        return Vec::new();
+    };
+    let Ok(directory) = root.resolve_existing(Path::new(PLANS_SUBDIR)) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+
+    let mut plans = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some(PLAN_EXTENSION) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            tracing::debug!(path = %path.display(), "skipping an unreadable plan artifact");
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(document) = std::fs::read_to_string(&path) else {
+            tracing::debug!(path = %path.display(), "skipping an unreadable plan artifact");
+            continue;
+        };
+        plans.push(PlanEntry {
+            title: plan_title(&document, &path),
+            path: root.display_path(&path),
+            modified_ms: metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or_default(),
+            bytes: metadata.len() as usize,
+        });
+    }
+    plans.sort_by(|left, right| {
+        right
+            .modified_ms
+            .cmp(&left.modified_ms)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    plans
+}
+
+/// Derives a readable title from a plan document, falling back to the file stem.
+///
+/// [`quench_core::plan_document`] writes a comment banner, a `# Plan — turn N` heading and three
+/// provenance bullets before the body, so those lines are skipped to reach the first real step.
+fn plan_title(document: &str, path: &Path) -> String {
+    let body = document.lines().map(str::trim).find(|line| {
+        !line.is_empty()
+            && !line.starts_with("<!--")
+            && !line.starts_with('#')
+            && !line.starts_with("- session:")
+            && !line.starts_with("- turn:")
+            && !line.starts_with("- created_at_ms:")
+    });
+    let title = match body {
+        Some(line) => line.to_string(),
+        None => path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("plan")
+            .to_string(),
+    };
+    if title.chars().count() <= MAX_PLAN_TITLE_CHARS {
+        return title;
+    }
+    let kept: String = title.chars().take(MAX_PLAN_TITLE_CHARS).collect();
+    format!("{}…", kept.trim_end())
+}
+
+/// Reads one sandboxed plan artifact body for the plan panel.
+///
+/// Anything that is not a text file is reported instead of being rendered as mojibake.
+fn read_plan_body(workspace: &Path, path: &str) -> Result<String, String> {
+    match quench_core::read_workspace_preview(workspace, path) {
+        Ok(WorkspacePreview::Text { content, .. }) => Ok(content),
+        Ok(other) => Err(format!("{} is not a text plan artifact", other.path())),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Builds the `code -g` target, appending the line when there is one.
 fn editor_target(path: &Path, line: Option<u32>) -> String {
     match line {
@@ -2027,5 +2174,119 @@ mod tests {
         );
 
         bridge.send(BridgeCommand::Shutdown).expect("shutdown");
+    }
+
+    #[test]
+    fn plan_artifacts_are_listed_and_read_through_the_bridge() {
+        let session_dir = tempfile::tempdir().expect("session dir");
+        let workspace = session_dir.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace");
+
+        let root = quench_core::WorkspaceRoot::new(&workspace).expect("root");
+        let older = quench_core::save_plan(&root, "s-old", 1, "first step of the old plan")
+            .expect("save old plan");
+        let newer = quench_core::save_plan(&root, "s-new", 2, "1. Add the panel.\n2. Wire it up.")
+            .expect("save new plan");
+
+        let store = Arc::new(FileSessionStore::open(session_dir.path()).expect("store"));
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(&workspace), store).expect("bridge");
+
+        bridge
+            .send(BridgeCommand::ListPlans {
+                workspace: workspace.clone(),
+            })
+            .expect("list plans");
+        match wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::PlansListed { .. })
+        }) {
+            BridgeEvent::PlansListed { plans } => {
+                assert_eq!(plans.len(), 2, "both artifacts are listed");
+                assert!(
+                    plans.iter().any(|plan| plan.path == older.display),
+                    "the old plan keeps its workspace-relative path"
+                );
+                let listed = plans
+                    .iter()
+                    .find(|plan| plan.path == newer.display)
+                    .expect("the new plan is listed");
+                assert_eq!(
+                    listed.title, "1. Add the panel.",
+                    "the title comes from the first real body line"
+                );
+                assert!(listed.bytes > 0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        bridge
+            .send(BridgeCommand::ReadPlan {
+                workspace: workspace.clone(),
+                path: newer.display.clone(),
+            })
+            .expect("read plan");
+        match wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::PlanLoaded { .. })
+        }) {
+            BridgeEvent::PlanLoaded {
+                path,
+                content,
+                error,
+            } => {
+                assert_eq!(path, newer.display);
+                assert!(error.is_none(), "reading a real plan must not fail");
+                let body = content.expect("plan body");
+                assert!(body.contains("# Plan — turn 2"));
+                assert!(body.contains("2. Wire it up."));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        bridge
+            .send(BridgeCommand::ReadPlan {
+                workspace: workspace.clone(),
+                path: "../escape.md".to_string(),
+            })
+            .expect("read escaping plan");
+        match wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::PlanLoaded { .. })
+        }) {
+            BridgeEvent::PlanLoaded { content, error, .. } => {
+                assert!(content.is_none(), "an escaping path must not be read");
+                assert!(error.is_some(), "the failure is reported to the UI");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        bridge.send(BridgeCommand::Shutdown).expect("shutdown");
+    }
+
+    #[test]
+    fn plan_titles_skip_the_provenance_header() {
+        let document = quench_core::plan_document("s-test", 7, 1_700_000_000_000, "Do the thing");
+        assert_eq!(
+            plan_title(&document, Path::new("s-test-turn-007.md")),
+            "Do the thing"
+        );
+
+        let header_only = quench_core::plan_document("s-test", 8, 1_700_000_000_000, " ");
+        assert_eq!(
+            plan_title(&header_only, Path::new("s-test-turn-008.md")),
+            "s-test-turn-008",
+            "a plan without a body falls back to the file stem"
+        );
+
+        let long = "x".repeat(200);
+        let document = quench_core::plan_document("s-test", 9, 1_700_000_000_000, &long);
+        let title = plan_title(&document, Path::new("s-test-turn-009.md"));
+        assert_eq!(title.chars().count(), MAX_PLAN_TITLE_CHARS + 1);
+        assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn a_workspace_without_plans_lists_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(list_plan_entries(dir.path()).is_empty());
+        assert!(list_plan_entries(&dir.path().join("missing")).is_empty());
     }
 }

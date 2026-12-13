@@ -46,6 +46,7 @@ use crate::theme::{
 };
 use crate::views::composer::{ComposerActions, ComposerIntent, ComposerProps};
 use crate::views::context_popover::ContextPopoverActions;
+use crate::views::plans_panel::PlansPanelActions;
 use crate::views::search_modal::SearchModalActions;
 use crate::views::settings::{SettingsActions, SettingsInputs};
 use crate::views::shortcuts_overlay::ShortcutsOverlayActions;
@@ -189,6 +190,17 @@ fn idle_placeholder(locale: crate::i18n::Locale, slot: usize) -> &'static str {
     t(locale, key)
 }
 
+/// Milliseconds since the Unix epoch, used for the plan panel's relative ages.
+///
+/// Reading the clock is not a side effect the GPUI thread must avoid (unlike disk or git), so the
+/// render pass computes it inline and passes one consistent value to every row.
+fn plan_panel_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default()
+}
+
 /// Installs the global key bindings used by the workbench (`Esc`, `Ctrl+K`, `Ctrl+B`, `Ctrl+N`, `Ctrl+,`).
 pub fn init(cx: &mut App) {
     cx.bind_keys([
@@ -300,6 +312,9 @@ pub struct QuenchApp {
     /// Images the user attached to the composer with a paste, not sent yet.
     pending_images: Vec<String>,
     pending_worktree_msg_sync: bool,
+    /// Plan body waiting for the freshly created session to open, so it can become its first
+    /// user message (the `Execute` action of the plan panel).
+    pending_plan_prompt: Option<String>,
 }
 
 impl QuenchApp {
@@ -428,6 +443,7 @@ impl QuenchApp {
             placeholder_hint: 0,
             pending_worktree_msg_sync: false,
             pending_images: Vec::new(),
+            pending_plan_prompt: None,
         };
         if let Some(message) = app.startup_error.clone()
             && let Some(state) = app.workbench.active_state_mut()
@@ -568,7 +584,12 @@ impl QuenchApp {
     pub fn apply_bridge_event(&mut self, event: BridgeEvent, cx: &mut Context<Self>) {
         let loaded = matches!(&event, BridgeEvent::SessionsLoaded { .. });
         let created = matches!(&event, BridgeEvent::SessionCreated { .. });
-        let opened = matches!(&event, BridgeEvent::SessionOpened { .. });
+        // The id of the session this event opened, so a plan waiting to be executed is only handed
+        // to the session it was created for.
+        let opened = match &event {
+            BridgeEvent::SessionOpened { meta, .. } => Some(meta.id.clone()),
+            _ => None,
+        };
         let settings_loaded = matches!(&event, BridgeEvent::SettingsLoaded { .. });
         // A successful file-writing tool changes the worktree diff, but the kernel emits no "diff
         // changed" event. Without re-querying here the drawer keeps showing the summary it fetched
@@ -608,6 +629,15 @@ impl QuenchApp {
         if created && let Some(session_id) = self.workbench.active_session_id.clone() {
             self.dispatch(BridgeCommand::OpenSession { session_id }, cx);
         }
+        // A plan the user chose to execute is sent as the first message of the session that was
+        // just created for it. The runtime exists only once `SessionOpened` arrives, so the prompt
+        // parks in `pending_plan_prompt` until then.
+        if let Some(opened_id) = opened.as_ref()
+            && Some(opened_id) == self.workbench.active_session_id.as_ref()
+            && let Some(prompt) = self.pending_plan_prompt.take()
+        {
+            self.submit_or_queue(prompt, cx);
+        }
         if settings_loaded {
             self.pending_settings_sync = true;
             self.pending_placeholder_sync = true;
@@ -617,7 +647,7 @@ impl QuenchApp {
         // requested (freshly created or freshly opened), or one whose files a tool just changed.
         // Without this the panel spins on `DiffPending` or shows a stale summary until the user
         // clicks refresh by hand.
-        if (created || opened || wrote_files || worktree_changed)
+        if (created || opened.is_some() || wrote_files || worktree_changed)
             && self.workbench.drawer_open
             && self.workbench.drawer_tab == WorkDrawerTab::Worktree
         {
@@ -1239,6 +1269,10 @@ impl QuenchApp {
 
     /// Handles `Esc`: dismisses modal overlays/popovers first, otherwise cancels the active turn.
     fn on_escape_action(&mut self, cx: &mut Context<Self>) {
+        if self.workbench.plans_open {
+            self.close_plans(cx);
+            return;
+        }
         if self.workbench.shortcuts_open {
             self.workbench.close_shortcuts();
             cx.notify();
@@ -1994,6 +2028,53 @@ impl QuenchApp {
         .detach();
     }
 
+    // ----------------------------------------------------------------- plan artifacts
+
+    /// Opens the plan-artifact panel and asks the bridge for this workspace's plan files.
+    fn open_plans(&mut self, cx: &mut Context<Self>) {
+        self.workbench.open_plans();
+        let workspace = self.workbench.active_workspace_path();
+        self.dispatch(BridgeCommand::ListPlans { workspace }, cx);
+        cx.notify();
+    }
+
+    /// Closes the plan-artifact panel.
+    fn close_plans(&mut self, cx: &mut Context<Self>) {
+        self.workbench.close_plans();
+        cx.notify();
+    }
+
+    /// Loads one plan body for the panel preview; the read happens on the runtime thread.
+    fn load_plan(&mut self, path: String, cx: &mut Context<Self>) {
+        let workspace = self.workbench.active_workspace_path();
+        self.dispatch(BridgeCommand::ReadPlan { workspace, path }, cx);
+        cx.notify();
+    }
+
+    /// Puts the previewed plan back into the composer so it can be edited or replayed.
+    fn reopen_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, body)) = self.workbench.open_plan.clone() else {
+            return;
+        };
+        self.textarea.update(cx, |state, cx| {
+            state.set_value(body, window, cx);
+            state.focus(window, cx);
+        });
+        self.workbench.close_plans();
+        cx.notify();
+    }
+
+    /// Starts a fresh session whose first user message is the previewed plan.
+    fn execute_plan(&mut self, cx: &mut Context<Self>) {
+        let Some((_, body)) = self.workbench.open_plan.clone() else {
+            return;
+        };
+        let workspace = self.workbench.active_base_workspace_path();
+        self.pending_plan_prompt = Some(body);
+        self.workbench.close_plans();
+        self.create_session(workspace, false, cx);
+    }
+
     /// Starts a session in the picked workspace and probes its git state.
     fn on_workspace_picked(&mut self, workspace: PathBuf, cx: &mut Context<Self>) {
         self.workbench.primary_workspace = workspace.clone();
@@ -2349,6 +2430,9 @@ impl QuenchApp {
             fork: with(weak.clone(), |app, id, _window, cx| {
                 app.fork_session(id, cx);
             }),
+            import_session: plain(weak.clone(), |app, window, cx| {
+                app.import_transcript(window, cx);
+            }),
             open_settings: plain(weak, |app, window, cx| app.toggle_settings(window, cx)),
         }
     }
@@ -2592,6 +2676,50 @@ impl QuenchApp {
             .into_any_element(),
         )
     }
+    /// The plan-artifact drawer, rendered only while it is open.
+    ///
+    /// Every filesystem read behind it happens on the runtime thread: the panel only ever renders
+    /// the list and body the bridge already delivered.
+    fn render_plans_panel(
+        &self,
+        weak: WeakEntity<Self>,
+        tokens: &ThemeTokens,
+    ) -> Option<gpui_kit::AnyElement> {
+        if !self.workbench.plans_open {
+            return None;
+        }
+        let now_ms = plan_panel_now_ms();
+        let close_h = weak.clone();
+        let select_h = weak.clone();
+        let reopen_h = weak.clone();
+        let execute_h = weak;
+        Some(
+            crate::views::plans_panel::render(
+                self.workbench.locale,
+                &self.workbench.plans,
+                self.workbench.open_plan.as_ref(),
+                self.workbench.plans_error.as_deref(),
+                now_ms,
+                PlansPanelActions {
+                    close: Some(std::rc::Rc::new(move |_, cx| {
+                        let _ = close_h.update(cx, |app, cx| app.close_plans(cx));
+                    })),
+                    select: Some(std::rc::Rc::new(move |path: String, _, cx| {
+                        let _ = select_h.update(cx, |app, cx| app.load_plan(path, cx));
+                    })),
+                    reopen: Some(std::rc::Rc::new(move |window, cx| {
+                        let _ = reopen_h.update(cx, |app, cx| app.reopen_plan(window, cx));
+                    })),
+                    execute: Some(std::rc::Rc::new(move |_, cx| {
+                        let _ = execute_h.update(cx, |app, cx| app.execute_plan(cx));
+                    })),
+                },
+                tokens,
+            )
+            .into_any_element(),
+        )
+    }
+
     /// The settings overlay, rendered only while it is open.
     fn render_settings(
         &self,
@@ -2775,6 +2903,7 @@ impl Render for QuenchApp {
             let ctx_handle = weak.clone();
             let search_handle = weak.clone();
             let drawer_handle = weak.clone();
+            let plans_handle = weak.clone();
             crate::views::top_bar::render(
                 locale,
                 &session_title,
@@ -2804,6 +2933,9 @@ impl Render for QuenchApp {
                 },
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = drawer_handle.update(cx, |app, cx| app.toggle_drawer(cx));
+                },
+                move |_window: &mut Window, cx: &mut App| {
+                    let _ = plans_handle.update(cx, |app, cx| app.open_plans(cx));
                 },
                 &tokens,
             )
@@ -2875,6 +3007,7 @@ impl Render for QuenchApp {
         let shortcuts_overlay = self.render_shortcuts_overlay(weak.clone(), &tokens);
         let search_modal = self.render_search_modal(weak.clone(), &tokens);
         let worktree_panel = self.render_worktree_panel(weak.clone(), &tokens);
+        let plans_panel = self.render_plans_panel(weak.clone(), &tokens);
         let context_popover = self.workbench.context_inspector_open.then(|| {
             let close_h = weak.clone();
             let compact_h = weak.clone();
@@ -3145,6 +3278,7 @@ impl Render for QuenchApp {
             .child(top_bar)
             .child(body_row)
             .children(context_popover)
+            .children(plans_panel)
             .children(search_modal)
             .children(shortcuts_overlay)
             .children(settings_panel)
