@@ -26,8 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory disappeared. Registry failures never block a session.
 - **Orphan worktree recovery** — after a restart the sidebar lists the `worktrees.json` entries that no
   session owns any more. *Recover* rebuilds a session on the existing checkout (and re-registers it),
-  *Remove* deletes the checkout and its registry record, and a checkout with uncommitted changes needs a
-  second, forced confirmation before it is discarded.
+  *Clean* deletes the checkout, its registry record and its `quench/` branch, and a checkout with uncommitted
+  changes needs a second, forced confirmation before it is discarded.
 - **Project overview document** — `docs/PROJECT_OVERVIEW.zh-CN.md`, a Chinese end-to-end walkthrough of
   the system prompt verbatim, tool contracts, runtime state machine, approval model, JSONL persistence,
   worktree isolation, desktop threading model, and the i18n design.
@@ -88,6 +88,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   English** in a Chinese shell; all now localize at event or render time.
 - **Composer overlays**: the permission menu ignored `Esc`, the toolbar hard-clipped in narrow layouts
   (`COMPOSER_COMPACT_WIDTH`), and busy-time prompts now queue and auto-drain instead of being dropped.
+- **Orphan worktree recovery dispatched against the wrong workspace** — the sidebar listing was computed
+  for the launch workspace, but its buttons sent the active session's workspace, so the bridge answered
+  `worktree … is not registered`. `OrphanWorktreesListed` now carries the workspace it was computed for,
+  and the UI dispatches against that.
+- **`LoadSettings` wiped the launch workspace** — `apply_settings_to_base` rebuilt the config with
+  `to_agent_config(PathBuf::new())`, so later orphan and git probes resolved against the process directory
+  and new sessions were created with an empty `primary_workspace`. The base workspace is now preserved.
 
 ## [0.1.0] - 2026-12-11
 
