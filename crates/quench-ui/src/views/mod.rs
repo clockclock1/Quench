@@ -13,6 +13,7 @@
 //! | [`context_popover`]   | compact top-right context budget inspector & Compact trigger     |
 //! | [`worktree_drawer`]   | 360px right Worktree diff/merge & session-touched Files drawer   |
 //! | [`worktree_panel`]    | compatibility facade re-exporting worktree diff/merge helpers    |
+//! | [`shortcuts_overlay`]  | `F1` keyboard-shortcut cheat sheet overlay                        |
 //!
 //! Every render function consumes [`ThemeTokens`] from [`crate::theme`] and a plain snapshot of
 //! [`crate::state::AppState`] / [`crate::state::WorkbenchState`], reporting intents back to
@@ -23,6 +24,7 @@ pub mod composer;
 pub mod context_popover;
 pub mod search_modal;
 pub mod settings;
+pub mod shortcuts_overlay;
 pub mod sidebar;
 pub mod timeline;
 pub mod todo_strip;

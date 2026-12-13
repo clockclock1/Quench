@@ -12,6 +12,7 @@ pub mod instructions;
 pub mod llm;
 pub mod mcp;
 pub mod modes;
+pub mod paths;
 pub mod plans;
 pub mod runtime;
 pub mod session;
@@ -52,6 +53,9 @@ pub use modes::{
     DEFAULT_MODES, ModeDefinition, ModeSource, default_modes_dir, load_modes, load_modes_in,
     parse_mode, workspace_modes_dir,
 };
+pub use paths::{
+    PORTABLE_DATA_DIR, PORTABLE_MARKER, data_root, platform_data_root, portable_data_root,
+};
 pub use plans::{
     MAX_PLAN_BYTES, PLAN_EXTENSION, PLANS_SUBDIR, PlanArtifact, plan_document, plan_filename,
     sanitize_segment, save_plan,
@@ -59,8 +63,8 @@ pub use plans::{
 pub use quench_tools::{
     DiffPreview, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS, McpServerConfig,
     OutputStream, Plugin, PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME, SkillTool,
-    TodoItem, TodoStatus, ToolRegistry, WorkspaceRoot, builtin_registry, default_plugins_dir,
-    render_todo_list,
+    TodoItem, TodoStatus, ToolRegistry, WorkspacePreview, WorkspaceRoot, builtin_registry,
+    computer_tools, default_plugins_dir, render_todo_list,
 };
 pub use runtime::{AgentHandle, AgentRuntime, SessionPersistence};
 pub use session::{
@@ -88,4 +92,15 @@ pub fn list_workspace_files(workspace: &std::path::Path, query: &str, limit: usi
         return Vec::new();
     };
     quench_tools::list_workspace_files(&root, query, limit)
+}
+
+/// Reads one sandboxed workspace file for the read-only preview panel.
+///
+/// The path is validated against `workspace`; escaping paths surface as [`CoreError`].
+pub fn read_workspace_preview(
+    workspace: &std::path::Path,
+    path: &str,
+) -> Result<quench_tools::WorkspacePreview, CoreError> {
+    let root = quench_tools::WorkspaceRoot::new(workspace)?;
+    Ok(quench_tools::read_workspace_preview(&root, path)?)
 }

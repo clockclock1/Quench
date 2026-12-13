@@ -200,6 +200,136 @@ fn rank_path<'a>(needle: &str, path: &'a str) -> (u8, usize, &'a str) {
     (tier, path.len(), path)
 }
 
+/// Largest body the read-only work panel loads; longer files are truncated.
+pub const WORKSPACE_PREVIEW_MAX_BYTES: usize = 192 * 1024;
+
+/// Largest image handed to the panel as bytes; bigger assets are summarised instead.
+pub const WORKSPACE_PREVIEW_MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// One workspace file resolved for the read-only preview panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspacePreview {
+    /// UTF-8 text, capped at [`WORKSPACE_PREVIEW_MAX_BYTES`].
+    Text {
+        /// Workspace-relative path.
+        path: String,
+        /// Decoded body, cut on a char boundary when `truncated`.
+        content: String,
+        /// Whether the body was cut short.
+        truncated: bool,
+        /// Size of the file on disk.
+        bytes: usize,
+    },
+    /// Image bytes the GUI turns into a data URL.
+    Image {
+        /// Workspace-relative path.
+        path: String,
+        /// Inferred MIME type.
+        mime: String,
+        /// Raw file bytes.
+        bytes: Vec<u8>,
+    },
+    /// Anything the panel only summarises (binary file or oversized image).
+    Binary {
+        /// Workspace-relative path.
+        path: String,
+        /// Size of the file on disk.
+        bytes: usize,
+    },
+}
+
+impl WorkspacePreview {
+    /// Workspace-relative path of the previewed file.
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Text { path, .. } | Self::Image { path, .. } | Self::Binary { path, .. } => path,
+        }
+    }
+}
+
+/// Infers the preview MIME type from a file extension.
+pub fn preview_image_mime(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+/// Reads one sandboxed workspace file for the read-only preview panel.
+///
+/// The path is validated through [`WorkspaceRoot::resolve_existing`], so symlinked or
+/// `..`-escaping paths never reach the panel.
+pub fn read_workspace_preview(
+    workspace: &WorkspaceRoot,
+    relative: &str,
+) -> Result<WorkspacePreview, ToolError> {
+    let resolved = workspace.resolve_existing(Path::new(relative))?;
+    let metadata = std::fs::metadata(&resolved).map_err(|source| ToolError::Io {
+        path: resolved.display().to_string(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(ToolError::InvalidInput(format!(
+            "{} is not a file",
+            relative.trim()
+        )));
+    }
+    let bytes = std::fs::read(&resolved).map_err(|source| ToolError::Io {
+        path: resolved.display().to_string(),
+        source,
+    })?;
+    let display = workspace.display_path(&resolved);
+    let size = bytes.len();
+
+    if let Some(mime) = preview_image_mime(&display) {
+        if size <= WORKSPACE_PREVIEW_MAX_IMAGE_BYTES {
+            return Ok(WorkspacePreview::Image {
+                path: display,
+                mime: mime.to_string(),
+                bytes,
+            });
+        }
+        return Ok(WorkspacePreview::Binary {
+            path: display,
+            bytes: size,
+        });
+    }
+
+    match String::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => {
+            let truncated = text.len() > WORKSPACE_PREVIEW_MAX_BYTES;
+            Ok(WorkspacePreview::Text {
+                path: display,
+                content: clamp_preview_text(text),
+                truncated,
+                bytes: size,
+            })
+        }
+        _ => Ok(WorkspacePreview::Binary {
+            path: display,
+            bytes: size,
+        }),
+    }
+}
+
+fn clamp_preview_text(text: String) -> String {
+    if text.len() <= WORKSPACE_PREVIEW_MAX_BYTES {
+        return text;
+    }
+    let mut end = WORKSPACE_PREVIEW_MAX_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +381,65 @@ mod tests {
 
         let capped = list_workspace_files(&root, "", 2);
         assert_eq!(capped.len(), 2);
+    }
+
+    #[test]
+    fn read_workspace_preview_classifies_text_images_and_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn hi() {}\n").unwrap();
+        std::fs::write(dir.path().join("logo.png"), [0x89, b'P', b'N', b'G', 0x00]).unwrap();
+        std::fs::write(dir.path().join("blob.bin"), [0xff, 0xfe, 0x00]).unwrap();
+        let root = WorkspaceRoot::new(dir.path()).unwrap();
+
+        match read_workspace_preview(&root, "src/lib.rs").unwrap() {
+            WorkspacePreview::Text {
+                path,
+                content,
+                truncated,
+                bytes,
+            } => {
+                assert_eq!(path, "src/lib.rs");
+                assert_eq!(content, "pub fn hi() {}\n");
+                assert!(!truncated);
+                assert_eq!(bytes, 15);
+            }
+            other => panic!("expected text preview, got {other:?}"),
+        }
+
+        match read_workspace_preview(&root, "logo.png").unwrap() {
+            WorkspacePreview::Image { path, mime, bytes } => {
+                assert_eq!(path, "logo.png");
+                assert_eq!(mime, "image/png");
+                assert_eq!(bytes.len(), 5);
+            }
+            other => panic!("expected image preview, got {other:?}"),
+        }
+
+        assert!(matches!(
+            read_workspace_preview(&root, "blob.bin").unwrap(),
+            WorkspacePreview::Binary { bytes: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn read_workspace_preview_rejects_paths_outside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(dir.path().join("escape.txt"), "outside\n").unwrap();
+        let root = WorkspaceRoot::new(&workspace).unwrap();
+        assert!(matches!(
+            read_workspace_preview(&root, "../escape.txt"),
+            Err(ToolError::PathEscape { .. })
+        ));
+    }
+
+    #[test]
+    fn oversized_text_previews_are_cut_on_a_char_boundary() {
+        let unit = "汉字".repeat(WORKSPACE_PREVIEW_MAX_BYTES);
+        let clamped = clamp_preview_text(unit);
+        assert!(clamped.len() <= WORKSPACE_PREVIEW_MAX_BYTES);
+        assert!(clamped.ends_with('字'));
     }
 }

@@ -157,6 +157,7 @@ pub fn render(
                 active: active.as_ref() == Some(&meta.id),
                 hovered: hovered.as_ref() == Some(&meta.id),
                 pinned: true,
+                worker: meta.parent_session_id.is_some(),
                 status: workbench.session_status(&meta.id),
                 renaming: renaming.as_ref() == Some(&meta.id),
                 dirty: dirty
@@ -182,6 +183,7 @@ pub fn render(
                 active: active.as_ref() == Some(&meta.id),
                 hovered: hovered.as_ref() == Some(&meta.id),
                 pinned: false,
+                worker: meta.parent_session_id.is_some(),
                 status: workbench.session_status(&meta.id),
                 renaming: renaming.as_ref() == Some(&meta.id),
                 dirty: dirty
@@ -376,6 +378,7 @@ struct RowView {
     active: bool,
     hovered: bool,
     pinned: bool,
+    worker: bool,
     status: SidebarStatus,
     renaming: bool,
     dirty: Option<DirtyDeletePrompt>,
@@ -396,6 +399,7 @@ fn session_row(
         status,
         renaming,
         dirty,
+        worker,
     } = row_view;
     let id = meta.id.clone();
 
@@ -434,7 +438,8 @@ fn session_row(
         .gap(px(8.0))
         .w_full()
         .h(px(SESSION_ROW_HEIGHT))
-        .px(px(10.0))
+        .pl(px(if worker { 24.0 } else { 10.0 }))
+        .pr(px(10.0))
         .overflow_hidden()
         .children(status_dot(status, tokens));
 
@@ -475,6 +480,17 @@ fn session_row(
         } else {
             tokens.text_secondary
         };
+        if worker {
+            line = line.child(
+                Label::new(t(locale, TextKey::WorkerBadge))
+                    .id(SharedString::from(format!(
+                        "sidebar-worker-{}",
+                        meta.id.as_str()
+                    )))
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted),
+            );
+        }
         line = line.child(
             div().flex_1().min_w(px(0.0)).overflow_hidden().child(
                 Label::new(SharedString::from(crate::i18n::session_title(

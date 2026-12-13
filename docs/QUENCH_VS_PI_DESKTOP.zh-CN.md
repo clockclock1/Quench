@@ -32,7 +32,7 @@
 |---|---|---|---|
 | 内置工具集 | 11 个（`ask` / `read_file` / `edit_file` / `write_file` / `grep_search` / `glob` / `run_command` / `todo` / `web_fetch` / `skill` / `task`）+ MCP 动态工具 `mcp_<server>_<tool>` | `Read` / `Glob` / `Grep` / `Write` / `Edit` / `Bash` / `Ask` / `Skill` / `Task` / `Todo` / `WebSearch` / `BrowserPreview` / `ComputerUse` + MCP + 插件工具 | 小（缺 `WebSearch` / `BrowserPreview` / `ComputerUse`） |
 | 智能体模式 | Agent / Plan / Goal + `~/.quench/modes/*.md` 与 `<ws>/.quench/modes/*.md` 自定义模式（两级合并，`read-only` / `max-steps` front matter） | Agent / Plan / Goal（**用户可自定义 `~/.pi/modes/*.md` YAML 模式**，最多 32 个） | 小 |
-| 多智能体 | ✅ Subagent（`task` 工具，独立上下文 / 有界步数 / 超时 / 进度上报，不支持嵌套） | ✅ Subagent（`Task` 工具）+ Session Orchestrator（Worker 会话）+ 子代理间消息 / 可恢复委托 | 中 |
+| 多智能体 | ✅ Subagent（`task` 工具，独立上下文 / 有界步数 / 超时 / 进度上报；一次 `task` 可 fan-out 多个子任务，每个 job 落成独立 **worker 会话**，在侧栏缩进挂到父会话下并带 `task` 徽标） | ✅ Subagent（`Task` 工具）+ Session Orchestrator（Worker 会话）+ 子代理间消息 / 可恢复委托 | 小–中 |
 | 插件系统 | ✅ **声明式插件**（`~/.quench/plugins` 与 `<ws>/.quench/plugins` 两级合并、`plugin.json` manifest、Skill 正文懒加载、目录注入预算 24 KiB、路径逃逸防护、坏 manifest 只跳过自身）；❌ 不执行 JS、无市场 / 主题 / 面板 / 后台服务 | ✅ 完整（Manifest / `.piplug` / 市场 / Skills / MCP / 主题 / 面板 / 后台服务 / 消息总线 / 权限矩阵） | 中（有意不做可执行插件：无 Electron 宿主，能跑的插件就是漏洞） |
 | MCP | ✅ stdio MCP（JSON-RPC 2.0、`initialize` / `tools/list` / `tools/call`、按服务器隔离失败、每次调用强制审批、**JSON 配置编辑 UI + 配置变更热重连**） | ✅ 本地 + 远程 MCP、MCP Market、OAuth、非回环 HTTP | 中（缺远程 / OAuth / 市场） |
 | 会话 | 多会话 + JSONL 持久化 + 并发 Turn + 归档 + Fork + 全文搜索 + 导入 Claude Code / Codex / OpenCode / Pi 历史 | SQLite（含 20+ 迁移）+ 项目分组 / 归档 / 置顶 / Fork / 分支归档 / 全文搜索 / 跨会话协作 | 中 |
@@ -41,14 +41,14 @@
 | 权限 | 3 档（Ask / AcceptEdits / Auto），三类决策含**本会话内允许**（按工具名）+ `/revoke` 撤销 | Ask / AcceptEdits / Auto + `allow-once` / `allow-session`（按工具名）/ `deny` + Plan/Goal 审批边界 + 轮次权限上限 + 可信扩展 | 小 |
 | 上下文压缩 | ✅ 自动 + 手动，保护 tool_call 配对，分块摘要（24 条/块），摘要失败回退硬裁剪，JSONL checkpoint | ✅ 更精细：turn-boundary checkpoint、chunked summary、失败回退最近窗口、Codex 对齐、不可察觉后台压缩 | 小 |
 | 重试 | ✅ 8 次指数退避 + 抖动，408/409/425/429/529/5xx，`Retry-After`（秒 + HTTP-date），120s 流空闲看门狗 | ✅ 10 次重试 + 同轮限流重试 + 传输层重建 + 进度状态 + idle watchdog | 小 |
-| i18n | 5 语言（EN / 简中 / 繁中 / 日 / 韩），214 键，**跟随系统自动检测**，`t()` 编译期穷尽 | 8+ 语言（含 pt-BR、韩、繁体、**可用语言注册表与选择器**） | 小（缺 pt-BR / es / fr 等） |
-| 桌面端平台 | Windows + Linux 发布；macOS 仅在 CI/README 声称 | macOS（ARM / Intel）+ Windows（含 **portable exe**）+ Linux（x64 / arm64）、**签名 + 公证 DMG、自动更新器、托盘常驻、单实例、窗口 snap、保留原生宽度** | 大 |
+| i18n | 5 语言（EN / 简中 / 繁中 / 日 / 韩），230 键，**跟随系统自动检测**，`t()` 编译期穷尽 | 8+ 语言（含 pt-BR、韩、繁体、**可用语言注册表与选择器**） | 小（缺 pt-BR / es / fr 等） |
+| 桌面端平台 | Windows + Linux 发布；macOS 仅在 CI / README 声称；**便携模式**（exe 旁 `portable.txt` 让 settings 与 sessions 共用可搬迁数据根）+ release 统一 `SHA256SUMS.txt`；无签名 / 无更新器 | macOS（ARM / Intel）+ Windows（含 **portable exe**）+ Linux（x64 / arm64）、**签名 + 公证 DMG、自动更新器、托盘常驻、单实例、窗口 snap、保留原生宽度** | 大 |
 | 远程 / 移动 | ❌ 无 | ✅ LAN WebUI（二维码配对 + 6 位码、权限对齐、附件）、Remote Host（SSH bootstrap / 密码认证 / 版本对齐）、RACP WS 传输 | **缺失** |
 | 语音 | ❌ 无 | ✅ Live Voice（实时语音、语音回答 AskTool、停靠小部件、Web Speech） | **缺失** |
-| 计算机使用 | ❌ 无 | ✅ OS Computer Use（整桌面授权、Windows 模式 + 物理回退、UIA） | **缺失** |
+| 计算机使用 | ✅ **可选 4 工具**（`screenshot` / `click` / `type_text` / `press_key`，PowerShell 包装 + 单点转义，`AgentConfig::computer_use` 默认关闭、设置页 **Tools** 标签页开启、继承给子代理；无 UIA 语义树） | ✅ OS Computer Use（整桌面授权、Windows 模式 + 物理回退、UIA） | 中 |
 | 图像 | ✅ **图像输入**（Ctrl+V 粘贴 / Ctrl+Shift+A 选文件，`data:` URL 保真、6 张上限、5 MiB/张、能力门控）；❌ 图像生成 | ✅ 图像生成、模型感知图像附件、无损图像存储、SVG 输入、剪贴板图片 | 中（缺生成 / 无损存储 / SVG） |
-| 浏览器 / 工作面板 | ❌ 无 | ✅ 右侧 Work Panel（浏览器 / 文件管理器 / 插件视图 / 标签页拖拽）、gen-UI 内联可视化、Mermaid、LaTeX / Shiki | **缺失** |
-| 快捷键 / 搜索 | ✅ 命令面板（8 命令 + 会话搜索） | ✅ 全局搜索融合（34 条 ADR 涉及）、可自定义快捷键、径向菜单、插件启动器 | 中 |
+| 浏览器 / 工作面板 | ✅ 右侧抽屉内的**只读文件预览**（文本 / 图片 / 二进制，文本 192 KiB、图片 8 MiB 上限，走 `resolve_existing` 防逃逸，迟到响应按路径丢弃）；❌ 无内嵌浏览器 / 插件面板 / gen-UI / Mermaid | ✅ 右侧 Work Panel（浏览器 / 文件管理器 / 插件视图 / 标签页拖拽）、gen-UI 内联可视化、Mermaid、LaTeX / Shiki | 大（缺浏览器面板） |
+| 快捷键 / 搜索 | ✅ 命令面板（8 命令 + 会话搜索）+ **F1 快捷键速查表**（`shortcuts.rs` 用 `include_str!("app.rs")` 双向校验绑定）+ 搜索命中带 `archived` / `task` 徽标 | ✅ 全局搜索融合（34 条 ADR 涉及）、可自定义快捷键、径向菜单、插件启动器 | 中 |
 | 计划模式产物 | ✅ Plan 模式只读 + 计划产物持久化到 `<ws>/.quench/plans/*.md`（`PlanArtifactSaved` 事件 + 空计划硬错误） | ✅ Plan 草稿**持久化为产物**、Plan 历史、执行 epoch、重新打开、审批偏好记忆 | 小 |
 | 会话导入 | ✅ 导入 Claude Code / Codex / OpenCode / Pi transcript（`/import`，格式嗅探 + 重放校验） | ✅ 导入 Claude Code / Codex / OpenCode / Pi 的历史会话 | 持平 |
 | 定时任务 | ❌ 无 | ✅ Scheduled automations（日历意图、每小时、退出取消、路径级） | **缺失** |
@@ -239,7 +239,7 @@
 | 9 | **会话 fork / 项目分组 / 归档** | 数据层改动 |
 | 10 | **自动更新器 + macOS 正式产物** | 分发门槛 |
 
-**不建议追的部分**：插件市场、LAN WebUI、远程主机、语音、计算机使用、配置同步。
+**不建议追的部分**：插件市场、LAN WebUI、远程主机、语音、配置同步。（**计算机使用**已改为“可选 4 工具 + 默认关闭”，见 §7。）
 
 这些是 PI-Desktop 用来做“平台”的护城河；而 Quench 的差异化优势恰恰是**极简、可审计、架构可验证**。盲目追平台化会稀释 `AGENTS.md` 那套依赖红线的价值——那套红线正是本项目唯一无法被对手低成本复制的东西。
 
@@ -257,3 +257,21 @@
 - 本文档**只覆盖 Quench vs PI-Desktop**。与 Claude Code Desktop、DeepSeek 的对比见会话记录，未收录于此。
 - PI-Desktop 仍在快速迭代（`0.25.0-beta.4`），其 ADR 数量会持续增长；重新核对时建议先看 `docs/adr/` 的新增条目。
 - 本文档是**功能面对照**，不含代码质量、性能基准与安全审计结论。
+
+---
+
+## 7. 本轮已补齐的缺口（`v0.2.x` 工作分支）
+
+| 缺口（原编号） | 本轮做法 | 验证 |
+|---|---|---|
+| 计算机使用（§1 表） | `quench-tools/src/computer.rs`：`screenshot` / `click` / `type_text` / `press_key`，复用 `run_command` 的 PowerShell 包装与单一转义器，截图落在应用数据目录；`AgentConfig::computer_use` 默认 `false`，且在 `subagent_tools = tools.clone()` 之前注册，故子代理继承 | `cargo test -p quench-tools`（转义、非法按钮、超长文本、截图路径等 15 组断言） |
+| 工作面板 / 文件预览（P1 #8、#9） | `sandbox.rs` 新增 `WorkspacePreview` + `read_workspace_preview`；抽屉 Files 页点击行即预览，尾随图标仍交系统编辑器；`PreviewState` 三态，迟到事件按路径丢弃 | 3 个 sandbox 测试（文本 / 图片 / 二进制分类、`../` 逃逸拒绝、超长 CJK 按字符边界截断）+ 3 个 state 测试 |
+| 多智能体编排（P0 #2） | worker 会话不再隐藏：`filtered_ordered_sessions` 按父位置稳定嵌套，行首缩进 24 px 并带 `task` 徽标 | `worker_sessions_are_listed_under_their_parent` |
+| 快捷键 / 搜索（§1 表） | `shortcuts.rs`（`include_str!("app.rs")` 双向校验绑定 + `pretty_keystroke`）+ `views/shortcuts_overlay.rs` + `F1` 触发；搜索面板命中追加 `archived` / `task` 徽标 | 6 个 `shortcuts` 测试 + `every_text_key_is_localized_in_every_locale` |
+| 桌面端平台（§1 表） | 便携模式：`paths::data_root()` + exe 旁 `portable.txt` marker（settings 与 sessions 钉在同一数据根）+ `release.yml` 统一生成 `SHA256SUMS.txt` | `both_default_stores_agree_on_one_data_root` 在内 5 个 `paths` 测试 |
+
+**仍然保留的缺口**（有意不做，或与当前架构冲突）：
+
+- **内嵌浏览器面板**：GPUI 无法内嵌 Chromium WebView，引入 CDP 依赖会破坏“零 GUI 污染内核”的依赖红线。
+- **整桌面 UIA 授权、远程主机、LAN WebUI、语音**：属平台化能力，与 `AGENTS.md` 的极简取向冲突。
+- **自动更新器、代码签名 / 公证**：需要密钥与发布基建，不在功能面对齐范围内。

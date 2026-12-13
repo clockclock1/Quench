@@ -214,6 +214,24 @@ pub fn render(
                             .text_size(px(TEXT_MICRO_PX))
                             .text_color(tokens.text_muted)
                     }))
+                    .children(meta.parent_session_id.is_some().then(|| {
+                        Label::new(t(locale, TextKey::WorkerBadge))
+                            .id(SharedString::from(format!(
+                                "palette-session-worker-{}",
+                                meta.id.as_str()
+                            )))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.accent)
+                    }))
+                    .children(meta.archived.then(|| {
+                        Label::new(t(locale, TextKey::ArchivedBadge))
+                            .id(SharedString::from(format!(
+                                "palette-session-archived-{}",
+                                meta.id.as_str()
+                            )))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.status_idle)
+                    }))
                     .on_click(move |_, window, cx| {
                         if let Some(cb) = &actions_ref.select_session {
                             cb(session_id.clone(), window, cx);

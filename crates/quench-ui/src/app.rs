@@ -48,6 +48,7 @@ use crate::views::composer::{ComposerActions, ComposerIntent, ComposerProps};
 use crate::views::context_popover::ContextPopoverActions;
 use crate::views::search_modal::SearchModalActions;
 use crate::views::settings::{SettingsActions, SettingsInputs};
+use crate::views::shortcuts_overlay::ShortcutsOverlayActions;
 use crate::views::sidebar::SidebarActions;
 use crate::views::top_bar::TokenUsage;
 use crate::views::worktree_drawer::{WorktreePanelActions, WorktreePanelView};
@@ -68,7 +69,9 @@ actions!(
         /// Ctrl+V inside the composer: attach a clipboard image when there is one.
         PasteImage,
         /// Ctrl+Shift+A: pick image files and attach them as vision input.
-        AttachImage
+        AttachImage,
+        /// F1: show the keyboard-shortcut cheat sheet.
+        ToggleShortcuts
     ]
 );
 
@@ -194,6 +197,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-n", NewChat, None),
         KeyBinding::new("ctrl-,", ToggleSettings, None),
+        KeyBinding::new("f1", ToggleShortcuts, None),
         KeyBinding::new("ctrl-shift-a", AttachImage, Some("QuenchComposer")),
         KeyBinding::new("ctrl-v", PasteImage, Some("QuenchComposer")),
     ]);
@@ -1231,6 +1235,11 @@ impl QuenchApp {
 
     /// Handles `Esc`: dismisses modal overlays/popovers first, otherwise cancels the active turn.
     fn on_escape_action(&mut self, cx: &mut Context<Self>) {
+        if self.workbench.shortcuts_open {
+            self.workbench.close_shortcuts();
+            cx.notify();
+            return;
+        }
         if self.workbench.settings_open {
             self.workbench.settings_open = false;
             cx.notify();
@@ -1587,6 +1596,17 @@ impl QuenchApp {
         cx.notify();
     }
 
+    /// Turns the opt-in screen-control tools on or off and persists the choice.
+    ///
+    /// The bridge registers those tools while spawning a session, so a running
+    /// conversation keeps its previous tool set until a new session starts.
+    fn set_computer_use(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.workbench.set_computer_use(enabled);
+        let settings = self.workbench.settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
     /// Switches the active Settings modal section tab.
     fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.workbench.set_settings_tab(tab);
@@ -1779,6 +1799,19 @@ impl QuenchApp {
     fn open_in_editor(&mut self, raw_path: &str, line: Option<u32>, cx: &mut Context<Self>) {
         let path = self.workbench.resolve_editor_path(raw_path);
         self.dispatch(BridgeCommand::OpenInEditor { path, line }, cx);
+    }
+
+    /// Loads one workspace file into the read-only drawer preview.
+    fn open_preview(&mut self, path: &str, cx: &mut Context<Self>) {
+        let command = self.workbench.open_preview(path.to_string());
+        self.dispatch(command, cx);
+        cx.notify();
+    }
+
+    /// Drops the drawer preview and returns to the touched-file list.
+    fn close_preview(&mut self, cx: &mut Context<Self>) {
+        self.workbench.close_preview();
+        cx.notify();
     }
 
     fn toggle_timeline_item(&mut self, key: TimelineToggleKey, cx: &mut Context<Self>) {
@@ -2292,6 +2325,12 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| app.set_reading_scale(scale, cx));
                 }
             })),
+            set_computer_use: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |enabled: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.set_computer_use(enabled, cx));
+                }
+            })),
             save: Some(callback(weak.clone(), |app, window, cx| {
                 app.save_settings(window, cx);
             })),
@@ -2384,11 +2423,21 @@ impl QuenchApp {
                 let workspace = app.workbench.active_workspace_path();
                 app.create_session(workspace, true, cx);
             })),
-            open_editor: Some(std::rc::Rc::new(
+            open_editor: Some(std::rc::Rc::new({
+                let weak = weak.clone();
                 move |path: String, line: Option<u32>, _window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| app.open_in_editor(&path, line, cx));
-                },
-            )),
+                }
+            })),
+            preview_file: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |path: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.open_preview(&path, cx));
+                }
+            })),
+            close_preview: Some(callback(weak.clone(), |app, _window, cx| {
+                app.close_preview(cx);
+            })),
         }
     }
 
@@ -2433,6 +2482,38 @@ impl QuenchApp {
         )
     }
 
+    /// Toggles the `F1` keyboard-shortcut cheat sheet.
+    fn toggle_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.workbench.toggle_shortcuts();
+        cx.notify();
+    }
+
+    /// The keyboard-shortcut cheat sheet, rendered only while it is open.
+    fn render_shortcuts_overlay(
+        &self,
+        weak: WeakEntity<Self>,
+        tokens: &ThemeTokens,
+    ) -> Option<gpui_kit::AnyElement> {
+        if !self.workbench.shortcuts_open {
+            return None;
+        }
+        let close_h = weak;
+        Some(
+            crate::views::shortcuts_overlay::render(
+                &self.workbench,
+                ShortcutsOverlayActions {
+                    close: Some(std::rc::Rc::new(move |_, cx| {
+                        let _ = close_h.update(cx, |app, cx| {
+                            app.workbench.close_shortcuts();
+                            cx.notify();
+                        });
+                    })),
+                },
+                tokens,
+            )
+            .into_any_element(),
+        )
+    }
     /// The settings overlay, rendered only while it is open.
     fn render_settings(
         &self,
@@ -2452,6 +2533,7 @@ impl QuenchApp {
                 self.workbench.theme_mode,
                 self.workbench.language_setting,
                 self.workbench.font_scale,
+                self.workbench.settings.computer_use,
                 &self.workbench.connection_test,
                 self.workbench.active_context_window_tokens,
                 self.workbench.active_auto_compact_ratio,
@@ -2506,6 +2588,8 @@ impl QuenchApp {
                 self.workbench.worktree_available,
                 worktree_view,
                 &touched,
+                self.workbench.preview_path.clone(),
+                self.workbench.preview.clone(),
                 self.commit_message_input.clone(),
                 self.worktree_actions(weak),
                 tokens,
@@ -2710,6 +2794,7 @@ impl Render for QuenchApp {
         });
 
         let settings_panel = self.render_settings(weak.clone(), &tokens);
+        let shortcuts_overlay = self.render_shortcuts_overlay(weak.clone(), &tokens);
         let search_modal = self.render_search_modal(weak.clone(), &tokens);
         let worktree_panel = self.render_worktree_panel(weak.clone(), &tokens);
         let context_popover = self.workbench.context_inspector_open.then(|| {
@@ -2933,6 +3018,7 @@ impl Render for QuenchApp {
         let settings_h = weak.clone();
         let drawer_h = weak.clone();
         let paste_h = weak.clone();
+        let shortcuts_h = weak.clone();
         let attach_h = weak;
         div()
             .id("quench-root")
@@ -2969,6 +3055,9 @@ impl Render for QuenchApp {
             .on_action(move |_: &AttachImage, _window, cx| {
                 let _ = attach_h.update(cx, |app, cx| app.attach_image_from_dialog(cx));
             })
+            .on_action(move |_: &ToggleShortcuts, _window, cx| {
+                let _ = shortcuts_h.update(cx, |app, cx| app.toggle_shortcuts(cx));
+            })
             .relative()
             .flex()
             .flex_col()
@@ -2979,6 +3068,7 @@ impl Render for QuenchApp {
             .child(body_row)
             .children(context_popover)
             .children(search_modal)
+            .children(shortcuts_overlay)
             .children(settings_panel)
     }
 }

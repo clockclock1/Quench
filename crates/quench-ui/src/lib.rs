@@ -14,13 +14,14 @@ pub mod attachments;
 pub mod bridge;
 pub mod i18n;
 pub mod icons;
+pub mod shortcuts;
 pub mod state;
 pub mod theme;
 pub mod views;
 
 pub use app::{
-    CancelTurn, NewChat, QuenchApp, ToggleDrawer, ToggleSearch, ToggleSettings, ToggleSidebar,
-    WINDOW_HEIGHT, WINDOW_TITLE, WINDOW_WIDTH, init, window_options,
+    CancelTurn, NewChat, QuenchApp, ToggleDrawer, ToggleSearch, ToggleSettings, ToggleShortcuts,
+    ToggleSidebar, WINDOW_HEIGHT, WINDOW_TITLE, WINDOW_WIDTH, init, window_options,
 };
 pub use bridge::{BridgeCommand, BridgeEvent, RUNTIME_THREAD_NAME, TokioAgentBridge};
 pub use i18n::{LanguageSetting, Locale, TextKey, detect_system_locale, t};

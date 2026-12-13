@@ -32,6 +32,9 @@ Quench 是一个采用原生 Rust 打造的桌面编程 Agent，在架构上严�
 - **纯 Rust JSONL 会话持久化（`FileSessionStore`）**：采用单会话 `.jsonl` 追加日志 + 原子写入的 `index.json`（零 SQLite C 编译依赖），增量记录消息、工具调用、审批结论、Token 用量与错误；重启后完整恢复历史会话列表、LLM `Conversation` 上下文与 UI 时间线。
 - **两阶段人工审批与全链路取消**：`edit_file` / `write_file` 遵循 `prepare` → `execute` 两阶段契约并做 `base_sha256` TOCTOU 防护；每轮 Turn 持有独立 `CancellationToken`，取消时立即中断 SSE 流、审批挂起并清理整棵子进程树（Windows `taskkill /T /F`，Unix `killpg`）。
 - **Windows 原生适配与思考模型兼容**：`edit_file` 匹配自动兼容 LF/CRLF 并保留原文件换行风格；`run_command` 在 Windows 显式走 UTF-8 PowerShell 并使用 `from_utf8_lossy` 解码；SSE 客户端兼容增量 `tool_calls`、`delta.reasoning_content` 与空响应自动重试。
+- **可选计算机使用与只读文件预览**：`quench-tools` 新增 `computer.rs`（`screenshot` / `click` / `type_text` / `press_key`，PowerShell 单点转义，`computer_use` 默认关闭）与 `WorkspacePreview`（`read_workspace_preview` 走 `resolve_existing` 防逃逸，文本上限 192 KiB、图片 8 MiB）；桌面端右侧抽屉的 **Files** 页点击文件即就地预览（文本 / 图片 / 二进制），尾随图标仍交系统编辑器，迟到的预览响应按路径丢弃。
+- **worker 会话嵌套与 `F1` 快捷键速查表**：`task` fan-out 派生的子会话不再隐藏，而是缩进挂在父会话下并带 `task` 徽标；搜索面板命中同时标注 `archived` / `task`。`shortcuts.rs` 用 `include_str!("app.rs")` 对快捷键表与真实绑定做双向校验，`F1` 打开速查表浮层。
+- **便携模式与发布校验和**：在可执行文件旁放置 `portable.txt` 即让 `settings` 与 `sessions` 共用同一可搬迁数据根（单测钉死两者同源）；`release.yml` 在 `release` job 统一生成 `SHA256SUMS.txt`。
 - **内置无头实战评测与自动发布 CI**：`quench-eval` 提供 10 道纯 `std` Rust 实战评测题与评分报告；推送 `v*` 标签自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml) 构建并发布 Windows / Linux 二进制产物。
 
 ---
@@ -151,6 +154,8 @@ cargo run -p quench-cli -- --workspace . --max-steps 20
 | `write_file` | `NeedsDiffApproval` | 支持新建文件（自动创建父目录）或覆写文本文件；审批前展示 Unified Diff 预览 |
 | `grep_search` | 直接执行 | 基于 `ignore::WalkBuilder` 遵守 `.gitignore` 过滤（`follow_links(false)`）；上限 200 条 / 64 KiB 截断保护 |
 | `run_command` | `NeedsExecutionApproval` | Windows 走 UTF-8 PowerShell，Unix 走 `sh -c`；原始字节 `from_utf8_lossy` 解码；50ms/4 KiB 流式合并输出；60s 默认超时并清理整棵进程树 |
+
+> **可选计算机使用工具**（`AgentConfig::computer_use`，默认**关闭**，在 **Settings → Tools** 标签页开启并对新会话生效、子代理继承）：`screenshot` / `click` / `type_text` / `press_key` 复用 `run_command` 的 PowerShell 包装与单一参数转义器，截图写入应用数据目录下的 `screenshots/`，审批策略为 `NeedsExecutionApproval`。
 
 ---
 

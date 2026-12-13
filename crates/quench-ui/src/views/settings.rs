@@ -218,6 +218,7 @@ type TabHandler = Rc<dyn Fn(SettingsTab, &mut Window, &mut App)>;
 type ThemeHandler = Rc<dyn Fn(UiThemeMode, &mut Window, &mut App)>;
 type LanguageHandler = Rc<dyn Fn(LanguageSetting, &mut Window, &mut App)>;
 type FontScaleHandler = Rc<dyn Fn(FontScale, &mut Window, &mut App)>;
+type BoolHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 /// Intents emitted by the Settings modal.
 #[derive(Clone, Default)]
@@ -232,6 +233,8 @@ pub struct SettingsActions {
     pub set_language: Option<LanguageHandler>,
     /// Switches timeline reading text scale (`Compact` / `Default` / `Comfortable`).
     pub set_font_scale: Option<FontScaleHandler>,
+    /// Toggles the opt-in screen-control tools.
+    pub set_computer_use: Option<BoolHandler>,
     /// Saves the edited settings through the bridge.
     pub save: Option<Handler>,
     /// Probes the profile on screen.
@@ -268,6 +271,7 @@ fn tab_label(locale: Locale, tab: SettingsTab) -> &'static str {
         SettingsTab::Appearance => t(locale, TextKey::TabAppearance),
         SettingsTab::Editor => t(locale, TextKey::TabEditor),
         SettingsTab::Shortcuts => t(locale, TextKey::TabShortcuts),
+        SettingsTab::Tools => t(locale, TextKey::TabTools),
     }
 }
 
@@ -308,6 +312,7 @@ pub fn render(
     theme_mode: UiThemeMode,
     language_setting: LanguageSetting,
     font_scale: FontScale,
+    computer_use: bool,
     connection: &ConnectionTestState,
     context_window_tokens: u32,
     auto_compact_ratio: f32,
@@ -327,6 +332,7 @@ pub fn render(
         SettingsTab::Appearance,
         SettingsTab::Editor,
         SettingsTab::Shortcuts,
+        SettingsTab::Tools,
     ];
     let mut nav = div()
         .flex()
@@ -394,6 +400,9 @@ pub fn render(
             render_editor_tab(locale, &inputs, &actions, tokens).into_any_element()
         }
         SettingsTab::Shortcuts => render_shortcuts_tab(locale, tokens).into_any_element(),
+        SettingsTab::Tools => {
+            render_tools_tab(locale, computer_use, &actions, tokens).into_any_element()
+        }
     };
 
     div()
@@ -1126,6 +1135,92 @@ fn render_shortcuts_tab(locale: Locale, tokens: &ThemeTokens) -> impl IntoElemen
                 .text_color(tokens.text_primary),
         )
         .child(list)
+}
+
+fn render_tools_tab(
+    locale: Locale,
+    computer_use: bool,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let mut chips = div().flex().flex_row().gap(px(6.0));
+    for (enabled, key) in [
+        (true, TextKey::ComputerUseOn),
+        (false, TextKey::ComputerUseOff),
+    ] {
+        let selected = enabled == computer_use;
+        let actions_ref = actions.clone();
+        let hover_bg = tokens.hover;
+        let bg = if selected {
+            tokens.active
+        } else {
+            tokens.surface_deep
+        };
+        let border = if selected {
+            tokens.accent
+        } else {
+            tokens.border
+        };
+        chips = chips.child(
+            div()
+                .id(SharedString::from(format!("settings-computer-{enabled}")))
+                .flex()
+                .items_center()
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(PILL_RADIUS))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &actions_ref.set_computer_use {
+                        cb(enabled, window, cx);
+                    }
+                })
+                .child(
+                    Label::new(t(locale, key))
+                        .id(SharedString::from(format!(
+                            "settings-computer-label-{enabled}"
+                        )))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(if selected {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        }),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .p(px(12.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface_deep)
+                .child(
+                    Label::new(t(locale, TextKey::ComputerUseLabel))
+                        .id("settings-computer-use-label")
+                        .text_size(px(TEXT_UI_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(chips),
+        )
+        .child(
+            Label::new(t(locale, TextKey::ComputerUseHint))
+                .id("settings-computer-use-hint")
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
+        )
 }
 
 fn field(

@@ -142,6 +142,13 @@ pub enum BridgeCommand {
         /// Substring query typed after `@`.
         query: String,
     },
+    /// Load one workspace file for the read-only work-panel preview.
+    PreviewWorkspaceFile {
+        /// Sandbox root the path is validated against.
+        workspace: PathBuf,
+        /// Workspace-relative path.
+        path: String,
+    },
     /// Open a file in the user's editor; never blocks the UI.
     OpenInEditor {
         /// File to open.
@@ -288,6 +295,15 @@ pub enum BridgeEvent {
         query: String,
         /// Matching relative paths inside `workspace`.
         files: Vec<String>,
+    },
+    /// Result of [`BridgeCommand::PreviewWorkspaceFile`].
+    WorkspaceFilePreviewed {
+        /// Workspace-relative path that was requested.
+        path: String,
+        /// Loaded preview, or `None` when the file could not be read.
+        preview: Option<quench_core::WorkspacePreview>,
+        /// Human-readable failure when the file could not be read.
+        error: Option<String>,
     },
     /// A background failure that is not tied to an agent turn.
     Error {
@@ -649,6 +665,24 @@ impl Worker {
                     files,
                 });
             }
+            BridgeCommand::PreviewWorkspaceFile { workspace, path } => {
+                let ws = workspace.clone();
+                let lookup = path.clone();
+                let loaded = tokio::task::spawn_blocking(move || {
+                    quench_core::read_workspace_preview(&ws, &lookup)
+                })
+                .await;
+                let (preview, error) = match loaded {
+                    Ok(Ok(preview)) => (Some(preview), None),
+                    Ok(Err(failure)) => (None, Some(failure.to_string())),
+                    Err(join) => (None, Some(join.to_string())),
+                };
+                self.emit(BridgeEvent::WorkspaceFilePreviewed {
+                    path,
+                    preview,
+                    error,
+                });
+            }
             BridgeCommand::Shutdown => return ControlFlow::Stop,
         }
         ControlFlow::Continue
@@ -987,6 +1021,13 @@ impl Worker {
                 )));
             }
         }
+        // Desktop computer use is opt-in per workspace: these tools leave the sandbox and
+        // drive the real screen, so they are only registered when explicitly enabled.
+        if config.computer_use {
+            for tool in quench_core::computer_tools() {
+                tools.register(tool);
+            }
+        }
         // A sub-agent gets the same tool set minus `task` itself, so a job can never
         // recurse without bound.
         let subagent_tools = tools.clone();
@@ -1126,6 +1167,7 @@ impl Worker {
                 .with_context_window_tokens(profile.context_window_tokens)
                 .with_auto_compact_ratio(profile.auto_compact_ratio);
         }
+        self.base.computer_use = settings.computer_use;
         self.base.agent_mode = settings.agent_mode;
         self.base.permission_mode = settings.permission_mode;
         settings.needs_onboarding()

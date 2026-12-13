@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use directories::ProjectDirs;
 use quench_tools::McpServerConfig;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -167,6 +166,9 @@ pub struct AppSettings {
     /// MCP servers started with every session.
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Whether agents may drive this desktop (screenshot, click, type) instead of only files.
+    #[serde(default)]
+    pub computer_use: bool,
 }
 
 impl fmt::Debug for AppSettings {
@@ -181,6 +183,7 @@ impl fmt::Debug for AppSettings {
             .field("agent_mode", &self.agent_mode)
             .field("permission_mode", &self.permission_mode)
             .field("mcp_servers", &self.mcp_servers)
+            .field("computer_use", &self.computer_use)
             .finish()
     }
 }
@@ -329,16 +332,9 @@ impl FileSettingsStore {
         }
     }
 
-    /// Opens the store in the platform configuration directory for Quench.
+    /// Opens the store in Quench's data directory (see [`crate::paths::data_root`]).
     pub fn default_location() -> Result<Self, CoreError> {
-        let dirs = ProjectDirs::from("dev", "quench", "Quench").ok_or_else(|| {
-            CoreError::Config("could not resolve the platform configuration directory".to_string())
-        })?;
-        #[cfg(windows)]
-        let root = dirs.data_local_dir();
-        #[cfg(not(windows))]
-        let root = dirs.config_dir();
-        Ok(Self::open(root.to_path_buf()))
+        Ok(Self::open(crate::paths::data_root()?))
     }
 
     /// Returns the settings file path.
@@ -632,6 +628,7 @@ mod tests {
             agent_mode: AgentMode::Plan,
             permission_mode: PermissionMode::AcceptEdits,
             mcp_servers: vec![McpServerConfig::new("docs", "npx", ["-y", "docs-server"])],
+            computer_use: true,
         };
         store.save_settings(&settings).expect("save");
         assert!(store.path().exists());

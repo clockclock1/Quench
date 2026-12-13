@@ -1403,6 +1403,8 @@ pub enum SettingsTab {
     Editor,
     /// Keyboard shortcuts reference.
     Shortcuts,
+    /// Screen-control tools (screenshot / click / type_text / press_key) opt-in.
+    Tools,
 }
 
 impl SettingsTab {
@@ -1413,6 +1415,7 @@ impl SettingsTab {
             Self::Appearance => "Appearance",
             Self::Editor => "Editor",
             Self::Shortcuts => "Shortcuts",
+            Self::Tools => "Tools",
         }
     }
 }
@@ -1793,6 +1796,17 @@ pub fn tail_lines(text: &str, max_lines: usize) -> String {
     lines[start..].join("\n")
 }
 
+/// Load state of the read-only work-panel file preview.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreviewState {
+    /// Requested from the bridge; nothing to render yet.
+    Loading,
+    /// Loaded body, rendered by file kind.
+    Ready(quench_core::WorkspacePreview),
+    /// The file could not be read; the message is shown instead.
+    Failed(String),
+}
+
 /// Every session the workbench knows about plus the one shown in the main column.
 ///
 /// The shell owns exactly one of these. It is GPUI-free, so the multi-session rules (background
@@ -1831,6 +1845,10 @@ pub struct WorkbenchState {
     pub drawer_open: bool,
     /// Active tab inside the right drawer.
     pub drawer_tab: WorkDrawerTab,
+    /// Workspace-relative path of the file shown in the drawer preview, when open.
+    pub preview_path: Option<String>,
+    /// Load state of [`Self::preview_path`].
+    pub preview: Option<PreviewState>,
     /// Compatibility mirror: `true` when the Worktree tab is open in the drawer.
     pub worktree_panel_open: bool,
     /// Strategy used by the merge panel.
@@ -1877,6 +1895,8 @@ pub struct WorkbenchState {
     pub search_open: bool,
     /// Current query inside the Search & Command Palette modal.
     pub search_query: String,
+    /// Whether the `F1` keyboard-shortcut cheat sheet is open.
+    pub shortcuts_open: bool,
     /// Whether the top-right Context Usage Inspector popover is open.
     pub context_inspector_open: bool,
     /// Code block key currently showing a transient `Copied` badge.
@@ -1928,6 +1948,8 @@ impl WorkbenchState {
             active_auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
             drawer_open: false,
             drawer_tab: WorkDrawerTab::default(),
+            preview_path: None,
+            preview: None,
             worktree_panel_open: false,
             worktree_merge_strategy: MergeStrategy::Squash,
             worktree_auto_commit: false,
@@ -1951,6 +1973,7 @@ impl WorkbenchState {
             model_menu_open: false,
             search_open: false,
             search_query: String::new(),
+            shortcuts_open: false,
             context_inspector_open: false,
             copied_code_key: None,
             attached_files: HashMap::new(),
@@ -2051,6 +2074,14 @@ impl WorkbenchState {
     /// Updates the reading text scale used in the conversation timeline.
     pub fn set_font_scale(&mut self, scale: FontScale) {
         self.font_scale = scale;
+    }
+
+    /// Turns the opt-in screen-control tools on or off in the persisted settings.
+    ///
+    /// The bridge registers these tools when a session spawns, so the change reaches the
+    /// conversation only after a new session starts.
+    pub fn set_computer_use(&mut self, enabled: bool) {
+        self.settings.computer_use = enabled;
     }
 
     /// Selects a new agent mode and emits [`BridgeCommand::UpdateSessionModes`] for the active session.
@@ -2426,18 +2457,15 @@ impl WorkbenchState {
     ///
     /// Archived sessions are hidden unless they are the active one, so archiving the
     /// conversation you are reading never makes it disappear from under you.
+    ///
+    /// Worker sessions stay visible but are listed under their parent so one fan-out does not
+    /// scatter eight rows through the recents list.
     pub fn filtered_ordered_sessions(&self) -> (Vec<&SessionMeta>, Vec<&SessionMeta>) {
         let (pinned, recents) = self.ordered_sessions();
         let needle = self.sidebar_filter.trim().to_ascii_lowercase();
         let active = self.active_session_id.as_ref();
         let matches = |meta: &&SessionMeta| -> bool {
             if meta.archived && Some(&meta.id) != active {
-                return false;
-            }
-            // Workers belong to their parent's `task` call; listing them beside the
-            // parent would turn one fan-out into eight sidebar rows. The active one
-            // stays visible so a worker can still be opened and read.
-            if meta.parent_session_id.is_some() && Some(&meta.id) != active {
                 return false;
             }
             if needle.is_empty() {
@@ -2455,9 +2483,30 @@ impl WorkbenchState {
                     .as_deref()
                     .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
         };
+        fn nested(list: Vec<&SessionMeta>) -> Vec<&SessionMeta> {
+            // A worker session is the persisted record of one `task` call, so it is listed
+            // directly under the session that spawned it instead of in creation order.
+            let position: std::collections::HashMap<&str, usize> = list
+                .iter()
+                .enumerate()
+                .map(|(index, meta)| (meta.id.as_str(), index))
+                .collect();
+            let mut ordered = list;
+            ordered.sort_by_key(|meta| {
+                match meta
+                    .parent_session_id
+                    .as_ref()
+                    .and_then(|parent| position.get(parent.as_str()))
+                {
+                    Some(parent_index) => (*parent_index, 1u8),
+                    None => (*position.get(meta.id.as_str()).unwrap_or(&0), 0u8),
+                }
+            });
+            ordered
+        }
         (
-            pinned.into_iter().filter(matches).collect(),
-            recents.into_iter().filter(matches).collect(),
+            nested(pinned.into_iter().filter(matches).collect()),
+            nested(recents.into_iter().filter(matches).collect()),
         )
     }
 
@@ -2603,6 +2652,26 @@ impl WorkbenchState {
         self.sync_worktree_panel_flag();
     }
 
+    /// Opens the read-only preview for one workspace-relative file and asks the bridge for its body.
+    pub fn open_preview(&mut self, path: impl Into<String>) -> BridgeCommand {
+        let path = path.into();
+        self.preview_path = Some(path.clone());
+        self.preview = Some(PreviewState::Loading);
+        self.drawer_open = true;
+        self.drawer_tab = WorkDrawerTab::Files;
+        self.worktree_panel_open = false;
+        BridgeCommand::PreviewWorkspaceFile {
+            workspace: self.active_workspace_path(),
+            path,
+        }
+    }
+
+    /// Drops the preview and returns the Files tab to the touched-file list.
+    pub fn close_preview(&mut self) {
+        self.preview_path = None;
+        self.preview = None;
+    }
+
     fn sync_worktree_panel_flag(&mut self) {
         let has_worktree = self
             .active_state()
@@ -2671,6 +2740,22 @@ impl WorkbenchState {
     /// Closes the Search & Command Palette modal.
     pub fn close_search(&mut self) {
         self.search_open = false;
+    }
+
+    /// Opens or closes the `F1` keyboard-shortcut cheat sheet.
+    pub fn toggle_shortcuts(&mut self) {
+        self.shortcuts_open = !self.shortcuts_open;
+        if self.shortcuts_open {
+            self.settings_open = false;
+            self.close_search();
+            self.close_context_inspector();
+            self.close_all_composer_popovers();
+        }
+    }
+
+    /// Closes the keyboard-shortcut cheat sheet.
+    pub fn close_shortcuts(&mut self) {
+        self.shortcuts_open = false;
     }
 
     /// Updates the search palette filter query.
@@ -3140,6 +3225,23 @@ impl WorkbenchState {
                 {
                     self.mention_candidates = files;
                     self.mention_selected = 0;
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
+            BridgeEvent::WorkspaceFilePreviewed {
+                path,
+                preview,
+                error,
+            } => {
+                if self.preview_path.as_deref() == Some(path.as_str()) {
+                    self.preview = Some(match (preview, error) {
+                        (Some(preview), _) => PreviewState::Ready(preview),
+                        (None, failure) => PreviewState::Failed(
+                            failure.unwrap_or_else(|| "preview unavailable".to_string()),
+                        ),
+                    });
                     WorkbenchEffect::REPAINT
                 } else {
                     WorkbenchEffect::NONE
@@ -4878,6 +4980,24 @@ mod workbench_tests {
     }
 
     #[test]
+    fn computer_use_toggle_is_persisted_on_the_settings_snapshot() {
+        let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
+        assert!(
+            !workbench.settings.computer_use,
+            "screen control must stay opt-in by default"
+        );
+
+        workbench.set_settings_tab(SettingsTab::Tools);
+        assert_eq!(workbench.settings_tab, SettingsTab::Tools);
+        assert_eq!(SettingsTab::Tools.label(), "Tools");
+
+        workbench.set_computer_use(true);
+        assert!(workbench.settings.computer_use);
+        workbench.set_computer_use(false);
+        assert!(!workbench.settings.computer_use);
+    }
+
+    #[test]
     fn drawer_pin_search_slash_and_touched_files_behave_cleanly() {
         let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
         let a = meta("sess-a", "Fix parser");
@@ -5200,5 +5320,112 @@ mod workbench_tests {
         let ids: Vec<&str> = recents.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["sess-alpha", "sess-beta"]);
         assert_eq!(workbench.archived_session_count(), 1);
+    }
+
+    #[test]
+    fn opening_a_file_preview_switches_the_drawer_to_the_files_tab() {
+        let mut workbench = WorkbenchState::new("C:/work/quench", "deepseek-chat");
+
+        let command = workbench.open_preview("crates/quench-ui/src/app.rs");
+        assert!(workbench.drawer_open);
+        assert_eq!(workbench.drawer_tab, WorkDrawerTab::Files);
+        assert_eq!(
+            workbench.preview_path.as_deref(),
+            Some("crates/quench-ui/src/app.rs")
+        );
+        assert_eq!(workbench.preview, Some(PreviewState::Loading));
+        match command {
+            BridgeCommand::PreviewWorkspaceFile { path, .. } => {
+                assert_eq!(path, "crates/quench-ui/src/app.rs");
+            }
+            other => panic!("expected a preview command, got {other:?}"),
+        }
+
+        workbench.apply_bridge_event(BridgeEvent::WorkspaceFilePreviewed {
+            path: "crates/quench-ui/src/app.rs".to_string(),
+            preview: Some(quench_core::WorkspacePreview::Text {
+                path: "crates/quench-ui/src/app.rs".to_string(),
+                content: "fn main() {}".to_string(),
+                truncated: false,
+                bytes: 13,
+            }),
+            error: None,
+        });
+        assert!(matches!(
+            workbench.preview,
+            Some(PreviewState::Ready(
+                quench_core::WorkspacePreview::Text { .. }
+            ))
+        ));
+
+        // A late answer for a file the user already navigated away from must not replace it.
+        workbench.apply_bridge_event(BridgeEvent::WorkspaceFilePreviewed {
+            path: "crates/quench-ui/src/main.rs".to_string(),
+            preview: None,
+            error: Some("stale".to_string()),
+        });
+        assert!(matches!(workbench.preview, Some(PreviewState::Ready(_))));
+
+        workbench.close_preview();
+        assert!(workbench.preview.is_none());
+        assert!(workbench.preview_path.is_none());
+    }
+
+    #[test]
+    fn a_failed_preview_keeps_the_attempt_on_screen() {
+        let mut workbench = WorkbenchState::new("C:/work/quench", "deepseek-chat");
+        workbench.open_preview("missing.rs");
+        workbench.apply_bridge_event(BridgeEvent::WorkspaceFilePreviewed {
+            path: "missing.rs".to_string(),
+            preview: None,
+            error: Some("no such file".to_string()),
+        });
+        match &workbench.preview {
+            Some(PreviewState::Failed(message)) => assert_eq!(message, "no such file"),
+            other => panic!("expected a failed preview, got {other:?}"),
+        }
+        assert_eq!(workbench.preview_path.as_deref(), Some("missing.rs"));
+    }
+
+    #[test]
+    fn worker_sessions_are_listed_under_their_parent() {
+        let parent = SessionMeta::new(
+            SessionId::new("s-parent").expect("id"),
+            "fan out",
+            "C:/work/quench",
+            "deepseek-chat",
+        );
+        let first = SessionMeta::new(
+            SessionId::new("s-worker-a").expect("id"),
+            "worker a",
+            "C:/work/quench",
+            "deepseek-chat",
+        )
+        .with_parent(&parent.id);
+        let second = SessionMeta::new(
+            SessionId::new("s-worker-b").expect("id"),
+            "worker b",
+            "C:/work/quench",
+            "deepseek-chat",
+        )
+        .with_parent(&parent.id);
+        let later = SessionMeta::new(
+            SessionId::new("s-later").expect("id"),
+            "later session",
+            "C:/work/quench",
+            "deepseek-chat",
+        );
+
+        let mut workbench = WorkbenchState::new("C:/work/quench", "deepseek-chat");
+        workbench.sessions = vec![later, second, first, parent];
+
+        let (pinned, recents) = workbench.filtered_ordered_sessions();
+        assert!(pinned.is_empty());
+        let ids: Vec<&str> = recents.iter().map(|meta| meta.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["s-later", "s-parent", "s-worker-b", "s-worker-a"],
+            "workers must follow their parent instead of scattering through the recents list"
+        );
     }
 }

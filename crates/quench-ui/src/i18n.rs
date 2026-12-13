@@ -401,6 +401,25 @@ pub enum TextKey {
     RuntimeDisconnected,
     RuntimeNotRunning,
     ChooseWorkspaceTitle,
+    ShortcutsGroupSession,
+    ShortcutsGroupNavigation,
+    ShortcutsGroupComposer,
+    ShortcutShowShortcuts,
+    ShortcutAttachImage,
+    ShortcutPasteImage,
+    ShortcutsHint,
+    TabTools,
+    ComputerUseLabel,
+    ComputerUseHint,
+    ComputerUseOn,
+    ComputerUseOff,
+    PreviewClose,
+    PreviewLoading,
+    PreviewTruncated,
+    PreviewImageHint,
+    PreviewBinary,
+    WorkerBadge,
+    ArchivedBadge,
 }
 
 /// Every [`TextKey`] variant, so exhaustive coverage can be asserted in tests.
@@ -616,6 +635,25 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::RuntimeDisconnected,
     TextKey::RuntimeNotRunning,
     TextKey::ChooseWorkspaceTitle,
+    TextKey::ShortcutsGroupSession,
+    TextKey::ShortcutsGroupNavigation,
+    TextKey::ShortcutsGroupComposer,
+    TextKey::ShortcutShowShortcuts,
+    TextKey::ShortcutAttachImage,
+    TextKey::ShortcutPasteImage,
+    TextKey::ShortcutsHint,
+    TextKey::TabTools,
+    TextKey::ComputerUseLabel,
+    TextKey::ComputerUseHint,
+    TextKey::ComputerUseOn,
+    TextKey::ComputerUseOff,
+    TextKey::WorkerBadge,
+    TextKey::ArchivedBadge,
+    TextKey::PreviewClose,
+    TextKey::PreviewLoading,
+    TextKey::PreviewTruncated,
+    TextKey::PreviewImageHint,
+    TextKey::PreviewBinary,
 ];
 
 /// Returns the localized UI string for `locale` and `key`.
@@ -2138,6 +2176,149 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "選擇工作區資料夾",
             Locale::Ja => "ワークスペースを選択",
             Locale::Ko => "워크스페이스 선택",
+        },
+        TextKey::ShortcutsGroupSession => match locale {
+            Locale::En => "Conversations",
+            Locale::ZhCn => "会话",
+            Locale::ZhTw => "工作階段",
+            Locale::Ja => "セッション",
+            Locale::Ko => "세션",
+        },
+        TextKey::ShortcutsGroupNavigation => match locale {
+            Locale::En => "Panels & search",
+            Locale::ZhCn => "面板与搜索",
+            Locale::ZhTw => "面板與搜尋",
+            Locale::Ja => "パネルと検索",
+            Locale::Ko => "패널 및 검색",
+        },
+        TextKey::ShortcutsGroupComposer => match locale {
+            Locale::En => "Composer",
+            Locale::ZhCn => "输入框",
+            Locale::ZhTw => "輸入框",
+            Locale::Ja => "入力欄",
+            Locale::Ko => "입력창",
+        },
+        TextKey::ShortcutShowShortcuts => match locale {
+            Locale::En => "Show this shortcut sheet",
+            Locale::ZhCn => "显示此快捷键清单",
+            Locale::ZhTw => "顯示此快速鍵清單",
+            Locale::Ja => "このショートカット一覧を表示",
+            Locale::Ko => "이 단축키 목록 표시",
+        },
+        TextKey::ShortcutAttachImage => match locale {
+            Locale::En => "Attach an image to the composer",
+            Locale::ZhCn => "给输入框附加图片",
+            Locale::ZhTw => "附加圖片至輸入框",
+            Locale::Ja => "入力欄に画像を添付",
+            Locale::Ko => "입력창에 이미지 첨부",
+        },
+        TextKey::ShortcutPasteImage => match locale {
+            Locale::En => "Paste an image from the clipboard",
+            Locale::ZhCn => "从剪贴板粘贴图片",
+            Locale::ZhTw => "從剪貼簿貼上圖片",
+            Locale::Ja => "クリップボードから画像を貼り付け",
+            Locale::Ko => "클립보드에서 이미지 붙여넣기",
+        },
+        TextKey::ShortcutsHint => match locale {
+            Locale::En => "Press Esc to close",
+            Locale::ZhCn => "按 Esc 关闭",
+            Locale::ZhTw => "按 Esc 關閉",
+            Locale::Ja => "Esc で閉じる",
+            Locale::Ko => "Esc 로 닫기",
+        },
+        TextKey::TabTools => match locale {
+            Locale::En => "Tools",
+            Locale::ZhCn => "工具",
+            Locale::ZhTw => "工具",
+            Locale::Ja => "ツール",
+            Locale::Ko => "도구",
+        },
+        TextKey::ComputerUseLabel => match locale {
+            Locale::En => "Computer use",
+            Locale::ZhCn => "计算机使用",
+            Locale::ZhTw => "電腦使用",
+            Locale::Ja => "コンピュータ操作",
+            Locale::Ko => "컴퓨터 사용",
+        },
+        TextKey::ComputerUseHint => match locale {
+            Locale::En => {
+                "Screenshot, click, type and key tools drive the real desktop and bypass the workspace sandbox. Applies to new sessions."
+            }
+            Locale::ZhCn => {
+                "截屏、点击、输入文本与按键工具会直接操控真实桌面，并越过工作区沙箱。仅对新会话生效。"
+            }
+            Locale::ZhTw => {
+                "截圖、點擊、輸入文字與按鍵工具會直接操控真實桌面，並越過工作區沙箱。僅對新工作階段生效。"
+            }
+            Locale::Ja => {
+                "スクリーンショット・クリック・文字入力・キー入力のツールは実際のデスクトップを操作し、ワークスペースのサンドボックスを越えます。新しいセッションから有効です。"
+            }
+            Locale::Ko => {
+                "스크린샷·클릭·텍스트 입력·키 입력 도구는 실제 데스크톱을 조작하며 작업 공간 샌드박스를 우회합니다. 새 세션에만 적용됩니다."
+            }
+        },
+        TextKey::ComputerUseOn => match locale {
+            Locale::En => "Enabled",
+            Locale::ZhCn => "已启用",
+            Locale::ZhTw => "已啟用",
+            Locale::Ja => "有効",
+            Locale::Ko => "사용",
+        },
+        TextKey::ComputerUseOff => match locale {
+            Locale::En => "Disabled",
+            Locale::ZhCn => "已停用",
+            Locale::ZhTw => "已停用",
+            Locale::Ja => "無効",
+            Locale::Ko => "사용 안 함",
+        },
+        TextKey::PreviewClose => match locale {
+            Locale::En => "Close preview",
+            Locale::ZhCn => "关闭预览",
+            Locale::ZhTw => "關閉預覽",
+            Locale::Ja => "プレビューを閉じる",
+            Locale::Ko => "미리보기 닫기",
+        },
+        TextKey::PreviewLoading => match locale {
+            Locale::En => "Loading file…",
+            Locale::ZhCn => "正在加载文件…",
+            Locale::ZhTw => "正在載入檔案…",
+            Locale::Ja => "ファイルを読み込み中…",
+            Locale::Ko => "파일 불러오는 중…",
+        },
+        TextKey::PreviewTruncated => match locale {
+            Locale::En => "Truncated: the panel shows the head of a large file",
+            Locale::ZhCn => "文件较大，预览只显示开头部分",
+            Locale::ZhTw => "檔案較大，預覽只顯示開頭部分",
+            Locale::Ja => "ファイルが大きいため、先頭部分のみ表示しています",
+            Locale::Ko => "파일이 커서 앞부분만 표시합니다",
+        },
+        TextKey::PreviewImageHint => match locale {
+            Locale::En => "Attach the image to the composer to let the model see it",
+            Locale::ZhCn => "需要模型看图时，请把图片附加到输入框",
+            Locale::ZhTw => "需要模型看圖時，請把圖片附加到輸入框",
+            Locale::Ja => "モデルに画像を見せたいときは入力欄に添付してください",
+            Locale::Ko => "모델이 이미지를 보게 하려면 입력창에 첨부하세요",
+        },
+        TextKey::PreviewBinary => match locale {
+            Locale::En => "Binary file",
+            Locale::ZhCn => "二进制文件",
+            Locale::ZhTw => "二進位檔案",
+            Locale::Ja => "バイナリファイル",
+            Locale::Ko => "바이너리 파일",
+        },
+        TextKey::WorkerBadge => match locale {
+            Locale::En => "task",
+            Locale::ZhCn => "子任务",
+            Locale::ZhTw => "子任務",
+            Locale::Ja => "サブタスク",
+            Locale::Ko => "하위 작업",
+        },
+        TextKey::ArchivedBadge => match locale {
+            Locale::En => "archived",
+            Locale::ZhCn => "已归档",
+            Locale::ZhTw => "已封存",
+            Locale::Ja => "アーカイブ済み",
+            Locale::Ko => "보관됨",
         },
     }
 }

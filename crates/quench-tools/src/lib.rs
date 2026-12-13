@@ -4,6 +4,7 @@
 //! (see `AGENTS.md`).
 
 pub mod builtin;
+pub mod computer;
 pub mod error;
 pub mod mcp;
 pub mod plugins;
@@ -24,6 +25,12 @@ pub use builtin::{
     builtin_tools, clamp_text, is_textual_content_type, normalize_whitespace, parse_ask_questions,
     parse_todo_items, render_todo_list, validate_url,
 };
+pub use computer::{
+    CLICK_TOOL_NAME, ClickTool, KeyChord, MAX_CLICKS, MAX_TYPE_TEXT_CHARS, PRESS_KEY_TOOL_NAME,
+    PressKeyTool, SCREENSHOT_SUBDIR, SCREENSHOT_TOOL_NAME, SCREENSHOT_TOOL_TIMEOUT,
+    ScreenshotRegion, ScreenshotTool, TYPE_TEXT_TOOL_NAME, TypeTextTool, computer_tools,
+    parse_key_chord, screenshot_path,
+};
 pub use error::ToolError;
 pub use mcp::{
     MAX_SERVER_NAME_LEN, MCP_HANDSHAKE_TIMEOUT, MCP_MAX_RESULT_CHARS, MCP_PROTOCOL_VERSION,
@@ -37,7 +44,10 @@ pub use plugins::{
     SkillTool, default_plugins_dir, load_plugin, load_plugins_in, read_skill_document,
 };
 pub use registry::ToolRegistry;
-pub use sandbox::{WorkspaceRoot, list_workspace_files};
+pub use sandbox::{
+    WORKSPACE_PREVIEW_MAX_BYTES, WORKSPACE_PREVIEW_MAX_IMAGE_BYTES, WorkspacePreview,
+    WorkspaceRoot, list_workspace_files, preview_image_mime, read_workspace_preview,
+};
 pub use tool::{
     CommandOutputChunk, DiffPreview, OutputStream, StagedWrite, Tool, ToolContext, ToolOutput,
     ToolPreparation, ToolSpec,

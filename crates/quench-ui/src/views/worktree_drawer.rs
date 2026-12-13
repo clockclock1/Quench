@@ -16,18 +16,23 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::{
-    App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, Window, div, px,
+    AnyElement, App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
-use quench_core::{MergeStrategy, WorktreeDiffSummary};
+use quench_core::{MergeStrategy, WorkspacePreview, WorktreeDiffSummary};
 
 use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
-use crate::state::{FileTouchKind, TouchedFile, WorkDrawerTab, WorktreeMergeFeedback};
+use crate::state::{
+    FileTouchKind, PreviewState, TouchedFile, WorkDrawerTab, WorktreeMergeFeedback,
+};
 use crate::theme::{
     CARD_RADIUS, DRAWER_WIDTH, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_MONO_PX, TEXT_SMALL_PX, TEXT_UI_PX,
     ThemeTokens,
 };
+
+/// Largest preview body the drawer renders before clamping the text run.
+const PREVIEW_MAX_CHARS: usize = 24_000;
 
 /// Worktree tab snapshot when the active session is isolated on a worktree branch.
 #[derive(Debug, Clone)]
@@ -159,6 +164,7 @@ type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 type StrategyHandler = Rc<dyn Fn(MergeStrategy, &mut Window, &mut App)>;
 type TabHandler = Rc<dyn Fn(WorkDrawerTab, &mut Window, &mut App)>;
 type OpenHandler = Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
+type PreviewHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 /// Actions emitted by the right Worktree & Files inspector drawer.
 #[derive(Clone, Default)]
@@ -174,6 +180,10 @@ pub struct WorktreePanelActions {
     pub copy_git_command: Option<Handler>,
     pub create_worktree: Option<Handler>,
     pub open_editor: Option<OpenHandler>,
+    /// Opens the read-only preview for a workspace-relative path.
+    pub preview_file: Option<PreviewHandler>,
+    /// Closes the read-only preview.
+    pub close_preview: Option<Handler>,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -190,6 +200,8 @@ pub fn render(
     worktree_available: bool,
     worktree_view: Option<WorktreePanelView>,
     touched_files: &[TouchedFile],
+    preview_path: Option<String>,
+    preview: Option<PreviewState>,
     commit_message: Entity<InputState>,
     actions: WorktreePanelActions,
     tokens: &ThemeTokens,
@@ -265,9 +277,15 @@ pub fn render(
             None => render_no_worktree_state(locale, worktree_available, &actions, tokens)
                 .into_any_element(),
         },
-        WorkDrawerTab::Files => {
-            render_files_tab(locale, touched_files, &actions, tokens).into_any_element()
-        }
+        WorkDrawerTab::Files => render_files_tab(
+            locale,
+            touched_files,
+            preview_path,
+            preview.as_ref(),
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
     };
 
     div()
@@ -378,9 +396,14 @@ fn render_no_worktree_state(
 fn render_files_tab(
     locale: Locale,
     touched_files: &[TouchedFile],
+    preview_path: Option<String>,
+    preview: Option<&PreviewState>,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    if let Some(path) = preview_path {
+        return render_preview_pane(locale, path, preview, actions, tokens).into_any_element();
+    }
     if touched_files.is_empty() {
         return div()
             .p(px(14.0))
@@ -405,8 +428,10 @@ fn render_files_tab(
         .overflow_y_scroll();
 
     for (idx, file) in touched_files.iter().enumerate() {
+        let preview_path = file.path.clone();
         let path = file.path.clone();
         let line = file.line;
+        let preview = actions.preview_file.clone();
         let open = actions.open_editor.clone();
         let badge_color = match file.kind {
             FileTouchKind::Write => tokens.diff_add_fg,
@@ -429,8 +454,8 @@ fn render_files_tab(
                 .hover(move |s| s.bg(hover_bg))
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
-                    if let Some(cb) = &open {
-                        cb(path.clone(), line, window, cx);
+                    if let Some(cb) = &preview {
+                        cb(preview_path.clone(), window, cx);
                     }
                 })
                 .child(
@@ -467,12 +492,185 @@ fn render_files_tab(
                                 .text_size(px(TEXT_MICRO_PX))
                                 .text_color(badge_color),
                         )
-                        .child(Icons::external_link(12.0, tokens.text_muted)),
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("touched-file-editor-{idx}")))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cb) = &open {
+                                        cb(path.clone(), line, window, cx);
+                                    }
+                                })
+                                .child(Icons::external_link(12.0, tokens.text_muted)),
+                        ),
                 ),
         );
     }
 
     list.into_any_element()
+}
+
+/// First `max_chars` characters, so a large preview never builds a giant text run.
+fn clamp_preview_text(content: &str, max_chars: usize) -> String {
+    if content.chars().count() <= max_chars {
+        return content.to_string();
+    }
+    let mut clamped: String = content.chars().take(max_chars).collect();
+    clamped.push('…');
+    clamped
+}
+
+fn format_kib(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
+fn render_preview_pane(
+    locale: Locale,
+    path: String,
+    preview: Option<&PreviewState>,
+    actions: &Rc<WorktreePanelActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let close = actions.close_preview.clone();
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .pb(px(8.0))
+        .border_b_1()
+        .border_color(tokens.border)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(Icons::file(13.0, tokens.text_secondary))
+                .child(
+                    div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                        Label::new(SharedString::from(path))
+                            .id("drawer-preview-path")
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(TEXT_MONO_PX))
+                            .text_color(tokens.text_primary),
+                    ),
+                ),
+        )
+        .child(
+            Button::new("drawer-preview-close")
+                .icon(Icons::close(13.0, tokens.text_secondary))
+                .small()
+                .ghost()
+                .tooltip(i18n::t(locale, TextKey::PreviewClose))
+                .on_click(move |_, window, cx| call(&close, window, cx)),
+        );
+
+    let body: AnyElement = match preview {
+        None | Some(PreviewState::Loading) => div()
+            .p(px(12.0))
+            .child(
+                Label::new(i18n::t(locale, TextKey::PreviewLoading))
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.text_muted),
+            )
+            .into_any_element(),
+        Some(PreviewState::Failed(message)) => div()
+            .p(px(12.0))
+            .child(
+                Label::new(SharedString::from(message.clone()))
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.status_error),
+            )
+            .into_any_element(),
+        Some(PreviewState::Ready(WorkspacePreview::Text {
+            content, truncated, ..
+        })) => {
+            let mut column = div().flex().flex_col().gap(px(6.0)).size_full();
+            if *truncated {
+                column = column.child(
+                    Label::new(i18n::t(locale, TextKey::PreviewTruncated))
+                        .id("drawer-preview-truncated")
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted),
+                );
+            }
+            column
+                .child(
+                    div()
+                        .id("drawer-preview-body")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .overflow_y_scroll()
+                        .child(
+                            Label::new(SharedString::from(clamp_preview_text(
+                                content,
+                                PREVIEW_MAX_CHARS,
+                            )))
+                            .text_size(px(TEXT_MONO_PX))
+                            .text_color(tokens.text_primary),
+                        ),
+                )
+                .into_any_element()
+        }
+        Some(PreviewState::Ready(WorkspacePreview::Image { mime, bytes, .. })) => div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .p(px(12.0))
+            .child(
+                Label::new(SharedString::from(format!(
+                    "{mime} · {}",
+                    format_kib(bytes.len())
+                )))
+                .id("drawer-preview-image")
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_primary),
+            )
+            .child(
+                Label::new(i18n::t(locale, TextKey::PreviewImageHint))
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted),
+            )
+            .into_any_element(),
+        Some(PreviewState::Ready(WorkspacePreview::Binary { bytes, .. })) => div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .p(px(12.0))
+            .child(
+                Label::new(SharedString::from(format!(
+                    "{} · {}",
+                    i18n::t(locale, TextKey::PreviewBinary),
+                    format_kib(*bytes)
+                )))
+                .id("drawer-preview-binary")
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_primary),
+            )
+            .into_any_element(),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .gap(px(8.0))
+        .child(header)
+        .child(body)
 }
 
 fn render_worktree_tab(

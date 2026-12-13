@@ -97,6 +97,12 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Generate release checksums
+        run: |
+          cd artifacts
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

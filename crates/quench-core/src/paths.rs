@@ -1,0 +1,121 @@
+//! Where Quench keeps its data, and how a build opts into portable storage.
+//!
+//! Two consumers resolve a data root — [`crate::settings::FileSettingsStore`] and
+//! [`crate::session::FileSessionStore`] — and they must agree, otherwise a
+//! portable build would write settings beside the executable while keeping
+//! sessions in `%LOCALAPPDATA%`. They both go through [`data_root`] here so
+//! there is exactly one rule.
+//!
+//! # Portable mode
+//!
+//! Dropping a file named `portable.txt` beside `quench-ui.exe` switches every
+//! store to `<exe dir>/data`. That is what a USB stick or a lab machine with a
+//! locked-down `%LOCALAPPDATA%` needs, and it requires no flag, no environment
+//! variable and no installer: the marker file *is* the opt-in. Builds without
+//! the marker keep using the platform directory, so an ordinary install behaves
+//! exactly as before.
+
+use std::path::{Path, PathBuf};
+
+use crate::error::CoreError;
+
+/// Marker file that switches Quench into portable mode when it sits beside the executable.
+pub const PORTABLE_MARKER: &str = "portable.txt";
+
+/// Subdirectory created beside the executable in portable mode.
+pub const PORTABLE_DATA_DIR: &str = "data";
+
+/// Returns `<exe dir>/data` when [`PORTABLE_MARKER`] sits beside `exe`.
+///
+/// Split out from the environment lookup so it can be tested against a temp
+/// directory instead of the real running binary.
+pub fn portable_data_root(exe: Option<&Path>) -> Option<PathBuf> {
+    let dir = exe?.parent()?;
+    if !dir.join(PORTABLE_MARKER).is_file() {
+        return None;
+    }
+    Some(dir.join(PORTABLE_DATA_DIR))
+}
+
+/// Resolves the directory every store uses for its files.
+///
+/// Portable mode wins when the marker is present; otherwise this is the
+/// platform data directory (`%LOCALAPPDATA%\quench\Quench\data` on Windows,
+/// `$XDG_CONFIG_HOME/quench` elsewhere).
+pub fn data_root() -> Result<PathBuf, CoreError> {
+    if let Some(root) = portable_data_root(std::env::current_exe().ok().as_deref()) {
+        return Ok(root);
+    }
+    platform_data_root()
+}
+
+/// The platform data directory, ignoring portable mode.
+pub fn platform_data_root() -> Result<PathBuf, CoreError> {
+    let dirs = directories::ProjectDirs::from("dev", "quench", "Quench").ok_or_else(|| {
+        CoreError::Config("could not resolve the platform data directory".to_string())
+    })?;
+    #[cfg(windows)]
+    let root = dirs.data_local_dir().to_path_buf();
+    #[cfg(not(windows))]
+    let root = dirs.config_dir().to_path_buf();
+    Ok(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exe_in(dir: &Path) -> PathBuf {
+        let exe = dir.join("quench-ui.exe");
+        std::fs::write(&exe, b"stub").expect("write stub exe");
+        exe
+    }
+
+    #[test]
+    fn a_marker_beside_the_executable_opts_into_portable_storage() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let exe = exe_in(dir.path());
+        std::fs::write(dir.path().join(PORTABLE_MARKER), b"").expect("write marker");
+        assert_eq!(
+            portable_data_root(Some(&exe)),
+            Some(dir.path().join(PORTABLE_DATA_DIR))
+        );
+    }
+
+    #[test]
+    fn without_the_marker_the_platform_directory_is_used() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let exe = exe_in(dir.path());
+        assert_eq!(portable_data_root(Some(&exe)), None);
+        // A directory named like the marker must not count as one.
+        std::fs::create_dir(dir.path().join(PORTABLE_MARKER)).expect("mkdir");
+        assert_eq!(portable_data_root(Some(&exe)), None);
+    }
+
+    #[test]
+    fn an_unknown_executable_path_is_not_portable() {
+        assert_eq!(portable_data_root(None), None);
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join(PORTABLE_MARKER), b"").expect("write marker");
+        // A path with no parent (a bare relative name) has nowhere to place data.
+        assert_eq!(portable_data_root(Some(Path::new("quench-ui.exe"))), None);
+    }
+
+    #[test]
+    fn the_platform_root_is_absolute_and_named_after_the_app() {
+        let root = platform_data_root().expect("platform root");
+        assert!(root.is_absolute(), "{root:?}");
+    }
+
+    #[test]
+    fn both_default_stores_agree_on_one_data_root() {
+        // Drift here is the bug this module exists to prevent: settings beside the
+        // executable and sessions in `%LOCALAPPDATA%` would look like data loss.
+        let settings = crate::settings::FileSettingsStore::default_location()
+            .expect("settings store location");
+        let sessions =
+            crate::session::FileSessionStore::default_location().expect("session store location");
+        assert_eq!(settings.path().parent(), Some(sessions.root()));
+        assert_eq!(sessions.root(), data_root().expect("data root").as_path());
+    }
+}

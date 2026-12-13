@@ -42,7 +42,7 @@ First `v0.1.0` desktop & CLI release covering Milestones 1–4.
 ### Added
 
 - **Multi-Language Desktop UI (auto-detected)** — `crates/quench-ui/src/i18n.rs` now provides a
-  compile-time-exhaustive `TextKey` catalogue (**199 keys × 5 locales**: English, 简体中文, 繁體中文,
+  compile-time-exhaustive `TextKey` catalogue (**230 keys × 5 locales**: English, 简体中文, 繁體中文,
   日本語, 한국어) covering every view: top bar, sidebar, timeline, approval dock, composer, settings,
   search palette, context popover, and the worktree/file drawer. `Locale::Auto` resolves the host OS
   language via `GetUserDefaultLocaleName` on Windows and `LC_ALL` / `LC_MESSAGES` / `LANG` on Unix.
@@ -51,6 +51,24 @@ First `v0.1.0` desktop & CLI release covering Milestones 1–4.
 - **Project overview document** — `docs/PROJECT_OVERVIEW.zh-CN.md`, a Chinese end-to-end walkthrough of
   the system prompt verbatim, tool contracts, runtime state machine, approval model, JSONL persistence,
   worktree isolation, desktop threading model, and the i18n design.
+- **Computer-use tools (opt-in)** — `crates/quench-tools/src/computer.rs` adds four sandboxed desktop
+  tools (`screenshot`, `click`, `type_text`, `press_key`) that share the `run_command` PowerShell
+  wrapper, a single argument escaper, and a capture directory under the app data root.
+  `AgentConfig::computer_use` (default **off**) gates registration in `spawn_session` — and is
+  inherited by sub-agents — while the new **Tools** settings tab toggles `AppSettings::computer_use`.
+- **Read-only file preview in the work panel** — `quench-tools` gains `WorkspacePreview`
+  (`Text` / `Image` / `Binary`) and `read_workspace_preview`, validated through `resolve_existing`
+  and capped at 192 KiB of text / 8 MiB of image bytes. Clicking a file in the drawer's Files tab
+  renders it in place through `PreviewState`; the trailing icon still hands off to the OS editor, and
+  a late `WorkspaceFilePreviewed` for a path the user already left is discarded.
+- **Worker sessions orchestrated in the sidebar** — sessions spawned by `task` fan-out are no longer
+  hidden: they stay nested under their parent with a `task` badge, so multi-agent work is visible.
+- **`F1` shortcuts overlay** — `crates/quench-ui/src/shortcuts.rs` asserts the documented table
+  against the live bindings in `app.rs` via `include_str!`, and `views/shortcuts_overlay.rs` renders it.
+- **Portable mode and release checksums** — `paths::data_root()` honours a `portable.txt` marker next
+  to the executable so settings and sessions share one relocatable root (both stores are pinned to it
+  by test), and `release.yml` emits a single `SHA256SUMS.txt` for the whole build matrix.
+- **Search palette badges** — archived and worker hits now carry `archived` / `task` labels.
 
 ### Changed
 

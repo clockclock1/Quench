@@ -97,6 +97,11 @@ pub struct AgentConfig {
     /// Whether declarative plugins (`~/.quench/plugins`, `.quench/plugins`) contribute their
     /// skill catalog to the system prompt and expose the `skill` tool.
     pub plugins: bool,
+    /// Whether the `screenshot` / `click` / `type_text` / `press_key` tools are registered.
+    ///
+    /// Off by default: these tools drive the real desktop instead of staying inside the
+    /// workspace sandbox, so enabling them is an explicit per-workspace decision.
+    pub computer_use: bool,
     pub custom_mode: Option<crate::modes::ModeDefinition>,
     /// Extra `(name, value)` headers attached to every request to this endpoint.
     pub headers: Vec<(String, String)>,
@@ -118,6 +123,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("permission_mode", &self.permission_mode)
             .field("project_instructions", &self.project_instructions)
             .field("plugins", &self.plugins)
+            .field("computer_use", &self.computer_use)
             .field(
                 "headers",
                 &self.headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
@@ -143,6 +149,7 @@ impl AgentConfig {
             project_instructions: true,
             plugins: true,
             custom_mode: None,
+            computer_use: false,
             headers: Vec::new(),
         }
     }
@@ -250,6 +257,12 @@ impl AgentConfig {
     /// Builder helper: enables or disables plugin-contributed skills.
     pub fn with_plugins(mut self, enabled: bool) -> Self {
         self.plugins = enabled;
+        self
+    }
+
+    /// Builder helper: enables or disables desktop computer-use tools.
+    pub fn with_computer_use(mut self, enabled: bool) -> Self {
+        self.computer_use = enabled;
         self
     }
 

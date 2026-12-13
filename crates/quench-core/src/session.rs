@@ -781,14 +781,9 @@ impl FileSessionStore {
         })
     }
 
-    /// Opens the platform default location (`dev.quench.Quench` local data directory).
+    /// Opens Quench's data directory (see [`crate::paths::data_root`]).
     pub fn default_location() -> Result<Self, CoreError> {
-        let dirs = directories::ProjectDirs::from("dev", "quench", "Quench").ok_or_else(|| {
-            CoreError::Session(
-                "could not determine a local data directory for session storage".to_string(),
-            )
-        })?;
-        Self::open(dirs.data_local_dir())
+        Self::open(crate::paths::data_root()?)
     }
 
     /// Store root directory.
