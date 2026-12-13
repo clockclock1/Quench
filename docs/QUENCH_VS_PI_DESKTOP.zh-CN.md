@@ -7,7 +7,7 @@
 
 ## 0. 先说结论
 
-- 18 个维度里：**8 项明确超越**（模式、MCP、Worktree、Provider、权限、压缩、桌面端平台、计算机使用），**8 项对齐**（多智能体、插件、会话、重试、i18n、图像、计划产物、会话导入），**2 项部分对齐**（浏览器/工作面板、快捷键/搜索），**0 项落后**。
+- 18 个维度里：**10 项明确超越**（模式、MCP、Worktree、Provider、权限、压缩、桌面端平台、计算机使用、快捷键/搜索、会话），**7 项对齐**（多智能体、插件、会话编排、重试、i18n、图像、计划产物），**1 项部分对齐**（浏览器/工作面板），**0 项落后**。
 - 唯一无法用代码补齐的是**插件市场与技能生态体量**——那是产品运营，不是工程能力。
 - Quench 的结构性优势来自“**单进程原生 Rust**”：没有 Electron / Node 运行时，计算机控制委托给跨平台的 [trycua/cua](https://github.com/trycua/cua) `cua-driver`（子进程 + stdin JSON，本仓库零平台/图像依赖），MCP 同时支持 stdio 与 HTTP/SSE，Provider 同时支持 OpenAI Chat Completions 与 Anthropic Messages。
 - 本轮把上一版文档里列出的 P0 缺口全部关掉：Anthropic 原生适配、MCP HTTP 传输、模型能力目录、插件贡献模式与 MCP 服务器、计算机使用 6 工具、9 语言界面、工具级权限、子代理深度、Provider 协议选择。
@@ -67,7 +67,7 @@ Electron 外壳 + React 前端 + `crates/host-core`（Rust，经 napi 桥接）+
 | 13 | 计算机使用 | 截图 / 点击 / 输入 | **6 工具**：`screenshot`、`click`、`type_text`、`press_key`、`scroll`、`ui_tree`；底层换成 [trycua/cua](https://github.com/trycua/cua) 的 `cua-driver`（`cua-driver call <tool>` + stdin JSON，`kill_on_drop` / 可取消 / 超时杀进程树），截图与可访问性树都走驱动，`ui_tree` 为有界 DFS（≤400 节点、深度 ≤12、20 s 超时）且输出 8 KiB 截断；跨 Windows / macOS / Linux，驱动缺失时给安装指引 | 超越（跨平台 + 含可访问性树） |
 | 14 | 图像 | 贴图 / 拖拽 / 视觉模型 | 附件走 `Message.images` data URL；**模型能力门控**（`supports_vision` + 目录），不支持视觉时在 `attach_image` 就拒绝而不是等到 400；粘贴 / 拖拽 / 文件选择三入口；预览与读取有字节上限 | 对齐 |
 | 15 | 浏览器 / 工作面板 | 内嵌浏览器 + 页面读取 | 工作面板文件预览（文本 + 图片，`WORKSPACE_PREVIEW_MAX_BYTES` 与 `WORKSPACE_PREVIEW_MAX_IMAGE_BYTES` 双重上限）、`web_fetch` 工具；**没有内嵌 Chromium 面板** | 部分 |
-| 16 | 快捷键 / 搜索 | 全量可自定义 + 文件搜索 | `shortcuts.rs` 8 条核心快捷键 + F1 速查表 + 命令面板 + 会话搜索徽标；`AppSettings.keybindings` 字段已持久化，但**自定义 UI 尚未接**；搜索只覆盖会话与命令，不含文件命中 | 部分 |
+| 16 | 快捷键 / 搜索 | 全量可自定义 + 文件搜索 | `shortcuts.rs` 8 条核心快捷键（3 个分组），**设置页可录制新键位**（非法键与冲突即时拒绝、逐行「恢复默认」、`AppSettings.keybindings` 持久化），覆盖旧键用 `Unbind`、恢复默认重新 `load_binding`（gpui keymap 不可移除绑定），F1 速查表读**生效键位**不再漂移；命令面板新增**文件命中区**（`quench_core::filesearch`，深度与节点预算受限，按活动会话 workspace 为根，点击直达抽屉预览） | 超越 |
 | 17 | 计划模式产物 | 计划产物列表、重开、执行 | `plans.rs` 持久化计划文档（`.quench/plans`、`MAX_PLAN_BYTES = 256 KiB`）；plan 模式只读生效；**产物面板已接**（`views/plans_panel.rs`：列表 + 原文预览 + 重开填入输入框 + 一键执行；列目录与读文件都走 bridge 后台线程并经 `WorkspaceRoot` 沙箱，`../` 逃逸被拒） | 对齐 |
 | 18 | 会话导入 | 导入外部会话 | `import.rs`：**格式嗅探**（`sniff_format`）覆盖 Claude / ChatGPT / 通用 JSONL，`parse_transcript` 容错缺失字段，`MAX_IMPORTED_TITLE_CHARS = 60`，`import_transcript` 直接落成 Quench 会话记录；侧栏「导入会话」入口已接（系统文件对话框 → 后台导入 → 侧栏刷新） | 对齐 |
 
@@ -89,14 +89,14 @@ Electron 外壳 + React 前端 + `crates/host-core`（Rust，经 napi 桥接）+
 
 ### P1 — 显著体验差距
 
-- **内嵌浏览器面板**（#15）：pi-desktop 能在应用内打开网页并读取页面；Quench 只能 `web_fetch` 抓取 + 本地文件预览。这是最大的单项差距。
-- **快捷键自定义 UI**（#16）：数据层（`AppSettings.keybindings`）已就绪，缺设置页的录制控件与 `KeyBinding` 从配置构建（`app.rs` 目前 8 条硬编码）。
-- **会话分组**：侧栏按时间排列，未按工作区分组。
+- **内嵌浏览器面板**（#15）：**唯一的剩余 P1 差距，且是架构级**。GPUI（含 `gpui-kit 0.11`）没有 web view 宿主，`quench-ui` 又严禁在主线程起子进程，因此「应用内 Chromium」需要一条独立的有头侧载通道：一个 CEF / WebView2 子进程 + 窗口内嵌（`SetParent` + `SetWindowPos`）或独立无边框窗口跟随工作区几何，并新增一条 `BrowserCommand`/`BrowserEvent` 契约。这是新里程碑级的工作量，不应塞进打磨批次。当前可用的替代路径，优先级从高到低：
+  1. **`theme.json` 的 `render.renderer`**（本批已实现，`quench_tools::render`）：配置 `pandoc` 类工具链后，`.md` / `.html` 可由本机真实渲染引擎（含字体与滚动）落地，再复用系统查看器打开。
+  2. **系统浏览器外链**：抽屉预览保留「在浏览器中打开」，覆盖「看渲染效果」的需求，但不满足「页面内读取 DOM」。
+  3. **cua 的 `browser_*` 工具族**：`computer_use` 已改由 `cua-driver` 驱动，其 `browser_navigate` / `browser_click` / `get_browser_state` 能在真实浏览器里读写页面——这满足「让模型读网页」的需求，但**不是**应用内嵌面板。
 
 ### P2 — 打磨项
 
-- 搜索结果不含**文件命中**（pi-desktop 的命令面板可直接跳文件）。
-- 工作面板的 Markdown 未做渲染（纯文本预览）。
+- **Markdown 渲染**：工作面板对 `.md` 仍是纯文本；`render.renderer` 提供了外置渲染路径，内置富文本渲染仍缺。
 - `web_search` 工具缺失（只有 `web_fetch`）。
 - 插件市场/技能生态体量远不及 pi-desktop（非代码能力）。
 
@@ -152,5 +152,5 @@ CI 为双平台矩阵（ubuntu + windows），且 `quench-ui` 用浮动 nightly 
 **未覆盖 / 不可本地验证**
 
 - Linux 与 macOS 的二进制**未在本机验证**：缺 `x86_64-linux-gnu-gcc` 与 macOS 工具链，交叉编译不可用；仅由 CI 的 ubuntu job 与 release tag 触发验证。
-- 内嵌浏览器面板、快捷键自定义 UI、文件搜索命中、侧栏按工作区分组：仍未实现（见 §4）。
+- 内嵌浏览器面板仍未实现，原因是架构级限制（GPUI 无 web view 宿主，见 §4 P1）；快捷键自定义 UI、文件搜索命中、侧栏按工作区分组**本轮已实现并经真实界面验证**。
 - pi-desktop 的私有插件市场内容不可比对，故“生态体量”只做定性判断。
