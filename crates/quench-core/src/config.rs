@@ -203,6 +203,20 @@ impl ToolPermission {
     }
 }
 
+/// HTTP/HTTPS/SOCKS5 network proxy settings applied to LLM API requests.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NetworkProxyConfig {
+    /// Whether the proxy URL below is active.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Proxy URL (`http://127.0.0.1:7890`, `socks5h://127.0.0.1:1080`, ...).
+    #[serde(default)]
+    pub url: String,
+    /// Comma-separated hosts that bypass the proxy (e.g. `localhost,127.0.0.1`).
+    #[serde(default)]
+    pub no_proxy: String,
+}
+
 /// Configuration of one [`crate::runtime::AgentRuntime`].
 ///
 /// `Debug` redacts the API key so configurations can be logged safely.
@@ -251,6 +265,10 @@ pub struct AgentConfig {
     pub headers: Vec<(String, String)>,
     /// Skill ids explicitly disabled by the user (filtered out of [`Self::plugin_set`]).
     pub disabled_skills: Vec<String>,
+    /// Plugin names explicitly disabled by the user (filtered out of [`Self::plugin_set`]).
+    pub disabled_plugins: Vec<String>,
+    /// Optional HTTP/HTTPS/SOCKS5 network proxy for outbound LLM API calls.
+    pub proxy: NetworkProxyConfig,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -279,6 +297,8 @@ impl std::fmt::Debug for AgentConfig {
                 &self.headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
             )
             .field("disabled_skills", &self.disabled_skills)
+            .field("disabled_plugins", &self.disabled_plugins)
+            .field("proxy_enabled", &self.proxy.enabled)
             .finish()
     }
 }
@@ -307,7 +327,21 @@ impl AgentConfig {
             tool_permissions: std::collections::BTreeMap::new(),
             headers: Vec::new(),
             disabled_skills: Vec::new(),
+            disabled_plugins: Vec::new(),
+            proxy: NetworkProxyConfig::default(),
         }
+    }
+
+    /// Builder helper: marks plugin names as disabled.
+    pub fn with_disabled_plugins(mut self, disabled: Vec<String>) -> Self {
+        self.disabled_plugins = disabled;
+        self
+    }
+
+    /// Builder helper: configures the outbound network proxy.
+    pub fn with_proxy(mut self, proxy: NetworkProxyConfig) -> Self {
+        self.proxy = proxy;
+        self
     }
 
     /// Builder helper: marks skill ids as disabled so they are hidden from the prompt and `skill` tool.
@@ -568,7 +602,8 @@ impl AgentConfig {
             Ok(root) => quench_tools::PluginSet::load(Some(&root)),
             Err(_) => quench_tools::PluginSet::new(),
         };
-        set.without_skills(&self.disabled_skills)
+        set.without_plugins(&self.disabled_plugins)
+            .without_skills(&self.disabled_skills)
     }
 
     /// Returns the API key, or a [`CoreError::Config`] when it is empty.

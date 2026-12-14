@@ -18,12 +18,14 @@ use quench_core::settings::{SettingsStore, fetch_provider_models, test_provider_
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, BackgroundTaskInfo,
     BackgroundTaskManager, CoreError, FileSessionStore, FileSettingsStore, McpServerConfig,
-    McpToolSet, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode, PluginSet, PluginSource,
-    ProviderProfile, SessionId, SessionMeta, SessionPersistence, SessionRecord, SessionSearchHit,
-    SessionStore, StorageStats, ThinkingLevel, UserCommand, WorkspacePreview, WorkspaceRoot,
-    WorktreeDiffSummary, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
-    delete_workspace_skill, import_external_tool_configs, mask_api_key, read_skill_document,
-    rebuild_conversation, save_workspace_skill, worktree,
+    McpToolSet, ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode, PluginSet,
+    PluginSource, ProjectInstructions, ProviderProfile, SessionId, SessionMeta, SessionPersistence,
+    SessionRecord, SessionSearchHit, SessionStore, StorageStats, ThinkingLevel, UserCommand,
+    WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo, WorktreeMergeOptions,
+    WorktreeMergeResult, WorktreeRecord, delete_workspace_mode, delete_workspace_skill,
+    import_external_tool_configs, load_modes, mask_api_key, read_project_memory,
+    read_skill_document, rebuild_conversation, save_project_memory, save_workspace_mode,
+    save_workspace_skill, sync_pull_file, sync_push_file, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -37,6 +39,25 @@ pub const RUNTIME_THREAD_NAME: &str = "quench-tokio-runtime";
 
 /// How long we wait for one session runtime to wind down before abandoning its task.
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Discovered plugin metadata surfaced to Settings -> Plugins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSummary {
+    /// Plugin directory/manifest name.
+    pub name: String,
+    /// Optional semver string from `plugin.json`.
+    pub version: String,
+    /// One-line description.
+    pub description: String,
+    /// Whether this came from user (`~/.quench/plugins`) or workspace (`.quench/plugins`).
+    pub source: PluginSource,
+    /// Number of skills contributed by this plugin.
+    pub skills_count: usize,
+    /// Number of MCP servers contributed by this plugin.
+    pub mcp_count: usize,
+    /// Number of custom modes contributed by this plugin.
+    pub modes_count: usize,
+}
 
 /// Discovered skill metadata surfaced to the Skills settings tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,6 +289,55 @@ pub enum BridgeCommand {
     LoadWorkerTranscript {
         /// Worker session id.
         session_id: SessionId,
+    },
+    /// Scan workspace instructions, `.quench/MEMORY.md`, plugins, and custom modes.
+    LoadProjectContext {
+        /// Active workspace root.
+        workspace: PathBuf,
+    },
+    /// Persist workspace `.quench/MEMORY.md` and refresh project context.
+    SaveProjectMemory {
+        /// Active workspace root.
+        workspace: PathBuf,
+        /// Markdown memory body.
+        content: String,
+    },
+    /// Save a custom mode under `<workspace>/.quench/modes/<id>.md`.
+    SaveWorkspaceMode {
+        /// Active workspace root.
+        workspace: PathBuf,
+        /// Mode definition to write.
+        mode: ModeDefinition,
+    },
+    /// Delete a workspace custom mode by id.
+    DeleteWorkspaceMode {
+        /// Active workspace root.
+        workspace: PathBuf,
+        /// Mode slug identifier.
+        id: String,
+    },
+    /// Hot-switch the active custom mode on a live session (or `None` to return to built-in mode).
+    SelectCustomMode {
+        /// Target session.
+        session_id: SessionId,
+        /// Custom mode definition, or `None`.
+        mode: Option<ModeDefinition>,
+    },
+    /// Export encrypted settings bundle to a sync file path.
+    SyncPush {
+        /// Settings to encrypt and write.
+        settings: AppSettings,
+        /// Destination file path.
+        path: PathBuf,
+        /// User encryption passphrase.
+        passphrase: String,
+    },
+    /// Decrypt and restore settings from an encrypted sync file path.
+    SyncPull {
+        /// Source encrypted bundle path.
+        path: PathBuf,
+        /// User decryption passphrase.
+        passphrase: String,
     },
     MergeWorktree {
         /// Session whose worktree is merged.
@@ -609,6 +679,40 @@ pub enum BridgeEvent {
         meta: SessionMeta,
         /// Worker transcript records.
         records: Vec<SessionRecord>,
+    },
+    /// Discovered project instructions, memory body, plugins, and custom modes for `workspace`.
+    ProjectContextLoaded {
+        /// Active workspace root.
+        workspace: PathBuf,
+        /// `(relative_display_path, byte_len)` for each loaded instruction file.
+        instructions: Vec<(String, usize)>,
+        /// Current `.quench/MEMORY.md` contents.
+        memory: String,
+        /// Discovered user & workspace plugins.
+        plugins: Vec<PluginSummary>,
+        /// Discovered user, workspace & plugin custom modes.
+        modes: Vec<ModeDefinition>,
+    },
+    /// Result of saving `.quench/MEMORY.md`.
+    ProjectMemorySaved {
+        /// `true` on success.
+        ok: bool,
+        /// Status or error message.
+        message: String,
+    },
+    /// Result of saving or deleting a workspace custom mode.
+    WorkspaceModeSaved {
+        /// `true` on success.
+        ok: bool,
+        /// Status or error message.
+        message: String,
+    },
+    /// Result of an encrypted settings Sync Push or Sync Pull.
+    SyncFinished {
+        /// `true` on success.
+        ok: bool,
+        /// Status or error message.
+        message: String,
     },
     /// Live MCP connection status after connecting or updating servers.
     McpStatusUpdated {
@@ -1010,6 +1114,55 @@ fn plugin_mcp_configs(workspace: &Path) -> Vec<McpServerConfig> {
         .into_iter()
         .map(|(_, config)| config)
         .collect()
+}
+
+fn discover_plugin_summaries(workspace: &Path) -> Vec<PluginSummary> {
+    let root = WorkspaceRoot::new(workspace).ok();
+    let set = PluginSet::load(root.as_ref());
+    set.plugins()
+        .iter()
+        .map(|p| PluginSummary {
+            name: p.name.clone(),
+            version: p.version.clone(),
+            description: p.description.clone(),
+            source: p.source,
+            skills_count: p.skills.len(),
+            mcp_count: p.mcp_servers.len(),
+            modes_count: p.modes.len(),
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct ProjectContextSnapshot {
+    instructions: Vec<(String, usize)>,
+    memory: String,
+    plugins: Vec<PluginSummary>,
+    modes: Vec<ModeDefinition>,
+}
+
+fn discover_project_context(workspace: &Path) -> ProjectContextSnapshot {
+    let (instructions, memory) = match WorkspaceRoot::new(workspace) {
+        Ok(root) => {
+            let loaded = ProjectInstructions::load(&root);
+            let list = loaded
+                .entries()
+                .iter()
+                .map(|e| (e.display.clone(), e.text.len()))
+                .collect();
+            let mem = read_project_memory(&root);
+            (list, mem)
+        }
+        Err(_) => (Vec::new(), String::new()),
+    };
+    let plugins = discover_plugin_summaries(workspace);
+    let modes = load_modes(Some(workspace));
+    ProjectContextSnapshot {
+        instructions,
+        memory,
+        plugins,
+        modes,
+    }
 }
 
 fn discover_skill_summaries(workspace: &Path) -> Vec<SkillSummary> {
@@ -1495,6 +1648,150 @@ impl Worker {
                 .await;
                 if let Ok((Some(meta), records)) = outcome {
                     self.emit(BridgeEvent::WorkerTranscriptLoaded { meta, records });
+                }
+            }
+            BridgeCommand::LoadProjectContext { workspace } => {
+                let dir = workspace.clone();
+                let snap = tokio::task::spawn_blocking(move || discover_project_context(&dir))
+                    .await
+                    .unwrap_or_default();
+                self.emit(BridgeEvent::ProjectContextLoaded {
+                    workspace,
+                    instructions: snap.instructions,
+                    memory: snap.memory,
+                    plugins: snap.plugins,
+                    modes: snap.modes,
+                });
+            }
+            BridgeCommand::SaveProjectMemory { workspace, content } => {
+                let dir = workspace.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let root = WorkspaceRoot::new(&dir)?;
+                    save_project_memory(&root, &content)?;
+                    Ok::<_, CoreError>(())
+                })
+                .await;
+                let (ok, message) = match outcome {
+                    Ok(Ok(())) => (true, ".quench/MEMORY.md".to_string()),
+                    Ok(Err(err)) => (false, err.to_string()),
+                    Err(err) => (false, err.to_string()),
+                };
+                self.emit(BridgeEvent::ProjectMemorySaved { ok, message });
+                let dir2 = workspace.clone();
+                let snap = tokio::task::spawn_blocking(move || discover_project_context(&dir2))
+                    .await
+                    .unwrap_or_default();
+                self.emit(BridgeEvent::ProjectContextLoaded {
+                    workspace,
+                    instructions: snap.instructions,
+                    memory: snap.memory,
+                    plugins: snap.plugins,
+                    modes: snap.modes,
+                });
+            }
+            BridgeCommand::SaveWorkspaceMode { workspace, mode } => {
+                let dir = workspace.clone();
+                let mode_id = mode.id.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let root = WorkspaceRoot::new(&dir)?;
+                    save_workspace_mode(&root, &mode)?;
+                    Ok::<_, CoreError>(())
+                })
+                .await;
+                let (ok, message) = match outcome {
+                    Ok(Ok(())) => (true, format!("Saved mode `{mode_id}`")),
+                    Ok(Err(err)) => (false, err.to_string()),
+                    Err(err) => (false, err.to_string()),
+                };
+                self.emit(BridgeEvent::WorkspaceModeSaved { ok, message });
+                let dir2 = workspace.clone();
+                let snap = tokio::task::spawn_blocking(move || discover_project_context(&dir2))
+                    .await
+                    .unwrap_or_default();
+                self.emit(BridgeEvent::ProjectContextLoaded {
+                    workspace,
+                    instructions: snap.instructions,
+                    memory: snap.memory,
+                    plugins: snap.plugins,
+                    modes: snap.modes,
+                });
+            }
+            BridgeCommand::DeleteWorkspaceMode { workspace, id } => {
+                let dir = workspace.clone();
+                let id_copy = id.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let root = WorkspaceRoot::new(&dir)?;
+                    delete_workspace_mode(&root, &id_copy)?;
+                    Ok::<_, CoreError>(())
+                })
+                .await;
+                let (ok, message) = match outcome {
+                    Ok(Ok(())) => (true, format!("Deleted mode `{id}`")),
+                    Ok(Err(err)) => (false, err.to_string()),
+                    Err(err) => (false, err.to_string()),
+                };
+                self.emit(BridgeEvent::WorkspaceModeSaved { ok, message });
+                let dir2 = workspace.clone();
+                let snap = tokio::task::spawn_blocking(move || discover_project_context(&dir2))
+                    .await
+                    .unwrap_or_default();
+                self.emit(BridgeEvent::ProjectContextLoaded {
+                    workspace,
+                    instructions: snap.instructions,
+                    memory: snap.memory,
+                    plugins: snap.plugins,
+                    modes: snap.modes,
+                });
+            }
+            BridgeCommand::SelectCustomMode { session_id, mode } => {
+                self.base.custom_mode = mode;
+                if let Some(session) = self.sessions.get(&session_id) {
+                    let mut config = self.base.clone();
+                    config.workspace = session.workspace.clone();
+                    self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
+                        .await;
+                }
+            }
+            BridgeCommand::SyncPush {
+                settings,
+                path,
+                passphrase,
+            } => {
+                let target = path.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    sync_push_file(&settings, &target, &passphrase)
+                })
+                .await;
+                let (ok, message) = match outcome {
+                    Ok(Ok(())) => (
+                        true,
+                        format!("Encrypted sync written to {}", path.display()),
+                    ),
+                    Ok(Err(err)) => (false, err.to_string()),
+                    Err(err) => (false, err.to_string()),
+                };
+                self.emit(BridgeEvent::SyncFinished { ok, message });
+            }
+            BridgeCommand::SyncPull { path, passphrase } => {
+                let src = path.clone();
+                let outcome =
+                    tokio::task::spawn_blocking(move || sync_pull_file(&src, &passphrase)).await;
+                match outcome {
+                    Ok(Ok(restored)) => {
+                        self.save_settings(restored).await;
+                        self.emit(BridgeEvent::SyncFinished {
+                            ok: true,
+                            message: format!("Restored settings from {}", path.display()),
+                        });
+                    }
+                    Ok(Err(err)) => self.emit(BridgeEvent::SyncFinished {
+                        ok: false,
+                        message: err.to_string(),
+                    }),
+                    Err(err) => self.emit(BridgeEvent::SyncFinished {
+                        ok: false,
+                        message: err.to_string(),
+                    }),
                 }
             }
             BridgeCommand::MergeWorktree {

@@ -234,6 +234,20 @@ impl PluginSet {
         &self.plugins
     }
 
+    /// Returns a copy of this set with any plugin whose `name` is in `disabled` removed.
+    pub fn without_plugins(&self, disabled: &[String]) -> Self {
+        if disabled.is_empty() {
+            return self.clone();
+        }
+        let plugins = self
+            .plugins
+            .iter()
+            .filter(|plugin| !disabled.iter().any(|name| name == &plugin.name))
+            .cloned()
+            .collect();
+        Self { plugins }
+    }
+
     /// Returns a copy of this set with any skill whose `id` is in `disabled` removed.
     pub fn without_skills(&self, disabled: &[String]) -> Self {
         if disabled.is_empty() {

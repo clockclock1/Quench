@@ -215,6 +215,18 @@ pub struct AppSettings {
     /// Skill ids explicitly disabled by the user in Settings -> Skills.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_skills: Vec<String>,
+    /// Plugin names explicitly disabled by the user in Settings -> Plugins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_plugins: Vec<String>,
+    /// Outbound HTTP/HTTPS/SOCKS5 network proxy for LLM requests.
+    #[serde(default)]
+    pub proxy: crate::config::NetworkProxyConfig,
+    /// When `true`, API keys are sealed in the encrypted local credential vault (`$VAULT:<id>`).
+    #[serde(default)]
+    pub use_credential_vault: bool,
+    /// Optional local/cloud-synced file path for encrypted settings backup & sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_path: Option<String>,
     /// MCP servers started with every session.
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
@@ -249,6 +261,10 @@ impl fmt::Debug for AppSettings {
             .field("thinking_level", &self.thinking_level)
             .field("show_thinking", &self.show_thinking)
             .field("disabled_skills", &self.disabled_skills)
+            .field("disabled_plugins", &self.disabled_plugins)
+            .field("proxy_enabled", &self.proxy.enabled)
+            .field("use_credential_vault", &self.use_credential_vault)
+            .field("sync_path", &self.sync_path)
             .field("mcp_servers", &self.mcp_servers)
             .field("computer_use", &self.computer_use)
             .field("max_subagent_depth", &self.max_subagent_depth)
@@ -278,6 +294,8 @@ impl AppSettings {
             .with_tool_permissions(self.tool_permissions.clone())
             .with_thinking_level(self.thinking_level)
             .with_disabled_skills(self.disabled_skills.clone())
+            .with_disabled_plugins(self.disabled_plugins.clone())
+            .with_proxy(self.proxy.clone())
     }
 
     /// Returns the active profile when [`Self::active_profile_id`] resolves to one.
@@ -460,12 +478,16 @@ impl SettingsStore for FileSettingsStore {
                 )));
             }
         };
-        let settings = serde_json::from_slice::<AppSettings>(&bytes).map_err(|error| {
+        let mut settings = serde_json::from_slice::<AppSettings>(&bytes).map_err(|error| {
             CoreError::Config(format!(
                 "failed to parse settings in {}: {error}",
                 self.path.display()
             ))
         })?;
+        if let Some(parent) = self.path.parent() {
+            let vault = crate::vault::CredentialVault::open(parent);
+            let _ = vault.hydrate_settings(&mut settings);
+        }
         Ok(Some(settings))
     }
 
@@ -482,7 +504,14 @@ impl SettingsStore for FileSettingsStore {
                 ))
             })?;
         }
-        let mut json = serde_json::to_string_pretty(settings)
+        let mut to_persist = settings.clone();
+        if to_persist.use_credential_vault
+            && let Some(parent) = self.path.parent()
+        {
+            let vault = crate::vault::CredentialVault::open(parent);
+            vault.seal_settings(&mut to_persist)?;
+        }
+        let mut json = serde_json::to_string_pretty(&to_persist)
             .map_err(|error| CoreError::Config(format!("failed to serialize settings: {error}")))?;
         json.push('\n');
 
@@ -836,6 +865,14 @@ mod tests {
             thinking_level: ThinkingLevel::Medium,
             show_thinking: Some(true),
             disabled_skills: vec!["local/draft".to_string()],
+            disabled_plugins: vec!["unused-plugin".to_string()],
+            proxy: crate::config::NetworkProxyConfig {
+                enabled: false,
+                url: "http://127.0.0.1:7890".to_string(),
+                no_proxy: "localhost,127.0.0.1".to_string(),
+            },
+            use_credential_vault: false,
+            sync_path: Some("sync/quench.vault.json".to_string()),
             mcp_servers: vec![McpServerConfig::new("docs", "npx", ["-y", "docs-server"])],
             computer_use: true,
             max_subagent_depth: Some(3),

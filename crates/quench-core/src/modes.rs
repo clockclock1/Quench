@@ -148,6 +148,96 @@ impl ModeDefinition {
     }
 }
 
+/// Serialises a [`ModeDefinition`] to front-matter Markdown matching [`parse_mode`].
+pub fn render_mode_markdown(mode: &ModeDefinition) -> String {
+    let mut out = String::from("---\n");
+    out.push_str(&format!("name: {}\n", mode.name.trim()));
+    if !mode.description.trim().is_empty() {
+        out.push_str(&format!("description: {}\n", mode.description.trim()));
+    }
+    if mode.read_only {
+        out.push_str("read-only: true\n");
+    }
+    if let Some(steps) = mode.max_steps {
+        out.push_str(&format!("max-steps: {steps}\n"));
+    }
+    if let Some(perm) = mode.permission {
+        let p = match perm {
+            PermissionMode::Ask => "ask",
+            PermissionMode::AcceptEdits => "accept-edits",
+            PermissionMode::Auto => "auto",
+        };
+        out.push_str(&format!("permission: {p}\n"));
+    }
+    if let Some(tools) = mode.tools.as_deref().filter(|t| !t.is_empty()) {
+        out.push_str(&format!("tools: {}\n", tools.join(", ")));
+    }
+    out.push_str("---\n");
+    out.push_str(mode.body.trim());
+    out.push('\n');
+    out
+}
+
+/// Validates and writes a workspace custom mode under `<workspace>/.quench/modes/<slug>.md`.
+pub fn save_workspace_mode(
+    workspace: &quench_tools::WorkspaceRoot,
+    mode: &ModeDefinition,
+) -> Result<PathBuf, CoreError> {
+    let slug: String = mode
+        .id
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    if slug.is_empty() {
+        return Err(CoreError::Config("mode id must not be empty".to_string()));
+    }
+    let rendered = render_mode_markdown(mode);
+    // Validate round-trip before touching disk.
+    let _ = parse_mode(&slug, &rendered, ModeSource::Workspace)?;
+    let rel = format!(".quench/{MODES_SUBDIR}/{slug}.{MODE_EXTENSION}");
+    let target = workspace
+        .resolve_for_write(&rel)
+        .map_err(|err| CoreError::Config(err.to_string()))?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            CoreError::Config(format!("failed to create `{}`: {err}", parent.display()))
+        })?;
+    }
+    std::fs::write(&target, rendered).map_err(|err| {
+        CoreError::Config(format!("failed to write `{}`: {err}", target.display()))
+    })?;
+    Ok(target)
+}
+
+/// Deletes a workspace custom mode file `<workspace>/.quench/modes/<id>.md`.
+pub fn delete_workspace_mode(
+    workspace: &quench_tools::WorkspaceRoot,
+    id: &str,
+) -> Result<bool, CoreError> {
+    let clean = id.trim();
+    if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..") {
+        return Err(CoreError::Config(format!("invalid mode id `{id}`")));
+    }
+    let rel = format!(".quench/{MODES_SUBDIR}/{clean}.{MODE_EXTENSION}");
+    let Ok(target) = workspace.resolve_existing(&rel) else {
+        return Ok(false);
+    };
+    std::fs::remove_file(&target).map_err(|err| {
+        CoreError::Config(format!("failed to remove `{}`: {err}", target.display()))
+    })?;
+    Ok(true)
+}
+
 /// Parses one mode file.
 ///
 /// `id` is normally the file stem. A missing front matter block is tolerated (the whole file
@@ -586,5 +676,31 @@ mod tests {
     fn empty_tools_field_is_not_a_restriction() {
         let mode = parse_mode("empty", "---\ntools:  \n---\nbody", ModeSource::User).expect("mode");
         assert_eq!(mode.tools, None);
+    }
+
+    #[test]
+    fn save_and_delete_workspace_mode_round_trips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = quench_tools::WorkspaceRoot::new(dir.path()).expect("root");
+        let def = ModeDefinition {
+            id: "audit".to_string(),
+            name: "Security Audit".to_string(),
+            description: "Read-only security check".to_string(),
+            body: "Inspect for vulnerabilities without modifying files.".to_string(),
+            read_only: true,
+            max_steps: Some(15),
+            permission: Some(PermissionMode::Ask),
+            tools: Some(vec!["read_file".to_string(), "grep_search".to_string()]),
+            source: ModeSource::Workspace,
+        };
+        let path = save_workspace_mode(&root, &def).expect("save mode");
+        assert!(path.exists());
+        let loaded = load_modes_in(&workspace_modes_dir(dir.path()), ModeSource::Workspace);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "Security Audit");
+        assert!(loaded[0].read_only);
+        assert_eq!(loaded[0].max_steps, Some(15));
+        assert!(delete_workspace_mode(&root, "audit").expect("delete"));
+        assert!(!path.exists());
     }
 }

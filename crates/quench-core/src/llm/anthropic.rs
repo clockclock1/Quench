@@ -386,6 +386,17 @@ impl AnthropicProvider {
         })
     }
 
+    /// Builder helper: applies an optional outbound proxy to the HTTP client.
+    pub fn with_proxy(
+        mut self,
+        proxy: &crate::config::NetworkProxyConfig,
+    ) -> Result<Self, LlmError> {
+        if proxy.enabled && !proxy.url.trim().is_empty() {
+            self.client = crate::llm::build_http_client(Some(proxy), None)?;
+        }
+        Ok(self)
+    }
+
     /// Builder helper: attaches extra `(name, value)` request headers.
     pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
         self.headers = headers;
@@ -502,7 +513,9 @@ impl AnthropicProvider {
 impl From<&crate::config::AgentConfig> for AnthropicProvider {
     fn from(config: &crate::config::AgentConfig) -> Self {
         let max_tokens = crate::models::resolve(&config.model).max_output_tokens;
-        match Self::new(config.api_base.clone(), config.api_key.clone()) {
+        match Self::new(config.api_base.clone(), config.api_key.clone())
+            .and_then(|provider| provider.with_proxy(&config.proxy))
+        {
             Ok(provider) => provider
                 .with_headers(config.headers.clone())
                 .with_max_tokens(max_tokens),

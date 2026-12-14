@@ -408,6 +408,7 @@ pub struct QuenchApp {
     switching: Option<SessionId>,
     loading: bool,
     pending_worktree_msg_sync: bool,
+    pending_memory_sync: bool,
     /// Plan body waiting for the freshly created session to open, so it can become its first
     /// user message (the `Execute` action of the plan panel).
     pending_plan_prompt: Option<String>,
@@ -581,6 +582,7 @@ impl QuenchApp {
             pending_placeholder_sync: false,
             placeholder_hint: 0,
             pending_worktree_msg_sync: false,
+            pending_memory_sync: false,
             pending_images: Vec::new(),
             image_drafts: Default::default(),
             draft_owner: None,
@@ -804,6 +806,7 @@ impl QuenchApp {
             _ => None,
         };
         let settings_loaded = matches!(&event, BridgeEvent::SettingsLoaded { .. });
+        let project_context_loaded = matches!(&event, BridgeEvent::ProjectContextLoaded { .. });
         // A successful file-writing tool changes the worktree diff, but the kernel emits no "diff
         // changed" event. Without re-querying here the drawer keeps showing the summary it fetched
         // when it was opened and the user has to press refresh by hand.
@@ -832,6 +835,9 @@ impl QuenchApp {
             self.loading = false;
         }
         let effect = self.workbench.apply_bridge_event(event);
+        if project_context_loaded {
+            self.pending_memory_sync = true;
+        }
         self.sync_draft_owner();
         if was_busy
             && !self
@@ -2109,10 +2115,279 @@ impl QuenchApp {
         if tab == SettingsTab::Skills {
             let workspace = self.workbench.active_workspace_path();
             self.dispatch(BridgeCommand::LoadSkills { workspace }, cx);
+        } else if matches!(
+            tab,
+            SettingsTab::Projects | SettingsTab::Plugins | SettingsTab::Modes
+        ) {
+            let workspace = self.workbench.active_workspace_path();
+            self.dispatch(BridgeCommand::LoadProjectContext { workspace }, cx);
         } else if tab == SettingsTab::Tools {
             self.dispatch(BridgeCommand::LoadStorageStats, cx);
         }
         cx.notify();
+    }
+
+    fn save_project_memory(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.workbench.active_workspace_path();
+        let content = self
+            .settings_inputs
+            .project_memory
+            .read(cx)
+            .value()
+            .to_string();
+        self.dispatch(BridgeCommand::SaveProjectMemory { workspace, content }, cx);
+    }
+
+    fn toggle_plugin_enabled(&mut self, plugin_name: String, cx: &mut Context<Self>) {
+        let mut settings = self.workbench.settings.clone();
+        if let Some(pos) = settings
+            .disabled_plugins
+            .iter()
+            .position(|n| n == &plugin_name)
+        {
+            settings.disabled_plugins.remove(pos);
+        } else {
+            settings.disabled_plugins.push(plugin_name);
+        }
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    fn save_workspace_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .settings_inputs
+            .mode_name
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return;
+        }
+        let description = self
+            .settings_inputs
+            .mode_desc
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let max_steps = self
+            .settings_inputs
+            .mode_steps
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n > 0);
+        let tools_raw = self
+            .settings_inputs
+            .mode_tools
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let tools = if tools_raw.is_empty() {
+            None
+        } else {
+            let parsed: Vec<String> = tools_raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!parsed.is_empty()).then_some(parsed)
+        };
+        let body = self
+            .settings_inputs
+            .mode_body
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let id = name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let workspace = self.workbench.active_workspace_path();
+        let mode = quench_core::ModeDefinition {
+            id,
+            name,
+            description,
+            body,
+            read_only: self.workbench.new_mode_read_only,
+            max_steps,
+            permission: None,
+            tools,
+            source: quench_core::ModeSource::Workspace,
+        };
+        self.dispatch(BridgeCommand::SaveWorkspaceMode { workspace, mode }, cx);
+        self.settings_inputs
+            .mode_name
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .mode_desc
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .mode_steps
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .mode_tools
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .mode_body
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn activate_custom_mode(&mut self, mode_id: String, cx: &mut Context<Self>) {
+        let next = if self
+            .workbench
+            .active_custom_mode
+            .as_ref()
+            .is_some_and(|m| m.id == mode_id)
+        {
+            None
+        } else {
+            self.workbench
+                .discovered_modes
+                .iter()
+                .find(|m| m.id == mode_id)
+                .cloned()
+        };
+        self.workbench.active_custom_mode = next.clone();
+        if let Some(session_id) = self.workbench.active_session_id.clone() {
+            self.dispatch(
+                BridgeCommand::SelectCustomMode {
+                    session_id,
+                    mode: next,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn save_proxy_settings(&mut self, cx: &mut Context<Self>) {
+        let mut settings = self.workbench.settings.clone();
+        settings.proxy.url = self
+            .settings_inputs
+            .proxy_url
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        settings.proxy.no_proxy = self
+            .settings_inputs
+            .proxy_no_proxy
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    fn toggle_proxy_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut settings = self.workbench.settings.clone();
+        settings.proxy.enabled = enabled;
+        settings.proxy.url = self
+            .settings_inputs
+            .proxy_url
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        settings.proxy.no_proxy = self
+            .settings_inputs
+            .proxy_no_proxy
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    fn toggle_credential_vault(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut settings = self.workbench.settings.clone();
+        settings.use_credential_vault = enabled;
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    fn trigger_sync_push(&mut self, cx: &mut Context<Self>) {
+        let path_str = self
+            .settings_inputs
+            .sync_path
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let passphrase = self
+            .settings_inputs
+            .sync_passphrase
+            .read(cx)
+            .value()
+            .to_string();
+        if path_str.is_empty() || passphrase.trim().is_empty() {
+            self.workbench.sync_feedback =
+                Some((false, "Enter sync file path and passphrase".into()));
+            cx.notify();
+            return;
+        }
+        let mut settings = self.workbench.settings.clone();
+        settings.sync_path = Some(path_str.clone());
+        self.workbench.settings = settings.clone();
+        self.dispatch(
+            BridgeCommand::SaveSettings {
+                settings: settings.clone(),
+            },
+            cx,
+        );
+        self.dispatch(
+            BridgeCommand::SyncPush {
+                settings,
+                path: PathBuf::from(path_str),
+                passphrase,
+            },
+            cx,
+        );
+    }
+
+    fn trigger_sync_pull(&mut self, cx: &mut Context<Self>) {
+        let path_str = self
+            .settings_inputs
+            .sync_path
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let passphrase = self
+            .settings_inputs
+            .sync_passphrase
+            .read(cx)
+            .value()
+            .to_string();
+        if path_str.is_empty() || passphrase.trim().is_empty() {
+            self.workbench.sync_feedback =
+                Some((false, "Enter sync file path and passphrase".into()));
+            cx.notify();
+            return;
+        }
+        self.dispatch(
+            BridgeCommand::SyncPull {
+                path: PathBuf::from(path_str),
+                passphrase,
+            },
+            cx,
+        );
     }
 
     fn edit_workspace_skill(
@@ -3071,6 +3346,26 @@ impl QuenchApp {
         );
         self.settings_inputs
             .load_mcp_servers(&self.workbench.settings, window, cx);
+        self.settings_inputs.proxy_url.update(cx, |s, cx| {
+            s.set_value(self.workbench.settings.proxy.url.clone(), window, cx);
+        });
+        self.settings_inputs.proxy_no_proxy.update(cx, |s, cx| {
+            s.set_value(self.workbench.settings.proxy.no_proxy.clone(), window, cx);
+        });
+        self.settings_inputs.sync_path.update(cx, |s, cx| {
+            s.set_value(
+                self.workbench
+                    .settings
+                    .sync_path
+                    .clone()
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.settings_inputs.project_memory.update(cx, |s, cx| {
+            s.set_value(self.workbench.project_memory_loaded.clone(), window, cx);
+        });
         cx.notify();
     }
 
@@ -3620,6 +3915,62 @@ impl QuenchApp {
             clear_archived: Some(callback(weak.clone(), |app, _window, cx| {
                 app.dispatch(BridgeCommand::ClearArchivedSessions, cx);
             })),
+            save_project_memory: Some(callback(weak.clone(), |app, _window, cx| {
+                app.save_project_memory(cx);
+            })),
+            toggle_plugin: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |name: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.toggle_plugin_enabled(name, cx));
+                }
+            })),
+            refresh_project_context: Some(callback(weak.clone(), |app, _window, cx| {
+                let workspace = app.workbench.active_workspace_path();
+                app.dispatch(BridgeCommand::LoadProjectContext { workspace }, cx);
+            })),
+            toggle_new_mode_read_only: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.new_mode_read_only = !app.workbench.new_mode_read_only;
+                cx.notify();
+            })),
+            save_workspace_mode: Some(callback(weak.clone(), |app, window, cx| {
+                app.save_workspace_mode(window, cx);
+            })),
+            delete_workspace_mode: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let workspace = app.workbench.active_workspace_path();
+                        app.dispatch(BridgeCommand::DeleteWorkspaceMode { workspace, id }, cx);
+                    });
+                }
+            })),
+            activate_custom_mode: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.activate_custom_mode(id, cx));
+                }
+            })),
+            toggle_proxy_enabled: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |enabled: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.toggle_proxy_enabled(enabled, cx));
+                }
+            })),
+            save_proxy: Some(callback(weak.clone(), |app, _window, cx| {
+                app.save_proxy_settings(cx);
+            })),
+            toggle_credential_vault: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |enabled: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.toggle_credential_vault(enabled, cx));
+                }
+            })),
+            sync_push: Some(callback(weak.clone(), |app, _window, cx| {
+                app.trigger_sync_push(cx);
+            })),
+            sync_pull: Some(callback(weak.clone(), |app, _window, cx| {
+                app.trigger_sync_pull(cx);
+            })),
             activate: Some(callback(weak.clone(), |app, window, cx| {
                 app.activate_profile(window, cx);
             })),
@@ -3967,6 +4318,20 @@ impl QuenchApp {
                 self.workbench.skill_save_feedback.as_ref(),
                 self.workbench.storage_stats.as_ref(),
                 self.workbench.storage_cleanup_feedback.as_deref(),
+                crate::views::settings::ExtendedSettingsView {
+                    instructions: &self.workbench.project_instructions_list,
+                    memory_feedback: self.workbench.project_memory_feedback.as_ref(),
+                    plugins: &self.workbench.discovered_plugins,
+                    modes: &self.workbench.discovered_modes,
+                    active_custom_mode_id: self
+                        .workbench
+                        .active_custom_mode
+                        .as_ref()
+                        .map(|m| m.id.as_str()),
+                    new_mode_read_only: self.workbench.new_mode_read_only,
+                    mode_feedback: self.workbench.mode_save_feedback.as_ref(),
+                    sync_feedback: self.workbench.sync_feedback.as_ref(),
+                },
                 self.workbench.active_context_window_tokens,
                 self.workbench.active_auto_compact_ratio,
                 &self.settings_inputs,
@@ -4327,6 +4692,12 @@ impl Render for QuenchApp {
         if self.pending_settings_sync && self.workbench.settings_open {
             self.pending_settings_sync = false;
             self.load_settings_fields(window, cx);
+        }
+        if self.pending_memory_sync {
+            self.pending_memory_sync = false;
+            self.settings_inputs.project_memory.update(cx, |s, cx| {
+                s.set_value(self.workbench.project_memory_loaded.clone(), window, cx);
+            });
         }
         if self.pending_worktree_msg_sync && self.workbench.worktree_panel_open {
             self.pending_worktree_msg_sync = false;

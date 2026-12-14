@@ -18,6 +18,32 @@ pub use openai::{
     is_local_endpoint,
 };
 
+/// Builds a `reqwest::Client` honouring an optional [`crate::config::NetworkProxyConfig`].
+pub fn build_http_client(
+    proxy: Option<&crate::config::NetworkProxyConfig>,
+    timeout: Option<std::time::Duration>,
+) -> Result<reqwest::Client, LlmError> {
+    let mut builder =
+        reqwest::Client::builder().user_agent(concat!("quench/", env!("CARGO_PKG_VERSION")));
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
+    if let Some(cfg) = proxy
+        && cfg.enabled
+        && !cfg.url.trim().is_empty()
+    {
+        let mut req_proxy = reqwest::Proxy::all(cfg.url.trim())
+            .map_err(|err| LlmError::Config(format!("invalid proxy URL `{}`: {err}", cfg.url)))?;
+        if !cfg.no_proxy.trim().is_empty() {
+            req_proxy = req_proxy.no_proxy(reqwest::NoProxy::from_string(cfg.no_proxy.trim()));
+        }
+        builder = builder.proxy(req_proxy);
+    }
+    builder
+        .build()
+        .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))
+}
+
 /// Builds the provider that `config` describes, so the runtime never hard-codes one wire
 /// protocol.
 pub fn provider_for(config: &crate::config::AgentConfig) -> std::sync::Arc<dyn LlmProvider> {

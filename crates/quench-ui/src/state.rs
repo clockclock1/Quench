@@ -17,13 +17,13 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::{
     AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest, AskQuestion,
     BackgroundTaskInfo, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, MergeStrategy,
-    PermissionMode, SessionId, SessionMeta, SessionRecord, SessionSearchHit, StorageStats,
-    ThinkingLevel, TurnId, UserCommand, WorktreeDiffSummary, WorktreeMergeOptions,
+    ModeDefinition, PermissionMode, SessionId, SessionMeta, SessionRecord, SessionSearchHit,
+    StorageStats, ThinkingLevel, TurnId, UserCommand, WorktreeDiffSummary, WorktreeMergeOptions,
     WorktreeMergeResult, WorktreeRecord, parse_ask_questions,
 };
 use serde_json::Value;
 
-use crate::bridge::{BridgeCommand, BridgeEvent, SkillSummary};
+use crate::bridge::{BridgeCommand, BridgeEvent, PluginSummary, SkillSummary};
 use crate::i18n::{LanguageSetting, Locale, TextKey, t};
 use crate::theme::FontScale;
 
@@ -1762,6 +1762,14 @@ pub enum SettingsTab {
     Skills,
     /// Custom reusable subagent personas (`CustomSubagent` with model & fallback model).
     Subagents,
+    /// Project instructions (`AGENTS.md`, `CLAUDE.md`) and `.quench/MEMORY.md` editor.
+    Projects,
+    /// Discovered user & workspace plugins manager.
+    Plugins,
+    /// Custom workspace & user modes editor.
+    Modes,
+    /// Network proxy, local encrypted credential vault, and encrypted config sync.
+    Network,
     /// Theme selection (PI Dark / PI Light / Warm Dark / Warm Light) and language.
     Appearance,
     /// External editor command configuration.
@@ -1780,6 +1788,10 @@ impl SettingsTab {
             Self::Mcp => "MCP",
             Self::Skills => "Skills",
             Self::Subagents => "Subagents",
+            Self::Projects => "Projects",
+            Self::Plugins => "Plugins",
+            Self::Modes => "Modes",
+            Self::Network => "Network",
             Self::Appearance => "Appearance",
             Self::Editor => "Editor",
             Self::Shortcuts => "Shortcuts",
@@ -2602,6 +2614,24 @@ pub struct WorkbenchState {
     pub collapsed_tree_dirs: HashSet<String>,
     /// Inspected worker/subagent session metadata and timeline rows in Drawer -> Subagents.
     pub inspected_worker: Option<(SessionMeta, Vec<TimelineItem>)>,
+    /// Loaded workspace instruction files as `(relative_path, bytes)` for Settings -> Projects.
+    pub project_instructions_list: Vec<(String, usize)>,
+    /// Current `.quench/MEMORY.md` text loaded from disk.
+    pub project_memory_loaded: String,
+    /// Feedback after saving `.quench/MEMORY.md`.
+    pub project_memory_feedback: Option<(bool, String)>,
+    /// Discovered user & workspace plugins for Settings -> Plugins.
+    pub discovered_plugins: Vec<PluginSummary>,
+    /// Discovered custom modes for Settings -> Modes.
+    pub discovered_modes: Vec<ModeDefinition>,
+    /// Active custom mode override, if selected.
+    pub active_custom_mode: Option<ModeDefinition>,
+    /// Toggle for the Modes creator form's read-only flag.
+    pub new_mode_read_only: bool,
+    /// Feedback after saving/deleting a workspace custom mode.
+    pub mode_save_feedback: Option<(bool, String)>,
+    /// Feedback after encrypted settings Sync Push / Sync Pull.
+    pub sync_feedback: Option<(bool, String)>,
 }
 
 impl WorkbenchState {
@@ -2720,6 +2750,15 @@ impl WorkbenchState {
             review_turn_filter: None,
             collapsed_tree_dirs: HashSet::new(),
             inspected_worker: None,
+            project_instructions_list: Vec::new(),
+            project_memory_loaded: String::new(),
+            project_memory_feedback: None,
+            discovered_plugins: Vec::new(),
+            discovered_modes: Vec::new(),
+            active_custom_mode: None,
+            new_mode_read_only: false,
+            mode_save_feedback: None,
+            sync_feedback: None,
         }
     }
 
@@ -4499,6 +4538,35 @@ impl WorkbenchState {
                 self.inspected_worker = Some((meta, state.items));
                 self.drawer_open = true;
                 self.drawer_tab = WorkDrawerTab::Subagents;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::ProjectContextLoaded {
+                workspace,
+                instructions,
+                memory,
+                plugins,
+                modes,
+            } => {
+                if workspace == self.active_workspace_path() {
+                    self.project_instructions_list = instructions;
+                    self.project_memory_loaded = memory;
+                    self.discovered_plugins = plugins;
+                    self.discovered_modes = modes;
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
+            BridgeEvent::ProjectMemorySaved { ok, message } => {
+                self.project_memory_feedback = Some((ok, message));
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::WorkspaceModeSaved { ok, message } => {
+                self.mode_save_feedback = Some((ok, message));
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::SyncFinished { ok, message } => {
+                self.sync_feedback = Some((ok, message));
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::McpStatusUpdated {

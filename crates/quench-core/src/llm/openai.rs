@@ -336,6 +336,17 @@ impl OpenAiCompatibleProvider {
         })
     }
 
+    /// Builder helper: replaces the underlying HTTP client (e.g. to apply a proxy).
+    pub fn with_proxy(
+        mut self,
+        proxy: &crate::config::NetworkProxyConfig,
+    ) -> Result<Self, LlmError> {
+        if proxy.enabled && !proxy.url.trim().is_empty() {
+            self.client = crate::llm::build_http_client(Some(proxy), None)?;
+        }
+        Ok(self)
+    }
+
     /// Builder helper: attaches extra `(name, value)` request headers.
     pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
         self.headers = headers;
@@ -438,6 +449,7 @@ impl OpenAiCompatibleProvider {
 impl From<&crate::config::AgentConfig> for OpenAiCompatibleProvider {
     fn from(config: &crate::config::AgentConfig) -> Self {
         Self::new(config.api_base.clone(), config.api_key.clone())
+            .and_then(|provider| provider.with_proxy(&config.proxy))
             .map(|provider| provider.with_headers(config.headers.clone()))
             .unwrap_or_else(|_| Self {
                 client: reqwest::Client::new(),

@@ -20,6 +20,7 @@ pub mod runtime;
 pub mod session;
 pub mod settings;
 pub mod subagent;
+pub mod vault;
 pub mod worktree;
 
 pub use browser::{
@@ -37,7 +38,9 @@ pub use config::{
     DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_STEPS, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT,
     ENV_API_BASE, ENV_API_KEY, ENV_MODEL, PermissionMode,
 };
-pub use config::{DEFAULT_MAX_SUBAGENT_DEPTH, ProviderKind, ThinkingLevel, ToolPermission};
+pub use config::{
+    DEFAULT_MAX_SUBAGENT_DEPTH, NetworkProxyConfig, ProviderKind, ThinkingLevel, ToolPermission,
+};
 pub use conversation::{Conversation, Message, Role, ToolCall};
 pub use error::{CoreError, LlmError};
 pub use event::{
@@ -54,12 +57,13 @@ pub use import::{
 };
 pub use instructions::{
     INSTRUCTION_DIR, INSTRUCTION_FILES, INSTRUCTIONS_HEADER, MAX_INSTRUCTION_BYTES,
-    MAX_TOTAL_INSTRUCTION_BYTES, ProjectInstruction, ProjectInstructions,
+    MAX_TOTAL_INSTRUCTION_BYTES, PROJECT_MEMORY_REL_PATH, ProjectInstruction, ProjectInstructions,
+    read_project_memory, save_project_memory,
 };
 pub use llm::{
     AnthropicEvent, AnthropicProvider, AnthropicStreamParser, LlmProvider, LlmRequest,
-    LlmStreamEvent, OpenAiCompatibleProvider, OpenAiStreamParser, RetryPolicy, is_local_endpoint,
-    provider_for,
+    LlmStreamEvent, OpenAiCompatibleProvider, OpenAiStreamParser, RetryPolicy, build_http_client,
+    is_local_endpoint, provider_for,
 };
 pub use mcp::{
     McpToolSet, parse_server_configs, register_mcp_tools, registry_with_mcp, render_server_configs,
@@ -70,8 +74,9 @@ pub use models::{
     supports_reasoning, supports_vision,
 };
 pub use modes::{
-    DEFAULT_MODES, ModeDefinition, ModeSource, default_modes_dir, load_mode_file, load_modes,
-    load_modes_in, parse_mode, workspace_modes_dir,
+    DEFAULT_MODES, ModeDefinition, ModeSource, default_modes_dir, delete_workspace_mode,
+    load_mode_file, load_modes, load_modes_in, parse_mode, render_mode_markdown,
+    save_workspace_mode, workspace_modes_dir,
 };
 pub use paths::{
     PORTABLE_DATA_DIR, PORTABLE_MARKER, data_root, platform_data_root, portable_data_root,
@@ -104,6 +109,10 @@ pub use subagent::{
     MAX_SUBAGENT_STEPS, MAX_SUBAGENT_TASK_CHARS, MAX_SUBAGENT_TIMEOUT, SubagentProgress,
     SubagentReport, SubagentTool, TASK_TOOL_NAME, clamp_report, clamp_steps, clamp_timeout_seconds,
     run_subagent, subagent_job_title,
+};
+pub use vault::{
+    CredentialVault, VAULT_FORMAT_VERSION, VAULT_SECRET_PREFIX, decrypt_payload, encrypt_payload,
+    export_encrypted_settings, import_encrypted_settings, sync_pull_file, sync_push_file,
 };
 pub use worktree::{
     MergeStrategy, REGISTRY_FILE, REGISTRY_SCHEMA_VERSION, REGISTRY_SUBDIR, WorktreeDiffSummary,

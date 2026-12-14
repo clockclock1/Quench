@@ -29,7 +29,10 @@ use quench_tools::WorkspaceRoot;
 use tracing::debug;
 
 /// Instruction file names scanned at the workspace root and inside [`INSTRUCTION_DIR`].
-pub const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", "QUENCH.md"];
+pub const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", "QUENCH.md", "MEMORY.md"];
+
+/// Workspace-relative path where persistent project memory is stored.
+pub const PROJECT_MEMORY_REL_PATH: &str = ".quench/MEMORY.md";
 
 /// Optional sub-directory that may hold the same instruction files (checked first).
 pub const INSTRUCTION_DIR: &str = ".quench";
@@ -156,6 +159,41 @@ impl ProjectInstructions {
     }
 }
 
+/// Reads the workspace's persistent project memory (`.quench/MEMORY.md`), or an empty string if absent.
+pub fn read_project_memory(workspace: &WorkspaceRoot) -> String {
+    let Ok(resolved) = workspace.resolve_existing(PROJECT_MEMORY_REL_PATH) else {
+        return String::new();
+    };
+    read_text_capped(&resolved).unwrap_or_default()
+}
+
+/// Saves persistent project memory to `.quench/MEMORY.md` inside `workspace`.
+pub fn save_project_memory(
+    workspace: &WorkspaceRoot,
+    content: &str,
+) -> Result<PathBuf, crate::error::CoreError> {
+    if content.len() > MAX_INSTRUCTION_BYTES {
+        return Err(crate::error::CoreError::Config(format!(
+            "project memory exceeds the {MAX_INSTRUCTION_BYTES}-byte limit"
+        )));
+    }
+    let target = workspace
+        .resolve_for_write(PROJECT_MEMORY_REL_PATH)
+        .map_err(|err| crate::error::CoreError::Config(err.to_string()))?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            crate::error::CoreError::Config(format!(
+                "failed to create `{}`: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    std::fs::write(&target, content).map_err(|err| {
+        crate::error::CoreError::Config(format!("failed to write `{}`: {err}", target.display()))
+    })?;
+    Ok(target)
+}
+
 /// Reads at most [`MAX_INSTRUCTION_BYTES`] + 1 bytes so truncation stays detectable.
 fn read_text_capped(path: &std::path::Path) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
@@ -277,5 +315,23 @@ mod tests {
         assert!(value.len() <= MAX_INSTRUCTION_BYTES - 2);
         // Every remaining byte still forms valid UTF-8, i.e. re-encoding round-trips.
         assert_eq!(value.chars().count() * 3, value.len());
+    }
+
+    #[test]
+    fn project_memory_saves_and_is_picked_up_by_instructions_loader() {
+        let (_dir, root) = workspace_with(&[]);
+        assert!(read_project_memory(&root).is_empty());
+        save_project_memory(&root, "Always run cargo clippy before committing.").unwrap();
+        assert_eq!(
+            read_project_memory(&root),
+            "Always run cargo clippy before committing."
+        );
+        let found = ProjectInstructions::load(&root);
+        assert!(
+            found
+                .entries()
+                .iter()
+                .any(|e| e.display == ".quench/MEMORY.md")
+        );
     }
 }

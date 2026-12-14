@@ -17,10 +17,11 @@ use gpui_kit::{
 };
 use quench_core::{
     AppSettings, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_STEPS,
-    PluginSource, ProviderKind, ProviderProfile, StorageStats, ToolPermission,
+    ModeDefinition, ModeSource, PluginSource, ProviderKind, ProviderProfile, StorageStats,
+    ToolPermission,
 };
 
-use crate::bridge::SkillSummary;
+use crate::bridge::{PluginSummary, SkillSummary};
 
 use crate::i18n::{
     ALL_LOCALES, LanguageSetting, Locale, TextKey, detect_system_locale, fmt_active_budget,
@@ -54,6 +55,18 @@ pub const SETTINGS_MAX_WIDTH: f32 = 920.0;
 pub const SETTINGS_MAX_HEIGHT: f32 = 660.0;
 /// Corner radius of the settings dialog.
 pub const SETTINGS_RADIUS: f32 = 16.0;
+
+/// Compact read-only snapshot for the Projects, Plugins, Modes, and Network & Sync settings tabs.
+pub struct ExtendedSettingsView<'a> {
+    pub instructions: &'a [(String, usize)],
+    pub memory_feedback: Option<&'a (bool, String)>,
+    pub plugins: &'a [PluginSummary],
+    pub modes: &'a [ModeDefinition],
+    pub active_custom_mode_id: Option<&'a str>,
+    pub new_mode_read_only: bool,
+    pub mode_feedback: Option<&'a (bool, String)>,
+    pub sync_feedback: Option<&'a (bool, String)>,
+}
 
 /// Input entities bound by the Settings modal.
 pub struct SettingsInputs {
@@ -99,6 +112,26 @@ pub struct SettingsInputs {
     pub subagent_fallback: Entity<InputState>,
     /// Subagents tab creator: persona system prompt.
     pub subagent_prompt: Entity<TextareaState>,
+    /// Projects & Memory tab: `.quench/MEMORY.md` Markdown editor.
+    pub project_memory: Entity<TextareaState>,
+    /// Modes tab creator: mode display name.
+    pub mode_name: Entity<InputState>,
+    /// Modes tab creator: one-line description.
+    pub mode_desc: Entity<InputState>,
+    /// Modes tab creator: optional step ceiling.
+    pub mode_steps: Entity<InputState>,
+    /// Modes tab creator: optional comma-separated allowed tools.
+    pub mode_tools: Entity<InputState>,
+    /// Modes tab creator: Markdown system prompt body.
+    pub mode_body: Entity<TextareaState>,
+    /// Network tab: proxy URL (`http://...` or `socks5h://...`).
+    pub proxy_url: Entity<InputState>,
+    /// Network tab: `NO_PROXY` bypass host list.
+    pub proxy_no_proxy: Entity<InputState>,
+    /// Network & Sync tab: encrypted sync vault path.
+    pub sync_path: Entity<InputState>,
+    /// Network & Sync tab: encryption passphrase (masked).
+    pub sync_passphrase: Entity<InputState>,
     /// Command id of the shortcut currently being recorded, if any.
     pub recording_shortcut: Option<String>,
 }
@@ -174,6 +207,31 @@ impl SettingsInputs {
             subagent_prompt: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .placeholder("System instructions for this subagent persona...")
+            }),
+            project_memory: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("Persistent project facts, conventions, commands...")
+            }),
+            mode_name: cx.new(|cx| InputState::new(window, cx).placeholder("Security Auditor")),
+            mode_desc: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Read-only vulnerability check")),
+            mode_steps: cx.new(|cx| InputState::new(window, cx).placeholder("15")),
+            mode_tools: cx
+                .new(|cx| InputState::new(window, cx).placeholder("read_file, grep_search")),
+            mode_body: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("Write mode-specific system instructions...")
+            }),
+            proxy_url: cx
+                .new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:7890")),
+            proxy_no_proxy: cx
+                .new(|cx| InputState::new(window, cx).placeholder("localhost,127.0.0.1")),
+            sync_path: cx
+                .new(|cx| InputState::new(window, cx).placeholder("D:/Sync/quench.vault.json")),
+            sync_passphrase: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("Passphrase")
             }),
             recording_shortcut: None,
         }
@@ -410,6 +468,30 @@ pub struct SettingsActions {
     pub delete_subagent: Option<ProfileHandler>,
     /// Permanently clears all archived sessions and refreshes disk usage stats.
     pub clear_archived: Option<Handler>,
+    /// Saves `.quench/MEMORY.md` for the active workspace.
+    pub save_project_memory: Option<Handler>,
+    /// Toggles whether a plugin name is enabled.
+    pub toggle_plugin: Option<ProfileHandler>,
+    /// Refreshes project instructions, plugins, and custom modes.
+    pub refresh_project_context: Option<Handler>,
+    /// Toggles the read-only flag in the new-mode form.
+    pub toggle_new_mode_read_only: Option<Handler>,
+    /// Saves a new workspace custom mode from the Modes tab form.
+    pub save_workspace_mode: Option<Handler>,
+    /// Deletes a workspace custom mode by id.
+    pub delete_workspace_mode: Option<ProfileHandler>,
+    /// Activates (or clears) a custom mode by id on the live session.
+    pub activate_custom_mode: Option<ProfileHandler>,
+    /// Toggles network proxy enabled state and persists it.
+    pub toggle_proxy_enabled: Option<BoolHandler>,
+    /// Saves proxy URL & bypass hosts.
+    pub save_proxy: Option<Handler>,
+    /// Toggles encrypted local credential vault mode (`$VAULT:<id>`).
+    pub toggle_credential_vault: Option<BoolHandler>,
+    /// Pushes encrypted settings bundle to `sync_path`.
+    pub sync_push: Option<Handler>,
+    /// Pulls and restores settings from `sync_path`.
+    pub sync_pull: Option<Handler>,
     /// Makes the edited profile the active one.
     pub activate: Option<Handler>,
     /// Selects a profile to edit.
@@ -446,6 +528,10 @@ fn tab_icon(tab: SettingsTab, size: f32, color: Hsla) -> gpui_kit::component::Ic
         SettingsTab::Mcp => Icons::layers(size, color),
         SettingsTab::Skills => Icons::book_open(size, color),
         SettingsTab::Subagents => Icons::bot(size, color),
+        SettingsTab::Projects => Icons::folder(size, color),
+        SettingsTab::Plugins => Icons::sparkles(size, color),
+        SettingsTab::Modes => Icons::compass(size, color),
+        SettingsTab::Network => Icons::globe(size, color),
         SettingsTab::Appearance => Icons::palette(size, color),
         SettingsTab::Editor => Icons::square_terminal(size, color),
         SettingsTab::Shortcuts => Icons::command(size, color),
@@ -459,6 +545,10 @@ fn tab_label(locale: Locale, tab: SettingsTab) -> &'static str {
         SettingsTab::Mcp => t(locale, TextKey::McpTab),
         SettingsTab::Skills => t(locale, TextKey::SkillsTab),
         SettingsTab::Subagents => t(locale, TextKey::SubagentsTab),
+        SettingsTab::Projects => t(locale, TextKey::ProjectsTab),
+        SettingsTab::Plugins => t(locale, TextKey::PluginsTab),
+        SettingsTab::Modes => t(locale, TextKey::ModesTab),
+        SettingsTab::Network => t(locale, TextKey::NetworkSyncTab),
         SettingsTab::Appearance => t(locale, TextKey::TabAppearance),
         SettingsTab::Editor => t(locale, TextKey::TabEditor),
         SettingsTab::Shortcuts => t(locale, TextKey::TabShortcuts),
@@ -516,6 +606,7 @@ pub fn render(
     skill_save_feedback: Option<&(bool, String)>,
     storage_stats: Option<&StorageStats>,
     storage_cleanup_feedback: Option<&str>,
+    extended: ExtendedSettingsView<'_>,
     context_window_tokens: u32,
     auto_compact_ratio: f32,
     inputs: &SettingsInputs,
@@ -534,6 +625,10 @@ pub fn render(
         SettingsTab::Mcp,
         SettingsTab::Skills,
         SettingsTab::Subagents,
+        SettingsTab::Projects,
+        SettingsTab::Plugins,
+        SettingsTab::Modes,
+        SettingsTab::Network,
         SettingsTab::Appearance,
         SettingsTab::Editor,
         SettingsTab::Shortcuts,
@@ -648,6 +743,39 @@ pub fn render(
         SettingsTab::Subagents => {
             render_subagents_tab(locale, settings, inputs, &actions, tokens).into_any_element()
         }
+        SettingsTab::Projects => render_projects_tab(
+            locale,
+            extended.instructions,
+            extended.memory_feedback,
+            inputs,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
+        SettingsTab::Plugins => {
+            render_plugins_tab(locale, settings, extended.plugins, &actions, tokens)
+                .into_any_element()
+        }
+        SettingsTab::Modes => render_modes_tab(
+            locale,
+            extended.modes,
+            extended.active_custom_mode_id,
+            extended.new_mode_read_only,
+            extended.mode_feedback,
+            inputs,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
+        SettingsTab::Network => render_network_tab(
+            locale,
+            settings,
+            extended.sync_feedback,
+            inputs,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
         SettingsTab::Appearance => render_appearance_tab(
             locale,
             theme_mode,
@@ -1990,6 +2118,635 @@ fn render_subagents_tab(
         .w_full()
         .child(list_card)
         .child(create_card)
+}
+
+fn render_projects_tab(
+    locale: Locale,
+    instructions: &[(String, usize)],
+    memory_feedback: Option<&(bool, String)>,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let refresh_actions = actions.clone();
+    let mut inst_card = settings_card(tokens).child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                Label::new(SharedString::from(format!(
+                    "{} ({})",
+                    t(locale, TextKey::ProjectInstructionsTitle),
+                    instructions.len()
+                )))
+                .id("projects-inst-heading")
+                .text_size(px(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+            )
+            .child(
+                Button::new("projects-refresh")
+                    .icon(Icons::refresh(12.0, tokens.text_secondary))
+                    .xsmall()
+                    .ghost()
+                    .on_click(move |_, window, cx| {
+                        call(&refresh_actions.refresh_project_context, window, cx)
+                    }),
+            ),
+    );
+    for (idx, (path, bytes)) in instructions.iter().enumerate() {
+        inst_card = inst_card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(ITEM_RADIUS))
+                .bg(tokens.surface_deep)
+                .child(
+                    Label::new(SharedString::from(path.clone()))
+                        .id(SharedString::from(format!("inst-path-{idx}")))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(
+                    Label::new(SharedString::from(format!("{bytes} B")))
+                        .id(SharedString::from(format!("inst-size-{idx}")))
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted),
+                ),
+        );
+    }
+
+    let save_actions = actions.clone();
+    let mut mem_card = settings_card(tokens)
+        .child(textarea_field(
+            "project_memory_md",
+            t(locale, TextKey::ProjectMemoryTitle),
+            &inputs.project_memory,
+            180.0,
+            tokens,
+        ))
+        .children(memory_feedback.map(|(ok, msg)| {
+            Label::new(SharedString::from(msg.clone()))
+                .id("project-memory-fb")
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(if *ok {
+                    tokens.status_ok
+                } else {
+                    tokens.status_error
+                })
+        }));
+    mem_card = mem_card.child(
+        div().flex().flex_row().justify_end().child(
+            Button::new("project-memory-save")
+                .label(t(locale, TextKey::SaveMemory))
+                .small()
+                .primary()
+                .on_click(move |_, window, cx| call(&save_actions.save_project_memory, window, cx)),
+        ),
+    );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w_full()
+        .child(inst_card)
+        .child(mem_card)
+}
+
+fn render_plugins_tab(
+    locale: Locale,
+    settings: &AppSettings,
+    plugins: &[PluginSummary],
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let refresh_actions = actions.clone();
+    let mut card = settings_card(tokens).child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                Label::new(SharedString::from(format!(
+                    "{} ({})",
+                    t(locale, TextKey::PluginsTab),
+                    plugins.len()
+                )))
+                .id("plugins-heading")
+                .text_size(px(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+            )
+            .child(
+                Button::new("plugins-refresh")
+                    .icon(Icons::refresh(12.0, tokens.text_secondary))
+                    .xsmall()
+                    .ghost()
+                    .on_click(move |_, window, cx| {
+                        call(&refresh_actions.refresh_project_context, window, cx)
+                    }),
+            ),
+    );
+    if plugins.is_empty() {
+        card = card.child(
+            Label::new(t(locale, TextKey::PluginsEmptyState))
+                .id("plugins-empty")
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
+        );
+    } else {
+        for (idx, plugin) in plugins.iter().enumerate() {
+            let enabled = !settings.disabled_plugins.iter().any(|n| n == &plugin.name);
+            let toggle_actions = actions.clone();
+            let toggle_name = plugin.name.clone();
+            let ver = if plugin.version.is_empty() {
+                String::new()
+            } else {
+                format!(" v{}", plugin.version)
+            };
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("plugin-row-{idx}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(10.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(tokens.surface_deep)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .opacity(if enabled { 1.0 } else { 0.6 })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(Icons::sparkles(13.0, tokens.accent))
+                                    .child(
+                                        Label::new(SharedString::from(format!(
+                                            "{}{ver}",
+                                            plugin.name
+                                        )))
+                                        .id(SharedString::from(format!("plugin-name-{idx}")))
+                                        .text_size(px(TEXT_UI_PX))
+                                        .text_color(tokens.text_primary),
+                                    )
+                                    .child(
+                                        Label::new(SharedString::from(format!(
+                                            "{} · {} skills · {} MCP · {} modes",
+                                            plugin.source.as_str(),
+                                            plugin.skills_count,
+                                            plugin.mcp_count,
+                                            plugin.modes_count
+                                        )))
+                                        .text_size(px(TEXT_MICRO_PX))
+                                        .text_color(tokens.text_muted),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("plugin-toggle-{idx}")))
+                                    .label(if enabled {
+                                        t(locale, TextKey::EnabledLabel)
+                                    } else {
+                                        t(locale, TextKey::DisabledLabel)
+                                    })
+                                    .xsmall()
+                                    .outline()
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &toggle_actions.toggle_plugin {
+                                            cb(toggle_name.clone(), window, cx);
+                                        }
+                                    }),
+                            ),
+                    )
+                    .children((!plugin.description.is_empty()).then(|| {
+                        Label::new(SharedString::from(plugin.description.clone()))
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_secondary)
+                    })),
+            );
+        }
+    }
+    div().flex().flex_col().gap(px(14.0)).w_full().child(card)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_modes_tab(
+    locale: Locale,
+    modes: &[ModeDefinition],
+    active_custom_mode_id: Option<&str>,
+    new_mode_read_only: bool,
+    feedback: Option<&(bool, String)>,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let mut list_card = settings_card(tokens).child(
+        Label::new(SharedString::from(format!(
+            "{} ({})",
+            t(locale, TextKey::ModesTab),
+            modes.len()
+        )))
+        .id("modes-list-heading")
+        .text_size(px(TEXT_UI_PX))
+        .text_color(tokens.text_primary),
+    );
+    if modes.is_empty() {
+        list_card = list_card.child(
+            Label::new(t(locale, TextKey::ModesEmptyState))
+                .id("modes-empty")
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
+        );
+    } else {
+        for (idx, mode) in modes.iter().enumerate() {
+            let is_active = active_custom_mode_id == Some(mode.id.as_str());
+            let act_actions = actions.clone();
+            let act_id = mode.id.clone();
+            let del_actions = actions.clone();
+            let del_id = mode.id.clone();
+            let meta = format!(
+                "{}{}{}",
+                mode.source.as_str(),
+                if mode.read_only { " · read-only" } else { "" },
+                mode.max_steps
+                    .map(|s| format!(" · {s} steps"))
+                    .unwrap_or_default()
+            );
+            list_card = list_card.child(
+                div()
+                    .id(SharedString::from(format!("mode-row-{idx}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(10.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(tokens.surface_deep)
+                    .border_1()
+                    .border_color(if is_active {
+                        tokens.accent
+                    } else {
+                        tokens.border_subtle
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(Icons::compass(13.0, tokens.accent))
+                                    .child(
+                                        Label::new(SharedString::from(mode.name.clone()))
+                                            .id(SharedString::from(format!("mode-name-{idx}")))
+                                            .text_size(px(TEXT_UI_PX))
+                                            .text_color(tokens.text_primary),
+                                    )
+                                    .child(
+                                        Label::new(SharedString::from(meta))
+                                            .text_size(px(TEXT_MICRO_PX))
+                                            .text_color(tokens.text_muted),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        Button::new(SharedString::from(format!("mode-use-{idx}")))
+                                            .label(if is_active {
+                                                t(locale, TextKey::ActiveBadge)
+                                            } else {
+                                                t(locale, TextKey::ActivateMode)
+                                            })
+                                            .xsmall()
+                                            .outline()
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &act_actions.activate_custom_mode
+                                                {
+                                                    cb(act_id.clone(), window, cx);
+                                                }
+                                            }),
+                                    )
+                                    .children((mode.source == ModeSource::Workspace).then(|| {
+                                        Button::new(SharedString::from(format!("mode-del-{idx}")))
+                                            .icon(Icons::trash(11.0, tokens.status_error))
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &del_actions.delete_workspace_mode
+                                                {
+                                                    cb(del_id.clone(), window, cx);
+                                                }
+                                            })
+                                    })),
+                            ),
+                    )
+                    .children((!mode.description.is_empty()).then(|| {
+                        Label::new(SharedString::from(mode.description.clone()))
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_secondary)
+                    })),
+            );
+        }
+    }
+
+    let ro_actions = actions.clone();
+    let save_actions = actions.clone();
+    let create_card = settings_card(tokens)
+        .child(
+            Label::new(t(locale, TextKey::CreateModeTitle))
+                .id("modes-create-heading")
+                .text_size(px(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(field(
+                    "mode_new_name",
+                    t(locale, TextKey::SkillNameLabel),
+                    &inputs.mode_name,
+                    tokens,
+                ))
+                .child(field(
+                    "mode_new_desc",
+                    t(locale, TextKey::SkillDescLabel),
+                    &inputs.mode_desc,
+                    tokens,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(field(
+                    "mode_new_steps",
+                    t(locale, TextKey::MaxStepsLabel),
+                    &inputs.mode_steps,
+                    tokens,
+                ))
+                .child(field(
+                    "mode_new_tools",
+                    t(locale, TextKey::ModeToolsLabel),
+                    &inputs.mode_tools,
+                    tokens,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    Label::new(t(locale, TextKey::ModeReadOnlyLabel))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary),
+                )
+                .child(
+                    Button::new("mode-toggle-ro")
+                        .label(if new_mode_read_only {
+                            t(locale, TextKey::EnabledLabel)
+                        } else {
+                            t(locale, TextKey::DisabledLabel)
+                        })
+                        .xsmall()
+                        .outline()
+                        .on_click(move |_, window, cx| {
+                            call(&ro_actions.toggle_new_mode_read_only, window, cx)
+                        }),
+                ),
+        )
+        .child(textarea_field(
+            "mode_new_body",
+            t(locale, TextKey::SkillBodyLabel),
+            &inputs.mode_body,
+            90.0,
+            tokens,
+        ))
+        .children(feedback.map(|(ok, msg)| {
+            Label::new(SharedString::from(msg.clone()))
+                .id("mode-save-feedback")
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(if *ok {
+                    tokens.status_ok
+                } else {
+                    tokens.status_error
+                })
+        }))
+        .child(
+            div().flex().flex_row().justify_end().child(
+                Button::new("mode-save-btn")
+                    .label(t(locale, TextKey::SaveMode))
+                    .small()
+                    .primary()
+                    .on_click(move |_, window, cx| {
+                        call(&save_actions.save_workspace_mode, window, cx)
+                    }),
+            ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w_full()
+        .child(list_card)
+        .child(create_card)
+}
+
+fn render_network_tab(
+    locale: Locale,
+    settings: &AppSettings,
+    sync_feedback: Option<&(bool, String)>,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let proxy_enabled = settings.proxy.enabled;
+    let proxy_toggle_actions = actions.clone();
+    let proxy_save_actions = actions.clone();
+    let proxy_card = settings_card(tokens)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    Label::new(t(locale, TextKey::NetworkProxyTitle))
+                        .id("net-proxy-heading")
+                        .text_size(px(TEXT_UI_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(
+                    Button::new("net-proxy-toggle")
+                        .label(if proxy_enabled {
+                            t(locale, TextKey::EnabledLabel)
+                        } else {
+                            t(locale, TextKey::DisabledLabel)
+                        })
+                        .xsmall()
+                        .outline()
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &proxy_toggle_actions.toggle_proxy_enabled {
+                                cb(!proxy_enabled, window, cx);
+                            }
+                        }),
+                ),
+        )
+        .child(field(
+            "net_proxy_url",
+            t(locale, TextKey::ProxyUrlLabel),
+            &inputs.proxy_url,
+            tokens,
+        ))
+        .child(field(
+            "net_proxy_bypass",
+            t(locale, TextKey::ProxyBypassLabel),
+            &inputs.proxy_no_proxy,
+            tokens,
+        ))
+        .child(
+            div().flex().flex_row().justify_end().child(
+                Button::new("net-proxy-save")
+                    .label(t(locale, TextKey::SaveProxy))
+                    .small()
+                    .primary()
+                    .on_click(move |_, window, cx| {
+                        call(&proxy_save_actions.save_proxy, window, cx)
+                    }),
+            ),
+        );
+
+    let vault_enabled = settings.use_credential_vault;
+    let vault_actions = actions.clone();
+    let vault_card = settings_card(tokens).child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        Label::new(t(locale, TextKey::CredentialVaultTitle))
+                            .id("net-vault-heading")
+                            .text_size(px(TEXT_UI_PX))
+                            .text_color(tokens.text_primary),
+                    )
+                    .child(
+                        Label::new(t(locale, TextKey::CredentialVaultDesc))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                    ),
+            )
+            .child(
+                Button::new("net-vault-toggle")
+                    .label(if vault_enabled {
+                        t(locale, TextKey::EnabledLabel)
+                    } else {
+                        t(locale, TextKey::DisabledLabel)
+                    })
+                    .xsmall()
+                    .outline()
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &vault_actions.toggle_credential_vault {
+                            cb(!vault_enabled, window, cx);
+                        }
+                    }),
+            ),
+    );
+
+    let push_actions = actions.clone();
+    let pull_actions = actions.clone();
+    let sync_card = settings_card(tokens)
+        .child(
+            Label::new(t(locale, TextKey::EncryptedSyncTitle))
+                .id("net-sync-heading")
+                .text_size(px(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+        )
+        .child(field(
+            "net_sync_path",
+            t(locale, TextKey::SyncPathLabel),
+            &inputs.sync_path,
+            tokens,
+        ))
+        .child(field(
+            "net_sync_pass",
+            t(locale, TextKey::SyncPassphraseLabel),
+            &inputs.sync_passphrase,
+            tokens,
+        ))
+        .children(sync_feedback.map(|(ok, msg)| {
+            Label::new(SharedString::from(msg.clone()))
+                .id("net-sync-feedback")
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(if *ok {
+                    tokens.status_ok
+                } else {
+                    tokens.status_error
+                })
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    Button::new("net-sync-pull")
+                        .label(t(locale, TextKey::SyncPullButton))
+                        .small()
+                        .outline()
+                        .on_click(move |_, window, cx| call(&pull_actions.sync_pull, window, cx)),
+                )
+                .child(
+                    Button::new("net-sync-push")
+                        .label(t(locale, TextKey::SyncPushButton))
+                        .small()
+                        .primary()
+                        .on_click(move |_, window, cx| call(&push_actions.sync_push, window, cx)),
+                ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w_full()
+        .child(proxy_card)
+        .child(vault_card)
+        .child(sync_card)
 }
 
 fn render_appearance_tab(
