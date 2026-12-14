@@ -219,4 +219,44 @@ impl Icons {
     pub fn layers(size: f32, color: Hsla) -> Icon {
         Self::build(IconName::Layers, size, color)
     }
+
+    /// Horizontal overflow / more actions (`⋯`) icon.
+    pub fn ellipsis(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Ellipsis, size, color)
+    }
+
+    /// Up chevron icon.
+    pub fn chevron_up(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::ChevronUp, size, color)
+    }
+
+    /// Providers / compute icon.
+    pub fn cpu(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Cpu, size, color)
+    }
+
+    /// Appearance / theme palette icon.
+    pub fn palette(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Palette, size, color)
+    }
+
+    /// Tools / tuning sliders icon.
+    pub fn settings_2(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Settings2, size, color)
+    }
+
+    /// Editor / terminal box icon.
+    pub fn square_terminal(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::SquareTerminal, size, color)
+    }
+
+    /// Regenerate / retry clockwise arrow icon.
+    pub fn rotate_cw(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::RotateCw, size, color)
+    }
+
+    /// Open folder icon.
+    pub fn folder_open(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::FolderOpen, size, color)
+    }
 }

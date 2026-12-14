@@ -11,6 +11,7 @@
 //! - Compaction checkpoints render as centered hairline dividers;
 //! - Smart sticky bottom preserves user scroll position and surfaces `↓ Scroll to bottom`.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -27,12 +28,15 @@ use gpui_kit::{
 
 use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
-use crate::state::{NoticeLevel, TimelineItem, ToolCardStatus, tail_lines};
+use crate::state::{
+    FileTouchKind, ItemId, NoticeLevel, TimelineBlock, TimelineItem, ToolCardStatus,
+    group_timeline_blocks, tail_lines, turn_modified_files,
+};
 use crate::theme::{
-    ASSISTANT_LINE_HEIGHT_REMS, CONTENT_MAX_WIDTH, CONTENT_PX, ITEM_RADIUS, MESSAGE_GAP,
-    MONO_LINE_HEIGHT_REMS, PILL_RADIUS, STEP_RADIUS, TEXT_BODY_PX, TEXT_MICRO_PX, TEXT_MONO_PX,
-    TEXT_SMALL_PX, TEXT_UI_PX, TOOL_CONSOLE_MAX_HEIGHT, TOOL_DRAWER_MAX_HEIGHT, TOOL_ROW_HEIGHT,
-    TOOL_STACK_GAP, ThemeTokens, USER_BUBBLE_RADIUS, text_view_style,
+    ASSISTANT_LINE_HEIGHT_REMS, CARD_RADIUS, CONTENT_MAX_WIDTH, CONTENT_PX, FontScale, ITEM_RADIUS,
+    MESSAGE_GAP, MONO_LINE_HEIGHT_REMS, PILL_RADIUS, STEP_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX,
+    TEXT_UI_PX, TOOL_CONSOLE_MAX_HEIGHT, TOOL_DRAWER_MAX_HEIGHT, TOOL_ROW_HEIGHT, TOOL_STACK_GAP,
+    ThemeTokens, USER_BUBBLE_RADIUS, text_view_style,
 };
 use crate::views::status_color;
 
@@ -219,29 +223,50 @@ pub fn card_header_text(
 }
 
 type ToggleFn = std::rc::Rc<dyn Fn(usize, &mut Window, &mut App)>;
+type ToggleGroupFn = std::rc::Rc<dyn Fn(ItemId, bool, bool, &mut Window, &mut App)>;
 type CopyFn = std::rc::Rc<dyn Fn(String, &mut App)>;
 type OpenFn = std::rc::Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
 type CodeCopyFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 
 struct TimelineRenderCtx<'a> {
     locale: Locale,
+    font_scale: FontScale,
     toggle: &'a ToggleFn,
+    toggle_group: &'a ToggleGroupFn,
     copy: &'a CopyFn,
     open: &'a OpenFn,
     on_code_copied: &'a CodeCopyFn,
     copied_code_key: Option<&'a str>,
+    expanded_groups: &'a HashSet<ItemId>,
+    collapsed_groups: &'a HashSet<ItemId>,
     tokens: &'a ThemeTokens,
     gpui_theme: &'a Theme,
 }
 
-/// Renders the centered virtualized conversation stream.
+impl TimelineRenderCtx<'_> {
+    fn is_group_expanded(&self, first_id: ItemId, any_running: bool, any_failed: bool) -> bool {
+        if self.expanded_groups.contains(&first_id) {
+            return true;
+        }
+        if self.collapsed_groups.contains(&first_id) {
+            return false;
+        }
+        any_running || any_failed
+    }
+}
+
+/// Renders the centered virtualized conversation stream with PI-Desktop `ProcessActivityGroup`s.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     locale: Locale,
+    font_scale: FontScale,
     items: &[TimelineItem],
     state: Entity<MessageScrollerState>,
     copied_code_key: Option<String>,
+    expanded_groups: HashSet<ItemId>,
+    collapsed_groups: HashSet<ItemId>,
     on_toggle: impl Fn(usize, &mut Window, &mut App) + 'static,
+    on_toggle_group: impl Fn(ItemId, bool, bool, &mut Window, &mut App) + 'static,
     on_copy: impl Fn(String, &mut App) + 'static,
     on_code_copied: impl Fn(String, &mut App) + Send + Sync + 'static,
     on_open: impl Fn(String, Option<u32>, &mut Window, &mut App) + 'static,
@@ -249,7 +274,9 @@ pub fn render(
     gpui_theme: &Theme,
 ) -> impl IntoElement {
     let snapshot: Vec<TimelineItem> = items.to_vec();
+    let blocks: Vec<TimelineBlock> = group_timeline_blocks(&snapshot);
     let toggle: ToggleFn = std::rc::Rc::new(on_toggle);
+    let toggle_group: ToggleGroupFn = std::rc::Rc::new(on_toggle_group);
     let copy: CopyFn = std::rc::Rc::new(on_copy);
     let open: OpenFn = std::rc::Rc::new(on_open);
     let code_copied: CodeCopyFn = Arc::new(on_code_copied);
@@ -263,30 +290,35 @@ pub fn render(
         .size_full()
         .min_h(px(0.0))
         .child(
-            MessageScroller::new("timeline", state, move |index, _window, _cx| {
-                let Some(item) = snapshot.get(index) else {
+            MessageScroller::new("timeline", state, move |block_idx, _window, _cx| {
+                let Some(block) = blocks.get(block_idx) else {
                     return div().into_any_element();
                 };
-                let prev_is_tool = index > 0
-                    && matches!(
-                        snapshot.get(index - 1),
-                        Some(TimelineItem::ToolCallCard { .. })
-                    );
-                let next_is_tool = matches!(
-                    snapshot.get(index + 1),
-                    Some(TimelineItem::ToolCallCard { .. })
-                );
                 let ctx = TimelineRenderCtx {
                     locale,
+                    font_scale,
                     toggle: &toggle,
+                    toggle_group: &toggle_group,
                     copy: &copy,
                     open: &open,
                     on_code_copied: &code_copied,
                     copied_code_key: copied_code_key.as_deref(),
+                    expanded_groups: &expanded_groups,
+                    collapsed_groups: &collapsed_groups,
                     tokens: &tokens,
                     gpui_theme: &gpui_theme,
                 };
-                render_item(item, index, prev_is_tool, next_is_tool, &ctx)
+                match block {
+                    TimelineBlock::Single(item_idx) => {
+                        let Some(item) = snapshot.get(*item_idx) else {
+                            return div().into_any_element();
+                        };
+                        render_item(item, *item_idx, &ctx)
+                    }
+                    TimelineBlock::ActivityGroup { indices, first_id } => {
+                        render_activity_group(&snapshot, indices, *first_id, block_idx, &ctx)
+                    }
+                }
             })
             .scrollbar(true)
             .jump_button(true)
@@ -297,37 +329,268 @@ pub fn render(
         .into_any_element()
 }
 
-/// Dispatches one timeline row to its specialised renderer.
-///
-/// Each match arm builds a deep element tree by value; building it in this frame allocated ~519 KB
-/// of stack, which tripped `clippy::large_stack_frames`. The arms live in [`render_item_inner`] and
-/// the result is boxed so this frame stays small.
-fn render_item(
-    item: &TimelineItem,
-    index: usize,
-    prev_is_tool: bool,
-    next_is_tool: bool,
-    ctx: &TimelineRenderCtx<'_>,
-) -> gpui_kit::AnyElement {
-    render_item_inner(item, index, prev_is_tool, next_is_tool, ctx).into_any_element()
-}
-
-// Each match arm folds a deeply nested GPUI element tree; the frame is dominated by the concrete
-// element types rather than by self-reference, so further splitting only moves the cost. Rows are
-// built on the dedicated 32 MB workbench thread, so the large frame is the intended steady state.
-// `clippy::large_stack_frames` was renamed to `clippy::large_unopt_stack_frames`; both names are
-// registered so neither toolchain reports it as an unknown lint.
-fn render_item_inner(
-    item: &TimelineItem,
-    index: usize,
-    prev_is_tool: bool,
-    next_is_tool: bool,
+/// Renders one or more consecutive tool calls as a tight PI-Desktop `ProcessActivityGroup`,
+/// plus a compact `TurnChangesCard` when files were modified.
+fn render_activity_group(
+    snapshot: &[TimelineItem],
+    indices: &[usize],
+    first_id: ItemId,
+    block_idx: usize,
     ctx: &TimelineRenderCtx<'_>,
 ) -> gpui_kit::AnyElement {
     let locale = ctx.locale;
+    let tokens = ctx.tokens;
+    let count = indices.len();
+    let mut any_running = false;
+    let mut any_failed = false;
+    let mut total_ms: u128 = 0;
+    let mut has_duration = false;
+    let mut preview_parts: Vec<String> = Vec::new();
+
+    for &idx in indices {
+        if let Some(TimelineItem::ToolCallCard {
+            tool_name,
+            summary,
+            status,
+            duration_ms,
+            ..
+        }) = snapshot.get(idx)
+        {
+            if matches!(
+                status,
+                ToolCardStatus::Running | ToolCardStatus::PendingApproval
+            ) {
+                any_running = true;
+            }
+            if *status == ToolCardStatus::Failed {
+                any_failed = true;
+            }
+            if let Some(ms) = duration_ms {
+                total_ms = total_ms.saturating_add(*ms);
+                has_duration = true;
+            }
+            if preview_parts.len() < 3 {
+                preview_parts.push(tool_verb_summary(locale, tool_name, summary));
+            }
+        }
+    }
+
+    let mut stack = div().flex().flex_col().gap(px(4.0)).w_full();
+
+    if count == 1 {
+        let item_idx = indices[0];
+        if let Some(item) = snapshot.get(item_idx) {
+            stack = stack.child(render_tool_step(item, item_idx, ctx));
+        }
+    } else {
+        let open = ctx.is_group_expanded(first_id, any_running, any_failed);
+        let toggle_group = ctx.toggle_group.clone();
+        let hover_bg = tokens.tile_hover;
+        let header_icon = if any_running {
+            Icons::clock(13.0, tokens.status_running)
+        } else if any_failed {
+            Icons::alert(13.0, tokens.status_error)
+        } else {
+            Icons::sparkles(13.0, tokens.text_secondary)
+        };
+        let header_summary = i18n::fmt_activity_group_summary(locale, count, any_running);
+        let preview_line = preview_parts.join(" · ");
+        let total_dur = if has_duration && !any_running {
+            format_duration(Some(total_ms))
+        } else {
+            String::new()
+        };
+
+        let header = div()
+            .id(SharedString::from(format!("activity-group-{first_id}")))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .h(px(30.0))
+            .px(px(10.0))
+            .rounded(px(ITEM_RADIUS))
+            .bg(tokens.tile)
+            .hover(move |s| s.bg(hover_bg))
+            .cursor_pointer()
+            .on_click(move |_, window, cx| {
+                toggle_group(first_id, any_running, any_failed, window, cx)
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(header_icon)
+                    .child(
+                        Label::new(SharedString::from(header_summary))
+                            .id(SharedString::from(format!("activity-summary-{first_id}")))
+                            .whitespace_nowrap()
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_primary),
+                    )
+                    .children((!open && !preview_line.is_empty()).then(|| {
+                        div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                            Label::new(SharedString::from(format!("· {preview_line}")))
+                                .id(SharedString::from(format!("activity-preview-{first_id}")))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted),
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children((!total_dur.is_empty()).then(|| {
+                        Label::new(SharedString::from(total_dur))
+                            .id(SharedString::from(format!("activity-dur-{first_id}")))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted)
+                    }))
+                    .child(if open {
+                        Icons::chevron_down(12.0, tokens.text_muted)
+                    } else {
+                        Icons::chevron_right(12.0, tokens.text_muted)
+                    }),
+            );
+
+        stack = stack.child(header);
+
+        if open {
+            let mut body = div()
+                .flex()
+                .flex_col()
+                .gap(px(TOOL_STACK_GAP))
+                .w_full()
+                .ml(px(10.0))
+                .pl(px(12.0))
+                .py(px(2.0))
+                .border_l_1()
+                .border_color(tokens.border_subtle);
+            for &idx in indices {
+                if let Some(item) = snapshot.get(idx) {
+                    body = body.child(render_tool_step(item, idx, ctx));
+                }
+            }
+            stack = stack.child(body);
+        }
+    }
+
+    // PI-Desktop TurnChangesCard: summarize modified files at the tail of a completed tool group.
+    if !any_running {
+        let modified = turn_modified_files(snapshot, indices);
+        if !modified.is_empty() {
+            let mut chips = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .w_full();
+            for (f_idx, file) in modified.into_iter().enumerate() {
+                let open_cb = ctx.open.clone();
+                let path = file.path.clone();
+                let line = file.line;
+                let short = short_path_label(&file.path);
+                let tag_color = match file.kind {
+                    FileTouchKind::Write => tokens.diff_add_fg,
+                    FileTouchKind::Edit => tokens.accent,
+                    FileTouchKind::Read => tokens.text_muted,
+                };
+                let chip_hover = tokens.tile_hover;
+                chips = chips.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "turn-change-{first_id}-{f_idx}"
+                        )))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(PILL_RADIUS))
+                        .bg(tokens.surface)
+                        .border_1()
+                        .border_color(tokens.border_subtle)
+                        .hover(move |s| s.bg(chip_hover))
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| open_cb(path.clone(), line, window, cx))
+                        .child(Icons::file(11.0, tag_color))
+                        .child(
+                            Label::new(SharedString::from(short))
+                                .id(SharedString::from(format!(
+                                    "turn-change-name-{first_id}-{f_idx}"
+                                )))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_primary),
+                        ),
+                );
+            }
+            stack = stack.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w_full()
+                    .mt(px(2.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(CARD_RADIUS))
+                    .bg(tokens.tile)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(Icons::files(12.0, tokens.text_muted))
+                            .child(
+                                Label::new(i18n::t(locale, TextKey::TurnChangesTitle))
+                                    .id(SharedString::from(format!("turn-changes-hdr-{first_id}")))
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted),
+                            ),
+                    )
+                    .child(chips),
+            );
+        }
+    }
+
+    centered_row(tokens, block_idx, px(6.0), px(6.0), stack).into_any_element()
+}
+
+/// Dispatches one non-tool timeline row to its specialised renderer.
+fn render_item(
+    item: &TimelineItem,
+    index: usize,
+    ctx: &TimelineRenderCtx<'_>,
+) -> gpui_kit::AnyElement {
+    render_item_inner(item, index, ctx).into_any_element()
+}
+
+fn render_item_inner(
+    item: &TimelineItem,
+    index: usize,
+    ctx: &TimelineRenderCtx<'_>,
+) -> gpui_kit::AnyElement {
+    let locale = ctx.locale;
+    let body_px = ctx.font_scale.body_px();
     let toggle = ctx.toggle.clone();
     let copy = ctx.copy.clone();
-    let open = ctx.open.clone();
     let on_code_copied = ctx.on_code_copied.clone();
     let copied_code_key = ctx.copied_code_key.map(str::to_string);
     let tokens = ctx.tokens;
@@ -340,15 +603,16 @@ fn render_item_inner(
             let bubble = div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(4.0))
                 .max_w(px(600.0))
-                .px(px(16.0))
-                .py(px(12.0))
+                .px(px(15.0))
+                .py(px(10.0))
                 .rounded(px(USER_BUBBLE_RADIUS))
+                .rounded_br(px(4.0))
                 .bg(tokens.user_bubble)
                 .child(
                     div()
-                        .text_size(px(TEXT_BODY_PX))
+                        .text_size(px(body_px))
                         .line_height(rems(ASSISTANT_LINE_HEIGHT_REMS))
                         .text_color(tokens.text_primary)
                         .child(
@@ -356,23 +620,30 @@ fn render_item_inner(
                                 .style(rich_style)
                                 .selectable(true),
                         ),
-                )
-                .child(
-                    div().flex().flex_row().justify_end().child(
-                        Button::new(SharedString::from(format!("copy-user-{index}")))
-                            .icon(Icons::copy(12.0, tokens.text_muted))
-                            .label(i18n::t(locale, TextKey::Copy))
-                            .small()
-                            .ghost()
-                            .on_click(move |_, _, cx| copy_action(value.clone(), cx)),
-                    ),
                 );
+
+            let block = div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(4.0))
+                .w_full()
+                .child(bubble)
+                .child(
+                    Button::new(SharedString::from(format!("copy-user-{index}")))
+                        .icon(Icons::copy(12.0, tokens.text_muted))
+                        .xsmall()
+                        .ghost()
+                        .tooltip(i18n::t(locale, TextKey::Copy))
+                        .on_click(move |_, _, cx| copy_action(value.clone(), cx)),
+                );
+
             centered_row(
                 tokens,
                 index,
                 px(MESSAGE_GAP / 2.0),
                 px(MESSAGE_GAP / 2.0),
-                div().flex().flex_row().justify_end().w_full().child(bubble),
+                block,
             )
             .into_any_element()
         }
@@ -385,7 +656,7 @@ fn render_item_inner(
             let value = text.clone();
             let copy_msg = copy.clone();
             let surface_deep = tokens.surface_deep;
-            let border = tokens.border;
+            let border = tokens.border_subtle;
             let text_muted = tokens.text_muted;
             let text_secondary = tokens.text_secondary;
             let text_primary = tokens.text_primary;
@@ -413,7 +684,7 @@ fn render_item_inner(
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .h(px(26.0))
+                    .h(px(24.0))
                     .px(px(8.0))
                     .rounded(px(ITEM_RADIUS))
                     .bg(surface_deep.opacity(0.92))
@@ -456,7 +727,7 @@ fn render_item_inner(
                 .flex_col()
                 .gap(px(6.0))
                 .w_full()
-                .text_size(px(TEXT_BODY_PX))
+                .text_size(px(body_px))
                 .line_height(rems(ASSISTANT_LINE_HEIGHT_REMS))
                 .text_color(text_primary)
                 .child(view);
@@ -471,14 +742,20 @@ fn render_item_inner(
                 );
             } else if !value.trim().is_empty() {
                 body = body.child(
-                    div().flex().flex_row().justify_start().child(
-                        Button::new(SharedString::from(format!("copy-assistant-{index}")))
-                            .icon(Icons::copy(12.0, text_muted))
-                            .label(i18n::t(locale, TextKey::Copy))
-                            .small()
-                            .ghost()
-                            .on_click(move |_, _, cx| copy_msg(value.clone(), cx)),
-                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .pt(px(2.0))
+                        .child(
+                            Button::new(SharedString::from(format!("copy-assistant-{index}")))
+                                .icon(Icons::copy(13.0, text_muted))
+                                .xsmall()
+                                .ghost()
+                                .tooltip(i18n::t(locale, TextKey::Copy))
+                                .on_click(move |_, _, cx| copy_msg(value.clone(), cx)),
+                        ),
                 );
             }
 
@@ -509,15 +786,13 @@ fn render_item_inner(
                     .justify_center()
                     .gap(px(10.0))
                     .w_full()
-                    .child(div().flex_1().h(px(1.0)).bg(tokens.border.opacity(0.6)))
+                    .child(div().flex_1().h(px(1.0)).bg(tokens.border_subtle))
                     .child(
                         div()
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded(px(PILL_RADIUS))
-                            .bg(tokens.surface)
-                            .border_1()
-                            .border_color(color.opacity(0.45))
+                            .bg(tokens.tile)
                             .text_size(px(TEXT_SMALL_PX))
                             .text_color(color)
                             .child(
@@ -529,288 +804,18 @@ fn render_item_inner(
                                 .selectable(true),
                             ),
                     )
-                    .child(div().flex_1().h(px(1.0)).bg(tokens.border.opacity(0.6))),
+                    .child(div().flex_1().h(px(1.0)).bg(tokens.border_subtle)),
             )
             .into_any_element()
         }
-        TimelineItem::ToolCallCard {
-            call_id,
-            tool_name,
-            file_path,
-            line,
-            summary,
-            arguments_pretty,
-            status,
-            expanded,
-            duration_ms,
-            output,
-            command_output,
-            ..
-        } => {
-            let (verb, target) = tool_verb_and_target(locale, &tool_name, &summary);
-            let duration = format_duration(duration_ms);
-            let open_target = file_path.clone().map(|path| (path, line));
-            let card_id = call_id.clone();
-            let hover_bg = tokens.hover;
-
-            let step_bar = div()
-                .id(SharedString::from(format!("step-{call_id}")))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .w_full()
-                .h(px(TOOL_ROW_HEIGHT))
-                .px(px(8.0))
-                .rounded(px(STEP_RADIUS))
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover_bg))
-                .on_click(move |_, window, cx| toggle(index, window, cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(tool_status_icon(status, tokens))
-                        .child(
-                            Label::new(verb)
-                                .id(SharedString::from(format!("tool-verb-{card_id}")))
-                                .text_size(px(TEXT_UI_PX))
-                                .text_color(tokens.text_primary),
-                        )
-                        .child(
-                            div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                                Label::new(SharedString::from(target))
-                                    .id(SharedString::from(format!("tool-target-{card_id}")))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .text_size(px(TEXT_MONO_PX))
-                                    .text_color(tokens.text_secondary),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .children(open_target.map(|(path, line)| {
-                            let open = open.clone();
-                            let button_id = SharedString::from(format!("open-{card_id}"));
-                            Button::new(button_id)
-                                .icon(Icons::external_link(12.0, tokens.text_secondary))
-                                .small()
-                                .ghost()
-                                .tooltip(i18n::t(locale, TextKey::OpenInEditor))
-                                .on_click(move |_, window, cx| open(path.clone(), line, window, cx))
-                        }))
-                        .children((!duration.is_empty()).then(|| {
-                            Label::new(SharedString::from(duration))
-                                .id(SharedString::from(format!("tool-dur-{card_id}")))
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(tokens.text_muted)
-                        }))
-                        .child(if expanded {
-                            Icons::chevron_down(12.0, tokens.text_muted)
-                        } else {
-                            Icons::chevron_right(12.0, tokens.text_muted)
-                        }),
-                );
-
-            let live_terminal = status == ToolCardStatus::Running
-                && tool_name == "run_command"
-                && !command_output.is_empty()
-                && !expanded;
-
-            let mut container = div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .w_full()
-                .pl(px(10.0))
-                .border_l_1()
-                .border_color(if prev_is_tool || next_is_tool {
-                    tokens.border
-                } else {
-                    tokens.canvas
-                })
-                .child(step_bar);
-
-            if live_terminal {
-                let live_tail = tail_lines(&command_output, 12);
-                container = container.child(
-                    div()
-                        .ml(px(20.0))
-                        .p(px(10.0))
-                        .rounded(px(ITEM_RADIUS))
-                        .bg(tokens.surface_deep)
-                        .border_1()
-                        .border_color(tokens.border)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .pb(px(4.0))
-                                .child(Icons::terminal(12.0, tokens.accent))
-                                .child(
-                                    Label::new(SharedString::from(i18n::t(
-                                        locale,
-                                        TextKey::LiveOutputLabel,
-                                    )))
-                                    .text_size(px(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(TEXT_MONO_PX))
-                                .line_height(rems(MONO_LINE_HEIGHT_REMS))
-                                .child(
-                                    TextView::markdown(
-                                        ElementId::Name(format!("live-term-{call_id}").into()),
-                                        format!("```text\n{live_tail}\n```"),
-                                    )
-                                    .style(rich_style.clone())
-                                    .selectable(true),
-                                ),
-                        ),
-                );
-            }
-
-            if expanded {
-                let source = if arguments_pretty.trim().is_empty() {
-                    "{}".to_string()
-                } else {
-                    arguments_pretty.clone()
-                };
-                let drawer_border = if status == ToolCardStatus::Failed {
-                    tokens.status_error.opacity(0.65)
-                } else {
-                    tokens.border
-                };
-                let mut details = div()
-                    .id(SharedString::from(format!("tool-detail-{call_id}")))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .ml(px(20.0))
-                    .max_h(px(TOOL_DRAWER_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .p(px(10.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.surface_deep)
-                    .border_1()
-                    .border_color(drawer_border)
-                    .text_size(px(TEXT_MONO_PX))
-                    .line_height(rems(MONO_LINE_HEIGHT_REMS))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                Label::new(SharedString::from(i18n::t(
-                                    locale,
-                                    TextKey::ArgumentsLabel,
-                                )))
-                                .id(SharedString::from(format!("tool-args-lbl-{card_id}")))
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(tokens.text_muted),
-                            )
-                            .child(
-                                TextView::markdown(
-                                    ElementId::Name(format!("args-{call_id}").into()),
-                                    format!("```json\n{source}\n```"),
-                                )
-                                .style(rich_style.clone())
-                                .selectable(true),
-                            ),
-                    );
-
-                let streamed = clamp_for_display(console_text(&command_output, &output), locale);
-                if !streamed.trim().is_empty() {
-                    details = details.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                Label::new(SharedString::from(i18n::t(
-                                    locale,
-                                    TextKey::ConsoleLabel,
-                                )))
-                                .id(SharedString::from(format!("tool-con-lbl-{card_id}")))
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(tokens.text_muted),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("console-{call_id}")))
-                                    .w_full()
-                                    .max_h(px(TOOL_CONSOLE_MAX_HEIGHT))
-                                    .overflow_y_scroll()
-                                    .p(px(8.0))
-                                    .rounded(px(ITEM_RADIUS))
-                                    .bg(tokens.canvas)
-                                    .text_size(px(TEXT_MONO_PX))
-                                    .line_height(rems(MONO_LINE_HEIGHT_REMS))
-                                    .text_color(tokens.text_muted)
-                                    .whitespace_normal()
-                                    .child(SharedString::from(streamed)),
-                            ),
-                    );
-                }
-
-                if !command_output.is_empty() && !output.trim().is_empty() {
-                    details = details.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                Label::new(SharedString::from(i18n::t(
-                                    locale,
-                                    TextKey::OutputLabel,
-                                )))
-                                .id(SharedString::from(format!("tool-out-lbl-{card_id}")))
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(tokens.text_muted),
-                            )
-                            .child(
-                                TextView::markdown(
-                                    ElementId::Name(format!("result-{call_id}").into()),
-                                    format!("```text\n{}\n```", clamp_for_display(&output, locale)),
-                                )
-                                .style(rich_style)
-                                .selectable(true),
-                            ),
-                    );
-                }
-
-                container = container.child(details);
-            }
-
-            let pt = if prev_is_tool {
-                px(TOOL_STACK_GAP / 2.0)
-            } else {
-                px(6.0)
-            };
-            let pb = if next_is_tool {
-                px(TOOL_STACK_GAP / 2.0)
-            } else {
-                px(8.0)
-            };
-            centered_row(tokens, index, pt, pb, container).into_any_element()
-        }
+        TimelineItem::ToolCallCard { .. } => centered_row(
+            tokens,
+            index,
+            px(2.0),
+            px(2.0),
+            render_tool_step(item, index, ctx),
+        )
+        .into_any_element(),
         TimelineItem::ContextCompacted {
             id,
             before_messages,
@@ -832,7 +837,7 @@ fn render_item_inner(
                         .items_center()
                         .gap(px(12.0))
                         .w_full()
-                        .child(div().flex_1().h(px(1.0)).bg(tokens.border.opacity(0.6)))
+                        .child(div().flex_1().h(px(1.0)).bg(tokens.border_subtle))
                         .child(
                             Button::new(SharedString::from(format!("compact-toggle-{id}")))
                                 .label(SharedString::from(pill_text))
@@ -843,7 +848,7 @@ fn render_item_inner(
                                 .aria_expanded(expanded)
                                 .on_click(move |_, window, cx| toggle(index, window, cx)),
                         )
-                        .child(div().flex_1().h(px(1.0)).bg(tokens.border.opacity(0.6))),
+                        .child(div().flex_1().h(px(1.0)).bg(tokens.border_subtle)),
                 );
             if expanded && !summary_preview.trim().is_empty() {
                 block = block.child(
@@ -852,9 +857,7 @@ fn render_item_inner(
                         .max_w(px(620.0))
                         .p(px(10.0))
                         .rounded(px(ITEM_RADIUS))
-                        .bg(tokens.surface)
-                        .border_1()
-                        .border_color(tokens.border)
+                        .bg(tokens.tile)
                         .text_size(px(TEXT_UI_PX))
                         .child(
                             TextView::markdown(
@@ -869,6 +872,276 @@ fn render_item_inner(
             centered_row(tokens, index, px(10.0), px(10.0), block).into_any_element()
         }
     }
+}
+
+/// Renders one compact tool-call step row + optional live mini-terminal / expandable details.
+fn render_tool_step(
+    item: &TimelineItem,
+    index: usize,
+    ctx: &TimelineRenderCtx<'_>,
+) -> gpui_kit::AnyElement {
+    let TimelineItem::ToolCallCard {
+        call_id,
+        tool_name,
+        file_path,
+        line,
+        summary,
+        arguments_pretty,
+        status,
+        expanded,
+        duration_ms,
+        output,
+        command_output,
+        ..
+    } = item.clone()
+    else {
+        return div().into_any_element();
+    };
+
+    let locale = ctx.locale;
+    let mono_px = ctx.font_scale.mono_px();
+    let toggle = ctx.toggle.clone();
+    let open = ctx.open.clone();
+    let tokens = ctx.tokens;
+    let rich_style = text_view_style(tokens, ctx.gpui_theme);
+
+    let (verb, target) = tool_verb_and_target(locale, &tool_name, &summary);
+    let duration = format_duration(duration_ms);
+    let open_target = file_path.clone().map(|path| (path, line));
+    let card_id = call_id.clone();
+    let hover_bg = tokens.tile_hover;
+
+    let step_bar = div()
+        .id(SharedString::from(format!("step-{call_id}")))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .w_full()
+        .h(px(TOOL_ROW_HEIGHT))
+        .px(px(8.0))
+        .rounded(px(STEP_RADIUS))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover_bg))
+        .on_click(move |_, window, cx| toggle(index, window, cx))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(tool_status_icon(status, tokens))
+                .child(
+                    Label::new(verb)
+                        .id(SharedString::from(format!("tool-verb-{card_id}")))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(
+                    div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                        Label::new(SharedString::from(target))
+                            .id(SharedString::from(format!("tool-target-{card_id}")))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(mono_px))
+                            .text_color(tokens.text_secondary),
+                    ),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .children(open_target.map(|(path, line)| {
+                    let open = open.clone();
+                    let button_id = SharedString::from(format!("open-{card_id}"));
+                    Button::new(button_id)
+                        .icon(Icons::external_link(12.0, tokens.text_secondary))
+                        .xsmall()
+                        .ghost()
+                        .tooltip(i18n::t(locale, TextKey::OpenInEditor))
+                        .on_click(move |_, window, cx| open(path.clone(), line, window, cx))
+                }))
+                .children((!duration.is_empty()).then(|| {
+                    Label::new(SharedString::from(duration))
+                        .id(SharedString::from(format!("tool-dur-{card_id}")))
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted)
+                }))
+                .child(if expanded {
+                    Icons::chevron_down(12.0, tokens.text_muted)
+                } else {
+                    Icons::chevron_right(12.0, tokens.text_muted)
+                }),
+        );
+
+    let live_terminal = status == ToolCardStatus::Running
+        && tool_name == "run_command"
+        && !command_output.is_empty()
+        && !expanded;
+
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .w_full()
+        .child(step_bar);
+
+    if live_terminal {
+        let live_tail = tail_lines(&command_output, 12);
+        container = container.child(
+            div()
+                .ml(px(18.0))
+                .p(px(10.0))
+                .rounded(px(ITEM_RADIUS))
+                .bg(tokens.surface_deep)
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .pb(px(4.0))
+                        .child(Icons::terminal(12.0, tokens.accent))
+                        .child(
+                            Label::new(SharedString::from(i18n::t(
+                                locale,
+                                TextKey::LiveOutputLabel,
+                            )))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(mono_px))
+                        .line_height(rems(MONO_LINE_HEIGHT_REMS))
+                        .child(
+                            TextView::markdown(
+                                ElementId::Name(format!("live-term-{call_id}").into()),
+                                format!("```text\n{live_tail}\n```"),
+                            )
+                            .style(rich_style.clone())
+                            .selectable(true),
+                        ),
+                ),
+        );
+    }
+
+    if expanded {
+        let source = if arguments_pretty.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            arguments_pretty.clone()
+        };
+        let drawer_border = if status == ToolCardStatus::Failed {
+            tokens.status_error.opacity(0.65)
+        } else {
+            tokens.border_subtle
+        };
+        let mut details = div()
+            .id(SharedString::from(format!("tool-detail-{call_id}")))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .ml(px(18.0))
+            .max_h(px(TOOL_DRAWER_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .p(px(10.0))
+            .rounded(px(ITEM_RADIUS))
+            .bg(tokens.surface_deep)
+            .border_1()
+            .border_color(drawer_border)
+            .text_size(px(mono_px))
+            .line_height(rems(MONO_LINE_HEIGHT_REMS))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        Label::new(SharedString::from(i18n::t(locale, TextKey::ArgumentsLabel)))
+                            .id(SharedString::from(format!("tool-args-lbl-{card_id}")))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                    )
+                    .child(
+                        TextView::markdown(
+                            ElementId::Name(format!("args-{call_id}").into()),
+                            format!("```json\n{source}\n```"),
+                        )
+                        .style(rich_style.clone())
+                        .selectable(true),
+                    ),
+            );
+
+        let streamed = clamp_for_display(console_text(&command_output, &output), locale);
+        if !streamed.trim().is_empty() {
+            details = details.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        Label::new(SharedString::from(i18n::t(locale, TextKey::ConsoleLabel)))
+                            .id(SharedString::from(format!("tool-con-lbl-{card_id}")))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("console-{call_id}")))
+                            .w_full()
+                            .max_h(px(TOOL_CONSOLE_MAX_HEIGHT))
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .rounded(px(ITEM_RADIUS))
+                            .bg(tokens.canvas)
+                            .text_size(px(mono_px))
+                            .line_height(rems(MONO_LINE_HEIGHT_REMS))
+                            .text_color(tokens.text_muted)
+                            .whitespace_normal()
+                            .child(SharedString::from(streamed)),
+                    ),
+            );
+        }
+
+        if !command_output.is_empty() && !output.trim().is_empty() {
+            details = details.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        Label::new(SharedString::from(i18n::t(locale, TextKey::OutputLabel)))
+                            .id(SharedString::from(format!("tool-out-lbl-{card_id}")))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                    )
+                    .child(
+                        TextView::markdown(
+                            ElementId::Name(format!("result-{call_id}").into()),
+                            format!("```text\n{}\n```", clamp_for_display(&output, locale)),
+                        )
+                        .style(rich_style)
+                        .selectable(true),
+                    ),
+            );
+        }
+
+        container = container.child(details);
+    }
+
+    container.into_any_element()
 }
 
 fn centered_row(

@@ -29,9 +29,9 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::{
     Action, App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle,
     Focusable as _, InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate,
-    KeystrokeEvent, ParentElement, PathPromptOptions, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Task, Unbind, WeakEntity, Window,
-    WindowOptions, actions, div, px,
+    KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
+    Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    Unbind, WeakEntity, Window, WindowOptions, actions, div, px,
 };
 
 use crate::bridge::{BridgeCommand, BridgeEvent, TokioAgentBridge};
@@ -39,12 +39,12 @@ use crate::i18n::{self, LanguageSetting, TextKey, t};
 use crate::icons::Icons;
 use crate::state::{
     CommandAction, ComposerCompletion, NoticeLevel, SettingsTab, UiThemeMode, WorkDrawerTab,
-    WorkbenchEffect, WorkbenchState, apply_at_mention, extract_at_mention,
+    WorkbenchEffect, WorkbenchState, apply_at_mention, extract_at_mention, group_timeline_blocks,
     matching_slash_commands_for_locale, session_touched_files, welcome_suggestions_for_locale,
 };
 use crate::theme::{
-    DRAWER_WIDTH, FontScale, PILL_RADIUS, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens,
-    WELCOME_MAX_WIDTH, apply_to_gpui,
+    FontScale, PILL_RADIUS, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens, WELCOME_MAX_WIDTH,
+    apply_to_gpui,
 };
 use crate::views::composer::{ComposerActions, ComposerIntent, ComposerProps};
 use crate::views::context_popover::ContextPopoverActions;
@@ -56,7 +56,7 @@ use crate::views::sidebar::SidebarActions;
 use crate::views::top_bar::TokenUsage;
 use crate::views::worktree_drawer::{WorktreePanelActions, WorktreePanelView};
 use quench_core::{
-    AgentConfig, AgentEvent, AgentMode, AgentState, MergeStrategy, PermissionMode, ProviderKind,
+    AgentConfig, AgentEvent, AgentMode, MergeStrategy, PermissionMode, ProviderKind,
     ProviderProfile, SessionId, ToolPermission,
 };
 
@@ -102,7 +102,7 @@ pub(crate) const MAX_PENDING_IMAGES: usize = 6;
 /// The composer toolbar cannot shrink its buttons (`gpui-component` hard-codes
 /// `flex_shrink_0`), so it degrades to icon-only chips once the conversation
 /// column falls below this width.
-const COMPOSER_COMPACT_WIDTH: f32 = 900.0;
+const COMPOSER_COMPACT_WIDTH: f32 = 560.0;
 
 /// The platform window handle of `window`, used to parent the WebView2 host.
 fn window_parent_hwnd(window: &Window) -> Option<isize> {
@@ -132,10 +132,10 @@ const BROWSER_PANEL_TOP_PX: f32 = 116.0;
 fn composer_column_width(window: &Window, workbench: &WorkbenchState) -> Pixels {
     let mut width = window.viewport_size().width;
     if !workbench.sidebar_collapsed {
-        width -= px(crate::theme::SIDEBAR_WIDTH);
+        width -= px(workbench.sidebar_width);
     }
     if workbench.drawer_open {
-        width -= px(crate::theme::DRAWER_WIDTH);
+        width -= px(workbench.drawer_width);
     }
     width
 }
@@ -345,6 +345,13 @@ fn callback(
     })
 }
 
+/// Which pane boundary is currently being drag-resized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizePane {
+    Sidebar,
+    Drawer,
+}
+
 /// The root view of the workbench.
 pub struct QuenchApp {
     /// GPUI-free multi-session state.
@@ -406,6 +413,8 @@ pub struct QuenchApp {
     /// Plan body waiting for the freshly created session to open, so it can become its first
     /// user message (the `Execute` action of the plan panel).
     pending_plan_prompt: Option<String>,
+    /// Active drag-to-resize boundary, if the user is dragging the sidebar or right drawer edge.
+    dragging_pane: Option<ResizePane>,
 }
 
 impl QuenchApp {
@@ -564,6 +573,7 @@ impl QuenchApp {
             pending_worktree_msg_sync: false,
             pending_images: Vec::new(),
             pending_plan_prompt: None,
+            dragging_pane: None,
         };
         if let Some(message) = app.startup_error.clone()
             && let Some(state) = app.workbench.active_state_mut()
@@ -761,6 +771,7 @@ impl QuenchApp {
         if settings_loaded {
             self.pending_settings_sync = true;
             self.pending_placeholder_sync = true;
+            apply_to_gpui(self.workbench.theme_mode, cx);
             // Shortcut overrides can only be applied once the keymap exists and the settings
             // document has been read, so this is the earliest correct moment.
             self.apply_keybindings(cx);
@@ -810,7 +821,7 @@ impl QuenchApp {
         let wanted = self
             .workbench
             .active_state()
-            .map(|state| state.items.len())
+            .map(|state| group_timeline_blocks(&state.items).len())
             .unwrap_or(0);
         if effect.active_scroller_reset {
             self.rendered_items = wanted;
@@ -819,7 +830,7 @@ impl QuenchApp {
             return;
         }
         if wanted == self.rendered_items {
-            if effect.active_updated_last && wanted > 0 {
+            if (effect.active_updated_last || effect.active_appended) && wanted > 0 {
                 self.scroller.update(cx, |scroller, cx| {
                     scroller.remeasure_items(wanted - 1..wanted, cx);
                 });
@@ -1416,6 +1427,11 @@ impl QuenchApp {
             cx.notify();
             return;
         }
+        if self.workbench.session_menu.is_some() {
+            self.workbench.close_session_menu();
+            cx.notify();
+            return;
+        }
         if self.workbench.mode_menu_open
             || self.workbench.permission_menu_open
             || self.workbench.model_menu_open
@@ -1498,10 +1514,7 @@ impl QuenchApp {
                 }
             }
             CommandAction::ToggleTheme => {
-                let next = match self.workbench.theme_mode {
-                    UiThemeMode::WarmDark => UiThemeMode::WarmLight,
-                    UiThemeMode::WarmLight => UiThemeMode::WarmDark,
-                };
+                let next = self.workbench.theme_mode.toggled();
                 self.set_theme_mode(next, cx);
             }
             CommandAction::OpenSettings => self.toggle_settings(window, cx),
@@ -1695,10 +1708,13 @@ impl QuenchApp {
         false
     }
 
-    /// Switches between Warm Dark and Warm Light palettes immediately.
+    /// Switches the active palette preset immediately and persists it to `settings.json`.
     fn set_theme_mode(&mut self, mode: UiThemeMode, cx: &mut Context<Self>) {
         self.workbench.set_theme_mode(mode);
+        self.workbench.settings.theme = Some(mode.as_str().to_string());
         apply_to_gpui(mode, cx);
+        let settings = self.workbench.settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
         cx.notify();
     }
 
@@ -2215,7 +2231,7 @@ impl QuenchApp {
         let size = window.bounds().size;
         let width = f32::from(size.width);
         let height = f32::from(size.height);
-        let panel = f32::from(px(DRAWER_WIDTH));
+        let panel = self.workbench.drawer_width;
         if width <= panel {
             return;
         }
@@ -2784,11 +2800,17 @@ impl QuenchApp {
                     }
                 });
             }),
+            toggle_menu: with(weak.clone(), |app, id, _window, cx| {
+                app.workbench.toggle_session_menu(id);
+                cx.notify();
+            }),
             toggle_pin: with(weak.clone(), |app, id, _window, cx| {
+                app.workbench.close_session_menu();
                 app.workbench.toggle_pin_session(&id);
                 cx.notify();
             }),
             start_rename: with(weak.clone(), |app, id, window, cx| {
+                app.workbench.close_session_menu();
                 app.start_rename(id, window, cx);
             }),
             commit_rename: with(weak.clone(), |app, id, window, cx| {
@@ -2800,6 +2822,7 @@ impl QuenchApp {
                 app.cancel_rename(window, cx);
             }),
             delete: with(weak.clone(), |app, id, _window, cx| {
+                app.workbench.close_session_menu();
                 app.delete_session(id, cx);
             }),
             force_delete: with(weak.clone(), |app, id, _window, cx| {
@@ -2807,6 +2830,7 @@ impl QuenchApp {
             }),
             cancel_delete: plain(weak.clone(), |app, _window, cx| app.cancel_delete(cx)),
             toggle_archive: with(weak.clone(), |app, id, _window, cx| {
+                app.workbench.close_session_menu();
                 let archived = app
                     .workbench
                     .sessions
@@ -2817,6 +2841,7 @@ impl QuenchApp {
                 app.set_session_archived(id, archived, cx);
             }),
             fork: with(weak.clone(), |app, id, _window, cx| {
+                app.workbench.close_session_menu();
                 app.fork_session(id, cx);
             }),
             import_session: plain(weak.clone(), |app, window, cx| {
@@ -3232,6 +3257,7 @@ impl QuenchApp {
         Some(
             crate::views::worktree_drawer::render(
                 self.workbench.locale,
+                self.workbench.drawer_width,
                 self.workbench.drawer_tab,
                 self.workbench.worktree_available,
                 worktree_view,
@@ -3304,9 +3330,6 @@ impl Render for QuenchApp {
         let model = active_state
             .map(|state| state.model.clone())
             .unwrap_or_else(|| self.workbench.default_model.clone());
-        let agent_state = active_state
-            .map(|state| state.agent_state)
-            .unwrap_or(AgentState::Idle);
         let busy = active_state.is_some_and(|state| state.is_busy());
         let usage = active_state
             .map(TokenUsage::from_state)
@@ -3339,11 +3362,6 @@ impl Render for QuenchApp {
             });
         let context_ratio = self.workbench.active_context_usage_ratio();
         let context_tokens_used = active_state.map_or(0, |state| state.context_tokens_used());
-        let context_tooltip = crate::views::top_bar::context_pill(
-            context_ratio,
-            context_tokens_used,
-            self.workbench.active_context_window_tokens,
-        );
         let worktree_diff_counts = active_state
             .and_then(|s| s.worktree_diff.as_ref())
             .map(|d| (d.total_insertions, d.total_deletions));
@@ -3351,7 +3369,6 @@ impl Render for QuenchApp {
         let top_bar = {
             let toggle_handle = weak.clone();
             let worktree_handle = weak.clone();
-            let ctx_handle = weak.clone();
             let search_handle = weak.clone();
             let drawer_handle = weak.clone();
             let plans_handle = weak.clone();
@@ -3360,24 +3377,15 @@ impl Render for QuenchApp {
                 &session_title,
                 !is_empty_welcome,
                 self.workbench.sidebar_collapsed,
+                self.workbench.sidebar_width,
                 self.workbench.drawer_open,
                 branch.as_deref(),
                 worktree_diff_counts,
-                agent_state,
-                usage,
-                context_ratio,
-                &context_tooltip,
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = toggle_handle.update(cx, |app, cx| app.toggle_sidebar(cx));
                 },
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = worktree_handle.update(cx, |app, cx| app.toggle_worktree_panel(cx));
-                },
-                move |_window: &mut Window, cx: &mut App| {
-                    let _ = ctx_handle.update(cx, |app, cx| {
-                        app.workbench.toggle_context_inspector();
-                        cx.notify();
-                    });
                 },
                 move |window: &mut Window, cx: &mut App| {
                     let _ = search_handle.update(cx, |app, cx| app.toggle_search(window, cx));
@@ -3502,7 +3510,7 @@ impl Render for QuenchApp {
                 .max_w(px(WELCOME_MAX_WIDTH));
             for (idx, suggestion) in welcome_suggestions_for_locale(locale).iter().enumerate() {
                 let fill_h = weak.clone();
-                let hover_bg = tokens.hover;
+                let hover_bg = tokens.tile_hover;
                 let prompt = *suggestion;
                 chips = chips.child(
                     div()
@@ -3510,9 +3518,7 @@ impl Render for QuenchApp {
                         .px(px(12.0))
                         .py(px(6.0))
                         .rounded(px(PILL_RADIUS))
-                        .bg(tokens.surface)
-                        .border_1()
-                        .border_color(tokens.border)
+                        .bg(tokens.tile)
                         .hover(move |s| s.bg(hover_bg))
                         .cursor_pointer()
                         .on_click(move |_, window, cx| {
@@ -3550,9 +3556,9 @@ impl Render for QuenchApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(36.0))
+                                .size(px(38.0))
                                 .rounded_full()
-                                .bg(tokens.accent_tint)
+                                .bg(tokens.tile_deep)
                                 .child(Icons::sparkles(18.0, tokens.accent)),
                         )
                         .child(
@@ -3566,13 +3572,17 @@ impl Render for QuenchApp {
                 .into_any_element()
         } else {
             let toggle_card_handle = weak.clone();
+            let toggle_group_handle = weak.clone();
             let copy_code_handle = weak.clone();
             let open_timeline_handle = weak.clone();
             let timeline = crate::views::timeline::render(
                 self.workbench.locale,
+                self.workbench.font_scale,
                 &items,
                 self.scroller.clone(),
                 self.workbench.copied_code_key.clone(),
+                self.workbench.expanded_activity_groups.clone(),
+                self.workbench.collapsed_activity_groups.clone(),
                 move |index: usize, _window: &mut Window, cx: &mut App| {
                     let _ = toggle_card_handle.update(cx, |app, cx| {
                         let key = app
@@ -3583,6 +3593,25 @@ impl Render for QuenchApp {
                         if let Some(key) = key {
                             app.toggle_timeline_item(key, cx);
                         }
+                    });
+                },
+                move |first_id: crate::state::ItemId,
+                      any_running: bool,
+                      any_failed: bool,
+                      _window: &mut Window,
+                      cx: &mut App| {
+                    let _ = toggle_group_handle.update(cx, |app, cx| {
+                        app.workbench
+                            .toggle_activity_group(first_id, any_running, any_failed);
+                        let wanted = app
+                            .workbench
+                            .active_state()
+                            .map(|s| group_timeline_blocks(&s.items).len())
+                            .unwrap_or(0);
+                        app.scroller.update(cx, |scroller, cx| {
+                            scroller.reset(wanted, cx);
+                        });
+                        cx.notify();
                     });
                 },
                 move |text: String, cx: &mut App| {
@@ -3655,6 +3684,44 @@ impl Render for QuenchApp {
                 .into_any_element()
         };
 
+        let sidebar_resize_handle = sidebar_visible.then(|| {
+            let drag_h = weak.clone();
+            let hover_bar = tokens.accent.opacity(0.35);
+            div()
+                .id("sidebar-resize-handle")
+                .flex_none()
+                .w(px(4.0))
+                .h_full()
+                .ml(px(-2.0))
+                .mr(px(-2.0))
+                .cursor_col_resize()
+                .hover(move |s| s.bg(hover_bar))
+                .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                    let _ = drag_h.update(cx, |app, _| {
+                        app.dragging_pane = Some(ResizePane::Sidebar);
+                    });
+                })
+        });
+
+        let drawer_resize_handle = worktree_panel.is_some().then(|| {
+            let drag_h = weak.clone();
+            let hover_bar = tokens.accent.opacity(0.35);
+            div()
+                .id("drawer-resize-handle")
+                .flex_none()
+                .w(px(4.0))
+                .h_full()
+                .ml(px(-2.0))
+                .mr(px(-2.0))
+                .cursor_col_resize()
+                .hover(move |s| s.bg(hover_bar))
+                .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                    let _ = drag_h.update(cx, |app, _| {
+                        app.dragging_pane = Some(ResizePane::Drawer);
+                    });
+                })
+        });
+
         let body_row = div()
             .flex()
             .flex_row()
@@ -3662,6 +3729,7 @@ impl Render for QuenchApp {
             .min_h(px(0.0))
             .w_full()
             .children(sidebar)
+            .children(sidebar_resize_handle)
             .child(
                 div()
                     .flex()
@@ -3672,6 +3740,7 @@ impl Render for QuenchApp {
                     .bg(tokens.canvas)
                     .child(main_area),
             )
+            .children(drawer_resize_handle)
             .children(worktree_panel);
 
         let cancel_h = weak.clone();
@@ -3682,11 +3751,48 @@ impl Render for QuenchApp {
         let drawer_h = weak.clone();
         let paste_h = weak.clone();
         let shortcuts_h = weak.clone();
-        let attach_h = weak;
+        let attach_h = weak.clone();
+        let dismiss_h = weak.clone();
+        let move_h = weak.clone();
+        let up_h = weak;
         div()
             .id("quench-root")
             .key_context("Quench")
             .track_focus(&self.focus_handle)
+            .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                let _ = dismiss_h.update(cx, |app, cx| {
+                    let had_popover = app.workbench.mode_menu_open
+                        || app.workbench.permission_menu_open
+                        || app.workbench.model_menu_open
+                        || app.workbench.session_menu.is_some();
+                    if had_popover {
+                        app.workbench.close_all_composer_popovers();
+                        app.workbench.close_session_menu();
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
+                let _ = move_h.update(cx, |app, cx| {
+                    let Some(pane) = app.dragging_pane else {
+                        return;
+                    };
+                    let x = f32::from(event.position.x);
+                    match pane {
+                        ResizePane::Sidebar => app.workbench.set_sidebar_width(x),
+                        ResizePane::Drawer => {
+                            let win_w = f32::from(window.viewport_size().width);
+                            app.workbench.set_drawer_width(win_w - x);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _window, cx| {
+                let _ = up_h.update(cx, |app, _| {
+                    app.dragging_pane = None;
+                });
+            })
             .on_action(move |_: &CancelTurn, _window, cx| {
                 let _ = cancel_h.update(cx, |app, cx| app.on_escape_action(cx));
             })

@@ -8,7 +8,7 @@
 //! The only side effect an intent method has is returning the [`UserCommand`] the caller must hand
 //! to [`crate::bridge::TokioAgentBridge::send`]; nothing here talks to the kernel or the disk.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1408,20 +1408,63 @@ fn derive_session_title(text: &str) -> String {
     title
 }
 
-/// Palette mode for the desktop workbench (defaults to [`Self::WarmDark`]).
+/// Palette mode for the desktop workbench (defaults to [`Self::PiDark`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiThemeMode {
-    /// Warm charcoal palette aligned with Claude Dark (`#262624` canvas).
+    /// Neutral monochrome dark palette aligned with PI-Desktop (`#181818` canvas, `#0D0D0D` sidebar).
     #[default]
+    PiDark,
+    /// Crisp neutral light palette aligned with PI-Desktop (`#FFFFFF` canvas, `#F7F7F8` sidebar).
+    PiLight,
+    /// Warm charcoal palette aligned with Claude Dark (`#262624` canvas, terracotta accent).
     WarmDark,
-    /// Warm cream palette aligned with Claude Light (`#FAF9F5` canvas).
+    /// Warm cream palette aligned with Claude Light (`#FAF9F5` canvas, terracotta accent).
     WarmLight,
 }
 
 impl UiThemeMode {
+    /// All four shipped theme presets in display order.
+    pub const ALL: [Self; 4] = [Self::PiDark, Self::PiLight, Self::WarmDark, Self::WarmLight];
+
+    /// Parses a persisted `settings.json` theme key (`None` defaults to `PiDark`).
+    pub fn from_setting(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("pi-light") => Self::PiLight,
+            Some(s) if s.eq_ignore_ascii_case("warm-dark") || s.eq_ignore_ascii_case("dark") => {
+                Self::WarmDark
+            }
+            Some(s) if s.eq_ignore_ascii_case("warm-light") || s.eq_ignore_ascii_case("light") => {
+                Self::WarmLight
+            }
+            _ => Self::PiDark,
+        }
+    }
+
+    /// Stable string key persisted in `settings.json`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PiDark => "pi-dark",
+            Self::PiLight => "pi-light",
+            Self::WarmDark => "warm-dark",
+            Self::WarmLight => "warm-light",
+        }
+    }
+
+    /// Toggles dark ↔ light within the same palette family.
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::PiDark => Self::PiLight,
+            Self::PiLight => Self::PiDark,
+            Self::WarmDark => Self::WarmLight,
+            Self::WarmLight => Self::WarmDark,
+        }
+    }
+
     /// Human-readable label shown in Settings -> Appearance.
     pub fn label(self) -> &'static str {
         match self {
+            Self::PiDark => "PI Dark",
+            Self::PiLight => "PI Light",
             Self::WarmDark => "Warm Dark",
             Self::WarmLight => "Warm Light",
         }
@@ -1430,15 +1473,95 @@ impl UiThemeMode {
     /// Short description shown in Settings -> Appearance.
     pub fn description(self) -> &'static str {
         match self {
+            Self::PiDark => "Neutral monochrome dark (#181818) with soft elevation",
+            Self::PiLight => "Crisp neutral light (#FFFFFF) with subtle tonal depth",
             Self::WarmDark => "Warm charcoal surfaces (#262624) with terracotta accents",
-            Self::WarmLight => "Warm parchment canvas (#FAF9F5) with high-clarity ink",
+            Self::WarmLight => "Warm parchment canvas (#FAF9F5) with terracotta accents",
         }
     }
 
     /// Whether this mode uses dark surfaces.
     pub fn is_dark(self) -> bool {
-        matches!(self, Self::WarmDark)
+        matches!(self, Self::PiDark | Self::WarmDark)
     }
+}
+
+/// Visual timeline row grouping consecutive tool calls into a PI-Desktop `ProcessActivityGroup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineBlock {
+    /// A single non-tool timeline item (`UserMessage`, `AssistantMessage`, `SystemNotice`, `ContextCompacted`).
+    Single(usize),
+    /// One or more consecutive `ToolCallCard` items rendered together as a compact activity group.
+    ActivityGroup {
+        /// Indices into `AppState::items`.
+        indices: Vec<usize>,
+        /// Stable id of the first tool card in the group.
+        first_id: ItemId,
+    },
+}
+
+/// Groups consecutive `ToolCallCard` entries into [`TimelineBlock::ActivityGroup`] blocks.
+pub fn group_timeline_blocks(items: &[TimelineItem]) -> Vec<TimelineBlock> {
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        if let TimelineItem::ToolCallCard { id, .. } = &items[i] {
+            let first_id = *id;
+            let mut indices = vec![i];
+            let mut j = i + 1;
+            while j < items.len() && matches!(&items[j], TimelineItem::ToolCallCard { .. }) {
+                indices.push(j);
+                j += 1;
+            }
+            blocks.push(TimelineBlock::ActivityGroup { indices, first_id });
+            i = j;
+        } else {
+            blocks.push(TimelineBlock::Single(i));
+            i += 1;
+        }
+    }
+    blocks
+}
+
+/// Collects deduplicated files edited or written inside a specific tool-call slice (`TurnChangesCard`).
+pub fn turn_modified_files(items: &[TimelineItem], indices: &[usize]) -> Vec<TouchedFile> {
+    let mut out: Vec<TouchedFile> = Vec::new();
+    for &idx in indices {
+        let Some(TimelineItem::ToolCallCard {
+            tool_name,
+            file_path,
+            line,
+            status,
+            ..
+        }) = items.get(idx)
+        else {
+            continue;
+        };
+        if *status != ToolCardStatus::Succeeded {
+            continue;
+        }
+        let kind = match tool_name.as_str() {
+            "write_file" => FileTouchKind::Write,
+            "edit_file" => FileTouchKind::Edit,
+            _ => continue,
+        };
+        let Some(path) = file_path.as_ref().filter(|p| !p.trim().is_empty()) else {
+            continue;
+        };
+        if let Some(existing) = out.iter_mut().find(|f| &f.path == path) {
+            existing.kind = kind;
+            if line.is_some() {
+                existing.line = *line;
+            }
+        } else {
+            out.push(TouchedFile {
+                path: path.clone(),
+                line: *line,
+                kind,
+            });
+        }
+    }
+    out
 }
 
 /// Active section tab inside the modal Settings dialog.
@@ -2060,6 +2183,21 @@ pub struct WorkbenchState {
     /// Set when the user dismissed the open autocomplete panel with `Esc`; cleared on the next edit.
     pub completion_dismissed: bool,
     pub sidebar_filter: String,
+    /// Dynamic left sidebar width in logical pixels (drag-resizable).
+    pub sidebar_width: f32,
+    /// Dynamic right work drawer width in logical pixels (drag-resizable).
+    pub drawer_width: f32,
+    /// Session row currently showing its overflow (`⋯` / right-click) action popover.
+    pub session_menu: Option<SessionId>,
+    /// Multi-step activity groups manually expanded by the user.
+    pub expanded_activity_groups: HashSet<ItemId>,
+    /// Multi-step activity groups manually collapsed by the user.
+    pub collapsed_activity_groups: HashSet<ItemId>,
+    /// Highlighted row index inside the Mode / Permission / Model / Search popovers.
+    pub mode_selected: usize,
+    pub permission_selected: usize,
+    pub model_selected: usize,
+    pub search_selected: usize,
 }
 
 impl WorkbenchState {
@@ -2139,6 +2277,71 @@ impl WorkbenchState {
             slash_selected: 0,
             completion_dismissed: false,
             sidebar_filter: String::new(),
+            sidebar_width: crate::theme::SIDEBAR_WIDTH,
+            drawer_width: crate::theme::DRAWER_WIDTH,
+            session_menu: None,
+            expanded_activity_groups: HashSet::new(),
+            collapsed_activity_groups: HashSet::new(),
+            mode_selected: 0,
+            permission_selected: 0,
+            model_selected: 0,
+            search_selected: 0,
+        }
+    }
+
+    /// Updates the resizable sidebar width clamped within `[SIDEBAR_WIDTH_MIN, 440.0]`.
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        self.sidebar_width = width.clamp(crate::theme::SIDEBAR_WIDTH_MIN, 440.0);
+    }
+
+    /// Updates the resizable right drawer width clamped within `[300.0, 640.0]`.
+    pub fn set_drawer_width(&mut self, width: f32) {
+        self.drawer_width = width.clamp(300.0, 640.0);
+    }
+
+    /// Toggles the overflow (`⋯` / right-click) menu for `id`.
+    pub fn toggle_session_menu(&mut self, id: SessionId) {
+        if self.session_menu.as_ref() == Some(&id) {
+            self.session_menu = None;
+        } else {
+            self.close_all_composer_popovers();
+            self.session_menu = Some(id);
+        }
+    }
+
+    /// Closes any open sidebar session overflow menu.
+    pub fn close_session_menu(&mut self) {
+        self.session_menu = None;
+    }
+
+    /// Whether a multi-step activity group starting at `first_id` should render expanded.
+    ///
+    /// Automatic disclosure (PI-Desktop pattern): running or failed groups stay open unless the
+    /// user explicitly collapsed them; completed multi-step groups start collapsed unless expanded.
+    pub fn is_activity_group_expanded(
+        &self,
+        first_id: ItemId,
+        any_running: bool,
+        any_failed: bool,
+    ) -> bool {
+        if self.expanded_activity_groups.contains(&first_id) {
+            return true;
+        }
+        if self.collapsed_activity_groups.contains(&first_id) {
+            return false;
+        }
+        any_running || any_failed
+    }
+
+    /// Toggles open/closed disclosure for a multi-step activity group.
+    pub fn toggle_activity_group(&mut self, first_id: ItemId, any_running: bool, any_failed: bool) {
+        let open = self.is_activity_group_expanded(first_id, any_running, any_failed);
+        if open {
+            self.expanded_activity_groups.remove(&first_id);
+            self.collapsed_activity_groups.insert(first_id);
+        } else {
+            self.collapsed_activity_groups.remove(&first_id);
+            self.expanded_activity_groups.insert(first_id);
         }
     }
 
@@ -3237,12 +3440,8 @@ impl WorkbenchState {
 
     /// Applies persisted appearance & operating mode preferences from `self.settings`.
     fn apply_settings_preferences(&mut self) {
-        if let Some(theme) = self.settings.theme.as_deref() {
-            self.theme_mode = if theme.eq_ignore_ascii_case("light") {
-                UiThemeMode::WarmLight
-            } else {
-                UiThemeMode::WarmDark
-            };
+        if self.settings.theme.is_some() {
+            self.theme_mode = UiThemeMode::from_setting(self.settings.theme.as_deref());
         }
         let language_setting = LanguageSetting::from_setting(self.settings.language.as_deref());
         self.language_setting = language_setting;
@@ -5401,7 +5600,7 @@ mod workbench_tests {
     #[test]
     fn theme_mode_settings_tab_and_model_menu_transitions() {
         let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
-        assert_eq!(workbench.theme_mode, UiThemeMode::WarmDark);
+        assert_eq!(workbench.theme_mode, UiThemeMode::PiDark);
         assert_eq!(workbench.settings_tab, SettingsTab::Providers);
         assert!(!workbench.model_menu_open);
         assert_eq!(workbench.active_session_title(), "New chat");
@@ -5409,6 +5608,15 @@ mod workbench_tests {
 
         workbench.set_theme_mode(UiThemeMode::WarmLight);
         assert_eq!(workbench.theme_mode, UiThemeMode::WarmLight);
+        assert_eq!(workbench.theme_mode.toggled(), UiThemeMode::WarmDark);
+        assert_eq!(
+            UiThemeMode::from_setting(Some("pi-light")),
+            UiThemeMode::PiLight
+        );
+        assert_eq!(
+            UiThemeMode::from_setting(Some("warm-dark")),
+            UiThemeMode::WarmDark
+        );
 
         workbench.set_settings_tab(SettingsTab::Appearance);
         assert_eq!(workbench.settings_tab, SettingsTab::Appearance);
@@ -5421,6 +5629,80 @@ mod workbench_tests {
             !workbench.model_menu_open,
             "opening settings dismisses the inline model popover"
         );
+    }
+
+    #[test]
+    fn timeline_blocks_group_consecutive_tools_and_collect_turn_changes() {
+        let items = vec![
+            TimelineItem::UserMessage {
+                id: 1,
+                text: "Fix bug".into(),
+            },
+            TimelineItem::ToolCallCard {
+                id: 2,
+                turn_id: 1,
+                call_id: "c1".into(),
+                tool_name: "read_file".into(),
+                file_path: Some("src/lib.rs".into()),
+                line: Some(1),
+                summary: "src/lib.rs".into(),
+                arguments_pretty: String::new(),
+                status: ToolCardStatus::Succeeded,
+                expanded: false,
+                duration_ms: Some(10),
+                output: String::new(),
+                command_output: String::new(),
+                command_output_truncated: false,
+                started_at: None,
+            },
+            TimelineItem::ToolCallCard {
+                id: 3,
+                turn_id: 1,
+                call_id: "c2".into(),
+                tool_name: "edit_file".into(),
+                file_path: Some("src/lib.rs".into()),
+                line: Some(24),
+                summary: "src/lib.rs".into(),
+                arguments_pretty: String::new(),
+                status: ToolCardStatus::Succeeded,
+                expanded: false,
+                duration_ms: Some(25),
+                output: String::new(),
+                command_output: String::new(),
+                command_output_truncated: false,
+                started_at: None,
+            },
+            TimelineItem::AssistantMessage {
+                id: 4,
+                turn_id: 1,
+                text: "Done".into(),
+                streaming: false,
+            },
+        ];
+        let blocks = group_timeline_blocks(&items);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0], TimelineBlock::Single(0));
+        assert_eq!(
+            blocks[1],
+            TimelineBlock::ActivityGroup {
+                indices: vec![1, 2],
+                first_id: 2,
+            }
+        );
+        assert_eq!(blocks[2], TimelineBlock::Single(3));
+
+        let modified = turn_modified_files(&items, &[1, 2]);
+        assert_eq!(modified.len(), 1);
+        assert_eq!(modified[0].path, "src/lib.rs");
+        assert_eq!(modified[0].kind, FileTouchKind::Edit);
+
+        let mut wb = WorkbenchState::new("C:/work/Quench", "deepseek");
+        assert!(!wb.is_activity_group_expanded(2, false, false));
+        assert!(wb.is_activity_group_expanded(2, true, false));
+        wb.toggle_activity_group(2, false, false);
+        assert!(wb.is_activity_group_expanded(2, false, false));
+        wb.toggle_activity_group(2, false, false);
+        assert!(!wb.is_activity_group_expanded(2, false, false));
     }
 
     #[test]

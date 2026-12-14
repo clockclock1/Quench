@@ -361,12 +361,6 @@ fn render_capsule(
         permission_mode
     };
 
-    let border_color = if focused {
-        tokens.border_focus
-    } else {
-        tokens.border
-    };
-
     // ── Queued prompts strip above popovers/capsule ──────────────────────
     let queued_strip = (!queued_prompts.is_empty()).then(|| {
         let mut strip = div()
@@ -526,7 +520,8 @@ fn render_capsule(
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
             .border_1()
-            .border_color(tokens.border);
+            .border_color(tokens.border_subtle)
+            .shadow(tokens.shadow_popover());
 
         for (idx, cmd) in slash_matches.into_iter().enumerate() {
             let actions_ref = actions.clone();
@@ -593,7 +588,8 @@ fn render_capsule(
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
             .border_1()
-            .border_color(tokens.border)
+            .border_color(tokens.border_subtle)
+            .shadow(tokens.shadow_popover())
             .child(
                 div().px(px(8.0)).py(px(4.0)).child(
                     Label::new(SharedString::from(format!(
@@ -680,7 +676,8 @@ fn render_capsule(
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
             .border_1()
-            .border_color(tokens.border)
+            .border_color(tokens.border_subtle)
+            .shadow(tokens.shadow_popover())
             .child(
                 div().px(px(8.0)).py(px(3.0)).child(
                     Label::new(t(locale, TextKey::ModeLabel))
@@ -791,7 +788,8 @@ fn render_capsule(
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
             .border_1()
-            .border_color(tokens.border)
+            .border_color(tokens.border_subtle)
+            .shadow(tokens.shadow_popover())
             .child(
                 div().px(px(8.0)).py(px(3.0)).child(
                     Label::new(t(locale, TextKey::PermissionLabel))
@@ -897,12 +895,13 @@ fn render_capsule(
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .w(px(280.0))
+            .w(px(296.0))
             .p(px(6.0))
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
             .border_1()
-            .border_color(tokens.border);
+            .border_color(tokens.border_subtle)
+            .shadow(tokens.shadow_popover());
 
         let active_id = settings.active_profile_id.as_deref();
         for profile in &settings.profiles {
@@ -1183,10 +1182,16 @@ fn render_capsule(
         PermissionMode::Auto => tokens.status_approval,
     };
 
+    let capsule_border = if focused {
+        tokens.border_focus
+    } else {
+        tokens.border_subtle
+    };
+
     let capsule = div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .w_full()
         .pt(px(12.0))
         .px(px(14.0))
@@ -1194,7 +1199,11 @@ fn render_capsule(
         .rounded(px(COMPOSER_RADIUS))
         .bg(tokens.surface)
         .border_1()
-        .border_color(border_color)
+        .border_color(capsule_border)
+        .shadow(tokens.shadow_composer(focused))
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
+        })
         .children(attachment_strip)
         .children(image_chip)
         .child(
@@ -1370,9 +1379,9 @@ fn render_capsule(
                                         .child(
                                             div()
                                                 .max_w(px(if compact_toolbar {
-                                                    92.0
+                                                    110.0
                                                 } else {
-                                                    150.0
+                                                    210.0
                                                 }))
                                                 .overflow_hidden()
                                                 .child(
@@ -1409,6 +1418,12 @@ fn render_capsule(
     } else {
         CONTENT_MAX_WIDTH
     };
+
+    let floating_popover = slash_popover
+        .or(mention_popover)
+        .or(mode_popover)
+        .or(permission_popover)
+        .or(model_popover);
 
     div()
         .flex_none()
@@ -1455,11 +1470,26 @@ fn render_capsule(
                         )
                 }))
                 .children(queued_strip)
-                .children(slash_popover)
-                .children(mention_popover)
-                .children(mode_popover)
-                .children(permission_popover)
-                .children(model_popover)
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(0.0))
+                        .children(floating_popover.map(|menu| {
+                            gpui_kit::deferred(
+                                div()
+                                    .absolute()
+                                    .bottom(px(8.0))
+                                    .left_0()
+                                    .right_0()
+                                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(menu),
+                            )
+                            .with_priority(2)
+                        })),
+                )
                 .child(capsule)
                 .children(busy.then(|| {
                     div().flex().flex_row().justify_center().px(px(4.0)).child(

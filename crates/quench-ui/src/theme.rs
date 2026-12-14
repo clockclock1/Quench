@@ -7,7 +7,9 @@
 
 use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::{App, HighlightStyle, Hsla, StyleRefinement, Styled as _, px, rems, rgb};
+use gpui_kit::{
+    App, BoxShadow, HighlightStyle, Hsla, StyleRefinement, Styled as _, point, px, rems, rgb,
+};
 use quench_core::AgentState;
 
 use crate::state::{DiffLineKind, SidebarStatus, ToolCardStatus, UiThemeMode};
@@ -171,7 +173,71 @@ pub struct PaletteHex {
     pub stop_fg: u32,
 }
 
-/// Warm Charcoal Dark palette (default, aligned with Claude Dark).
+/// PI-Desktop Neutral Monochrome Dark palette (default: `#181818` canvas, `#0D0D0D` sidebar).
+pub const PI_DARK_HEX: PaletteHex = PaletteHex {
+    canvas: 0x181818,
+    sidebar: 0x0D0D0D,
+    surface: 0x212121,
+    surface_deep: 0x131313,
+    user_bubble: 0x262626,
+    hover: 0x262626,
+    active: 0x2E2E2E,
+    border: 0x2B2B2B,
+    border_focus: 0x4A4A4A,
+    text_primary: 0xF5F5F5,
+    text_secondary: 0xB3B3B3,
+    text_muted: 0x7A7A7A,
+    accent: 0xEDEDED,
+    accent_hover: 0xFFFFFF,
+    accent_fg: 0x121212,
+    diff_surface: 0x141414,
+    diff_add_bg: 0x16291E,
+    diff_add_fg: 0x40C977,
+    diff_del_bg: 0x2E1A1A,
+    diff_del_fg: 0xFF6764,
+    diff_hunk_fg: 0x9A9A9A,
+    status_running: 0xEDEDED,
+    status_approval: 0xFF8549,
+    status_error: 0xFF6764,
+    status_idle: 0x6E6E6E,
+    status_ok: 0x40C977,
+    stop_bg: 0x2E2E2E,
+    stop_fg: 0xF5F5F5,
+};
+
+/// PI-Desktop Crisp Neutral Light palette (`#FFFFFF` canvas, `#F7F7F8` sidebar).
+pub const PI_LIGHT_HEX: PaletteHex = PaletteHex {
+    canvas: 0xFFFFFF,
+    sidebar: 0xF7F7F8,
+    surface: 0xFFFFFF,
+    surface_deep: 0xF4F4F5,
+    user_bubble: 0xF0F0F2,
+    hover: 0xEFEFF1,
+    active: 0xE6E6EA,
+    border: 0xE5E5E8,
+    border_focus: 0xB8B8C0,
+    text_primary: 0x181818,
+    text_secondary: 0x5C5C62,
+    text_muted: 0x8E8E95,
+    accent: 0x181818,
+    accent_hover: 0x303030,
+    accent_fg: 0xFFFFFF,
+    diff_surface: 0xF6F6F7,
+    diff_add_bg: 0xE6F4EA,
+    diff_add_fg: 0x1E7E46,
+    diff_del_bg: 0xFCE8E6,
+    diff_del_fg: 0xC83A3A,
+    diff_hunk_fg: 0x5C5C62,
+    status_running: 0x181818,
+    status_approval: 0xC86B1A,
+    status_error: 0xC83A3A,
+    status_idle: 0x8E8E95,
+    status_ok: 0x1E7E46,
+    stop_bg: 0xE6E6EA,
+    stop_fg: 0x181818,
+};
+
+/// Warm Charcoal Dark palette (Claude Dark).
 pub const WARM_DARK_HEX: PaletteHex = PaletteHex {
     canvas: 0x262624,
     sidebar: 0x1F1F1D,
@@ -270,6 +336,14 @@ pub struct ThemeTokens {
     pub stop_fg: Hsla,
     pub scrim: Hsla,
     pub accent_tint: Hsla,
+    /// Soft divider-free tonal tile fill (`text_primary` mixed at ~4%).
+    pub tile: Hsla,
+    /// Hovered tonal tile fill (`text_primary` mixed at ~7%).
+    pub tile_hover: Hsla,
+    /// Deeper tonal tile fill (`text_primary` mixed at ~10%).
+    pub tile_deep: Hsla,
+    /// Ultra-subtle edge stroke for floating cards and optional hairlines.
+    pub border_subtle: Hsla,
 }
 
 impl ThemeTokens {
@@ -277,8 +351,9 @@ impl ThemeTokens {
     pub fn for_mode(mode: UiThemeMode) -> Self {
         let hex = palette_hex(mode);
         let dark = mode.is_dark();
-        let scrim: Hsla = rgb(if dark { 0x141413 } else { 0x1F1E1D }).into();
+        let scrim: Hsla = rgb(if dark { 0x000000 } else { 0x181818 }).into();
         let accent: Hsla = rgb(hex.accent).into();
+        let text_primary: Hsla = rgb(hex.text_primary).into();
         Self {
             mode,
             hex,
@@ -291,7 +366,7 @@ impl ThemeTokens {
             active: rgb(hex.active).into(),
             border: rgb(hex.border).into(),
             border_focus: rgb(hex.border_focus).into(),
-            text_primary: rgb(hex.text_primary).into(),
+            text_primary,
             text_secondary: rgb(hex.text_secondary).into(),
             text_muted: rgb(hex.text_muted).into(),
             accent,
@@ -310,9 +385,80 @@ impl ThemeTokens {
             status_ok: rgb(hex.status_ok).into(),
             stop_bg: rgb(hex.stop_bg).into(),
             stop_fg: rgb(hex.stop_fg).into(),
-            scrim: scrim.opacity(if dark { 0.62 } else { 0.36 }),
-            accent_tint: accent.opacity(if dark { 0.14 } else { 0.12 }),
+            scrim: scrim.opacity(if dark { 0.56 } else { 0.32 }),
+            accent_tint: accent.opacity(if dark { 0.12 } else { 0.10 }),
+            tile: text_primary.opacity(if dark { 0.04 } else { 0.035 }),
+            tile_hover: text_primary.opacity(if dark { 0.075 } else { 0.065 }),
+            tile_deep: text_primary.opacity(if dark { 0.10 } else { 0.09 }),
+            border_subtle: text_primary.opacity(if dark { 0.07 } else { 0.08 }),
         }
+    }
+
+    /// Soft elevated drop shadow for the floating composer capsule (PI-Desktop `--ds-shadow-composer`).
+    pub fn shadow_composer(&self, focused: bool) -> Vec<BoxShadow> {
+        let dark = self.mode.is_dark();
+        let black: Hsla = rgb(0x000000).into();
+        if focused {
+            vec![
+                BoxShadow {
+                    color: black.opacity(if dark { 0.42 } else { 0.10 }),
+                    offset: point(px(0.0), px(6.0)),
+                    blur_radius: px(22.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: black.opacity(if dark { 0.24 } else { 0.05 }),
+                    offset: point(px(0.0), px(2.0)),
+                    blur_radius: px(6.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
+        } else {
+            vec![BoxShadow {
+                color: black.opacity(if dark { 0.30 } else { 0.06 }),
+                offset: point(px(0.0), px(3.0)),
+                blur_radius: px(14.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }]
+        }
+    }
+
+    /// Floating popover / dropdown menu shadow (PI-Desktop `--ds-shadow-dialog`).
+    pub fn shadow_popover(&self) -> Vec<BoxShadow> {
+        let dark = self.mode.is_dark();
+        let black: Hsla = rgb(0x000000).into();
+        vec![
+            BoxShadow {
+                color: black.opacity(if dark { 0.52 } else { 0.14 }),
+                offset: point(px(0.0), px(10.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: black.opacity(if dark { 0.26 } else { 0.06 }),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Modal dialog shadow (Settings / Search Palette).
+    pub fn shadow_dialog(&self) -> Vec<BoxShadow> {
+        let dark = self.mode.is_dark();
+        let black: Hsla = rgb(0x000000).into();
+        vec![BoxShadow {
+            color: black.opacity(if dark { 0.60 } else { 0.18 }),
+            offset: point(px(0.0), px(18.0)),
+            blur_radius: px(48.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }]
     }
 
     /// Low-saturation status dot colour for a sidebar session state.
@@ -370,6 +516,8 @@ impl ThemeTokens {
 /// Returns the pure-integer palette hex values for `mode` (GPUI-independent for unit testing).
 pub const fn palette_hex(mode: UiThemeMode) -> PaletteHex {
     match mode {
+        UiThemeMode::PiDark => PI_DARK_HEX,
+        UiThemeMode::PiLight => PI_LIGHT_HEX,
         UiThemeMode::WarmDark => WARM_DARK_HEX,
         UiThemeMode::WarmLight => WARM_LIGHT_HEX,
     }
@@ -563,8 +711,22 @@ mod tests {
     }
 
     #[test]
+    fn pi_dark_and_light_palettes_match_neutral_spec() {
+        let dark = palette_hex(UiThemeMode::PiDark);
+        assert_eq!(dark.canvas, 0x181818);
+        assert_eq!(dark.sidebar, 0x0D0D0D);
+        assert_eq!(dark.surface, 0x212121);
+        assert_eq!(dark.accent, 0xEDEDED);
+
+        let light = palette_hex(UiThemeMode::PiLight);
+        assert_eq!(light.canvas, 0xFFFFFF);
+        assert_eq!(light.sidebar, 0xF7F7F8);
+        assert_eq!(light.accent, 0x181818);
+    }
+
+    #[test]
     fn status_colours_remain_distinct_across_both_themes() {
-        for mode in [UiThemeMode::WarmDark, UiThemeMode::WarmLight] {
+        for mode in UiThemeMode::ALL {
             let tokens = ThemeTokens::for_mode(mode);
             let colors = [
                 tokens.sidebar_status_color(SidebarStatus::Idle),

@@ -27,8 +27,7 @@ use crate::state::{
     FileTouchKind, PreviewState, TouchedFile, WorkDrawerTab, WorktreeMergeFeedback,
 };
 use crate::theme::{
-    CARD_RADIUS, DRAWER_WIDTH, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_MONO_PX, TEXT_SMALL_PX, TEXT_UI_PX,
-    ThemeTokens,
+    CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_MONO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
 };
 
 /// Largest preview body the drawer renders before clamping the text run.
@@ -205,6 +204,7 @@ fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     locale: Locale,
+    drawer_width: f32,
     active_tab: WorkDrawerTab,
     worktree_available: bool,
     worktree_view: Option<WorktreePanelView>,
@@ -231,7 +231,7 @@ pub fn render(
         .gap_2()
         .pb(px(10.0))
         .border_b_1()
-        .border_color(tokens.border)
+        .border_color(tokens.border_subtle)
         .child(
             div()
                 .flex()
@@ -317,11 +317,11 @@ pub fn render(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .w(px(DRAWER_WIDTH))
+        .w(px(drawer_width))
         .h_full()
         .p(px(14.0))
         .border_l_1()
-        .border_color(tokens.border)
+        .border_color(tokens.border_subtle)
         .bg(tokens.sidebar)
         .child(header)
         .child(div().flex_1().min_h(px(0.0)).w_full().child(body))

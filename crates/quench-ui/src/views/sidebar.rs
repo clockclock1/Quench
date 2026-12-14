@@ -17,8 +17,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::{
-    App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled, Window, div, px,
+    App, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use quench_core::{SessionId, SessionMeta, WorktreeRecord};
 
@@ -26,9 +26,8 @@ use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::state::{DirtyDeletePrompt, OrphanCleanupPrompt, SidebarStatus, WorkbenchState};
 use crate::theme::{
-    CARD_RADIUS, ITEM_RADIUS, SESSION_GROUP_INDENT, SESSION_ROW_GAP, SESSION_ROW_HEIGHT,
-    SESSION_ROW_STATUS_GUTTER, SIDEBAR_HEADER_HEIGHT, SIDEBAR_PX, SIDEBAR_ROW_HEIGHT,
-    SIDEBAR_ROW_RADIUS, SIDEBAR_WIDTH, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
+    CARD_RADIUS, ITEM_RADIUS, SESSION_ROW_GAP, SIDEBAR_PX, SIDEBAR_ROW_HEIGHT, SIDEBAR_ROW_RADIUS,
+    SIDEBAR_WIDTH, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
 };
 
 /// Expanded width of the left session rail (re-exported for callers/tests).
@@ -92,8 +91,10 @@ pub struct SidebarActions {
     pub create_worktree: SidebarCallback,
     /// Select a session.
     pub select: SessionCallback,
-    /// Pointer hover entered/left a row.
+    /// Hover entered/left a row.
     pub hover: HoverCallback,
+    /// Open or close the `⋯` / right-click overflow menu for one session.
+    pub toggle_menu: SessionCallback,
     /// Pin or unpin a session row.
     pub toggle_pin: SessionCallback,
     /// Start editing a session title inline.
@@ -131,16 +132,15 @@ fn status_dot(status: SidebarStatus, tokens: &ThemeTokens) -> Option<impl IntoEl
     Some(div().flex_none().size(px(6.0)).rounded_full().bg(dot_color))
 }
 fn section_header(label: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
-    // Mirrors the reference `.sidebar-list-subheader`: a 24px minimum height with
-    // 8px of top padding, then an 11px uppercase-ish muted label.
     div()
         .flex()
         .flex_none()
         .items_center()
-        .min_h(px(24.0))
+        .min_h(px(22.0))
         .w_full()
-        .px(px(2.0))
-        .pt(px(8.0))
+        .px(px(10.0))
+        .pt(px(10.0))
+        .pb(px(2.0))
         .child(
             Label::new(label)
                 .id(SharedString::from(format!("sidebar-sec-{label}")))
@@ -150,9 +150,6 @@ fn section_header(label: &'static str, tokens: &ThemeTokens) -> impl IntoElement
 }
 
 /// Renders the heading that introduces one repository's sessions.
-///
-/// The heading is the last path component — the repository name — because the full path rarely
-/// fits in a 248px rail.
 fn workspace_header(workspace: &std::path::Path, tokens: &ThemeTokens) -> impl IntoElement {
     let name = workspace
         .file_name()
@@ -164,29 +161,35 @@ fn workspace_header(workspace: &std::path::Path, tokens: &ThemeTokens) -> impl I
             workspace.display()
         )))
         .flex()
+        .flex_row()
         .items_center()
-        .min_h(px(22.0))
+        .gap(px(6.0))
+        .min_h(px(24.0))
         .w_full()
-        .px(px(2.0))
-        .pt(px(10.0))
+        .px(px(10.0))
+        .pt(px(8.0))
+        .pb(px(2.0))
+        .child(Icons::folder(12.0, tokens.text_muted))
         .child(
-            Label::new(SharedString::from(name))
-                .id(SharedString::from(format!(
-                    "sidebar-workspace-label-{}",
-                    workspace.display()
-                )))
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .text_size(px(TEXT_MICRO_PX))
-                .text_color(tokens.text_muted),
+            div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                Label::new(SharedString::from(name))
+                    .id(SharedString::from(format!(
+                        "sidebar-workspace-label-{}",
+                        workspace.display()
+                    )))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted),
+            ),
         )
 }
 
-/// Renders the serene 248px left session rail.
+/// Renders the serene collapsible left session rail (PI-Desktop continuous surface).
 pub fn render(
     workbench: &WorkbenchState,
-    active_model: &str,
+    _active_model: &str,
     rename_input: Entity<InputState>,
     filter_input: Entity<InputState>,
     actions: SidebarActions,
@@ -198,8 +201,10 @@ pub fn render(
     let active = workbench.active_session_id.clone();
     let hovered = workbench.hovered_session.clone();
     let renaming = workbench.renaming_session.clone();
+    let menu_session = workbench.session_menu.clone();
     let dirty = workbench.dirty_delete_prompt.clone();
     let groups = workbench.session_groups();
+    let rail_width = workbench.sidebar_width;
 
     let mut list = div()
         .id("session-list")
@@ -213,25 +218,20 @@ pub fn render(
     let mut recents_heading_drawn = false;
     for group in &groups {
         if group.pinned {
-            // One `Pinned` heading, then every repository's pinned sessions underneath it.
             if !pinned_heading_drawn {
                 list = list.child(section_header(t(locale, TextKey::Pinned), tokens));
                 pinned_heading_drawn = true;
             }
         } else {
-            // Recents may span several repositories, so this section also carries a per-repository
-            // heading: without it a long history reads as one undifferentiated column.
             if !recents_heading_drawn {
                 list = list.child(section_header(t(locale, TextKey::Recents), tokens));
                 recents_heading_drawn = true;
             }
             list = list.child(workspace_header(group.workspace, tokens));
         }
-        // `.sidebar-session-group-body.project { margin-left:13px; padding-left:9px }`
-        // nests a repository's sessions under its group header.
-        let mut group_body = div().flex().flex_col().w_full().gap(px(SESSION_ROW_GAP));
+        let mut group_body = div().flex().flex_col().w_full().gap(px(2.0));
         if !group.pinned && groups.len() > 1 {
-            group_body = group_body.ml(px(13.0)).pl(px(SESSION_GROUP_INDENT - 13.0));
+            group_body = group_body.pl(px(10.0));
         }
         for meta in &group.sessions {
             let row_view = RowView {
@@ -241,6 +241,7 @@ pub fn render(
                 worker: meta.parent_session_id.is_some(),
                 status: workbench.session_status(&meta.id),
                 renaming: renaming.as_ref() == Some(&meta.id),
+                menu_open: menu_session.as_ref() == Some(&meta.id),
                 dirty: dirty
                     .as_ref()
                     .filter(|prompt| prompt.session_id == meta.id)
@@ -260,7 +261,7 @@ pub fn render(
 
     if workbench.sessions.is_empty() {
         list = list.child(
-            div().px(px(10.0)).py(px(12.0)).child(
+            div().px(px(12.0)).py(px(14.0)).child(
                 Label::new(t(locale, TextKey::NoConversationsYet))
                     .id("sidebar-empty-chats")
                     .text_size(px(TEXT_SMALL_PX))
@@ -269,7 +270,7 @@ pub fn render(
         );
     } else if groups.is_empty() {
         list = list.child(
-            div().px(px(10.0)).py(px(12.0)).child(
+            div().px(px(12.0)).py(px(14.0)).child(
                 Label::new(t(locale, TextKey::NoMatchingChats))
                     .id("sidebar-no-matches")
                     .text_size(px(TEXT_SMALL_PX))
@@ -283,19 +284,18 @@ pub fn render(
     let open_settings = actions.open_settings.clone();
     let import_session = actions.import_session.clone();
     let worktree_available = workbench.worktree_available;
-    let footer_hover = tokens.hover;
+    let tile_hover = tokens.tile_hover;
+    let footer_hover = tokens.tile_hover;
 
-    // Reference `@keyframes sidebar-in`: the rail fades in while sliding 8px from
-    // the left. `App::reduce_motion` renders it in its static end state.
     div()
         .flex_none()
         .flex()
         .flex_col()
-        .w(px(SIDEBAR_WIDTH_PX))
+        .w(px(rail_width))
         .h_full()
         .bg(tokens.sidebar)
         .border_r_1()
-        .border_color(tokens.border)
+        .border_color(tokens.border_subtle)
         .child(
             div()
                 .flex_none()
@@ -304,78 +304,83 @@ pub fn render(
                 .items_center()
                 .gap(px(6.0))
                 .w_full()
-                .h(px(SIDEBAR_HEADER_HEIGHT))
-                .px(px(SIDEBAR_PX))
-                .child(
-                    div().flex_1().min_w(px(0.0)).child(
-                        // The reference renders primary destinations as 32px labelled
-                        // rows (`.sidebar-primary-item`) on a --radius-sm fill rather
-                        // than a boxed 36px button.
-                        Button::new("new-session")
-                            .icon(Icons::plus(15.0, tokens.text_secondary))
-                            .label(t(locale, TextKey::NewChat))
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .h(px(SIDEBAR_ROW_HEIGHT))
-                            .rounded(px(SIDEBAR_ROW_RADIUS))
-                            .text_color(tokens.text_secondary)
-                            .tooltip(t(locale, TextKey::CmdNewChat))
-                            .on_click(move |_, window, cx| create_normal(window, cx)),
-                    ),
-                )
-                .child(
-                    // The worktree entry is an icon-only affordance next to the labelled
-                    // primary row; it keeps the same 32px control line.
-                    Button::new("new-worktree-session")
-                        .icon(Icons::branch_plus(15.0, tokens.text_secondary))
-                        .small()
-                        .ghost()
-                        .w(px(SIDEBAR_ROW_HEIGHT))
-                        .h(px(SIDEBAR_ROW_HEIGHT))
-                        .rounded(px(SIDEBAR_ROW_RADIUS))
-                        .opacity(if worktree_available { 1.0 } else { 0.38 })
-                        .disabled(!worktree_available)
-                        .tooltip(if worktree_available {
-                            t(locale, TextKey::NewWorktreeTip)
-                        } else {
-                            t(locale, TextKey::WorktreeRequiresGit)
-                        })
-                        .on_click(move |_, window, cx| create_worktree(window, cx)),
-                ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .w_full()
-                .px(px(SIDEBAR_PX))
+                .px(px(10.0))
+                .pt(px(6.0))
                 .pb(px(6.0))
                 .child(
                     div()
+                        .id("new-session")
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
-                        .h(px(SIDEBAR_ROW_HEIGHT))
-                        .px(px(8.0))
+                        .gap(px(8.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(34.0))
+                        .px(px(10.0))
                         .rounded(px(SIDEBAR_ROW_RADIUS))
-                        .bg(tokens.surface_deep)
-                        .child(Icons::search(13.0, tokens.text_muted))
+                        .bg(tokens.tile)
+                        .hover(move |s| s.bg(tile_hover))
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| create_normal(window, cx))
+                        .child(Icons::plus(15.0, tokens.text_primary))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(Input::new(&filter_input).small().appearance(false)),
+                            Label::new(t(locale, TextKey::NewChat))
+                                .id("sidebar-new-chat-label")
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_UI_PX))
+                                .text_color(tokens.text_primary),
                         ),
+                )
+                .child(
+                    div().rounded(px(SIDEBAR_ROW_RADIUS)).bg(tokens.tile).child(
+                        Button::new("new-worktree-session")
+                            .icon(Icons::branch_plus(15.0, tokens.text_secondary))
+                            .small()
+                            .ghost()
+                            .w(px(34.0))
+                            .h(px(34.0))
+                            .rounded(px(SIDEBAR_ROW_RADIUS))
+                            .opacity(if worktree_available { 1.0 } else { 0.35 })
+                            .disabled(!worktree_available)
+                            .tooltip(if worktree_available {
+                                t(locale, TextKey::NewWorktreeTip)
+                            } else {
+                                t(locale, TextKey::WorktreeRequiresGit)
+                            })
+                            .on_click(move |_, window, cx| create_worktree(window, cx)),
+                    ),
                 ),
+        )
+        .child(
+            div().flex_none().w_full().px(px(10.0)).pb(px(6.0)).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .h(px(SIDEBAR_ROW_HEIGHT))
+                    .px(px(10.0))
+                    .rounded(px(SIDEBAR_ROW_RADIUS))
+                    .bg(tokens.tile)
+                    .child(Icons::search(13.0, tokens.text_muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(Input::new(&filter_input).small().appearance(false)),
+                    ),
+            ),
         )
         .child(
             div()
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .px(px(SIDEBAR_PX))
-                .pb(px(4.0))
+                .px(px(10.0))
+                .pb(px(6.0))
                 .child(list),
         )
         .child(render_orphans(
@@ -385,99 +390,62 @@ pub fn render(
             &actions,
             tokens,
         ))
-        // The footer mirrors the reference `.sidebar-footer`: transparent, no top
-        // rule, a 32px labelled Settings row on a --radius-md fill, and the build /
-        // model chip pushed to the trailing edge.
-        .child(
-            div().flex_none().w_full().px(px(SIDEBAR_PX)).child(
-                div()
-                    .id("sidebar-import-session")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .w_full()
-                    .h(px(SIDEBAR_ROW_HEIGHT))
-                    .px(px(8.0))
-                    .rounded(px(SIDEBAR_ROW_RADIUS))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(footer_hover))
-                    .on_click(move |_, window, cx| import_session(window, cx))
-                    .child(Icons::download(14.0, tokens.text_muted))
-                    .child(
-                        Label::new(t(locale, TextKey::ImportSession))
-                            .id("sidebar-import-label")
-                            .text_size(px(TEXT_UI_PX))
-                            .text_color(tokens.text_secondary),
-                    ),
-            ),
-        )
         .child(
             div()
                 .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
                 .w_full()
-                .px(px(SIDEBAR_PX))
-                .pb(px(2.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(tokens.border_subtle)
+                .child(
+                    div()
+                        .id("sidebar-import-session")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.0))
+                        .w_full()
+                        .h(px(SIDEBAR_ROW_HEIGHT))
+                        .px(px(10.0))
+                        .rounded(px(SIDEBAR_ROW_RADIUS))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(footer_hover))
+                        .on_click(move |_, window, cx| import_session(window, cx))
+                        .child(Icons::download(14.0, tokens.text_muted))
+                        .child(
+                            Label::new(t(locale, TextKey::ImportSession))
+                                .id("sidebar-import-label")
+                                .text_size(px(TEXT_UI_PX))
+                                .text_color(tokens.text_secondary),
+                        ),
+                )
                 .child(
                     div()
                         .id("sidebar-settings-footer")
                         .flex()
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(9.0))
                         .w_full()
                         .h(px(SIDEBAR_ROW_HEIGHT))
-                        .pl(px(8.0))
-                        .pr(px(10.0))
+                        .px(px(10.0))
                         .rounded(px(SIDEBAR_ROW_RADIUS))
                         .cursor_pointer()
                         .hover(move |s| s.bg(footer_hover))
                         .on_click(move |_, window, cx| open_settings(window, cx))
+                        .child(Icons::settings(14.0, tokens.text_muted))
                         .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .min_w(px(0.0))
-                                .child(Icons::settings(15.0, tokens.text_muted))
-                                .child(
-                                    Label::new(t(locale, TextKey::Settings))
-                                        .id("sidebar-settings-label")
-                                        .text_size(px(TEXT_UI_PX))
-                                        .text_color(tokens.text_secondary),
-                                ),
-                        )
-                        .child(
-                            // Build chip, matching `.footer-build`: tabular numerals,
-                            // 12px muted text, trailing evidence dot.
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .min_w(px(0.0))
-                                .max_w(px(120.0))
-                                .h(px(24.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .overflow_hidden()
-                                .child(
-                                    Label::new(SharedString::from(active_model.to_string()))
-                                        .id("sidebar-model-chip")
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .text_size(px(TEXT_SMALL_PX))
-                                        .text_color(tokens.text_muted),
-                                ),
+                            Label::new(t(locale, TextKey::Settings))
+                                .id("sidebar-settings-label")
+                                .text_size(px(TEXT_UI_PX))
+                                .text_color(tokens.text_secondary),
                         ),
                 ),
         )
-        // One-shot `sidebar-in`: fade in while sliding 8px from the left, keyed by
-        // the toggle epoch so it plays once per open rather than on every repaint.
-        // `App::reduce_motion()` renders it in its static end state.
         .with_animation(
             crate::motion::scoped_id("sidebar-in", epoch),
             crate::motion::enter(crate::motion::NORMAL_MS),
@@ -498,7 +466,45 @@ struct RowView {
     worker: bool,
     status: SidebarStatus,
     renaming: bool,
+    menu_open: bool,
     dirty: Option<DirtyDeletePrompt>,
+}
+
+fn session_menu_item(
+    id: SharedString,
+    icon: gpui_kit::component::Icon,
+    label: &'static str,
+    fg: Hsla,
+    hover_bg: Hsla,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id.clone())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .w_full()
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(ITEM_RADIUS))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .child(icon)
+        .child(
+            Label::new(label)
+                .id(SharedString::from(format!("{id}-lbl")))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(fg),
+        )
 }
 
 fn session_row(
@@ -515,35 +521,46 @@ fn session_row(
         pinned,
         status,
         renaming,
+        menu_open,
         dirty,
         worker,
     } = row_view;
     let id = meta.id.clone();
 
     let background = if active {
-        tokens.active
-    } else if hovered {
-        tokens.hover
+        tokens.tile_deep
+    } else if hovered || menu_open {
+        tokens.tile_hover
     } else {
         tokens.sidebar
     };
-    let hover_bg = if active { tokens.active } else { tokens.hover };
+    let hover_bg = if active {
+        tokens.tile_deep
+    } else {
+        tokens.tile_hover
+    };
 
     let select = actions.select.clone();
     let select_id = id.clone();
     let hover_cb = actions.hover.clone();
     let hover_id = id.clone();
+    let rclick_menu = actions.toggle_menu.clone();
+    let rclick_id = id.clone();
     let mut row = div()
         .id(SharedString::from(format!("session-{}", meta.id.as_str())))
         .flex()
         .flex_col()
-        .gap_1()
+        .gap(px(4.0))
         .w_full()
         .rounded(px(SIDEBAR_ROW_RADIUS))
         .bg(background)
         .hover(move |style| style.bg(hover_bg))
         .on_hover(move |is_hovered, window, cx| {
             hover_cb(hover_id.clone(), *is_hovered, window, cx);
+        })
+        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+            cx.stop_propagation();
+            rclick_menu(rclick_id.clone(), window, cx);
         })
         .cursor_pointer()
         .on_click(move |_, window, cx| select(select_id.clone(), window, cx));
@@ -552,14 +569,10 @@ fn session_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(8.0))
         .w_full()
-        .h(px(SESSION_ROW_HEIGHT))
-        // `.thread-item-main { padding: 5px 6px 5px 20px }` — the 20px left inset is
-        // the status-mark gutter, so titles align across every row regardless of
-        // whether that row currently shows a mark.
-        .pl(px(SESSION_ROW_STATUS_GUTTER))
-        .pr(px(6.0))
+        .h(px(32.0))
+        .px(px(10.0))
         .overflow_hidden()
         .children(status_dot(status, tokens));
 
@@ -625,8 +638,7 @@ fn session_row(
                 .overflow_hidden()
                 .text_ellipsis()
                 .text_size(px(TEXT_UI_PX))
-                .text_color(title_color)
-                .line_height(px(SESSION_ROW_HEIGHT - 14.0)),
+                .text_color(title_color),
             ),
         );
 
@@ -634,92 +646,133 @@ fn session_row(
             line = line.child(Icons::branch(12.0, tokens.text_muted));
         }
 
-        if row_actions_visible(active, hovered, renaming) {
-            let pin_cb = actions.toggle_pin.clone();
-            let pin_id = id.clone();
-            let start = actions.start_rename.clone();
-            let start_id = id.clone();
-            let delete = actions.delete.clone();
-            let delete_id = id.clone();
-            let archive_cb = actions.toggle_archive.clone();
-            let archive_id = id.clone();
-            let archived_now = meta.archived;
-            let fork_cb = actions.fork.clone();
-            let fork_id = id.clone();
-            line = line
-                .child(
-                    Button::new(SharedString::from(format!("pin-{}", meta.id.as_str())))
-                        .icon(if pinned {
-                            Icons::pin_off(12.0, tokens.accent)
-                        } else {
-                            Icons::pin(12.0, tokens.text_muted)
-                        })
-                        .small()
-                        .ghost()
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .tooltip(if pinned {
-                            t(locale, TextKey::UnpinChatTip)
-                        } else {
-                            t(locale, TextKey::PinChatTip)
-                        })
-                        .on_click(move |_, window, cx| pin_cb(pin_id.clone(), window, cx)),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("rename-{}", meta.id.as_str())))
-                        .icon(Icons::pencil(12.0, tokens.text_muted))
-                        .small()
-                        .ghost()
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .tooltip(t(locale, TextKey::RenameChatTip))
-                        .on_click(move |_, window, cx| start(start_id.clone(), window, cx)),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("delete-{}", meta.id.as_str())))
-                        .icon(Icons::trash(12.0, tokens.text_muted))
-                        .small()
-                        .ghost()
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .tooltip(t(locale, TextKey::DeleteChatTip))
-                        .on_click(move |_, window, cx| delete(delete_id.clone(), window, cx)),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("archive-{}", meta.id.as_str())))
-                        .icon(Icons::layers(
-                            12.0,
-                            if archived_now {
-                                tokens.accent
-                            } else {
-                                tokens.text_muted
-                            },
-                        ))
-                        .small()
-                        .ghost()
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .tooltip(if archived_now {
-                            t(locale, TextKey::UnarchiveChatTip)
-                        } else {
-                            t(locale, TextKey::ArchiveChatTip)
-                        })
-                        .on_click(move |_, window, cx| archive_cb(archive_id.clone(), window, cx)),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("fork-{}", meta.id.as_str())))
-                        .icon(Icons::copy(12.0, tokens.text_muted))
-                        .small()
-                        .ghost()
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .tooltip(t(locale, TextKey::ForkChatTip))
-                        .on_click(move |_, window, cx| fork_cb(fork_id.clone(), window, cx)),
-                )
+        if row_actions_visible(active, hovered || menu_open, renaming) {
+            let toggle_cb = actions.toggle_menu.clone();
+            let toggle_id = id.clone();
+            let btn_hover = tokens.tile_deep;
+            line = line.child(
+                div()
+                    .id(SharedString::from(format!("more-{}", meta.id.as_str())))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(22.0))
+                    .rounded(px(6.0))
+                    .hover(move |s| s.bg(btn_hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        toggle_cb(toggle_id.clone(), window, cx);
+                    })
+                    .child(Icons::ellipsis(13.0, tokens.text_secondary)),
+            );
         }
     }
 
     row = row.child(line);
+
+    if menu_open && !renaming {
+        let pin_cb = actions.toggle_pin.clone();
+        let pin_id = id.clone();
+        let start = actions.start_rename.clone();
+        let start_id = id.clone();
+        let fork_cb = actions.fork.clone();
+        let fork_id = id.clone();
+        let archive_cb = actions.toggle_archive.clone();
+        let archive_id = id.clone();
+        let archived_now = meta.archived;
+        let delete = actions.delete.clone();
+        let delete_id = id.clone();
+        let menu_hover = tokens.tile_hover;
+
+        row = row.child(
+            div()
+                .id(SharedString::from(format!(
+                    "session-menu-{}",
+                    meta.id.as_str()
+                )))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .mx(px(6.0))
+                .mb(px(6.0))
+                .p(px(4.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface)
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .shadow(tokens.shadow_popover())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(session_menu_item(
+                    SharedString::from(format!("menu-pin-{}", meta.id.as_str())),
+                    if pinned {
+                        Icons::pin_off(13.0, tokens.accent)
+                    } else {
+                        Icons::pin(13.0, tokens.text_secondary)
+                    },
+                    if pinned {
+                        t(locale, TextKey::UnpinChatTip)
+                    } else {
+                        t(locale, TextKey::PinChatTip)
+                    },
+                    tokens.text_primary,
+                    menu_hover,
+                    move |window, cx| pin_cb(pin_id.clone(), window, cx),
+                ))
+                .child(session_menu_item(
+                    SharedString::from(format!("menu-rename-{}", meta.id.as_str())),
+                    Icons::pencil(13.0, tokens.text_secondary),
+                    t(locale, TextKey::RenameChatTip),
+                    tokens.text_primary,
+                    menu_hover,
+                    move |window, cx| start(start_id.clone(), window, cx),
+                ))
+                .child(session_menu_item(
+                    SharedString::from(format!("menu-fork-{}", meta.id.as_str())),
+                    Icons::copy(13.0, tokens.text_secondary),
+                    t(locale, TextKey::ForkChatTip),
+                    tokens.text_primary,
+                    menu_hover,
+                    move |window, cx| fork_cb(fork_id.clone(), window, cx),
+                ))
+                .child(session_menu_item(
+                    SharedString::from(format!("menu-archive-{}", meta.id.as_str())),
+                    Icons::layers(
+                        13.0,
+                        if archived_now {
+                            tokens.accent
+                        } else {
+                            tokens.text_secondary
+                        },
+                    ),
+                    if archived_now {
+                        t(locale, TextKey::UnarchiveChatTip)
+                    } else {
+                        t(locale, TextKey::ArchiveChatTip)
+                    },
+                    tokens.text_primary,
+                    menu_hover,
+                    move |window, cx| archive_cb(archive_id.clone(), window, cx),
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(2.0))
+                        .bg(tokens.border_subtle),
+                )
+                .child(session_menu_item(
+                    SharedString::from(format!("menu-delete-{}", meta.id.as_str())),
+                    Icons::trash(13.0, tokens.status_error),
+                    t(locale, TextKey::DeleteChatTip),
+                    tokens.status_error,
+                    menu_hover,
+                    move |window, cx| delete(delete_id.clone(), window, cx),
+                )),
+        );
+    }
 
     if let Some(prompt) = dirty {
         let force = actions.force_delete.clone();

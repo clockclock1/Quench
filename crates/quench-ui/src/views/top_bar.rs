@@ -23,8 +23,7 @@ use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::state::AppState;
 use crate::theme::{
-    ITEM_RADIUS, PILL_RADIUS, SIDEBAR_PX, SIDEBAR_WIDTH, TEXT_SMALL_PX, TEXT_UI_PX, TOP_BAR_HEIGHT,
-    ThemeTokens,
+    ITEM_RADIUS, PILL_RADIUS, SIDEBAR_PX, TEXT_SMALL_PX, TEXT_UI_PX, TOP_BAR_HEIGHT, ThemeTokens,
 };
 
 /// Localized label of a runtime state.
@@ -87,12 +86,16 @@ pub fn context_pill(ratio: f32, used_tokens: u64, window_tokens: u32) -> String 
     )
 }
 
-/// Whether the top-bar context occupancy capsule should be rendered.
+/// Whether the context occupancy capsule should be rendered.
 ///
-/// Hides the redundant `0%` pill on a brand-new empty session with no messages or token usage yet.
-pub fn should_show_context_pill(has_messages: bool, context_ratio: f32, usage: TokenUsage) -> bool {
+/// Never renders a noisy `0%` pill when no tokens have been reported or estimated yet.
+pub fn should_show_context_pill(
+    _has_messages: bool,
+    context_ratio: f32,
+    usage: TokenUsage,
+) -> bool {
     let percent = (context_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-    has_messages || usage.total() > 0 || percent > 0
+    usage.total() > 0 || percent > 0
 }
 
 /// Returns the header session title to display, suppressing default placeholder titles while empty.
@@ -132,37 +135,28 @@ fn short_tokens(tokens: u64) -> String {
 }
 
 /// Renders the minimal 40px split integrated title/header bar.
+///
+/// The left segment seamlessly matches the sidebar background with **no bottom hairline**,
+/// eliminating the boxed cross-grid look; context occupancy is owned solely by the composer
+/// toolbar so `• 0%` never duplicates across the screen.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     locale: Locale,
     session_title: &str,
     has_messages: bool,
     sidebar_collapsed: bool,
+    sidebar_width: f32,
     drawer_open: bool,
     worktree_branch: Option<&str>,
     worktree_diff_counts: Option<(usize, usize)>,
-    state: AgentState,
-    usage: TokenUsage,
-    context_ratio: f32,
-    context_tooltip: &str,
     on_toggle_sidebar: impl Fn(&mut Window, &mut App) + 'static,
     on_open_worktree: impl Fn(&mut Window, &mut App) + 'static,
-    on_toggle_context_inspector: impl Fn(&mut Window, &mut App) + 'static,
     on_open_search: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_drawer: impl Fn(&mut Window, &mut App) + 'static,
     on_open_plans: impl Fn(&mut Window, &mut App) + 'static,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let dot_color = state_color(state, tokens);
-    let pct_text = context_percent_label(context_ratio);
-    let show_context = should_show_context_pill(has_messages, context_ratio, usage);
     let visible_title = display_session_title(session_title, has_messages).map(str::to_string);
-    let ctx_tip = format!(
-        "{context_tooltip} · {} · {} · {}",
-        state_label(locale, state),
-        usage.summary(),
-        t(locale, TextKey::ContextWindowTitle)
-    );
 
     let brand_group = div()
         .flex()
@@ -207,12 +201,12 @@ pub fn render(
             .flex()
             .flex_row()
             .items_center()
-            .w(px(SIDEBAR_WIDTH))
+            .w(px(sidebar_width))
             .h_full()
-            .px(px(SIDEBAR_PX))
+            .px(px(SIDEBAR_PX + 2.0))
             .bg(tokens.sidebar)
             .border_r_1()
-            .border_color(tokens.border)
+            .border_color(tokens.border_subtle)
             .child(brand_group)
     };
 
@@ -223,11 +217,11 @@ pub fn render(
         .gap(px(10.0))
         .flex_1()
         .min_w(px(0.0))
-        .pl(px(14.0))
+        .pl(px(16.0))
         .children(visible_title.map(|title| {
             div()
                 .min_w(px(0.0))
-                .max_w(px(420.0))
+                .max_w(px(460.0))
                 .overflow_hidden()
                 .child(
                     Label::new(SharedString::from(title))
@@ -240,7 +234,7 @@ pub fn render(
         }))
         .children(worktree_branch.map(|branch| {
             let label = worktree_pill_label(branch, worktree_diff_counts);
-            let hover_bg = tokens.hover;
+            let hover_bg = tokens.tile_hover;
             div()
                 .id("open-worktree-panel")
                 .flex()
@@ -250,9 +244,7 @@ pub fn render(
                 .h(px(24.0))
                 .px(px(10.0))
                 .rounded(px(PILL_RADIUS))
-                .bg(tokens.surface)
-                .border_1()
-                .border_color(tokens.border)
+                .bg(tokens.tile)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(move |_, window, cx| on_open_worktree(window, cx))
@@ -277,27 +269,6 @@ pub fn render(
         .items_center()
         .gap(px(4.0))
         .pr(px(8.0))
-        .children(show_context.then(|| {
-            Button::new("compact-conversation")
-                .small()
-                .ghost()
-                .rounded(px(PILL_RADIUS))
-                .tooltip(SharedString::from(ctx_tip))
-                .on_click(move |_, window, cx| on_toggle_context_inspector(window, cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().flex_none().size(px(7.0)).rounded_full().bg(dot_color))
-                        .child(
-                            Label::new(SharedString::from(pct_text))
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(tokens.text_secondary),
-                        ),
-                )
-        }))
         .child(
             Button::new("open-plans")
                 .icon(Icons::files(14.0, tokens.text_secondary))
@@ -320,7 +291,7 @@ pub fn render(
             div()
                 .rounded(px(ITEM_RADIUS))
                 .bg(if drawer_open {
-                    tokens.hover
+                    tokens.tile_hover
                 } else {
                     tokens.canvas
                 })
@@ -339,8 +310,6 @@ pub fn render(
         .h(px(TOP_BAR_HEIGHT))
         .pl(px(0.0))
         .bg(tokens.canvas)
-        .border_b_1()
-        .border_color(tokens.border)
         .child(
             div()
                 .flex()
@@ -431,7 +400,7 @@ mod tests {
             completion: 0,
         };
         assert!(!should_show_context_pill(false, 0.0, zero));
-        assert!(should_show_context_pill(true, 0.0, zero));
+        assert!(!should_show_context_pill(true, 0.0, zero));
         assert!(should_show_context_pill(
             false,
             0.0,
