@@ -2,6 +2,7 @@
 //!
 //! This crate is GUI-free by design (see `AGENTS.md`): the desktop shell lives in `quench-ui`.
 pub mod browser;
+pub mod browser_cdp;
 pub mod compaction;
 pub mod config;
 pub mod conversation;
@@ -15,6 +16,7 @@ pub mod mcp;
 pub mod media;
 pub mod models;
 pub mod modes;
+pub mod orchestrator;
 pub mod paths;
 pub mod plans;
 pub mod remote;
@@ -35,6 +37,11 @@ pub use browser::{
     BrowserAddressError, BrowserHistory, BrowserHostRect, DEFAULT_BROWSER_SCHEME,
     MAX_BROWSER_ADDRESS_CHARS, MIN_BROWSER_HOST_EDGE_PX, browser_host_rect,
     normalize_browser_address,
+};
+pub use browser_cdp::{
+    BROWSER_READ_MAX_CHARS, BROWSER_SHOTS_SUBDIR, CDP_COMMAND_TIMEOUT, CdpTarget,
+    DEFAULT_CDP_HTTP_URL, ENV_CDP_URL, browser_automation_tools, encode_ws_text_frame,
+    list_cdp_targets, pick_page_target, resolve_cdp_base_url, send_cdp_command,
 };
 pub use compaction::{
     CompactionOutcome, ContextBudget, DEFAULT_KEEP_RECENT_TURNS, MAX_ROLLING_SUMMARY_CHARS,
@@ -87,6 +94,11 @@ pub use modes::{
     DEFAULT_MODES, ModeDefinition, ModeSource, default_modes_dir, delete_workspace_mode,
     load_mode_file, load_modes, load_modes_in, parse_mode, render_mode_markdown,
     save_workspace_mode, workspace_modes_dir,
+};
+pub use orchestrator::{
+    COLLECT_WORKER_TOOL, DEFAULT_COLLECT_WAIT_SECS, LIST_WORKERS_TOOL, MAX_COLLECT_WAIT_SECS,
+    MAX_ORCHESTRATED_WORKERS, SEND_WORKER_TOOL, SPAWN_WORKER_TOOL, SessionOrchestrator,
+    WorkerProviderFactory, WorkerStatus, WorkerSummary, orchestrator_tools,
 };
 pub use paths::{
     PORTABLE_DATA_DIR, PORTABLE_MARKER, data_root, platform_data_root, portable_data_root,

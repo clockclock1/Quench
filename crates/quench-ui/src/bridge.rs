@@ -3031,6 +3031,23 @@ impl Worker {
             .with_workers(self.store.clone(), meta.clone())
             .with_nesting(0, config.max_subagent_depth);
         tools.register(std::sync::Arc::new(subagent));
+        // Top-level sessions also expose the multi-worker Session Orchestrator so the agent
+        // can spawn, message, and collect parallel persistent Worker Sessions.
+        if meta.parent_session_id.is_none() {
+            let orchestrator = std::sync::Arc::new(quench_core::SessionOrchestrator::new(
+                meta.id.clone(),
+                config.clone(),
+                self.store.clone(),
+            ));
+            for tool in quench_core::orchestrator_tools(orchestrator) {
+                tools.register(tool);
+            }
+        }
+        // Register Agent CDP browser automation tools (kept out of the base prompt via
+        // `LazyToolSelector` until activated on demand).
+        for tool in quench_core::browser_automation_tools() {
+            tools.register(tool);
+        }
         let handle = AgentRuntime::spawn_handle_with_session_and_tools(
             config,
             tools,

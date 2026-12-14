@@ -59,6 +59,89 @@ pub const SCROLL_TOOL_NAME: &str = "scroll";
 /// Name of the `ui_tree` tool.
 pub const UI_TREE_TOOL_NAME: &str = "ui_tree";
 
+/// Name of the `list_windows` tool.
+pub const LIST_WINDOWS_TOOL_NAME: &str = "list_windows";
+
+/// Name of the `focus_window` tool.
+pub const FOCUS_WINDOW_TOOL_NAME: &str = "focus_window";
+
+/// Safety policy guarding which desktop applications computer-use tools may target,
+/// plus DPI calibration helpers for high-DPI displays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComputerUsePolicy {
+    /// If non-empty, only windows whose app name or title contains one of these entries
+    /// (case-insensitive) may be focused or clicked.
+    pub allowed_apps: Vec<String>,
+    /// Windows whose app name or title contains any blocked entry are always refused
+    /// (for example password managers or banking apps).
+    pub blocked_apps: Vec<String>,
+    /// Display DPI scale factor (`1.0` = 100%, `1.25` = 125%, `2.0` = 200%).
+    pub dpi_scale: f64,
+}
+
+impl Default for ComputerUsePolicy {
+    fn default() -> Self {
+        Self {
+            allowed_apps: Vec::new(),
+            blocked_apps: vec![
+                "1password".to_string(),
+                "bitwarden".to_string(),
+                "keepass".to_string(),
+                "keychain".to_string(),
+            ],
+            dpi_scale: 1.0,
+        }
+    }
+}
+
+impl ComputerUsePolicy {
+    /// Checks whether targeting a window with `(app_name, title)` is permitted.
+    pub fn check_target(&self, app_name: &str, title: &str) -> Result<(), ToolError> {
+        let hay = format!("{} {}", app_name, title).to_ascii_lowercase();
+        for denied in &self.blocked_apps {
+            let needle = denied.trim().to_ascii_lowercase();
+            if !needle.is_empty() && hay.contains(&needle) {
+                return Err(ToolError::InvalidInput(format!(
+                    "computer-use policy blocks targeting `{app_name}` (`{title}`)"
+                )));
+            }
+        }
+        if !self.allowed_apps.is_empty() {
+            let ok = self.allowed_apps.iter().any(|allowed| {
+                let needle = allowed.trim().to_ascii_lowercase();
+                !needle.is_empty() && hay.contains(&needle)
+            });
+            if !ok {
+                return Err(ToolError::InvalidInput(format!(
+                    "computer-use policy only allows {:?}; `{app_name}` is not permitted",
+                    self.allowed_apps
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Converts logical CSS/UI coordinates `(x, y)` to physical screen pixels using `dpi_scale`.
+    pub fn logical_to_physical(&self, x: f64, y: f64) -> (i64, i64) {
+        let scale = if self.dpi_scale.is_finite() && self.dpi_scale > 0.0 {
+            self.dpi_scale
+        } else {
+            1.0
+        };
+        ((x * scale).round() as i64, (y * scale).round() as i64)
+    }
+
+    /// Converts physical screen pixels `(x, y)` back to logical UI coordinates.
+    pub fn physical_to_logical(&self, x: f64, y: f64) -> (f64, f64) {
+        let scale = if self.dpi_scale.is_finite() && self.dpi_scale > 0.0 {
+            self.dpi_scale
+        } else {
+            1.0
+        };
+        (x / scale, y / scale)
+    }
+}
+
 /// Environment variable that overrides the `cua-driver` executable.
 pub const CUA_DRIVER_ENV: &str = "QUENCH_CUA_DRIVER";
 
@@ -1538,7 +1621,170 @@ impl Tool for UiTreeTool {
     }
 }
 
-/// Every desktop-control tool, in a stable order: screenshot, click, type, press, scroll, tree.
+/// Enumerates visible top-level desktop windows with their ids, titles, apps, and bounds.
+pub struct ListWindowsTool;
+
+#[async_trait]
+impl Tool for ListWindowsTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: LIST_WINDOWS_TOOL_NAME.to_string(),
+            description: "List visible desktop windows (id, app name, title, bounds) so you can \
+                          focus or inspect a specific window before clicking."
+                .to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "app_filter": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter on app name or title."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        _input: &Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolPreparation, ToolError> {
+        Ok(ToolPreparation::Ready)
+    }
+
+    async fn execute(
+        &self,
+        input: Value,
+        _preparation: ToolPreparation,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let filter = optional_str(&input, "app_filter")?
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let reply = run_cua("list_windows", &json!({}), ctx, LIST_WINDOWS_TIMEOUT).await?;
+        let windows = parse_windows(&reply);
+        let filtered: Vec<&DesktopWindow> = windows
+            .iter()
+            .filter(|w| match &filter {
+                None => true,
+                Some(f) => {
+                    w.app_name.to_ascii_lowercase().contains(f)
+                        || w.title.to_ascii_lowercase().contains(f)
+                }
+            })
+            .collect();
+        if filtered.is_empty() {
+            return Ok(ToolOutput {
+                content: "No matching desktop windows found.".to_string(),
+                is_error: false,
+                metadata: Some(json!({ "windows": [] })),
+            });
+        }
+        let lines: Vec<String> = filtered
+            .iter()
+            .map(|w| {
+                format!(
+                    "- id={} app=`{}` title=`{}` ({}x{})",
+                    w.window_id, w.app_name, w.title, w.width, w.height
+                )
+            })
+            .collect();
+        Ok(ToolOutput {
+            content: lines.join("\n"),
+            is_error: false,
+            metadata: Some(json!({ "count": filtered.len() })),
+        })
+    }
+}
+
+/// Brings a desktop window to the foreground after validating against [`ComputerUsePolicy`].
+pub struct FocusWindowTool;
+
+#[async_trait]
+impl Tool for FocusWindowTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: FOCUS_WINDOW_TOOL_NAME.to_string(),
+            description: "Bring a specific desktop window to the foreground by window_id or title."
+                .to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "window_id": { "type": "string", "description": "Window id from `list_windows`." },
+                    "title": { "type": "string", "description": "Case-insensitive title substring to focus." }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        input: &Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolPreparation, ToolError> {
+        let wid = optional_str(input, "window_id")?
+            .map(str::trim)
+            .unwrap_or("");
+        let title = optional_str(input, "title")?.map(str::trim).unwrap_or("");
+        if wid.is_empty() && title.is_empty() {
+            return Err(ToolError::InvalidInput(
+                "provide either `window_id` or `title`".to_string(),
+            ));
+        }
+        let policy = ComputerUsePolicy::default();
+        if !title.is_empty() {
+            policy.check_target("", title)?;
+        }
+        let label = if !wid.is_empty() { wid } else { title };
+        Ok(ToolPreparation::NeedsExecutionApproval {
+            summary: format!("Focus desktop window `{label}`"),
+            detail: input.clone(),
+        })
+    }
+
+    async fn execute(
+        &self,
+        input: Value,
+        _preparation: ToolPreparation,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let wid = optional_str(&input, "window_id")?
+            .map(str::trim)
+            .unwrap_or("");
+        let title = optional_str(&input, "title")?.map(str::trim).unwrap_or("");
+        let target_id = if !wid.is_empty() {
+            wid.to_string()
+        } else {
+            let reply = run_cua("list_windows", &json!({}), ctx, LIST_WINDOWS_TIMEOUT).await?;
+            let needle = title.to_ascii_lowercase();
+            let windows = parse_windows(&reply);
+            let matched = windows
+                .into_iter()
+                .find(|w| w.title.to_ascii_lowercase().contains(&needle))
+                .ok_or_else(|| {
+                    ToolError::InvalidInput(format!("no window matching title `{title}`"))
+                })?;
+            ComputerUsePolicy::default().check_target(&matched.app_name, &matched.title)?;
+            matched.window_id.to_string()
+        };
+        let _ = run_cua(
+            "bring_to_front",
+            &json!({ "window_id": target_id }),
+            ctx,
+            INPUT_TOOL_TIMEOUT,
+        )
+        .await?;
+        Ok(ToolOutput {
+            content: format!("Focused desktop window `{target_id}`."),
+            is_error: false,
+            metadata: Some(json!({ "window_id": target_id })),
+        })
+    }
+}
+
+/// Every desktop-control tool, in a stable order.
 pub fn computer_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ScreenshotTool),
@@ -1547,6 +1793,8 @@ pub fn computer_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(PressKeyTool),
         Arc::new(ScrollTool),
         Arc::new(UiTreeTool),
+        Arc::new(ListWindowsTool),
+        Arc::new(FocusWindowTool),
     ]
 }
 
@@ -1965,6 +2213,8 @@ mod tests {
                 PRESS_KEY_TOOL_NAME.to_string(),
                 SCROLL_TOOL_NAME.to_string(),
                 UI_TREE_TOOL_NAME.to_string(),
+                LIST_WINDOWS_TOOL_NAME.to_string(),
+                FOCUS_WINDOW_TOOL_NAME.to_string(),
             ]
         );
         for tool in &tools {
@@ -2042,5 +2292,17 @@ mod tests {
                 .expect("explicit"),
             (Some(4321), 20, 4)
         );
+    }
+
+    #[test]
+    fn computer_use_policy_blocks_password_managers_and_scales_dpi() {
+        let policy = ComputerUsePolicy {
+            dpi_scale: 1.5,
+            ..ComputerUsePolicy::default()
+        };
+        assert!(policy.check_target("1Password", "Vault").is_err());
+        assert!(policy.check_target("Code", "Quench - VS Code").is_ok());
+        assert_eq!(policy.logical_to_physical(100.0, 200.0), (150, 300));
+        assert_eq!(policy.physical_to_logical(150.0, 300.0), (100.0, 200.0));
     }
 }
