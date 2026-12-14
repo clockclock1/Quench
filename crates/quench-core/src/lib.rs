@@ -5,12 +5,14 @@ pub mod browser;
 pub mod browser_cdp;
 pub mod compaction;
 pub mod config;
+pub mod config_sync;
 pub mod conversation;
 pub mod error;
 pub mod event;
 pub mod filesearch;
 pub mod import;
 pub mod instructions;
+pub mod keychain;
 pub mod llm;
 pub mod marketplace;
 pub mod mcp;
@@ -21,6 +23,7 @@ pub mod orchestrator;
 pub mod paths;
 pub mod plans;
 pub mod plugin_runtime;
+pub mod projects;
 pub mod remote;
 pub mod runtime;
 pub mod scheduler;
@@ -60,6 +63,10 @@ pub use config::{
     DEFAULT_MAX_SUBAGENT_DEPTH, NetworkProxyConfig, ProviderKind, ThinkingLevel, ToolPermission,
     TurnPermissionCeiling,
 };
+pub use config_sync::{
+    RelocationReport, S3SyncConfig, SignedS3Headers, SyncDomain, hmac_sha256,
+    relocate_data_directory, s3_sync_pull, s3_sync_push, sign_s3_request,
+};
 pub use conversation::{Conversation, Message, Role, ToolCall};
 pub use error::{CoreError, LlmError};
 pub use event::{
@@ -70,7 +77,8 @@ pub use filesearch::{
     FileHit, find_file_paths, find_files,
 };
 pub use import::{
-    ExternalConfigImport, ImportedTranscript, MAX_IMPORTED_TITLE_CHARS, TranscriptFormat,
+    DiscoveredExternalSession, ExternalConfigImport, ImportedTranscript, MAX_IMPORTED_TITLE_CHARS,
+    TranscriptFormat, discover_external_sessions, discover_external_sessions_in,
     import_external_tool_configs, import_transcript, parse_external_mcp_json, parse_timestamp_ms,
     parse_transcript, transcript_title,
 };
@@ -78,6 +86,10 @@ pub use instructions::{
     INSTRUCTION_DIR, INSTRUCTION_FILES, INSTRUCTIONS_HEADER, MAX_INSTRUCTION_BYTES,
     MAX_TOTAL_INSTRUCTION_BYTES, PROJECT_MEMORY_REL_PATH, ProjectInstruction, ProjectInstructions,
     read_project_memory, save_project_memory,
+};
+pub use keychain::{
+    CrashReportInfo, CrashSentinel, KEYCHAIN_TARGET_PREFIX, export_session_markdown,
+    keychain_delete_secret, keychain_load_secret, keychain_store_secret, keychain_target_name,
 };
 pub use llm::{
     AnthropicEvent, AnthropicProvider, AnthropicStreamParser, LlmProvider, LlmRequest,
@@ -124,6 +136,7 @@ pub use plugin_runtime::{
     PluginRuntimeExtensions, PluginServiceManager, PluginServiceSpec, PluginServiceStatus,
     PluginThemeSpec, PluginWorkPanelViewSpec,
 };
+pub use projects::{ProjectRecord, ProjectStore, clone_git_repository, validate_git_clone_url};
 pub use quench_tools::{
     AskQuestion, BackgroundTaskInfo, BackgroundTaskManager, DiffPreview, LOCAL_SKILLS_PLUGIN,
     MAX_BG_LOG_BYTES, MAX_CONCURRENT_BG_TASKS, MAX_SKILL_CATALOG_BYTES,
@@ -150,8 +163,8 @@ pub use session::{
 };
 pub use settings::{
     AppSettings, ConnectionTestResult, CustomSubagent, FileSettingsStore, MAX_FETCHED_MODELS,
-    ProviderProfile, SettingsStore, fetch_provider_models, mask_api_key, parse_model_list,
-    test_provider_connection,
+    ModelTuningConfig, ProviderProfile, ProviderTlsConfig, SettingsStore, VendorAccount,
+    fetch_provider_models, mask_api_key, parse_model_list, test_provider_connection,
 };
 pub use snapshots::{
     FileSnapshotState, FileTurnSnapshot, MAX_SNAPSHOT_TEXT_BYTES, RollbackOutcome, SnapshotStore,

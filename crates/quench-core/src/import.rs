@@ -1846,3 +1846,136 @@ pub fn import_external_tool_configs(workspace: &Path) -> ExternalConfigImport {
     }
     result
 }
+
+/// One external agent session file discovered on disk (Claude Code, Codex, OpenCode, or Pi).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DiscoveredExternalSession {
+    /// Detected source agent (`claude-code`, `codex`, `opencode`, `pi`).
+    pub source: String,
+    /// Full path to the session file on disk.
+    pub path: std::path::PathBuf,
+    /// Human-readable title hint derived from the file name or first prompt.
+    pub title_hint: String,
+    /// File size in bytes.
+    pub bytes: u64,
+    /// Last modification epoch milliseconds.
+    pub modified_ms: u64,
+}
+
+/// Scans standard local directories under `home` for Claude Code, Codex, OpenCode, and Pi
+/// session transcripts (`~/.claude/projects`, `~/.codex/sessions`, `~/.local/share/opencode`,
+/// `~/.pi/sessions`), sorted newest first.
+pub fn discover_external_sessions_in(home: &Path, limit: usize) -> Vec<DiscoveredExternalSession> {
+    let roots: [(&str, std::path::PathBuf); 4] = [
+        ("claude-code", home.join(".claude").join("projects")),
+        ("codex", home.join(".codex").join("sessions")),
+        (
+            "opencode",
+            home.join(".local")
+                .join("share")
+                .join("opencode")
+                .join("storage"),
+        ),
+        ("pi", home.join(".pi").join("sessions")),
+    ];
+
+    let mut found = Vec::new();
+    for (source, root) in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        collect_external_files(source, &root, 0, &mut found);
+    }
+    found.sort_by_key(|item| std::cmp::Reverse(item.modified_ms));
+    found.truncate(limit.max(1));
+    found
+}
+
+/// Scans the current user's home directory for external agent sessions.
+pub fn discover_external_sessions(limit: usize) -> Vec<DiscoveredExternalSession> {
+    let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) else {
+        return Vec::new();
+    };
+    discover_external_sessions_in(&home, limit)
+}
+
+fn collect_external_files(
+    source: &str,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<DiscoveredExternalSession>,
+) {
+    if depth > 4 || out.len() >= 500 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_external_files(source, &path, depth + 1, out);
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext != "jsonl" && ext != "json" {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let bytes = meta.len();
+        if bytes == 0 || bytes > 50 * 1024 * 1024 {
+            continue;
+        }
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let title_hint = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("session")
+            .to_string();
+        out.push(DiscoveredExternalSession {
+            source: source.to_string(),
+            path,
+            title_hint,
+            bytes,
+            modified_ms,
+        });
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn discovers_claude_codex_and_pi_sessions_under_home() {
+        let home = tempfile::tempdir().unwrap();
+        let claude_dir = home.path().join(".claude/projects/demo");
+        let codex_dir = home.path().join(".codex/sessions/2026");
+        let pi_dir = home.path().join(".pi/sessions");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&pi_dir).unwrap();
+        std::fs::write(claude_dir.join("c1.jsonl"), "{\"type\":\"user\"}\n").unwrap();
+        std::fs::write(codex_dir.join("x1.jsonl"), "{\"type\":\"event\"}\n").unwrap();
+        std::fs::write(pi_dir.join("p1.jsonl"), "{\"type\":\"message\"}\n").unwrap();
+
+        let hits = discover_external_sessions_in(home.path(), 20);
+        assert_eq!(hits.len(), 3);
+        let sources: std::collections::HashSet<&str> =
+            hits.iter().map(|h| h.source.as_str()).collect();
+        assert!(sources.contains("claude-code"));
+        assert!(sources.contains("codex"));
+        assert!(sources.contains("pi"));
+    }
+}

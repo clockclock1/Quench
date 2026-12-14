@@ -1,0 +1,258 @@
+//! Project registry (`ProjectStore`) and safe Git repository cloning.
+//!
+//! Manages workspace projects (create, edit, archive, delete, icon/color metadata,
+//! and `git clone` into a chosen local destination) persisted in `<data_root>/projects.json`.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::CoreError;
+
+const PROJECTS_FILE: &str = "projects.json";
+const CLONE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// One registered local workspace project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    /// Stable slug identifier.
+    pub id: String,
+    /// Human-readable project name.
+    pub name: String,
+    /// Local directory path on disk.
+    pub path: PathBuf,
+    /// Optional short icon token / monogram label (no colored emoji).
+    #[serde(default)]
+    pub icon: String,
+    /// Optional origin Git URL recorded when cloned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_url: Option<String>,
+    /// Whether the project is archived (hidden from the default sidebar).
+    #[serde(default)]
+    pub archived: bool,
+    /// Creation epoch milliseconds.
+    #[serde(default)]
+    pub created_at_ms: u64,
+    /// Last updated epoch milliseconds.
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+impl ProjectRecord {
+    /// Builds a fresh project record for `path` with an auto-derived name if blank.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let name_raw = name.into();
+        let display_name = if name_raw.trim().is_empty() {
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Project")
+                .to_string()
+        } else {
+            name_raw.trim().to_string()
+        };
+        let now = crate::scheduler::now_epoch_ms();
+        Self {
+            id: id.into(),
+            name: display_name,
+            path,
+            icon: String::new(),
+            git_url: None,
+            archived: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }
+    }
+}
+
+/// File-backed registry of [`ProjectRecord`]s stored in `<root>/projects.json`.
+#[derive(Debug, Clone)]
+pub struct ProjectStore {
+    path: PathBuf,
+}
+
+impl ProjectStore {
+    /// Opens a store rooted at `root`.
+    pub fn open(root: impl Into<PathBuf>) -> Self {
+        Self {
+            path: root.into().join(PROJECTS_FILE),
+        }
+    }
+
+    /// Opens the default project store inside Quench's data root.
+    pub fn default_location() -> Result<Self, CoreError> {
+        Ok(Self::open(crate::paths::data_root()?))
+    }
+
+    /// Loads every persisted project record.
+    pub fn load_all(&self) -> Result<Vec<ProjectRecord>, CoreError> {
+        let raw = match std::fs::read_to_string(&self.path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(CoreError::Config(format!(
+                    "failed to read projects `{}`: {e}",
+                    self.path.display()
+                )));
+            }
+        };
+        if raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_str(&raw)
+            .map_err(|e| CoreError::Config(format!("failed to parse projects: {e}")))
+    }
+
+    /// Atomically persists the full project list.
+    pub fn save_all(&self, projects: &[ProjectRecord]) -> Result<(), CoreError> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                CoreError::Config(format!("failed to create `{}`: {e}", parent.display()))
+            })?;
+        }
+        let json = serde_json::to_string_pretty(projects)
+            .map_err(|e| CoreError::Config(format!("failed to serialize projects: {e}")))?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, format!("{json}\n"))
+            .map_err(|e| CoreError::Config(format!("failed to write `{}`: {e}", tmp.display())))?;
+        #[cfg(windows)]
+        if self.path.exists() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        std::fs::rename(&tmp, &self.path)
+            .or_else(|_| std::fs::write(&self.path, format!("{json}\n")))
+            .map_err(|e| {
+                CoreError::Config(format!("failed to replace `{}`: {e}", self.path.display()))
+            })
+    }
+
+    /// Inserts or updates a project by `id`.
+    pub fn upsert(&self, mut record: ProjectRecord) -> Result<Vec<ProjectRecord>, CoreError> {
+        record.updated_at_ms = crate::scheduler::now_epoch_ms();
+        let mut all = self.load_all()?;
+        if let Some(existing) = all.iter_mut().find(|p| p.id == record.id) {
+            *existing = record;
+        } else {
+            all.push(record);
+        }
+        self.save_all(&all)?;
+        Ok(all)
+    }
+
+    /// Archives or unarchives a project by `id`.
+    pub fn set_archived(&self, id: &str, archived: bool) -> Result<Vec<ProjectRecord>, CoreError> {
+        let mut all = self.load_all()?;
+        if let Some(existing) = all.iter_mut().find(|p| p.id == id) {
+            existing.archived = archived;
+            existing.updated_at_ms = crate::scheduler::now_epoch_ms();
+        }
+        self.save_all(&all)?;
+        Ok(all)
+    }
+
+    /// Removes a project entry from the registry (never deletes files on disk).
+    pub fn delete(&self, id: &str) -> Result<Vec<ProjectRecord>, CoreError> {
+        let mut all = self.load_all()?;
+        all.retain(|p| p.id != id);
+        self.save_all(&all)?;
+        Ok(all)
+    }
+}
+
+/// Validates a Git clone URL (allowing `https://`, `http://`, `ssh://`, `git@`, or local path).
+pub fn validate_git_clone_url(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.starts_with('-') {
+        return Err(CoreError::Config(format!(
+            "invalid git repository URL `{raw}`"
+        )));
+    }
+    let ok_scheme = trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("ssh://")
+        || trimmed.starts_with("git@")
+        || Path::new(trimmed).exists();
+    if !ok_scheme {
+        return Err(CoreError::Config(format!(
+            "unsupported git clone URL `{trimmed}` (expected https://, ssh://, git@, or existing local repo)"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Clones `url` into `dest_dir` using `git clone -- <url> <dest_dir>` with cancellation.
+pub async fn clone_git_repository(
+    url: &str,
+    dest_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<PathBuf, CoreError> {
+    let clean_url = validate_git_clone_url(url)?;
+    if dest_dir.exists() {
+        return Err(CoreError::Config(format!(
+            "clone destination `{}` already exists",
+            dest_dir.display()
+        )));
+    }
+    if let Some(parent) = dest_dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CoreError::Config(format!("failed to create `{}`: {e}", parent.display()))
+        })?;
+    }
+    let mut cmd = Command::new("git");
+    cmd.kill_on_drop(true)
+        .arg("clone")
+        .arg("--")
+        .arg(&clean_url)
+        .arg(dest_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| CoreError::Config(format!("failed to launch git: {e}")))?;
+
+    let output = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CoreError::Config("git clone cancelled".into())),
+        _ = tokio::time::sleep(CLONE_TIMEOUT) => return Err(CoreError::Config("git clone timed out".into())),
+        res = child.wait_with_output() => res.map_err(|e| CoreError::Config(format!("git clone failed: {e}")))?,
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(CoreError::Config(format!("git clone failed: {stderr}")));
+    }
+    Ok(dest_dir.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_store_crud_and_archive_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProjectStore::open(dir.path());
+        let proj = ProjectRecord::new("quench", "Quench", dir.path());
+        let list = store.upsert(proj).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].archived);
+
+        let archived = store.set_archived("quench", true).unwrap();
+        assert!(archived[0].archived);
+
+        let after_del = store.delete("quench").unwrap();
+        assert!(after_del.is_empty());
+    }
+
+    #[test]
+    fn validates_clone_urls_and_rejects_option_injection() {
+        assert!(validate_git_clone_url("https://github.com/clockclock1/Quench.git").is_ok());
+        assert!(validate_git_clone_url("git@github.com:clockclock1/Quench.git").is_ok());
+        assert!(validate_git_clone_url("--upload-pack=evil").is_err());
+        assert!(validate_git_clone_url("ftp://example.com/repo").is_err());
+    }
+}

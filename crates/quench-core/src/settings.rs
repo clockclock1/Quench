@@ -149,6 +149,67 @@ impl ProviderProfile {
     }
 }
 
+/// Per-provider custom TLS CA & mTLS client certificate paths.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProviderTlsConfig {
+    /// Optional PEM custom root CA certificate file path.
+    #[serde(default)]
+    pub ca_cert_path: String,
+    /// Optional PEM client certificate+key bundle (mTLS) file path.
+    #[serde(default)]
+    pub client_identity_pem_path: String,
+    /// Optional PKCS#12 (.pfx/.p12) client certificate path.
+    #[serde(default)]
+    pub client_pfx_path: String,
+}
+
+/// Fine-grained per-provider model tuning parameters.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ModelTuningConfig {
+    /// Optional max output tokens ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    /// Optional sampling temperature (`0.0..=2.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    /// Optional default thinking level for this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking: Option<ThinkingLevel>,
+}
+
+/// One OAuth-authenticated vendor account (multi-account support; tokens masked in `Debug`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VendorAccount {
+    /// Stable account identifier.
+    pub id: String,
+    /// Vendor slug (`openai`, `anthropic`, `github`, `openrouter`, ...).
+    pub vendor: String,
+    /// Display label or email address.
+    pub label: String,
+    /// OAuth access token (or `$VAULT:<id>` / OS Keychain reference).
+    #[serde(default)]
+    pub access_token: String,
+    /// Optional refresh token reference.
+    #[serde(default)]
+    pub refresh_token: String,
+    /// Token expiration epoch milliseconds, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+
+impl fmt::Debug for VendorAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VendorAccount")
+            .field("id", &self.id)
+            .field("vendor", &self.vendor)
+            .field("label", &self.label)
+            .field("access_token", &mask_api_key(&self.access_token))
+            .field("refresh_token", &mask_api_key(&self.refresh_token))
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
 /// User-defined reusable subagent persona (role, prompt, model and fallback model).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomSubagent {
@@ -272,6 +333,27 @@ pub struct AppSettings {
     /// Speech-to-text & live-voice settings (remote STT model or local whisper.cpp).
     #[serde(default)]
     pub voice: crate::voice::VoiceConfig,
+    /// Per-provider custom CA / mTLS client certificate settings keyed by profile id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub provider_tls: std::collections::BTreeMap<String, ProviderTlsConfig>,
+    /// Per-provider output limit / temperature / thinking defaults keyed by profile id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub provider_tuning: std::collections::BTreeMap<String, ModelTuningConfig>,
+    /// Multi-account OAuth vendor connections.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vendor_accounts: Vec<VendorAccount>,
+    /// S3-compatible encrypted cloud sync configuration.
+    #[serde(default)]
+    pub s3_sync: crate::config_sync::S3SyncConfig,
+    /// Optional custom UI font family name (e.g. `Inter`, `Segoe UI`, `JetBrains Mono`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_font_family: Option<String>,
+    /// Whether closing the main window hides Quench into the persistent system tray.
+    #[serde(default)]
+    pub close_to_tray: bool,
+    /// Whether to keep the machine awake while an agent turn is actively running.
+    #[serde(default = "default_true")]
+    pub keep_awake: bool,
 }
 
 impl fmt::Debug for AppSettings {
@@ -306,6 +388,12 @@ impl fmt::Debug for AppSettings {
             .field("turn_permission_ceiling", &self.turn_permission_ceiling)
             .field("image_gen", &self.image_gen)
             .field("voice", &self.voice)
+            .field("provider_tls", &self.provider_tls)
+            .field("vendor_accounts", &self.vendor_accounts)
+            .field("s3_sync", &self.s3_sync)
+            .field("ui_font_family", &self.ui_font_family)
+            .field("close_to_tray", &self.close_to_tray)
+            .field("keep_awake", &self.keep_awake)
             .finish()
     }
 }
@@ -341,6 +429,35 @@ impl AppSettings {
     pub fn active_profile(&self) -> Option<&ProviderProfile> {
         let id = self.active_profile_id.as_deref()?;
         self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    /// Reorders provider profile `id` by `delta` (`-1` up, `+1` down) for Provider Studio drag/sort.
+    pub fn move_profile(&mut self, id: &str, delta: isize) -> bool {
+        let Some(pos) = self.profiles.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || target >= self.profiles.len() as isize {
+            return false;
+        }
+        self.profiles.swap(pos, target as usize);
+        true
+    }
+
+    /// Reorders `model` inside `profile_id.available_models` by `delta`.
+    pub fn move_model(&mut self, profile_id: &str, model: &str, delta: isize) -> bool {
+        let Some(profile) = self.profiles.iter_mut().find(|p| p.id == profile_id) else {
+            return false;
+        };
+        let Some(pos) = profile.available_models.iter().position(|m| m == model) else {
+            return false;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || target >= profile.available_models.len() as isize {
+            return false;
+        }
+        profile.available_models.swap(pos, target as usize);
+        true
     }
 
     /// Returns `true` when the desktop shell should show the onboarding flow.
@@ -947,6 +1064,13 @@ mod tests {
             turn_permission_ceiling: crate::config::TurnPermissionCeiling::Full,
             image_gen: crate::media::ImageGenConfig::default(),
             voice: crate::voice::VoiceConfig::default(),
+            provider_tls: std::collections::BTreeMap::new(),
+            provider_tuning: std::collections::BTreeMap::new(),
+            vendor_accounts: Vec::new(),
+            s3_sync: crate::config_sync::S3SyncConfig::default(),
+            ui_font_family: None,
+            close_to_tray: false,
+            keep_awake: true,
         };
         store.save_settings(&settings).expect("save");
         assert!(store.path().exists());
