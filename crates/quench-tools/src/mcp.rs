@@ -89,6 +89,12 @@ pub struct McpServerConfig {
     /// the `Debug` implementations in this module.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Individual tool names from this server explicitly disabled by the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_tools: Vec<String>,
+    /// Whether this HTTP MCP server uses OAuth 2.0 discovery / PKCE login.
+    #[serde(default)]
+    pub oauth_enabled: bool,
 }
 
 impl McpServerConfig {
@@ -105,6 +111,8 @@ impl McpServerConfig {
             env: BTreeMap::new(),
             url: None,
             headers: BTreeMap::new(),
+            disabled_tools: Vec::new(),
+            oauth_enabled: false,
         }
     }
 
@@ -124,6 +132,8 @@ impl McpServerConfig {
                 .into_iter()
                 .map(|(key, value)| (key.into(), value.into()))
                 .collect(),
+            disabled_tools: Vec::new(),
+            oauth_enabled: false,
         }
     }
 
@@ -1072,6 +1082,14 @@ pub async fn connect_all(
         match connection.list_tools().await {
             Ok(infos) => {
                 for info in infos {
+                    let qualified = mcp_tool_name(&config.name, &info.name);
+                    if config
+                        .disabled_tools
+                        .iter()
+                        .any(|d| d == &info.name || d == &qualified)
+                    {
+                        continue;
+                    }
                     tools.push(McpTool::with_connection(connection.clone(), info));
                 }
                 connections.push(connection);
@@ -1095,6 +1113,114 @@ async fn connect_one(config: &McpServerConfig) -> Result<McpConnection, ToolErro
         let server = McpServer::connect(config).await?;
         Ok(McpConnection::Stdio(Arc::new(server)))
     }
+}
+
+/// RFC 8414 OAuth 2.0 Authorization Server metadata discovered from an HTTP MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthMetadata {
+    /// Issuer URL.
+    #[serde(default)]
+    pub issuer: String,
+    /// Browser authorization endpoint.
+    pub authorization_endpoint: String,
+    /// Token exchange endpoint.
+    pub token_endpoint: String,
+    /// Optional dynamic client registration endpoint.
+    #[serde(default)]
+    pub registration_endpoint: Option<String>,
+    /// Supported scopes, if advertised.
+    #[serde(default)]
+    pub scopes_supported: Vec<String>,
+}
+
+/// RFC 7636 PKCE verifier + `S256` challenge pair for browser OAuth flows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PkcePair {
+    /// Secret code verifier sent during token exchange.
+    pub verifier: String,
+    /// Base64URL-no-pad SHA-256 challenge sent in the authorization URL.
+    pub challenge: String,
+}
+
+/// Derives a PKCE `S256` challenge from `verifier` (RFC 7636 §4.2).
+pub fn derive_pkce_s256(verifier: &str) -> PkcePair {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(verifier.as_bytes());
+    PkcePair {
+        verifier: verifier.to_string(),
+        challenge: base64url_no_pad(&digest),
+    }
+}
+
+fn base64url_no_pad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Discovers `/.well-known/oauth-authorization-server` metadata for an HTTP MCP endpoint.
+pub async fn discover_mcp_oauth_metadata(server_url: &str) -> Result<McpOAuthMetadata, ToolError> {
+    let parsed = reqwest::Url::parse(server_url.trim())
+        .map_err(|e| ToolError::InvalidInput(format!("invalid MCP url `{server_url}`: {e}")))?;
+    let origin = parsed.origin().ascii_serialization();
+    let well_known = format!("{origin}/.well-known/oauth-authorization-server");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| ToolError::InvalidInput(format!("http client: {e}")))?;
+    let resp = client
+        .get(&well_known)
+        .send()
+        .await
+        .map_err(|e| ToolError::Execution(format!("OAuth discovery failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(ToolError::Execution(format!(
+            "OAuth metadata endpoint returned HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    resp.json::<McpOAuthMetadata>()
+        .await
+        .map_err(|e| ToolError::Execution(format!("invalid OAuth metadata JSON: {e}")))
+}
+
+/// Builds a browser authorization URL for an OAuth 2.0 + PKCE flow.
+pub fn build_mcp_oauth_authorize_url(
+    meta: &McpOAuthMetadata,
+    client_id: &str,
+    redirect_uri: &str,
+    scope: &str,
+    state: &str,
+    pkce: &PkcePair,
+) -> Result<String, ToolError> {
+    let mut url = reqwest::Url::parse(&meta.authorization_endpoint)
+        .map_err(|e| ToolError::InvalidInput(format!("invalid authorization_endpoint: {e}")))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("response_type", "code");
+        pairs.append_pair("client_id", client_id);
+        pairs.append_pair("redirect_uri", redirect_uri);
+        if !scope.trim().is_empty() {
+            pairs.append_pair("scope", scope.trim());
+        }
+        pairs.append_pair("state", state);
+        pairs.append_pair("code_challenge", &pkce.challenge);
+        pairs.append_pair("code_challenge_method", "S256");
+    }
+    Ok(url.to_string())
 }
 
 #[cfg(test)]
@@ -1206,6 +1332,35 @@ for line in sys.stdin:
 
         let empty = McpServerConfig::new("ok", "   ", Vec::<String>::new());
         assert!(matches!(empty.validate(), Err(ToolError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn pkce_s256_matches_rfc7636_test_vector_and_builds_authorize_url() {
+        // RFC 7636 Appendix B official test vector:
+        let pkce = derive_pkce_s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+        assert_eq!(
+            pkce.challenge,
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+
+        let meta = McpOAuthMetadata {
+            issuer: "https://auth.example.com".into(),
+            authorization_endpoint: "https://auth.example.com/authorize".into(),
+            token_endpoint: "https://auth.example.com/token".into(),
+            registration_endpoint: None,
+            scopes_supported: vec!["read".into()],
+        };
+        let url = build_mcp_oauth_authorize_url(
+            &meta,
+            "quench-cli",
+            "http://127.0.0.1:43123/cb",
+            "read",
+            "st123",
+            &pkce,
+        )
+        .unwrap();
+        assert!(url.contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
+        assert!(url.contains("code_challenge_method=S256"));
     }
 
     #[test]

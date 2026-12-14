@@ -12,6 +12,7 @@ pub mod filesearch;
 pub mod import;
 pub mod instructions;
 pub mod llm;
+pub mod marketplace;
 pub mod mcp;
 pub mod media;
 pub mod models;
@@ -19,6 +20,7 @@ pub mod modes;
 pub mod orchestrator;
 pub mod paths;
 pub mod plans;
+pub mod plugin_runtime;
 pub mod remote;
 pub mod runtime;
 pub mod scheduler;
@@ -82,6 +84,11 @@ pub use llm::{
     LlmStreamEvent, OpenAiCompatibleProvider, OpenAiStreamParser, RetryPolicy, build_http_client,
     is_local_endpoint, provider_for,
 };
+pub use marketplace::{
+    MarketKind, MarketplaceCatalog, McpMarketEntry, PluginMarketEntry, SkillMarketEntry,
+    builtin_marketplace, filter_marketplace, install_market_plugin, install_market_skill,
+    uninstall_plugin,
+};
 pub use mcp::{
     McpToolSet, parse_server_configs, register_mcp_tools, registry_with_mcp, render_server_configs,
 };
@@ -112,14 +119,20 @@ pub use plans::{
     MAX_PLAN_BYTES, PLAN_EXTENSION, PLANS_SUBDIR, PlanArtifact, plan_document, plan_filename,
     sanitize_segment, save_plan,
 };
+pub use plugin_runtime::{
+    PluginBusMessage, PluginCommandSpec, PluginConsentScope, PluginConsentStore, PluginMessageBus,
+    PluginRuntimeExtensions, PluginServiceManager, PluginServiceSpec, PluginServiceStatus,
+    PluginThemeSpec, PluginWorkPanelViewSpec,
+};
 pub use quench_tools::{
     AskQuestion, BackgroundTaskInfo, BackgroundTaskManager, DiffPreview, LOCAL_SKILLS_PLUGIN,
     MAX_BG_LOG_BYTES, MAX_CONCURRENT_BG_TASKS, MAX_SKILL_CATALOG_BYTES,
-    MAX_SKILL_DESCRIPTION_CHARS, McpServerConfig, OutputStream, Plugin, PluginSet, PluginSkill,
-    PluginSource, SKILL_TOOL_NAME, SkillTool, TodoItem, TodoStatus, ToolRegistry, WebSearchBackend,
-    WorkspacePreview, WorkspaceRoot, builtin_registry, builtin_tool_names, computer_tools,
-    default_plugins_dir, delete_workspace_skill, parse_ask_questions, read_skill_document,
-    render_todo_list, save_workspace_skill,
+    MAX_SKILL_DESCRIPTION_CHARS, McpOAuthMetadata, McpServerConfig, OutputStream, PkcePair, Plugin,
+    PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME, SkillTool, TodoItem, TodoStatus,
+    ToolRegistry, WebSearchBackend, WorkspacePreview, WorkspaceRoot, build_mcp_oauth_authorize_url,
+    builtin_registry, builtin_tool_names, computer_tools, default_plugins_dir,
+    delete_workspace_skill, derive_pkce_s256, discover_mcp_oauth_metadata, parse_ask_questions,
+    read_skill_document, render_todo_list, save_workspace_skill,
 };
 pub use remote::{
     REMOTE_CMD_TIMEOUT, REMOTE_READ_MAX_BYTES, RemoteCommandOutput, RemoteDirEntry, RemoteHost,

@@ -48,8 +48,9 @@ pub use computer::{
 pub use error::ToolError;
 pub use mcp::{
     MAX_SERVER_NAME_LEN, MCP_HANDSHAKE_TIMEOUT, MCP_MAX_RESULT_CHARS, MCP_PROTOCOL_VERSION,
-    MCP_REQUEST_TIMEOUT, McpCallResult, McpConnection, McpHttpServer, McpServer, McpServerConfig,
-    McpTool, McpToolInfo, connect_all, is_valid_server_name, mcp_tool_name,
+    MCP_REQUEST_TIMEOUT, McpCallResult, McpConnection, McpHttpServer, McpOAuthMetadata, McpServer,
+    McpServerConfig, McpTool, McpToolInfo, PkcePair, build_mcp_oauth_authorize_url, connect_all,
+    derive_pkce_s256, discover_mcp_oauth_metadata, is_valid_server_name, mcp_tool_name,
 };
 
 pub use plugins::{
