@@ -430,9 +430,9 @@ fn drawer_tab_button(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(4.0))
         .h(px(26.0))
-        .px(px(7.0))
+        .px(px(5.0))
         .rounded(px(6.0))
         .bg(bg)
         .hover(move |s| s.bg(hover_bg))
@@ -443,16 +443,16 @@ fn drawer_tab_button(
             }
         })
         .child(match tab {
-            WorkDrawerTab::Review => Icons::check(12.0, fg),
-            WorkDrawerTab::Worktree => Icons::branch(12.0, fg),
-            WorkDrawerTab::Files => Icons::files(12.0, fg),
-            WorkDrawerTab::Subagents => Icons::bot(12.0, fg),
-            WorkDrawerTab::Browser => Icons::globe(12.0, fg),
+            WorkDrawerTab::Review => Icons::check(11.0, fg),
+            WorkDrawerTab::Worktree => Icons::branch(11.0, fg),
+            WorkDrawerTab::Files => Icons::files(11.0, fg),
+            WorkDrawerTab::Subagents => Icons::bot(11.0, fg),
+            WorkDrawerTab::Browser => Icons::globe(11.0, fg),
         })
         .child(
             Label::new(SharedString::from(label))
                 .id(SharedString::from(format!("{id}-label")))
-                .text_size(px(TEXT_SMALL_PX))
+                .text_size(px(TEXT_MICRO_PX))
                 .text_color(fg),
         )
 }
