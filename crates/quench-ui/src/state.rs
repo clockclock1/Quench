@@ -17,9 +17,10 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::{
     AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest, AskQuestion,
     BackgroundTaskInfo, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, MergeStrategy,
-    ModeDefinition, PermissionMode, SessionId, SessionMeta, SessionRecord, SessionSearchHit,
-    StorageStats, ThinkingLevel, TurnId, UserCommand, WorktreeDiffSummary, WorktreeMergeOptions,
-    WorktreeMergeResult, WorktreeRecord, parse_ask_questions,
+    ModeDefinition, PermissionMode, RemoteProbeResult, ScheduledTask, SessionId, SessionMeta,
+    SessionRecord, SessionSearchHit, StorageStats, ThinkingLevel, TurnId, UserCommand, WebUiStatus,
+    WorktreeDiffSummary, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
+    parse_ask_questions,
 };
 use serde_json::Value;
 
@@ -1770,6 +1771,8 @@ pub enum SettingsTab {
     Modes,
     /// Network proxy, local encrypted credential vault, and encrypted config sync.
     Network,
+    /// Scheduled tasks, LAN WebUI pairing, and remote SSH hosts.
+    Automation,
     /// Theme selection (PI Dark / PI Light / Warm Dark / Warm Light) and language.
     Appearance,
     /// External editor command configuration.
@@ -1792,6 +1795,7 @@ impl SettingsTab {
             Self::Plugins => "Plugins",
             Self::Modes => "Modes",
             Self::Network => "Network",
+            Self::Automation => "Automation",
             Self::Appearance => "Appearance",
             Self::Editor => "Editor",
             Self::Shortcuts => "Shortcuts",
@@ -1900,7 +1904,7 @@ impl ComposerCompletion {
 }
 
 /// Built-in workbench slash commands (English fallback for headless tests).
-pub const SLASH_COMMANDS: [SlashCommand; 11] = [
+pub const SLASH_COMMANDS: [SlashCommand; 13] = [
     SlashCommand {
         name: "/compact",
         description: "Summarize older turns to free context budget",
@@ -1945,10 +1949,18 @@ pub const SLASH_COMMANDS: [SlashCommand; 11] = [
         name: "/bg",
         description: "Start a background shell command in TaskDock",
     },
+    SlashCommand {
+        name: "/imagine",
+        description: "Generate an AI image into .quench/generated/",
+    },
+    SlashCommand {
+        name: "/voice",
+        description: "Transcribe an audio file (Whisper) into the composer",
+    },
 ];
 
 /// Localized built-in workbench slash commands.
-pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 11] {
+pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 13] {
     [
         SlashCommand {
             name: "/compact",
@@ -1993,6 +2005,14 @@ pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 11] {
         SlashCommand {
             name: "/bg",
             description: t(locale, TextKey::SlashBgDesc),
+        },
+        SlashCommand {
+            name: "/imagine",
+            description: t(locale, TextKey::SlashImagineDesc),
+        },
+        SlashCommand {
+            name: "/voice",
+            description: t(locale, TextKey::SlashVoiceDesc),
         },
     ]
 }
@@ -2632,6 +2652,14 @@ pub struct WorkbenchState {
     pub mode_save_feedback: Option<(bool, String)>,
     /// Feedback after encrypted settings Sync Push / Sync Pull.
     pub sync_feedback: Option<(bool, String)>,
+    /// Persisted recurring scheduled tasks.
+    pub scheduled_tasks: Vec<ScheduledTask>,
+    /// Live LAN WebUI status, when running.
+    pub webui_status: Option<WebUiStatus>,
+    /// Error from starting LAN WebUI, if any.
+    pub webui_error: Option<String>,
+    /// Latest SSH probe outcome per remote host id.
+    pub remote_probes: HashMap<String, RemoteProbeResult>,
 }
 
 impl WorkbenchState {
@@ -2759,6 +2787,10 @@ impl WorkbenchState {
             new_mode_read_only: false,
             mode_save_feedback: None,
             sync_feedback: None,
+            scheduled_tasks: Vec::new(),
+            webui_status: None,
+            webui_error: None,
+            remote_probes: HashMap::new(),
         }
     }
 
@@ -4569,6 +4601,22 @@ impl WorkbenchState {
                 self.sync_feedback = Some((ok, message));
                 WorkbenchEffect::REPAINT
             }
+            BridgeEvent::ScheduledTasksLoaded { tasks } => {
+                self.scheduled_tasks = tasks;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::WebUiStatusChanged { status, error } => {
+                self.webui_status = status;
+                self.webui_error = error;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::RemoteHostProbed { result } => {
+                self.remote_probes.insert(result.host_id.clone(), result);
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::ImageGenerated { .. }
+            | BridgeEvent::AudioTranscribed { .. }
+            | BridgeEvent::GenerativePreviewReady { .. } => WorkbenchEffect::REPAINT,
             BridgeEvent::McpStatusUpdated {
                 connected_tools,
                 failures,

@@ -409,6 +409,7 @@ pub struct QuenchApp {
     loading: bool,
     pending_worktree_msg_sync: bool,
     pending_memory_sync: bool,
+    pending_preview_url: Option<String>,
     /// Plan body waiting for the freshly created session to open, so it can become its first
     /// user message (the `Execute` action of the plan panel).
     pending_plan_prompt: Option<String>,
@@ -583,6 +584,7 @@ impl QuenchApp {
             placeholder_hint: 0,
             pending_worktree_msg_sync: false,
             pending_memory_sync: false,
+            pending_preview_url: None,
             pending_images: Vec::new(),
             image_drafts: Default::default(),
             draft_owner: None,
@@ -794,6 +796,50 @@ impl QuenchApp {
             {
                 self.switching = None;
                 self.loading = false;
+            }
+            BridgeEvent::GenerativePreviewReady { ref url } => {
+                self.pending_preview_url = Some(url.clone());
+            }
+            BridgeEvent::ImageGenerated {
+                ref image,
+                ref error,
+            } => {
+                if let Some(img) = image {
+                    self.workbench.lightbox_image = Some(img.data_url.clone());
+                    if let Some(state) = self.workbench.active_state_mut() {
+                        state.push_notice(
+                            NoticeLevel::Info,
+                            format!("Generated image saved to {}", img.relative_path),
+                        );
+                    }
+                } else if let Some(err) = error
+                    && let Some(state) = self.workbench.active_state_mut()
+                {
+                    state.push_notice(NoticeLevel::Error, err.clone());
+                }
+            }
+            BridgeEvent::AudioTranscribed {
+                ref text,
+                ref error,
+            } => {
+                if let Some(transcript) = text
+                    && !transcript.trim().is_empty()
+                {
+                    if let Some(id) = self.workbench.active_session_id.clone() {
+                        let existing = self.workbench.draft_text_for(&id).to_string();
+                        let combined = if existing.trim().is_empty() {
+                            transcript.clone()
+                        } else {
+                            format!("{existing} {transcript}")
+                        };
+                        self.workbench.save_draft_text(&id, combined);
+                        self.sync_draft = true;
+                    }
+                } else if let Some(err) = error
+                    && let Some(state) = self.workbench.active_state_mut()
+                {
+                    state.push_notice(NoticeLevel::Error, err.clone());
+                }
             }
             _ => {}
         }
@@ -1029,6 +1075,25 @@ impl QuenchApp {
                 },
                 cx,
             );
+            self.workbench.record_history(&text);
+            cx.notify();
+            return;
+        }
+        if let Some(img_prompt) = text.strip_prefix("/imagine ").map(str::trim)
+            && !img_prompt.is_empty()
+        {
+            let workspace = self.workbench.active_workspace_path();
+            self.dispatch(
+                BridgeCommand::GenerateImage {
+                    workspace,
+                    prompt: img_prompt.to_string(),
+                    size: "1024x1024".to_string(),
+                },
+                cx,
+            );
+            if let Some(state) = self.workbench.active_state_mut() {
+                state.push_notice(NoticeLevel::Info, format!("Generating image: {img_prompt}"));
+            }
             self.workbench.record_history(&text);
             cx.notify();
             return;
@@ -1681,6 +1746,14 @@ impl QuenchApp {
                 });
                 cx.notify();
             }
+            "/imagine" => {
+                self.textarea.update(cx, |state, cx| {
+                    state.set_value("/imagine ", window, cx);
+                    state.focus(window, cx);
+                });
+                cx.notify();
+            }
+            "/voice" => self.pick_audio_to_transcribe(cx),
             "/import" => self.import_transcript(window, cx),
             "/revoke" => match self.workbench.revoke_session_approvals() {
                 Some(command) => {
@@ -2121,9 +2194,156 @@ impl QuenchApp {
         ) {
             let workspace = self.workbench.active_workspace_path();
             self.dispatch(BridgeCommand::LoadProjectContext { workspace }, cx);
+        } else if tab == SettingsTab::Automation {
+            self.dispatch(BridgeCommand::LoadScheduledTasks, cx);
         } else if tab == SettingsTab::Tools {
             self.dispatch(BridgeCommand::LoadStorageStats, cx);
         }
+        cx.notify();
+    }
+
+    fn pick_audio_to_transcribe(&mut self, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select audio file to transcribe (WAV / MP3 / M4A / WebM)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = prompt.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.dispatch(BridgeCommand::TranscribeAudioFile { path }, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn add_scheduled_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .settings_inputs
+            .sched_name
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let prompt = self
+            .settings_inputs
+            .sched_prompt
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() || prompt.is_empty() {
+            return;
+        }
+        let interval_minutes = self
+            .settings_inputs
+            .sched_interval
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .unwrap_or(60)
+            .max(1);
+        let id = format!("sched-{}", quench_core::now_epoch_ms());
+        let task = quench_core::ScheduledTask {
+            id,
+            name,
+            workspace: self.workbench.active_workspace_path(),
+            prompt,
+            interval_minutes,
+            enabled: true,
+            last_run_ms: Some(quench_core::now_epoch_ms()),
+            last_status: None,
+        };
+        self.dispatch(BridgeCommand::UpsertScheduledTask { task }, cx);
+        self.settings_inputs
+            .sched_name
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .sched_prompt
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn start_webui_server(&mut self, cx: &mut Context<Self>) {
+        let port = self
+            .settings_inputs
+            .webui_port
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .unwrap_or(17890);
+        let mut settings = self.workbench.settings.clone();
+        settings.webui_port = Some(port);
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        self.dispatch(BridgeCommand::StartWebUi { port }, cx);
+    }
+
+    fn add_remote_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .settings_inputs
+            .remote_name
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let host = self
+            .settings_inputs
+            .remote_host
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() || host.is_empty() {
+            return;
+        }
+        let user = self
+            .settings_inputs
+            .remote_user
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let port = self
+            .settings_inputs
+            .remote_port
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .unwrap_or(22);
+        let id = format!("host-{}", quench_core::now_epoch_ms());
+        let mut settings = self.workbench.settings.clone();
+        settings.remote_hosts.push(quench_core::RemoteHost {
+            id,
+            name,
+            host,
+            port,
+            user,
+            remote_path: String::new(),
+        });
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        self.settings_inputs
+            .remote_name
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .remote_host
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .remote_user
+            .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 
@@ -2515,23 +2735,6 @@ impl QuenchApp {
         settings.custom_subagents.retain(|s| s.id != id);
         self.workbench.settings = settings.clone();
         self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
-        cx.notify();
-    }
-
-    fn preview_mermaid_diagram(
-        &mut self,
-        source: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use base64::Engine as _;
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(source.as_bytes());
-        let url = format!("https://mermaid.ink/svg/{encoded}");
-        self.workbench.open_drawer(WorkDrawerTab::Browser);
-        self.browser_address_input
-            .update(cx, |input, cx| input.set_value(url.clone(), window, cx));
-        let parent = window_parent_hwnd(window);
-        self.navigate_browser(&url, parent, cx);
         cx.notify();
     }
 
@@ -3366,6 +3569,17 @@ impl QuenchApp {
         self.settings_inputs.project_memory.update(cx, |s, cx| {
             s.set_value(self.workbench.project_memory_loaded.clone(), window, cx);
         });
+        self.settings_inputs.webui_port.update(cx, |s, cx| {
+            s.set_value(
+                self.workbench
+                    .settings
+                    .webui_port
+                    .unwrap_or(17890)
+                    .to_string(),
+                window,
+                cx,
+            );
+        });
         cx.notify();
     }
 
@@ -3971,6 +4185,68 @@ impl QuenchApp {
             sync_pull: Some(callback(weak.clone(), |app, _window, cx| {
                 app.trigger_sync_pull(cx);
             })),
+            add_scheduled_task: Some(callback(weak.clone(), |app, window, cx| {
+                app.add_scheduled_task(window, cx);
+            })),
+            run_scheduled_task: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.dispatch(BridgeCommand::RunScheduledTaskNow { id }, cx);
+                    });
+                }
+            })),
+            delete_scheduled_task: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.dispatch(BridgeCommand::DeleteScheduledTask { id }, cx);
+                    });
+                }
+            })),
+            start_webui: Some(callback(weak.clone(), |app, _window, cx| {
+                app.start_webui_server(cx);
+            })),
+            stop_webui: Some(callback(weak.clone(), |app, _window, cx| {
+                app.dispatch(BridgeCommand::StopWebUi, cx);
+            })),
+            copy_webui_url: Some(std::rc::Rc::new({
+                move |url: String, _window: &mut Window, cx: &mut App| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url));
+                }
+            })),
+            add_remote_host: Some(callback(weak.clone(), |app, window, cx| {
+                app.add_remote_host(window, cx);
+            })),
+            probe_remote_host: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if let Some(host) = app
+                            .workbench
+                            .settings
+                            .remote_hosts
+                            .iter()
+                            .find(|h| h.id == id)
+                            .cloned()
+                        {
+                            app.dispatch(BridgeCommand::ProbeRemoteHost { host }, cx);
+                        }
+                    });
+                }
+            })),
+            delete_remote_host: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let mut settings = app.workbench.settings.clone();
+                        settings.remote_hosts.retain(|h| h.id != id);
+                        app.workbench.settings = settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        cx.notify();
+                    });
+                }
+            })),
             activate: Some(callback(weak.clone(), |app, window, cx| {
                 app.activate_profile(window, cx);
             })),
@@ -4331,6 +4607,10 @@ impl QuenchApp {
                     new_mode_read_only: self.workbench.new_mode_read_only,
                     mode_feedback: self.workbench.mode_save_feedback.as_ref(),
                     sync_feedback: self.workbench.sync_feedback.as_ref(),
+                    scheduled_tasks: &self.workbench.scheduled_tasks,
+                    webui_status: self.workbench.webui_status.as_ref(),
+                    webui_error: self.workbench.webui_error.as_deref(),
+                    remote_probes: &self.workbench.remote_probes,
                 },
                 self.workbench.active_context_window_tokens,
                 self.workbench.active_auto_compact_ratio,
@@ -4692,6 +4972,13 @@ impl Render for QuenchApp {
         if self.pending_settings_sync && self.workbench.settings_open {
             self.pending_settings_sync = false;
             self.load_settings_fields(window, cx);
+        }
+        if let Some(url) = self.pending_preview_url.take() {
+            self.workbench.open_drawer(WorkDrawerTab::Browser);
+            self.browser_address_input
+                .update(cx, |input, cx| input.set_value(url.clone(), window, cx));
+            let parent = window_parent_hwnd(window);
+            self.navigate_browser(&url, parent, cx);
         }
         if self.pending_memory_sync {
             self.pending_memory_sync = false;
@@ -5064,9 +5351,12 @@ impl Render for QuenchApp {
                         app.on_code_copied(key, cx);
                     });
                 },
-                move |src: String, window: &mut Window, cx: &mut App| {
+                move |lang: String, src: String, _window: &mut Window, cx: &mut App| {
                     let _ = mermaid_handle.update(cx, |app, cx| {
-                        app.preview_mermaid_diagram(src, window, cx);
+                        app.dispatch(
+                            BridgeCommand::OpenGenerativePreview { lang, snippet: src },
+                            cx,
+                        );
                     });
                 },
                 move |_window: &mut Window, cx: &mut App| {

@@ -17,15 +17,17 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::settings::{SettingsStore, fetch_provider_models, test_provider_connection};
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, BackgroundTaskInfo,
-    BackgroundTaskManager, CoreError, FileSessionStore, FileSettingsStore, McpServerConfig,
-    McpToolSet, ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode, PluginSet,
-    PluginSource, ProjectInstructions, ProviderProfile, SessionId, SessionMeta, SessionPersistence,
-    SessionRecord, SessionSearchHit, SessionStore, StorageStats, ThinkingLevel, UserCommand,
-    WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo, WorktreeMergeOptions,
-    WorktreeMergeResult, WorktreeRecord, delete_workspace_mode, delete_workspace_skill,
-    import_external_tool_configs, load_modes, mask_api_key, read_project_memory,
+    BackgroundTaskManager, CoreError, FileSessionStore, FileSettingsStore, GeneratedImage,
+    McpServerConfig, McpToolSet, ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode,
+    PluginSet, PluginSource, ProjectInstructions, ProviderProfile, RemoteHost, RemoteProbeResult,
+    ScheduledStore, ScheduledTask, SessionId, SessionMeta, SessionPersistence, SessionRecord,
+    SessionSearchHit, SessionStore, StorageStats, ThinkingLevel, UserCommand, WebUiChatSubmission,
+    WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo,
+    WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, build_generative_preview_html,
+    delete_workspace_mode, delete_workspace_skill, generate_image, import_external_tool_configs,
+    load_modes, mask_api_key, now_epoch_ms, probe_remote_host, read_project_memory,
     read_skill_document, rebuild_conversation, save_project_memory, save_workspace_mode,
-    save_workspace_skill, sync_pull_file, sync_push_file, worktree,
+    save_workspace_skill, sync_pull_file, sync_push_file, transcribe_audio_bytes, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -338,6 +340,56 @@ pub enum BridgeCommand {
         path: PathBuf,
         /// User decryption passphrase.
         passphrase: String,
+    },
+    /// Load persisted recurring scheduled tasks.
+    LoadScheduledTasks,
+    /// Insert or update one recurring scheduled task.
+    UpsertScheduledTask {
+        /// Task definition to save.
+        task: ScheduledTask,
+    },
+    /// Delete a recurring scheduled task by id.
+    DeleteScheduledTask {
+        /// Task identifier.
+        id: String,
+    },
+    /// Immediately trigger one scheduled task.
+    RunScheduledTaskNow {
+        /// Task identifier.
+        id: String,
+    },
+    /// Start the token-authenticated LAN WebUI HTTP server on `port`.
+    StartWebUi {
+        /// TCP port (e.g. 17890).
+        port: u16,
+    },
+    /// Stop the LAN WebUI HTTP server.
+    StopWebUi,
+    /// Probe SSH connectivity to a configured [`RemoteHost`].
+    ProbeRemoteHost {
+        /// Remote host to test.
+        host: RemoteHost,
+    },
+    /// Generate an AI image into `<workspace>/.quench/generated/` via `/images/generations`.
+    GenerateImage {
+        /// Active workspace root.
+        workspace: PathBuf,
+        /// Text prompt.
+        prompt: String,
+        /// Image dimensions (e.g. `1024x1024`).
+        size: String,
+    },
+    /// Transcribe an audio file via `/audio/transcriptions` (Whisper).
+    TranscribeAudioFile {
+        /// Path to a local audio file (`.wav`, `.mp3`, `.m4a`, `.webm`, ...).
+        path: PathBuf,
+    },
+    /// Register a local HTML/SVG/Mermaid snippet on the local preview server for WebView2.
+    OpenGenerativePreview {
+        /// Fenced code language (`mermaid`, `html`, `svg`).
+        lang: String,
+        /// Raw diagram or markup body.
+        snippet: String,
     },
     MergeWorktree {
         /// Session whose worktree is merged.
@@ -714,6 +766,42 @@ pub enum BridgeEvent {
         /// Status or error message.
         message: String,
     },
+    /// Full list of persisted scheduled tasks.
+    ScheduledTasksLoaded {
+        /// Current scheduled tasks.
+        tasks: Vec<ScheduledTask>,
+    },
+    /// LAN WebUI server started, stopped, or failed to bind.
+    WebUiStatusChanged {
+        /// Active status when running, or `None` when stopped.
+        status: Option<WebUiStatus>,
+        /// Error message when starting failed.
+        error: Option<String>,
+    },
+    /// Outcome of probing a remote SSH host.
+    RemoteHostProbed {
+        /// Probe result.
+        result: RemoteProbeResult,
+    },
+    /// Outcome of AI image generation.
+    ImageGenerated {
+        /// Saved image metadata & data URL on success.
+        image: Option<GeneratedImage>,
+        /// Error message on failure.
+        error: Option<String>,
+    },
+    /// Outcome of Whisper audio transcription.
+    AudioTranscribed {
+        /// Transcribed text on success.
+        text: Option<String>,
+        /// Error message on failure.
+        error: Option<String>,
+    },
+    /// Local loopback URL ready to load inside the embedded WebView2 Browser tab.
+    GenerativePreviewReady {
+        /// `http://127.0.0.1:<port>/preview/<id>` URL.
+        url: String,
+    },
     /// Live MCP connection status after connecting or updating servers.
     McpStatusUpdated {
         /// Total connected MCP tools across all healthy servers.
@@ -1014,6 +1102,8 @@ fn run_background_thread(
         if startup_tx.send(Startup::Ready).is_err() {
             return;
         }
+        let (webui_chat_tx, mut webui_chat_rx) =
+            tokio::sync::mpsc::unbounded_channel::<WebUiChatSubmission>();
         let mut worker = Worker {
             base: base_config,
             store,
@@ -1028,7 +1118,14 @@ fn run_background_thread(
             browser: None,
             browser_parent: 0,
             bg_tasks: BackgroundTaskManager::new(),
+            scheduled_store: ScheduledStore::default_location().ok(),
+            webui: None,
+            webui_chat_tx,
+            preview_server: None,
+            preview_seq: 0,
         };
+        let mut sched_interval = tokio::time::interval(Duration::from_secs(30));
+        sched_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let stop = async move {
             let _ = stop_rx.await;
         };
@@ -1044,6 +1141,12 @@ fn run_background_thread(
                         }
                     }
                 },
+                Some(sub) = webui_chat_rx.recv() => {
+                    worker.handle_webui_chat(sub).await;
+                }
+                _ = sched_interval.tick() => {
+                    worker.tick_scheduler().await;
+                }
                 () = &mut stop => break,
             }
         }
@@ -1102,6 +1205,16 @@ struct Worker {
     browser_parent: isize,
     /// Managed background shell processes displayed in the UI TaskDock.
     bg_tasks: BackgroundTaskManager,
+    /// Recurring scheduled tasks store.
+    scheduled_store: Option<ScheduledStore>,
+    /// Running LAN WebUI HTTP server, if started by the user.
+    webui: Option<WebUiServer>,
+    /// Channel carrying prompts submitted from the LAN WebUI client.
+    webui_chat_tx: UnboundedSender<WebUiChatSubmission>,
+    /// Localhost-only preview server for Generative UI / Mermaid widgets when LAN WebUI is off.
+    preview_server: Option<WebUiServer>,
+    /// Monotonic counter for preview route ids.
+    preview_seq: u64,
 }
 
 /// Loads the MCP servers contributed by the plugins visible to `workspace`.
@@ -1792,6 +1905,222 @@ impl Worker {
                         ok: false,
                         message: err.to_string(),
                     }),
+                }
+            }
+            BridgeCommand::LoadScheduledTasks => {
+                let tasks = self
+                    .scheduled_store
+                    .as_ref()
+                    .and_then(|s| s.load_tasks().ok())
+                    .unwrap_or_default();
+                self.emit(BridgeEvent::ScheduledTasksLoaded { tasks });
+            }
+            BridgeCommand::UpsertScheduledTask { task } => {
+                if let Some(store) = self.scheduled_store.clone()
+                    && let Ok(Ok(tasks)) =
+                        tokio::task::spawn_blocking(move || store.upsert_task(task)).await
+                {
+                    self.emit(BridgeEvent::ScheduledTasksLoaded { tasks });
+                }
+            }
+            BridgeCommand::DeleteScheduledTask { id } => {
+                if let Some(store) = self.scheduled_store.clone()
+                    && let Ok(Ok(tasks)) =
+                        tokio::task::spawn_blocking(move || store.delete_task(&id)).await
+                {
+                    self.emit(BridgeEvent::ScheduledTasksLoaded { tasks });
+                }
+            }
+            BridgeCommand::RunScheduledTaskNow { id } => {
+                let task = self
+                    .scheduled_store
+                    .as_ref()
+                    .and_then(|s| s.load_tasks().ok())
+                    .and_then(|list| list.into_iter().find(|t| t.id == id));
+                if let Some(task) = task {
+                    self.trigger_scheduled_task(task).await;
+                }
+            }
+            BridgeCommand::StartWebUi { port } => {
+                if let Some(prev) = self.webui.take() {
+                    prev.stop();
+                }
+                let bind = format!("0.0.0.0:{}", if port == 0 { 17890 } else { port });
+                match WebUiServer::start(&bind, self.store.clone(), self.webui_chat_tx.clone())
+                    .await
+                {
+                    Ok(server) => {
+                        let status = server.status();
+                        self.webui = Some(server);
+                        self.emit(BridgeEvent::WebUiStatusChanged {
+                            status: Some(status),
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        self.emit(BridgeEvent::WebUiStatusChanged {
+                            status: None,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                }
+            }
+            BridgeCommand::StopWebUi => {
+                if let Some(server) = self.webui.take() {
+                    server.stop();
+                }
+                self.emit(BridgeEvent::WebUiStatusChanged {
+                    status: None,
+                    error: None,
+                });
+            }
+            BridgeCommand::ProbeRemoteHost { host } => {
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let result = probe_remote_host(&host).await;
+                    let _ = events.send(BridgeEvent::RemoteHostProbed { result });
+                });
+            }
+            BridgeCommand::GenerateImage {
+                workspace,
+                prompt,
+                size,
+            } => {
+                let settings = settings_call(self.settings_store.clone(), |store| {
+                    Ok(store.load_settings()?.unwrap_or_default())
+                })
+                .await
+                .unwrap_or_default();
+                let profile =
+                    settings
+                        .active_profile()
+                        .cloned()
+                        .unwrap_or_else(|| ProviderProfile {
+                            id: "active".into(),
+                            name: "Active".into(),
+                            kind: self.base.provider_kind,
+                            api_base: self.base.api_base.clone(),
+                            model: self.base.model.clone(),
+                            api_key: self.base.api_key.clone(),
+                            max_steps: self.base.max_steps,
+                            context_window_tokens: self.base.context_window_tokens,
+                            auto_compact_ratio: self.base.auto_compact_ratio,
+                            headers: self.base.headers.iter().cloned().collect(),
+                            supports_vision: true,
+                            supports_tools: true,
+                            supports_reasoning: false,
+                            available_models: Vec::new(),
+                        });
+                let proxy = settings.proxy.clone();
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let outcome = match WorkspaceRoot::new(&workspace) {
+                        Ok(root) => {
+                            generate_image(&profile, Some(&proxy), &root, &prompt, &size).await
+                        }
+                        Err(err) => Err(CoreError::Config(err.to_string())),
+                    };
+                    match outcome {
+                        Ok(image) => {
+                            let _ = events.send(BridgeEvent::ImageGenerated {
+                                image: Some(image),
+                                error: None,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = events.send(BridgeEvent::ImageGenerated {
+                                image: None,
+                                error: Some(err.to_string()),
+                            });
+                        }
+                    }
+                });
+            }
+            BridgeCommand::TranscribeAudioFile { path } => {
+                let settings = settings_call(self.settings_store.clone(), |store| {
+                    Ok(store.load_settings()?.unwrap_or_default())
+                })
+                .await
+                .unwrap_or_default();
+                let profile =
+                    settings
+                        .active_profile()
+                        .cloned()
+                        .unwrap_or_else(|| ProviderProfile {
+                            id: "active".into(),
+                            name: "Active".into(),
+                            kind: self.base.provider_kind,
+                            api_base: self.base.api_base.clone(),
+                            model: self.base.model.clone(),
+                            api_key: self.base.api_key.clone(),
+                            max_steps: self.base.max_steps,
+                            context_window_tokens: self.base.context_window_tokens,
+                            auto_compact_ratio: self.base.auto_compact_ratio,
+                            headers: self.base.headers.iter().cloned().collect(),
+                            supports_vision: true,
+                            supports_tools: true,
+                            supports_reasoning: false,
+                            available_models: Vec::new(),
+                        });
+                let proxy = settings.proxy.clone();
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("voice.wav")
+                        .to_string();
+                    let read_res = tokio::fs::read(&path).await;
+                    match read_res {
+                        Ok(bytes) => {
+                            match transcribe_audio_bytes(&profile, Some(&proxy), bytes, &filename)
+                                .await
+                            {
+                                Ok(text) => {
+                                    let _ = events.send(BridgeEvent::AudioTranscribed {
+                                        text: Some(text),
+                                        error: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = events.send(BridgeEvent::AudioTranscribed {
+                                        text: None,
+                                        error: Some(err.to_string()),
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(BridgeEvent::AudioTranscribed {
+                                text: None,
+                                error: Some(format!("failed to read audio file: {err}")),
+                            });
+                        }
+                    }
+                });
+            }
+            BridgeCommand::OpenGenerativePreview { lang, snippet } => {
+                if self.webui.is_none() && self.preview_server.is_none() {
+                    if let Ok(srv) = WebUiServer::start(
+                        "127.0.0.1:0",
+                        self.store.clone(),
+                        self.webui_chat_tx.clone(),
+                    )
+                    .await
+                    {
+                        self.preview_server = Some(srv);
+                    }
+                }
+                self.preview_seq = self.preview_seq.wrapping_add(1);
+                let id = format!("g{}", self.preview_seq);
+                let html = build_generative_preview_html(&lang, &snippet);
+                let url = self
+                    .webui
+                    .as_ref()
+                    .or(self.preview_server.as_ref())
+                    .map(|srv| srv.register_preview_html(&id, html));
+                if let Some(url) = url {
+                    self.emit(BridgeEvent::GenerativePreviewReady { url });
                 }
             }
             BridgeCommand::MergeWorktree {
@@ -2777,7 +3106,77 @@ impl Worker {
             Err(error) => self.report(Some(session_id), error.to_string()),
         }
     }
+    async fn handle_webui_chat(&mut self, sub: WebUiChatSubmission) {
+        let target_id = sub
+            .session_id
+            .and_then(|s| SessionId::new(s).ok())
+            .or_else(|| self.sessions.keys().next().cloned());
+        if let Some(session_id) = target_id {
+            if !self.sessions.contains_key(&session_id) {
+                self.open_session(session_id.clone()).await;
+            }
+            self.send_agent_command(
+                session_id,
+                UserCommand::SendMessage {
+                    content: sub.prompt,
+                    images: Vec::new(),
+                },
+            )
+            .await;
+        }
+    }
+
+    async fn tick_scheduler(&mut self) {
+        let Some(store) = self.scheduled_store.clone() else {
+            return;
+        };
+        let Ok(Ok(tasks)) = tokio::task::spawn_blocking(move || store.load_tasks()).await else {
+            return;
+        };
+        let now = now_epoch_ms();
+        for task in tasks {
+            if task.is_due(now) {
+                self.trigger_scheduled_task(task).await;
+            }
+        }
+    }
+
+    async fn trigger_scheduled_task(&mut self, task: ScheduledTask) {
+        let now = now_epoch_ms();
+        if let Some(store) = self.scheduled_store.clone() {
+            let id = task.id.clone();
+            if let Ok(Ok(updated)) =
+                tokio::task::spawn_blocking(move || store.mark_run(&id, now, "triggered")).await
+            {
+                self.emit(BridgeEvent::ScheduledTasksLoaded { tasks: updated });
+            }
+        }
+        let title = format!("[Scheduled] {}", task.name);
+        self.create_session(task.workspace.clone(), Some(title), false)
+            .await;
+        if let Ok(sessions) = store_call(self.store.clone(), |s| s.list_sessions()).await
+            && let Some(latest) = sessions.first()
+        {
+            let sid = latest.id.clone();
+            self.open_session(sid.clone()).await;
+            self.send_agent_command(
+                sid,
+                UserCommand::SendMessage {
+                    content: task.prompt,
+                    images: Vec::new(),
+                },
+            )
+            .await;
+        }
+    }
+
     async fn shutdown_all(&mut self) {
+        if let Some(server) = self.webui.take() {
+            server.stop();
+        }
+        if let Some(server) = self.preview_server.take() {
+            server.stop();
+        }
         self.bg_tasks.stop_all();
         let sessions: Vec<RunningSession> =
             self.sessions.drain().map(|(_, session)| session).collect();

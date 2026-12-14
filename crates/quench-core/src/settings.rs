@@ -245,6 +245,12 @@ pub struct AppSettings {
     /// User-defined subagent personas configurable in Settings -> Subagents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_subagents: Vec<CustomSubagent>,
+    /// Configured SSH remote development hosts (Settings -> Automation & Remote).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_hosts: Vec<crate::remote::RemoteHost>,
+    /// Preferred TCP port for the LAN WebUI HTTP server (`None` = `17890`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webui_port: Option<u16>,
 }
 
 impl fmt::Debug for AppSettings {
@@ -271,6 +277,8 @@ impl fmt::Debug for AppSettings {
             .field("tool_permissions", &self.tool_permissions)
             .field("keybindings", &self.keybindings)
             .field("custom_subagents", &self.custom_subagents)
+            .field("remote_hosts", &self.remote_hosts)
+            .field("webui_port", &self.webui_port)
             .finish()
     }
 }
@@ -892,6 +900,15 @@ mod tests {
                 model: Some("claude-sonnet-4".to_string()),
                 fallback_model: Some("gpt-4o-mini".to_string()),
             }],
+            remote_hosts: vec![crate::remote::RemoteHost {
+                id: "devbox".to_string(),
+                name: "Dev Box".to_string(),
+                host: "192.168.1.50".to_string(),
+                port: 22,
+                user: "dev".to_string(),
+                remote_path: "/home/dev/app".to_string(),
+            }],
+            webui_port: Some(17890),
         };
         store.save_settings(&settings).expect("save");
         assert!(store.path().exists());

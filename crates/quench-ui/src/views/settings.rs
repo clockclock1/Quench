@@ -4,6 +4,7 @@
 //! in-memory copy held by `WorkbenchState::settings` and persists via `BridgeCommand::SaveSettings`
 //! on the background Tokio thread.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::AnimationExt as _;
@@ -17,8 +18,8 @@ use gpui_kit::{
 };
 use quench_core::{
     AppSettings, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_STEPS,
-    ModeDefinition, ModeSource, PluginSource, ProviderKind, ProviderProfile, StorageStats,
-    ToolPermission,
+    ModeDefinition, ModeSource, PluginSource, ProviderKind, ProviderProfile, RemoteProbeResult,
+    ScheduledTask, StorageStats, ToolPermission, WebUiStatus,
 };
 
 use crate::bridge::{PluginSummary, SkillSummary};
@@ -66,6 +67,10 @@ pub struct ExtendedSettingsView<'a> {
     pub new_mode_read_only: bool,
     pub mode_feedback: Option<&'a (bool, String)>,
     pub sync_feedback: Option<&'a (bool, String)>,
+    pub scheduled_tasks: &'a [ScheduledTask],
+    pub webui_status: Option<&'a WebUiStatus>,
+    pub webui_error: Option<&'a str>,
+    pub remote_probes: &'a HashMap<String, RemoteProbeResult>,
 }
 
 /// Input entities bound by the Settings modal.
@@ -132,6 +137,22 @@ pub struct SettingsInputs {
     pub sync_path: Entity<InputState>,
     /// Network & Sync tab: encryption passphrase (masked).
     pub sync_passphrase: Entity<InputState>,
+    /// Automation tab: scheduled task name.
+    pub sched_name: Entity<InputState>,
+    /// Automation tab: interval in minutes.
+    pub sched_interval: Entity<InputState>,
+    /// Automation tab: prompt sent when task fires.
+    pub sched_prompt: Entity<InputState>,
+    /// Automation tab: LAN WebUI TCP port.
+    pub webui_port: Entity<InputState>,
+    /// Automation tab: remote SSH host name.
+    pub remote_name: Entity<InputState>,
+    /// Automation tab: remote SSH host/IP.
+    pub remote_host: Entity<InputState>,
+    /// Automation tab: remote SSH username.
+    pub remote_user: Entity<InputState>,
+    /// Automation tab: remote SSH port.
+    pub remote_port: Entity<InputState>,
     /// Command id of the shortcut currently being recorded, if any.
     pub recording_shortcut: Option<String>,
 }
@@ -233,6 +254,16 @@ impl SettingsInputs {
                     .masked(true)
                     .placeholder("Passphrase")
             }),
+            sched_name: cx.new(|cx| InputState::new(window, cx).placeholder("Nightly Test Check")),
+            sched_interval: cx.new(|cx| InputState::new(window, cx).placeholder("60")),
+            sched_prompt: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Run cargo test and summarize failures")
+            }),
+            webui_port: cx.new(|cx| InputState::new(window, cx).placeholder("17890")),
+            remote_name: cx.new(|cx| InputState::new(window, cx).placeholder("Build Server")),
+            remote_host: cx.new(|cx| InputState::new(window, cx).placeholder("192.168.1.50")),
+            remote_user: cx.new(|cx| InputState::new(window, cx).placeholder("ubuntu")),
+            remote_port: cx.new(|cx| InputState::new(window, cx).placeholder("22")),
             recording_shortcut: None,
         }
     }
@@ -492,6 +523,24 @@ pub struct SettingsActions {
     pub sync_push: Option<Handler>,
     /// Pulls and restores settings from `sync_path`.
     pub sync_pull: Option<Handler>,
+    /// Adds a recurring scheduled task from the Automation tab form.
+    pub add_scheduled_task: Option<Handler>,
+    /// Triggers one scheduled task immediately by id.
+    pub run_scheduled_task: Option<ProfileHandler>,
+    /// Deletes a scheduled task by id.
+    pub delete_scheduled_task: Option<ProfileHandler>,
+    /// Starts the LAN WebUI HTTP server.
+    pub start_webui: Option<Handler>,
+    /// Stops the LAN WebUI HTTP server.
+    pub stop_webui: Option<Handler>,
+    /// Copies the LAN WebUI pairing URL to the clipboard.
+    pub copy_webui_url: Option<ProfileHandler>,
+    /// Adds a remote SSH host from the Automation tab form.
+    pub add_remote_host: Option<Handler>,
+    /// Probes SSH connectivity to a remote host by id.
+    pub probe_remote_host: Option<ProfileHandler>,
+    /// Deletes a remote SSH host by id.
+    pub delete_remote_host: Option<ProfileHandler>,
     /// Makes the edited profile the active one.
     pub activate: Option<Handler>,
     /// Selects a profile to edit.
@@ -532,6 +581,7 @@ fn tab_icon(tab: SettingsTab, size: f32, color: Hsla) -> gpui_kit::component::Ic
         SettingsTab::Plugins => Icons::sparkles(size, color),
         SettingsTab::Modes => Icons::compass(size, color),
         SettingsTab::Network => Icons::globe(size, color),
+        SettingsTab::Automation => Icons::clock(size, color),
         SettingsTab::Appearance => Icons::palette(size, color),
         SettingsTab::Editor => Icons::square_terminal(size, color),
         SettingsTab::Shortcuts => Icons::command(size, color),
@@ -549,6 +599,7 @@ fn tab_label(locale: Locale, tab: SettingsTab) -> &'static str {
         SettingsTab::Plugins => t(locale, TextKey::PluginsTab),
         SettingsTab::Modes => t(locale, TextKey::ModesTab),
         SettingsTab::Network => t(locale, TextKey::NetworkSyncTab),
+        SettingsTab::Automation => t(locale, TextKey::AutomationRemoteTab),
         SettingsTab::Appearance => t(locale, TextKey::TabAppearance),
         SettingsTab::Editor => t(locale, TextKey::TabEditor),
         SettingsTab::Shortcuts => t(locale, TextKey::TabShortcuts),
@@ -629,6 +680,7 @@ pub fn render(
         SettingsTab::Plugins,
         SettingsTab::Modes,
         SettingsTab::Network,
+        SettingsTab::Automation,
         SettingsTab::Appearance,
         SettingsTab::Editor,
         SettingsTab::Shortcuts,
@@ -771,6 +823,18 @@ pub fn render(
             locale,
             settings,
             extended.sync_feedback,
+            inputs,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
+        SettingsTab::Automation => render_automation_tab(
+            locale,
+            settings,
+            extended.scheduled_tasks,
+            extended.webui_status,
+            extended.webui_error,
+            extended.remote_probes,
             inputs,
             &actions,
             tokens,
@@ -2747,6 +2811,391 @@ fn render_network_tab(
         .child(proxy_card)
         .child(vault_card)
         .child(sync_card)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_automation_tab(
+    locale: Locale,
+    settings: &AppSettings,
+    scheduled_tasks: &[ScheduledTask],
+    webui_status: Option<&WebUiStatus>,
+    webui_error: Option<&str>,
+    remote_probes: &HashMap<String, RemoteProbeResult>,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    // 1. Scheduled Tasks
+    let mut sched_card = settings_card(tokens).child(
+        Label::new(SharedString::from(format!(
+            "{} ({})",
+            t(locale, TextKey::ScheduledTasksTitle),
+            scheduled_tasks.len()
+        )))
+        .id("auto-sched-heading")
+        .text_size(px(TEXT_UI_PX))
+        .text_color(tokens.text_primary),
+    );
+    if scheduled_tasks.is_empty() {
+        sched_card = sched_card.child(
+            Label::new(t(locale, TextKey::ScheduledEmptyState))
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
+        );
+    } else {
+        for (idx, task) in scheduled_tasks.iter().enumerate() {
+            let run_actions = actions.clone();
+            let run_id = task.id.clone();
+            let del_actions = actions.clone();
+            let del_id = task.id.clone();
+            sched_card = sched_card.child(
+                div()
+                    .id(SharedString::from(format!("sched-row-{idx}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(10.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(tokens.surface_deep)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(Icons::clock(12.0, tokens.accent))
+                                    .child(
+                                        Label::new(SharedString::from(format!(
+                                            "{} · {}m",
+                                            task.name, task.interval_minutes
+                                        )))
+                                        .id(SharedString::from(format!("sched-name-{idx}")))
+                                        .text_size(px(TEXT_UI_PX))
+                                        .text_color(tokens.text_primary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        Button::new(SharedString::from(format!("sched-run-{idx}")))
+                                            .label(t(locale, TextKey::RunNowLabel))
+                                            .xsmall()
+                                            .outline()
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &run_actions.run_scheduled_task {
+                                                    cb(run_id.clone(), window, cx);
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("sched-del-{idx}")))
+                                            .icon(Icons::trash(11.0, tokens.status_error))
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &del_actions.delete_scheduled_task
+                                                {
+                                                    cb(del_id.clone(), window, cx);
+                                                }
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Label::new(SharedString::from(task.prompt.clone()))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_secondary),
+                    ),
+            );
+        }
+    }
+    let add_sched_actions = actions.clone();
+    sched_card = sched_card
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(field(
+                    "sched_new_name",
+                    t(locale, TextKey::SkillNameLabel),
+                    &inputs.sched_name,
+                    tokens,
+                ))
+                .child(field(
+                    "sched_new_interval",
+                    t(locale, TextKey::IntervalMinutesLabel),
+                    &inputs.sched_interval,
+                    tokens,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(px(10.0))
+                .child(field(
+                    "sched_new_prompt",
+                    t(locale, TextKey::SkillBodyLabel),
+                    &inputs.sched_prompt,
+                    tokens,
+                ))
+                .child(
+                    Button::new("sched-add-btn")
+                        .label(t(locale, TextKey::AddScheduledTask))
+                        .small()
+                        .primary()
+                        .on_click(move |_, window, cx| {
+                            call(&add_sched_actions.add_scheduled_task, window, cx)
+                        }),
+                ),
+        );
+
+    // 2. LAN WebUI
+    let start_actions = actions.clone();
+    let stop_actions = actions.clone();
+    let copy_url_actions = actions.clone();
+    let mut webui_card = settings_card(tokens)
+        .child(
+            Label::new(t(locale, TextKey::LanWebUiTitle))
+                .id("auto-webui-heading")
+                .text_size(px(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(px(10.0))
+                .child(field(
+                    "auto_webui_port",
+                    t(locale, TextKey::WebUiPortLabel),
+                    &inputs.webui_port,
+                    tokens,
+                ))
+                .child(if webui_status.is_some() {
+                    Button::new("webui-stop-btn")
+                        .label(t(locale, TextKey::StopWebUi))
+                        .small()
+                        .outline()
+                        .on_click(move |_, window, cx| call(&stop_actions.stop_webui, window, cx))
+                } else {
+                    Button::new("webui-start-btn")
+                        .label(t(locale, TextKey::StartWebUi))
+                        .small()
+                        .primary()
+                        .on_click(move |_, window, cx| call(&start_actions.start_webui, window, cx))
+                }),
+        );
+    if let Some(status) = webui_status {
+        let url_copy = status.url.clone();
+        webui_card = webui_card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .p(px(8.0))
+                .rounded(px(ITEM_RADIUS))
+                .bg(tokens.surface_deep)
+                .child(
+                    Label::new(SharedString::from(status.url.clone()))
+                        .id("webui-pairing-url")
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.status_ok),
+                )
+                .child(
+                    Button::new("webui-copy-url")
+                        .label(t(locale, TextKey::CopyPairingUrl))
+                        .xsmall()
+                        .outline()
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &copy_url_actions.copy_webui_url {
+                                cb(url_copy.clone(), window, cx);
+                            }
+                        }),
+                ),
+        );
+    }
+    if let Some(err) = webui_error {
+        webui_card = webui_card.child(
+            Label::new(SharedString::from(err.to_string()))
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(tokens.status_error),
+        );
+    }
+
+    // 3. Remote SSH Hosts
+    let mut remote_card = settings_card(tokens).child(
+        Label::new(SharedString::from(format!(
+            "{} ({})",
+            t(locale, TextKey::RemoteHostsTitle),
+            settings.remote_hosts.len()
+        )))
+        .id("auto-remote-heading")
+        .text_size(px(TEXT_UI_PX))
+        .text_color(tokens.text_primary),
+    );
+    if settings.remote_hosts.is_empty() {
+        remote_card = remote_card.child(
+            Label::new(t(locale, TextKey::RemoteEmptyState))
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
+        );
+    } else {
+        for (idx, host) in settings.remote_hosts.iter().enumerate() {
+            let probe_actions = actions.clone();
+            let probe_id = host.id.clone();
+            let del_actions = actions.clone();
+            let del_id = host.id.clone();
+            let probe_res = remote_probes.get(&host.id);
+            remote_card =
+                remote_card.child(
+                    div()
+                        .id(SharedString::from(format!("remote-row-{idx}")))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .p(px(10.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(tokens.surface_deep)
+                        .border_1()
+                        .border_color(tokens.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    Label::new(SharedString::from(format!(
+                                        "{} · {}:{}",
+                                        host.name,
+                                        host.destination(),
+                                        host.port
+                                    )))
+                                    .id(SharedString::from(format!("remote-lbl-{idx}")))
+                                    .text_size(px(TEXT_SMALL_PX))
+                                    .text_color(tokens.text_primary),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "remote-test-{idx}"
+                                            )))
+                                            .label(t(locale, TextKey::TestSshLabel))
+                                            .xsmall()
+                                            .outline()
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &probe_actions.probe_remote_host {
+                                                    cb(probe_id.clone(), window, cx);
+                                                }
+                                            }),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "remote-del-{idx}"
+                                            )))
+                                            .icon(Icons::trash(11.0, tokens.status_error))
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &del_actions.delete_remote_host {
+                                                    cb(del_id.clone(), window, cx);
+                                                }
+                                            }),
+                                        ),
+                                ),
+                        )
+                        .children(probe_res.map(|res| {
+                            Label::new(SharedString::from(res.message.clone()))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(if res.ok {
+                                    tokens.status_ok
+                                } else {
+                                    tokens.status_error
+                                })
+                        })),
+                );
+        }
+    }
+    let add_remote_actions = actions.clone();
+    remote_card = remote_card
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(field(
+                    "remote_new_name",
+                    t(locale, TextKey::SkillNameLabel),
+                    &inputs.remote_name,
+                    tokens,
+                ))
+                .child(field(
+                    "remote_new_host",
+                    t(locale, TextKey::RemoteHostLabel),
+                    &inputs.remote_host,
+                    tokens,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(px(10.0))
+                .child(field(
+                    "remote_new_user",
+                    t(locale, TextKey::RemoteUserLabel),
+                    &inputs.remote_user,
+                    tokens,
+                ))
+                .child(field(
+                    "remote_new_port",
+                    t(locale, TextKey::RemotePortLabel),
+                    &inputs.remote_port,
+                    tokens,
+                ))
+                .child(
+                    Button::new("remote-add-btn")
+                        .label(t(locale, TextKey::AddRemoteHost))
+                        .small()
+                        .primary()
+                        .on_click(move |_, window, cx| {
+                            call(&add_remote_actions.add_remote_host, window, cx)
+                        }),
+                ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w_full()
+        .child(sched_card)
+        .child(webui_card)
+        .child(remote_card)
 }
 
 fn render_appearance_tab(

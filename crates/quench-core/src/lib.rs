@@ -12,15 +12,19 @@ pub mod import;
 pub mod instructions;
 pub mod llm;
 pub mod mcp;
+pub mod media;
 pub mod models;
 pub mod modes;
 pub mod paths;
 pub mod plans;
+pub mod remote;
 pub mod runtime;
+pub mod scheduler;
 pub mod session;
 pub mod settings;
 pub mod subagent;
 pub mod vault;
+pub mod webui;
 pub mod worktree;
 
 pub use browser::{
@@ -68,6 +72,7 @@ pub use llm::{
 pub use mcp::{
     McpToolSet, parse_server_configs, register_mcp_tools, registry_with_mcp, render_server_configs,
 };
+pub use media::{GeneratedImage, generate_image, transcribe_audio_bytes};
 pub use models::{
     CATALOG, DEFAULT_CAPABILITIES, ModelCapabilities, ModelPricing, PRICING_CATALOG,
     context_window_or, estimate_cost_usd, format_cost_usd, lookup, pricing, resolve,
@@ -94,7 +99,9 @@ pub use quench_tools::{
     delete_workspace_skill, parse_ask_questions, read_skill_document, render_todo_list,
     save_workspace_skill,
 };
+pub use remote::{RemoteHost, RemoteProbeResult, probe_remote_host};
 pub use runtime::{AgentHandle, AgentRuntime, SessionPersistence};
+pub use scheduler::{ScheduledStore, ScheduledTask, now_epoch_ms};
 pub use session::{
     FileSessionStore, SessionId, SessionMeta, SessionRecord, SessionSearchHit, SessionStore,
     StorageStats, rebuild_conversation,
@@ -113,6 +120,9 @@ pub use subagent::{
 pub use vault::{
     CredentialVault, VAULT_FORMAT_VERSION, VAULT_SECRET_PREFIX, decrypt_payload, encrypt_payload,
     export_encrypted_settings, import_encrypted_settings, sync_pull_file, sync_push_file,
+};
+pub use webui::{
+    WebUiChatSubmission, WebUiServer, WebUiStatus, build_generative_preview_html, detect_lan_ip,
 };
 pub use worktree::{
     MergeStrategy, REGISTRY_FILE, REGISTRY_SCHEMA_VERSION, REGISTRY_SUBDIR, WorktreeDiffSummary,

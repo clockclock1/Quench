@@ -249,7 +249,7 @@ type ToggleGroupFn = std::rc::Rc<dyn Fn(ItemId, bool, bool, &mut Window, &mut Ap
 type CopyFn = std::rc::Rc<dyn Fn(String, &mut App)>;
 type OpenFn = std::rc::Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
 type CodeCopyFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
-type MermaidPreviewFn = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
+type CodePreviewFn = Arc<dyn Fn(String, String, &mut Window, &mut App) + Send + Sync>;
 type InspectSubagentFn = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
 struct TimelineRenderCtx<'a> {
@@ -264,7 +264,7 @@ struct TimelineRenderCtx<'a> {
     copy: &'a CopyFn,
     open: &'a OpenFn,
     on_code_copied: &'a CodeCopyFn,
-    on_preview_mermaid: &'a MermaidPreviewFn,
+    on_preview_code: &'a CodePreviewFn,
     on_inspect_subagent: &'a InspectSubagentFn,
     copied_code_key: Option<&'a str>,
     expanded_groups: &'a HashSet<ItemId>,
@@ -303,7 +303,7 @@ pub fn render(
     on_toggle_group: impl Fn(ItemId, bool, bool, &mut Window, &mut App) + 'static,
     on_copy: impl Fn(String, &mut App) + 'static,
     on_code_copied: impl Fn(String, &mut App) + Send + Sync + 'static,
-    on_preview_mermaid: impl Fn(String, &mut Window, &mut App) + Send + Sync + 'static,
+    on_preview_code: impl Fn(String, String, &mut Window, &mut App) + Send + Sync + 'static,
     on_inspect_subagent: impl Fn(&mut Window, &mut App) + 'static,
     on_open: impl Fn(String, Option<u32>, &mut Window, &mut App) + 'static,
     tokens: &ThemeTokens,
@@ -319,7 +319,7 @@ pub fn render(
     let copy: CopyFn = std::rc::Rc::new(on_copy);
     let open: OpenFn = std::rc::Rc::new(on_open);
     let code_copied: CodeCopyFn = Arc::new(on_code_copied);
-    let preview_mermaid: MermaidPreviewFn = Arc::new(on_preview_mermaid);
+    let preview_code: CodePreviewFn = Arc::new(on_preview_code);
     let inspect_subagent: InspectSubagentFn = std::rc::Rc::new(on_inspect_subagent);
     let tokens = tokens.clone();
     let gpui_theme = gpui_theme.clone();
@@ -351,7 +351,7 @@ pub fn render(
                     copy: &copy,
                     open: &open,
                     on_code_copied: &code_copied,
-                    on_preview_mermaid: &preview_mermaid,
+                    on_preview_code: &preview_code,
                     on_inspect_subagent: &inspect_subagent,
                     copied_code_key: copied_code_key.as_deref(),
                     expanded_groups: &expanded_groups,
@@ -947,7 +947,7 @@ fn render_item(
                 block
             });
 
-            let on_preview_mermaid = ctx.on_preview_mermaid.clone();
+            let on_preview_code = ctx.on_preview_code.clone();
             let mut view = TextView::markdown(
                 ElementId::Name(format!("assistant-{id}").into()),
                 text.clone(),
@@ -959,10 +959,11 @@ fn render_item(
                     .lang()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| SharedString::from("code"));
-                let is_mermaid = lang.trim().eq_ignore_ascii_case("mermaid");
+                let lang_lower = lang.trim().to_ascii_lowercase();
+                let is_previewable = matches!(lang_lower.as_str(), "mermaid" | "html" | "svg");
                 let snippet = code_block.code().to_string();
-                let mermaid_src = snippet.clone();
-                let preview_cb = on_preview_mermaid.clone();
+                let preview_src = snippet.clone();
+                let preview_cb = on_preview_code.clone();
                 let block_key = format!("code-{id}-{}", snippet.len());
                 let is_copied = copied_code_key.as_deref() == Some(block_key.as_str());
                 let notify_copy = on_code_copied.clone();
@@ -984,16 +985,21 @@ fn render_item(
                             .text_size(px(TEXT_MICRO_PX))
                             .text_color(text_muted),
                     )
-                    .children(is_mermaid.then(|| {
+                    .children(is_previewable.then(|| {
                         let key_preview = block_key.clone();
-                        Button::new(SharedString::from(format!("mermaid-{key_preview}")))
+                        let preview_lang = lang_lower.clone();
+                        Button::new(SharedString::from(format!("preview-{key_preview}")))
                             .icon(Icons::globe(11.0, accent))
-                            .label(i18n::t(locale, TextKey::PreviewMermaid))
+                            .label(if preview_lang == "mermaid" {
+                                i18n::t(locale, TextKey::PreviewMermaid)
+                            } else {
+                                i18n::t(locale, TextKey::PreviewWidgetLabel)
+                            })
                             .small()
                             .ghost()
                             .text_color(accent)
                             .on_click(move |_, window, cx| {
-                                preview_cb(mermaid_src.clone(), window, cx);
+                                preview_cb(preview_lang.clone(), preview_src.clone(), window, cx);
                             })
                     }))
                     .child(
