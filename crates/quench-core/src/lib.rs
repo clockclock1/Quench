@@ -23,6 +23,7 @@ pub mod scheduler;
 pub mod session;
 pub mod settings;
 pub mod subagent;
+pub mod updates;
 pub mod vault;
 pub mod webui;
 pub mod worktree;
@@ -117,6 +118,7 @@ pub use subagent::{
     SubagentReport, SubagentTool, TASK_TOOL_NAME, clamp_report, clamp_steps, clamp_timeout_seconds,
     run_subagent, subagent_job_title,
 };
+pub use updates::{DEFAULT_RELEASE_REPO, ReleaseInfo, check_latest_release, is_newer_version};
 pub use vault::{
     CredentialVault, VAULT_FORMAT_VERSION, VAULT_SECRET_PREFIX, decrypt_payload, encrypt_payload,
     export_encrypted_settings, import_encrypted_settings, sync_pull_file, sync_push_file,

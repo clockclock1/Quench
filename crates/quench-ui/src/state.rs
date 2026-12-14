@@ -17,9 +17,9 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::{
     AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest, AskQuestion,
     BackgroundTaskInfo, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, MergeStrategy,
-    ModeDefinition, PermissionMode, RemoteProbeResult, ScheduledTask, SessionId, SessionMeta,
-    SessionRecord, SessionSearchHit, StorageStats, ThinkingLevel, TurnId, UserCommand, WebUiStatus,
-    WorktreeDiffSummary, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
+    ModeDefinition, PermissionMode, ReleaseInfo, RemoteProbeResult, ScheduledTask, SessionId,
+    SessionMeta, SessionRecord, SessionSearchHit, StorageStats, ThinkingLevel, TurnId, UserCommand,
+    WebUiStatus, WorktreeDiffSummary, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
     parse_ask_questions,
 };
 use serde_json::Value;
@@ -2660,6 +2660,12 @@ pub struct WorkbenchState {
     pub webui_error: Option<String>,
     /// Latest SSH probe outcome per remote host id.
     pub remote_probes: HashMap<String, RemoteProbeResult>,
+    /// Latest GitHub release metadata from [`BridgeCommand::CheckForUpdates`].
+    pub latest_release: Option<ReleaseInfo>,
+    /// Error from checking for updates, if any.
+    pub update_check_error: Option<String>,
+    /// Whether an update check is currently in flight.
+    pub checking_updates: bool,
 }
 
 impl WorkbenchState {
@@ -2791,6 +2797,9 @@ impl WorkbenchState {
             webui_status: None,
             webui_error: None,
             remote_probes: HashMap::new(),
+            latest_release: None,
+            update_check_error: None,
+            checking_updates: false,
         }
     }
 
@@ -4617,6 +4626,12 @@ impl WorkbenchState {
             BridgeEvent::ImageGenerated { .. }
             | BridgeEvent::AudioTranscribed { .. }
             | BridgeEvent::GenerativePreviewReady { .. } => WorkbenchEffect::REPAINT,
+            BridgeEvent::UpdateCheckFinished { release, error } => {
+                self.checking_updates = false;
+                self.latest_release = release;
+                self.update_check_error = error;
+                WorkbenchEffect::REPAINT
+            }
             BridgeEvent::McpStatusUpdated {
                 connected_tools,
                 failures,

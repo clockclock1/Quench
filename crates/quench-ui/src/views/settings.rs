@@ -18,8 +18,8 @@ use gpui_kit::{
 };
 use quench_core::{
     AppSettings, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_STEPS,
-    ModeDefinition, ModeSource, PluginSource, ProviderKind, ProviderProfile, RemoteProbeResult,
-    ScheduledTask, StorageStats, ToolPermission, WebUiStatus,
+    ModeDefinition, ModeSource, PluginSource, ProviderKind, ProviderProfile, ReleaseInfo,
+    RemoteProbeResult, ScheduledTask, StorageStats, ToolPermission, WebUiStatus,
 };
 
 use crate::bridge::{PluginSummary, SkillSummary};
@@ -71,6 +71,9 @@ pub struct ExtendedSettingsView<'a> {
     pub webui_status: Option<&'a WebUiStatus>,
     pub webui_error: Option<&'a str>,
     pub remote_probes: &'a HashMap<String, RemoteProbeResult>,
+    pub latest_release: Option<&'a ReleaseInfo>,
+    pub update_check_error: Option<&'a str>,
+    pub checking_updates: bool,
 }
 
 /// Input entities bound by the Settings modal.
@@ -541,6 +544,14 @@ pub struct SettingsActions {
     pub probe_remote_host: Option<ProfileHandler>,
     /// Deletes a remote SSH host by id.
     pub delete_remote_host: Option<ProfileHandler>,
+    /// Toggles desktop / system-tray notifications.
+    pub toggle_notifications: Option<BoolHandler>,
+    /// Sends a test native desktop notification.
+    pub test_notification: Option<Handler>,
+    /// Queries GitHub Releases for updates.
+    pub check_updates: Option<Handler>,
+    /// Opens the latest release URL in the browser.
+    pub open_release_url: Option<ProfileHandler>,
     /// Makes the edited profile the active one.
     pub activate: Option<Handler>,
     /// Selects a profile to edit.
@@ -859,12 +870,16 @@ pub fn render(
         SettingsTab::Tools => render_tools_tab(
             locale,
             computer_use,
+            settings.desktop_notifications,
             &settings.tool_permissions,
             settings
                 .max_subagent_depth
                 .unwrap_or(quench_core::DEFAULT_MAX_SUBAGENT_DEPTH),
             storage_stats,
             storage_cleanup_feedback,
+            extended.latest_release,
+            extended.update_check_error,
+            extended.checking_updates,
             &actions,
             tokens,
         )
@@ -3782,10 +3797,14 @@ fn render_shortcuts_tab(
 fn render_tools_tab(
     locale: Locale,
     computer_use: bool,
+    desktop_notifications: bool,
     tool_permissions: &std::collections::BTreeMap<String, ToolPermission>,
     subagent_depth: usize,
     storage_stats: Option<&StorageStats>,
     storage_cleanup_feedback: Option<&str>,
+    latest_release: Option<&ReleaseInfo>,
+    update_check_error: Option<&str>,
+    checking_updates: bool,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -4025,6 +4044,175 @@ fn render_tools_tab(
                             }
                         }),
                 )
+        })
+        .child({
+            let notif_toggle = actions.clone();
+            let notif_test = actions.clone();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .p(px(12.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface_deep)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            Label::new(t(locale, TextKey::NotificationsTitle))
+                                .id("settings-notif-title")
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_primary),
+                        )
+                        .child(
+                            Label::new(t(locale, TextKey::NotificationsDesc))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Button::new("settings-notif-test")
+                                .label(t(locale, TextKey::TestNotificationBtn))
+                                .xsmall()
+                                .ghost()
+                                .on_click(move |_, window, cx| {
+                                    call(&notif_test.test_notification, window, cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("settings-notif-toggle")
+                                .label(if desktop_notifications {
+                                    t(locale, TextKey::EnabledLabel)
+                                } else {
+                                    t(locale, TextKey::DisabledLabel)
+                                })
+                                .xsmall()
+                                .outline()
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &notif_toggle.toggle_notifications {
+                                        cb(!desktop_notifications, window, cx);
+                                    }
+                                }),
+                        ),
+                )
+        })
+        .child({
+            let check_actions = actions.clone();
+            let open_actions = actions.clone();
+            let current_ver = env!("CARGO_PKG_VERSION");
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(12.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface_deep)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    Label::new(t(locale, TextKey::UpdatesTitle))
+                                        .id("settings-updates-title")
+                                        .text_size(px(TEXT_SMALL_PX))
+                                        .text_color(tokens.text_primary),
+                                )
+                                .child(
+                                    Label::new(SharedString::from(format!(
+                                        "Quench v{current_ver}"
+                                    )))
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted),
+                                ),
+                        )
+                        .child(
+                            Button::new("settings-check-updates")
+                                .label(if checking_updates {
+                                    "..."
+                                } else {
+                                    t(locale, TextKey::CheckUpdatesBtn)
+                                })
+                                .small()
+                                .outline()
+                                .on_click(move |_, window, cx| {
+                                    call(&check_actions.check_updates, window, cx)
+                                }),
+                        ),
+                );
+            if let Some(rel) = latest_release {
+                let badge = if rel.has_update {
+                    format!(
+                        "{} ({})",
+                        t(locale, TextKey::UpdateAvailableBadge),
+                        rel.tag_name
+                    )
+                } else {
+                    format!("{} ({})", t(locale, TextKey::UpToDateBadge), rel.tag_name)
+                };
+                let url = rel.html_url.clone();
+                card = card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Label::new(SharedString::from(badge))
+                                    .id("settings-update-badge")
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(if rel.has_update {
+                                        tokens.accent
+                                    } else {
+                                        tokens.status_ok
+                                    }),
+                            )
+                            .children((!url.is_empty()).then(|| {
+                                Button::new("settings-open-release")
+                                    .label(t(locale, TextKey::OpenReleasePageBtn))
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &open_actions.open_release_url {
+                                            cb(url.clone(), window, cx);
+                                        }
+                                    })
+                            })),
+                    )
+                    .children((!rel.body.trim().is_empty()).then(|| {
+                        Label::new(SharedString::from(
+                            rel.body.chars().take(280).collect::<String>(),
+                        ))
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_secondary)
+                    }));
+            }
+            if let Some(err) = update_check_error {
+                card = card.child(
+                    Label::new(SharedString::from(err.to_string()))
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.status_error),
+                );
+            }
+            card
         })
 }
 

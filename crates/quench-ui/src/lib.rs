@@ -19,6 +19,7 @@ pub mod browser_host;
 pub mod i18n;
 pub mod icons;
 pub mod motion;
+pub mod notify;
 pub mod shortcuts;
 pub mod state;
 pub mod theme;

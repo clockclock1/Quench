@@ -251,6 +251,9 @@ pub struct AppSettings {
     /// Preferred TCP port for the LAN WebUI HTTP server (`None` = `17890`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webui_port: Option<u16>,
+    /// Whether native OS desktop notifications fire on background approvals / turn completions.
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
 }
 
 impl fmt::Debug for AppSettings {
@@ -279,6 +282,7 @@ impl fmt::Debug for AppSettings {
             .field("custom_subagents", &self.custom_subagents)
             .field("remote_hosts", &self.remote_hosts)
             .field("webui_port", &self.webui_port)
+            .field("desktop_notifications", &self.desktop_notifications)
             .finish()
     }
 }
@@ -909,6 +913,7 @@ mod tests {
                 remote_path: "/home/dev/app".to_string(),
             }],
             webui_port: Some(17890),
+            desktop_notifications: true,
         };
         store.save_settings(&settings).expect("save");
         assert!(store.path().exists());

@@ -800,6 +800,42 @@ impl QuenchApp {
             BridgeEvent::GenerativePreviewReady { ref url } => {
                 self.pending_preview_url = Some(url.clone());
             }
+            BridgeEvent::Agent {
+                ref session_id,
+                event: AgentEvent::ApprovalPending { ref request },
+            } if self.workbench.settings.desktop_notifications
+                && self.workbench.active_session_id.as_ref() != Some(session_id) =>
+            {
+                let target = match &request.kind {
+                    quench_core::ApprovalKind::Diff { preview, .. } => {
+                        preview.display_path.as_str()
+                    }
+                    quench_core::ApprovalKind::ToolExecution { tool_name, .. } => {
+                        tool_name.as_str()
+                    }
+                };
+                self.dispatch(
+                    BridgeCommand::SendDesktopNotification {
+                        title: "Quench — Approval Required".to_string(),
+                        body: format!("Background session requests approval for {target}"),
+                    },
+                    cx,
+                );
+            }
+            BridgeEvent::Agent {
+                ref session_id,
+                event: AgentEvent::TurnCompleted { .. },
+            } if self.workbench.settings.desktop_notifications
+                && self.workbench.active_session_id.as_ref() != Some(session_id) =>
+            {
+                self.dispatch(
+                    BridgeCommand::SendDesktopNotification {
+                        title: "Quench — Task Completed".to_string(),
+                        body: "A background agent session finished its turn.".to_string(),
+                    },
+                    cx,
+                );
+            }
             BridgeEvent::ImageGenerated {
                 ref image,
                 ref error,
@@ -4247,6 +4283,45 @@ impl QuenchApp {
                     });
                 }
             })),
+            toggle_notifications: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |enabled: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let mut settings = app.workbench.settings.clone();
+                        settings.desktop_notifications = enabled;
+                        app.workbench.settings = settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            test_notification: Some(callback(weak.clone(), |app, _window, cx| {
+                app.dispatch(
+                    BridgeCommand::SendDesktopNotification {
+                        title: "Quench".to_string(),
+                        body: "Desktop & system-tray notifications are active.".to_string(),
+                    },
+                    cx,
+                );
+            })),
+            check_updates: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.checking_updates = true;
+                app.workbench.update_check_error = None;
+                app.dispatch(BridgeCommand::CheckForUpdates, cx);
+                cx.notify();
+            })),
+            open_release_url: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |url: String, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.open_drawer(WorkDrawerTab::Browser);
+                        app.browser_address_input
+                            .update(cx, |input, cx| input.set_value(url.clone(), window, cx));
+                        let parent = window_parent_hwnd(window);
+                        app.navigate_browser(&url, parent, cx);
+                    });
+                }
+            })),
             activate: Some(callback(weak.clone(), |app, window, cx| {
                 app.activate_profile(window, cx);
             })),
@@ -4611,6 +4686,9 @@ impl QuenchApp {
                     webui_status: self.workbench.webui_status.as_ref(),
                     webui_error: self.workbench.webui_error.as_deref(),
                     remote_probes: &self.workbench.remote_probes,
+                    latest_release: self.workbench.latest_release.as_ref(),
+                    update_check_error: self.workbench.update_check_error.as_deref(),
+                    checking_updates: self.workbench.checking_updates,
                 },
                 self.workbench.active_context_window_tokens,
                 self.workbench.active_auto_compact_ratio,

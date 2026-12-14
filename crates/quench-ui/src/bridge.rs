@@ -17,17 +17,18 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::settings::{SettingsStore, fetch_provider_models, test_provider_connection};
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, BackgroundTaskInfo,
-    BackgroundTaskManager, CoreError, FileSessionStore, FileSettingsStore, GeneratedImage,
-    McpServerConfig, McpToolSet, ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode,
-    PluginSet, PluginSource, ProjectInstructions, ProviderProfile, RemoteHost, RemoteProbeResult,
-    ScheduledStore, ScheduledTask, SessionId, SessionMeta, SessionPersistence, SessionRecord,
-    SessionSearchHit, SessionStore, StorageStats, ThinkingLevel, UserCommand, WebUiChatSubmission,
-    WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo,
-    WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, build_generative_preview_html,
-    delete_workspace_mode, delete_workspace_skill, generate_image, import_external_tool_configs,
-    load_modes, mask_api_key, now_epoch_ms, probe_remote_host, read_project_memory,
-    read_skill_document, rebuild_conversation, save_project_memory, save_workspace_mode,
-    save_workspace_skill, sync_pull_file, sync_push_file, transcribe_audio_bytes, worktree,
+    BackgroundTaskManager, CoreError, DEFAULT_RELEASE_REPO, FileSessionStore, FileSettingsStore,
+    GeneratedImage, McpServerConfig, McpToolSet, ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR,
+    PermissionMode, PluginSet, PluginSource, ProjectInstructions, ProviderProfile, ReleaseInfo,
+    RemoteHost, RemoteProbeResult, ScheduledStore, ScheduledTask, SessionId, SessionMeta,
+    SessionPersistence, SessionRecord, SessionSearchHit, SessionStore, StorageStats, ThinkingLevel,
+    UserCommand, WebUiChatSubmission, WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot,
+    WorktreeDiffSummary, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
+    build_generative_preview_html, check_latest_release, delete_workspace_mode,
+    delete_workspace_skill, generate_image, import_external_tool_configs, load_modes, mask_api_key,
+    now_epoch_ms, probe_remote_host, read_project_memory, read_skill_document,
+    rebuild_conversation, save_project_memory, save_workspace_mode, save_workspace_skill,
+    sync_pull_file, sync_push_file, transcribe_audio_bytes, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -390,6 +391,15 @@ pub enum BridgeCommand {
         lang: String,
         /// Raw diagram or markup body.
         snippet: String,
+    },
+    /// Query GitHub Releases for a newer Quench version and release notes.
+    CheckForUpdates,
+    /// Send a native OS desktop / system-tray notification on the background thread.
+    SendDesktopNotification {
+        /// Notification title.
+        title: String,
+        /// Notification body.
+        body: String,
     },
     MergeWorktree {
         /// Session whose worktree is merged.
@@ -801,6 +811,13 @@ pub enum BridgeEvent {
     GenerativePreviewReady {
         /// `http://127.0.0.1:<port>/preview/<id>` URL.
         url: String,
+    },
+    /// Result of checking GitHub Releases for updates.
+    UpdateCheckFinished {
+        /// Latest release metadata on success.
+        release: Option<ReleaseInfo>,
+        /// Error message on failure.
+        error: Option<String>,
     },
     /// Live MCP connection status after connecting or updating servers.
     McpStatusUpdated {
@@ -2122,6 +2139,42 @@ impl Worker {
                 if let Some(url) = url {
                     self.emit(BridgeEvent::GenerativePreviewReady { url });
                 }
+            }
+            BridgeCommand::CheckForUpdates => {
+                let settings = settings_call(self.settings_store.clone(), |store| {
+                    Ok(store.load_settings()?.unwrap_or_default())
+                })
+                .await
+                .unwrap_or_default();
+                let proxy = settings.proxy.clone();
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    match check_latest_release(
+                        DEFAULT_RELEASE_REPO,
+                        env!("CARGO_PKG_VERSION"),
+                        Some(&proxy),
+                    )
+                    .await
+                    {
+                        Ok(release) => {
+                            let _ = events.send(BridgeEvent::UpdateCheckFinished {
+                                release: Some(release),
+                                error: None,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = events.send(BridgeEvent::UpdateCheckFinished {
+                                release: None,
+                                error: Some(err.to_string()),
+                            });
+                        }
+                    }
+                });
+            }
+            BridgeCommand::SendDesktopNotification { title, body } => {
+                tokio::spawn(async move {
+                    crate::notify::send_desktop_notification(&title, &body).await;
+                });
             }
             BridgeCommand::MergeWorktree {
                 session_id,
