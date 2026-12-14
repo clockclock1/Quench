@@ -800,6 +800,46 @@ pub trait SessionStore: Send + Sync {
         }
         Ok(hits)
     }
+
+    /// Computes total session counts and on-disk storage usage when backed by a directory.
+    fn storage_stats(&self) -> Result<StorageStats, CoreError> {
+        let sessions = self.list_sessions()?;
+        let archived_count = sessions.iter().filter(|m| m.archived).count();
+        Ok(StorageStats {
+            session_count: sessions.len(),
+            archived_count,
+            total_bytes: 0,
+            data_dir: PathBuf::new(),
+        })
+    }
+
+    /// Permanently deletes every archived session, returning how many were removed.
+    fn clear_archived_sessions(&self) -> Result<usize, CoreError> {
+        let archived: Vec<SessionId> = self
+            .list_sessions()?
+            .into_iter()
+            .filter(|m| m.archived)
+            .map(|m| m.id)
+            .collect();
+        let count = archived.len();
+        for id in archived {
+            self.delete_session(&id)?;
+        }
+        Ok(count)
+    }
+}
+
+/// Disk usage summary of a [`FileSessionStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageStats {
+    /// Total number of persisted sessions in the index (active + archived).
+    pub session_count: usize,
+    /// Number of archived sessions eligible for bulk cleanup.
+    pub archived_count: usize,
+    /// Total size in bytes of `index.json` and all `.jsonl` session transcripts.
+    pub total_bytes: u64,
+    /// Root directory of the session store.
+    pub data_dir: PathBuf,
 }
 
 /// Filesystem-backed store: `<root>/index.json` plus `<root>/sessions/<id>.jsonl`.
@@ -1009,6 +1049,53 @@ impl SessionStore for FileSessionStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(io_error(error)),
         }
+    }
+
+    fn storage_stats(&self) -> Result<StorageStats, CoreError> {
+        let _guard = self.guard()?;
+        let sessions = self.read_index()?;
+        let archived_count = sessions.iter().filter(|m| m.archived).count();
+        let mut total_bytes = fs::metadata(self.root.join(INDEX_FILE))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if let Ok(entries) = fs::read_dir(self.root.join(SESSIONS_DIR)) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+        Ok(StorageStats {
+            session_count: sessions.len(),
+            archived_count,
+            total_bytes,
+            data_dir: self.root.clone(),
+        })
+    }
+
+    fn clear_archived_sessions(&self) -> Result<usize, CoreError> {
+        let _guard = self.guard()?;
+        let sessions = self.read_index()?;
+        let mut kept = Vec::with_capacity(sessions.len());
+        let mut removed_ids = Vec::new();
+        for meta in sessions {
+            if meta.archived {
+                removed_ids.push(meta.id);
+            } else {
+                kept.push(meta);
+            }
+        }
+        if removed_ids.is_empty() {
+            return Ok(0);
+        }
+        self.write_index(&kept)?;
+        for id in &removed_ids {
+            let path = self.records_path(id);
+            let _ = fs::remove_file(&path);
+        }
+        Ok(removed_ids.len())
     }
 }
 
@@ -1539,6 +1626,27 @@ mod tests {
         assert_eq!(hits[0].id, beta.id);
         assert_eq!(hits[0].record_index, Some(0));
         assert!(hits[0].snippet.contains("Parser"));
+    }
+
+    #[test]
+    fn storage_stats_and_clear_archived_sessions_work() {
+        let (_dir, store) = temp_store();
+        let active = seed_session(&store, "Active", &[(1, "keep me")]);
+        let archived = seed_session(&store, "Old", &[(1, "archive me")]);
+        store.set_archived(&archived.id, true).unwrap();
+
+        let stats = store.storage_stats().unwrap();
+        assert_eq!(stats.session_count, 2);
+        assert_eq!(stats.archived_count, 1);
+        assert!(stats.total_bytes > 0);
+
+        let cleared = store.clear_archived_sessions().unwrap();
+        assert_eq!(cleared, 1);
+        let after = store.storage_stats().unwrap();
+        assert_eq!(after.session_count, 1);
+        assert_eq!(after.archived_count, 0);
+        assert!(store.load_meta(&active.id).unwrap().is_some());
+        assert!(store.load_meta(&archived.id).unwrap().is_none());
     }
 
     #[test]

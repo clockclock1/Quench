@@ -16,12 +16,14 @@ use std::time::Duration;
 use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::settings::{SettingsStore, fetch_provider_models, test_provider_connection};
 use quench_core::{
-    AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, CoreError, FileSessionStore,
-    FileSettingsStore, McpServerConfig, McpToolSet, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode,
-    PluginSet, PluginSource, ProviderProfile, SessionId, SessionMeta, SessionPersistence,
-    SessionRecord, SessionStore, ThinkingLevel, UserCommand, WorkspacePreview, WorkspaceRoot,
+    AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, BackgroundTaskInfo,
+    BackgroundTaskManager, CoreError, FileSessionStore, FileSettingsStore, McpServerConfig,
+    McpToolSet, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode, PluginSet, PluginSource,
+    ProviderProfile, SessionId, SessionMeta, SessionPersistence, SessionRecord, SessionSearchHit,
+    SessionStore, StorageStats, ThinkingLevel, UserCommand, WorkspacePreview, WorkspaceRoot,
     WorktreeDiffSummary, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
-    mask_api_key, read_skill_document, rebuild_conversation, save_workspace_skill, worktree,
+    delete_workspace_skill, import_external_tool_configs, mask_api_key, read_skill_document,
+    rebuild_conversation, save_workspace_skill, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -219,6 +221,53 @@ pub enum BridgeCommand {
         description: String,
         /// Markdown instruction body.
         body: String,
+    },
+    /// Delete a workspace-local skill file and reload the catalog.
+    DeleteWorkspaceSkill {
+        /// Active workspace root.
+        workspace: PathBuf,
+        /// Skill id (`<plugin>/<slug>`).
+        skill_id: String,
+    },
+    /// Import MCP servers from Claude Code / Cursor / workspace `.mcp.json` files.
+    ImportExternalConfigs {
+        /// Active workspace root.
+        workspace: PathBuf,
+    },
+    /// Start a background shell task managed by [`BackgroundTaskManager`].
+    StartBackgroundTask {
+        /// Workspace directory the command runs in.
+        workspace: PathBuf,
+        /// Shell command string.
+        command: String,
+    },
+    /// Poll the current list and rolling logs of background shell tasks.
+    ListBackgroundTasks,
+    /// Terminate a running background task's process tree.
+    StopBackgroundTask {
+        /// Task identifier (`bg-1`, ...).
+        id: String,
+    },
+    /// Remove a finished background task entry from the dock.
+    RemoveBackgroundTask {
+        /// Task identifier (`bg-1`, ...).
+        id: String,
+    },
+    /// Full-text search across persisted session titles and transcripts (`Ctrl+K`).
+    SearchTranscripts {
+        /// Query string.
+        query: String,
+        /// Monotonic revision so stale hits are ignored.
+        revision: u64,
+    },
+    /// Compute session counts and disk usage for Settings -> Storage & Cleanup.
+    LoadStorageStats,
+    /// Permanently remove all archived sessions and refresh storage stats.
+    ClearArchivedSessions,
+    /// Load a worker/subagent session's persisted transcript for drawer inspection.
+    LoadWorkerTranscript {
+        /// Worker session id.
+        session_id: SessionId,
     },
     MergeWorktree {
         /// Session whose worktree is merged.
@@ -513,6 +562,53 @@ pub enum BridgeEvent {
         skill_id: Option<String>,
         /// Error message on failure.
         error: Option<String>,
+    },
+    /// Outcome of deleting a workspace skill.
+    SkillDeleted {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Deleted skill id.
+        skill_id: String,
+        /// Error message on failure.
+        error: Option<String>,
+    },
+    /// Outcome of importing external Claude Code / Cursor MCP configs.
+    ExternalConfigsImported {
+        /// Number of new MCP servers added.
+        added: usize,
+        /// Source file paths that contributed servers.
+        sources: Vec<String>,
+    },
+    /// Snapshot of all managed background shell tasks.
+    BackgroundTasksUpdated {
+        /// Current tasks newest first.
+        tasks: Vec<BackgroundTaskInfo>,
+        /// Optional error message from the last start/stop action.
+        error: Option<String>,
+    },
+    /// Full-text search hits across persisted session transcripts.
+    TranscriptSearchResults {
+        /// Matching revision from [`BridgeCommand::SearchTranscripts`].
+        revision: u64,
+        /// Ranked search hits with context snippets.
+        hits: Vec<SessionSearchHit>,
+    },
+    /// Disk usage summary of the session store.
+    StorageStatsLoaded {
+        /// Computed statistics.
+        stats: StorageStats,
+    },
+    /// Outcome of clearing archived sessions.
+    ArchivedSessionsCleared {
+        /// Number of sessions deleted.
+        removed: usize,
+    },
+    /// Loaded transcript of a worker/subagent session for right-drawer inspection.
+    WorkerTranscriptLoaded {
+        /// Worker metadata.
+        meta: SessionMeta,
+        /// Worker transcript records.
+        records: Vec<SessionRecord>,
     },
     /// Live MCP connection status after connecting or updating servers.
     McpStatusUpdated {
@@ -827,6 +923,7 @@ fn run_background_thread(
             connected_mcp: Vec::new(),
             browser: None,
             browser_parent: 0,
+            bg_tasks: BackgroundTaskManager::new(),
         };
         let stop = async move {
             let _ = stop_rx.await;
@@ -899,6 +996,8 @@ struct Worker {
     browser: Option<crate::browser_host::BrowserHost>,
     /// HWND of the GPUI window the browser host is parented to, or `0`.
     browser_parent: isize,
+    /// Managed background shell processes displayed in the UI TaskDock.
+    bg_tasks: BackgroundTaskManager,
 }
 
 /// Loads the MCP servers contributed by the plugins visible to `workspace`.
@@ -1271,6 +1370,132 @@ impl Worker {
                     .await
                     .unwrap_or_default();
                 self.emit(BridgeEvent::SkillsLoaded { workspace, skills });
+            }
+            BridgeCommand::DeleteWorkspaceSkill {
+                workspace,
+                skill_id,
+            } => {
+                let dir = workspace.clone();
+                let id_copy = skill_id.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let root = WorkspaceRoot::new(&dir)?;
+                    delete_workspace_skill(&root, &id_copy)?;
+                    Ok::<_, CoreError>(())
+                })
+                .await;
+                let error = match outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(err)) => Some(err.to_string()),
+                    Err(err) => Some(err.to_string()),
+                };
+                self.emit(BridgeEvent::SkillDeleted {
+                    workspace: workspace.clone(),
+                    skill_id,
+                    error,
+                });
+                let dir2 = workspace.clone();
+                let skills = tokio::task::spawn_blocking(move || discover_skill_summaries(&dir2))
+                    .await
+                    .unwrap_or_default();
+                self.emit(BridgeEvent::SkillsLoaded { workspace, skills });
+            }
+            BridgeCommand::ImportExternalConfigs { workspace } => {
+                let dir = workspace.clone();
+                let imported =
+                    tokio::task::spawn_blocking(move || import_external_tool_configs(&dir))
+                        .await
+                        .unwrap_or_default();
+                let mut added = 0usize;
+                if !imported.mcp_servers.is_empty() {
+                    let mut settings = settings_call(self.settings_store.clone(), |store| {
+                        Ok(store.load_settings()?.unwrap_or_default())
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let mut existing: std::collections::HashSet<String> = settings
+                        .mcp_servers
+                        .iter()
+                        .map(|s| s.name.to_ascii_lowercase())
+                        .collect();
+                    for server in imported.mcp_servers {
+                        if existing.insert(server.name.to_ascii_lowercase()) {
+                            settings.mcp_servers.push(server);
+                            added += 1;
+                        }
+                    }
+                    if added > 0 {
+                        self.save_settings(settings).await;
+                    }
+                }
+                self.emit(BridgeEvent::ExternalConfigsImported {
+                    added,
+                    sources: imported.sources,
+                });
+            }
+            BridgeCommand::StartBackgroundTask { workspace, command } => {
+                let error = self
+                    .bg_tasks
+                    .start(&workspace, &command)
+                    .err()
+                    .map(|err| err.to_string());
+                let tasks = self.bg_tasks.list();
+                self.emit(BridgeEvent::BackgroundTasksUpdated { tasks, error });
+            }
+            BridgeCommand::ListBackgroundTasks => {
+                let tasks = self.bg_tasks.list();
+                self.emit(BridgeEvent::BackgroundTasksUpdated { tasks, error: None });
+            }
+            BridgeCommand::StopBackgroundTask { id } => {
+                let _ = self.bg_tasks.stop(&id);
+                let tasks = self.bg_tasks.list();
+                self.emit(BridgeEvent::BackgroundTasksUpdated { tasks, error: None });
+            }
+            BridgeCommand::RemoveBackgroundTask { id } => {
+                let _ = self.bg_tasks.remove(&id);
+                let tasks = self.bg_tasks.list();
+                self.emit(BridgeEvent::BackgroundTasksUpdated { tasks, error: None });
+            }
+            BridgeCommand::SearchTranscripts { query, revision } => {
+                let events = self.events.clone();
+                let store = self.store.clone();
+                tokio::task::spawn_blocking(move || {
+                    let hits = store.search(&query, 12).unwrap_or_default();
+                    let _ = events.send(BridgeEvent::TranscriptSearchResults { revision, hits });
+                });
+            }
+            BridgeCommand::LoadStorageStats => {
+                if let Ok(stats) =
+                    store_call(self.store.clone(), |store| store.storage_stats()).await
+                {
+                    self.emit(BridgeEvent::StorageStatsLoaded { stats });
+                }
+            }
+            BridgeCommand::ClearArchivedSessions => {
+                match store_call(self.store.clone(), |store| store.clear_archived_sessions()).await
+                {
+                    Ok(removed) => {
+                        self.emit(BridgeEvent::ArchivedSessionsCleared { removed });
+                        self.load_sessions().await;
+                        if let Ok(stats) =
+                            store_call(self.store.clone(), |store| store.storage_stats()).await
+                        {
+                            self.emit(BridgeEvent::StorageStatsLoaded { stats });
+                        }
+                    }
+                    Err(err) => self.report(None, err.to_string()),
+                }
+            }
+            BridgeCommand::LoadWorkerTranscript { session_id } => {
+                let id = session_id.clone();
+                let outcome = store_call(self.store.clone(), move |store| {
+                    let meta = store.load_meta(&id)?;
+                    let records = store.load_records(&id)?;
+                    Ok((meta, records))
+                })
+                .await;
+                if let Ok((Some(meta), records)) = outcome {
+                    self.emit(BridgeEvent::WorkerTranscriptLoaded { meta, records });
+                }
             }
             BridgeCommand::MergeWorktree {
                 session_id,
@@ -2256,6 +2481,7 @@ impl Worker {
         }
     }
     async fn shutdown_all(&mut self) {
+        self.bg_tasks.stop_all();
         let sessions: Vec<RunningSession> =
             self.sessions.drain().map(|(_, session)| session).collect();
         for session in sessions {

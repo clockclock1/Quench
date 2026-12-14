@@ -514,18 +514,26 @@ impl QuenchApp {
                     this.workbench.set_search_query(query);
                     this.palette_scroll.set_offset(Default::default());
                     let root = this.workbench.active_workspace_path();
-                    this.lookup_task = this.workbench.refresh_file_hits(&root).map(|command| {
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(120))
-                                .await;
-                            let _ = this.update(cx, |app, cx| {
-                                if app.workbench.search_open {
-                                    app.dispatch(command, cx);
-                                }
-                            });
-                        })
-                    });
+                    let file_cmd = this.workbench.refresh_file_hits(&root);
+                    let transcript_cmd = this.workbench.refresh_transcript_hits();
+                    this.lookup_task =
+                        (file_cmd.is_some() || transcript_cmd.is_some()).then(|| {
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(120))
+                                    .await;
+                                let _ = this.update(cx, |app, cx| {
+                                    if app.workbench.search_open {
+                                        if let Some(cmd) = file_cmd {
+                                            app.dispatch(cmd, cx);
+                                        }
+                                        if let Some(cmd) = transcript_cmd {
+                                            app.dispatch(cmd, cx);
+                                        }
+                                    }
+                                });
+                            })
+                        });
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -875,6 +883,7 @@ impl QuenchApp {
                 WorkDrawerTab::Files => {
                     self.refresh_workspace_tree(cx);
                 }
+                WorkDrawerTab::Subagents => {}
                 WorkDrawerTab::Browser => {}
             }
         }
@@ -1003,6 +1012,21 @@ impl QuenchApp {
 
     fn submit_or_queue(&mut self, text: String, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
+        if let Some(bg_cmd) = text.strip_prefix("/bg ").map(str::trim)
+            && !bg_cmd.is_empty()
+        {
+            let workspace = self.workbench.active_workspace_path();
+            self.dispatch(
+                BridgeCommand::StartBackgroundTask {
+                    workspace,
+                    command: bg_cmd.to_string(),
+                },
+                cx,
+            );
+            self.workbench.record_history(&text);
+            cx.notify();
+            return;
+        }
         let unsupported = !self.pending_images.is_empty() && !self.active_profile_accepts_images();
         if unsupported || self.workbench.active_state().is_none() {
             if let Some(id) = self.workbench.active_session_id.clone() {
@@ -1566,7 +1590,7 @@ impl QuenchApp {
                 self.workbench.open_drawer(WorkDrawerTab::Files);
                 self.open_preview(&path, cx);
             }
-            Target::Session(id) => self.select_session(id, cx),
+            Target::Session(id) | Target::TranscriptHit(id, _) => self.select_session(id, cx),
             Target::Setting(tab, key) => {
                 self.set_settings_tab(tab, cx);
                 self.ensure_settings_open(window, cx);
@@ -1644,6 +1668,13 @@ impl QuenchApp {
             "/theme" => self.run_command_action(CommandAction::ToggleTheme, window, cx),
             "/settings" => self.run_command_action(CommandAction::OpenSettings, window, cx),
             "/clear" => cx.notify(),
+            "/bg" => {
+                self.textarea.update(cx, |state, cx| {
+                    state.set_value("/bg ", window, cx);
+                    state.focus(window, cx);
+                });
+                cx.notify();
+            }
             "/import" => self.import_transcript(window, cx),
             "/revoke" => match self.workbench.revoke_session_approvals() {
                 Some(command) => {
@@ -2078,7 +2109,154 @@ impl QuenchApp {
         if tab == SettingsTab::Skills {
             let workspace = self.workbench.active_workspace_path();
             self.dispatch(BridgeCommand::LoadSkills { workspace }, cx);
+        } else if tab == SettingsTab::Tools {
+            self.dispatch(BridgeCommand::LoadStorageStats, cx);
         }
+        cx.notify();
+    }
+
+    fn edit_workspace_skill(
+        &mut self,
+        skill_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(skill) = self
+            .workbench
+            .discovered_skills
+            .iter()
+            .find(|s| s.id == skill_id)
+            .cloned()
+        {
+            self.settings_inputs.skill_name.update(cx, |s, cx| {
+                s.set_value(skill.name, window, cx);
+            });
+            self.settings_inputs.skill_desc.update(cx, |s, cx| {
+                s.set_value(skill.description, window, cx);
+            });
+            self.settings_inputs.skill_body.update(cx, |s, cx| {
+                s.set_value(skill.preview, window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn save_custom_subagent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .settings_inputs
+            .subagent_name
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return;
+        }
+        let desc = self
+            .settings_inputs
+            .subagent_desc
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let model = {
+            let v = self
+                .settings_inputs
+                .subagent_model
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        let fallback_model = {
+            let v = self
+                .settings_inputs
+                .subagent_fallback
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        let system_prompt = self
+            .settings_inputs
+            .subagent_prompt
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let id = name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let id = if id.is_empty() {
+            format!(
+                "subagent-{}",
+                self.workbench.settings.custom_subagents.len() + 1
+            )
+        } else {
+            id
+        };
+        let persona = quench_core::CustomSubagent {
+            id: id.clone(),
+            name,
+            description: desc,
+            system_prompt,
+            model,
+            fallback_model,
+        };
+        let mut settings = self.workbench.settings.clone();
+        if let Some(existing) = settings.custom_subagents.iter_mut().find(|s| s.id == id) {
+            *existing = persona;
+        } else {
+            settings.custom_subagents.push(persona);
+        }
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        self.settings_inputs
+            .subagent_name
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .subagent_desc
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .subagent_model
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .subagent_fallback
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .subagent_prompt
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn delete_custom_subagent(&mut self, id: String, cx: &mut Context<Self>) {
+        let mut settings = self.workbench.settings.clone();
+        settings.custom_subagents.retain(|s| s.id != id);
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    fn preview_mermaid_diagram(
+        &mut self,
+        source: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(source.as_bytes());
+        let url = format!("https://mermaid.ink/svg/{encoded}");
+        self.workbench.open_drawer(WorkDrawerTab::Browser);
+        self.browser_address_input
+            .update(cx, |input, cx| input.set_value(url.clone(), window, cx));
+        let parent = window_parent_hwnd(window);
+        self.navigate_browser(&url, parent, cx);
         cx.notify();
     }
 
@@ -3387,6 +3565,10 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| app.remove_mcp_server(name, window, cx));
                 }
             })),
+            import_external_mcp: Some(callback(weak.clone(), |app, _window, cx| {
+                let workspace = app.workbench.active_workspace_path();
+                app.dispatch(BridgeCommand::ImportExternalConfigs { workspace }, cx);
+            })),
             toggle_mcp_raw_json: Some(callback(weak.clone(), |app, _window, cx| {
                 app.workbench.mcp_raw_json_open = !app.workbench.mcp_raw_json_open;
                 cx.notify();
@@ -3397,12 +3579,46 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| app.toggle_skill_enabled(skill_id, cx));
                 }
             })),
+            edit_skill: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |skill_id: String, window: &mut Window, cx: &mut App| {
+                    let _ =
+                        weak.update(cx, |app, cx| app.edit_workspace_skill(skill_id, window, cx));
+                }
+            })),
+            delete_skill: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |skill_id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let workspace = app.workbench.active_workspace_path();
+                        app.dispatch(
+                            BridgeCommand::DeleteWorkspaceSkill {
+                                workspace,
+                                skill_id,
+                            },
+                            cx,
+                        );
+                    });
+                }
+            })),
             save_skill: Some(callback(weak.clone(), |app, window, cx| {
                 app.save_workspace_skill(window, cx);
             })),
             refresh_skills: Some(callback(weak.clone(), |app, _window, cx| {
                 let workspace = app.workbench.active_workspace_path();
                 app.dispatch(BridgeCommand::LoadSkills { workspace }, cx);
+            })),
+            save_subagent: Some(callback(weak.clone(), |app, window, cx| {
+                app.save_custom_subagent(window, cx);
+            })),
+            delete_subagent: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.delete_custom_subagent(id, cx));
+                }
+            })),
+            clear_archived: Some(callback(weak.clone(), |app, _window, cx| {
+                app.dispatch(BridgeCommand::ClearArchivedSessions, cx);
             })),
             activate: Some(callback(weak.clone(), |app, window, cx| {
                 app.activate_profile(window, cx);
@@ -3481,6 +3697,7 @@ impl QuenchApp {
                                     );
                                 }
                             }
+                            WorkDrawerTab::Subagents => {}
                             WorkDrawerTab::Browser => {}
                         }
                         cx.notify();
@@ -3510,6 +3727,32 @@ impl QuenchApp {
             refresh_tree: Some(callback(weak.clone(), |app, _window, cx| {
                 app.refresh_workspace_tree(cx);
                 cx.notify();
+            })),
+            toggle_tree_dir: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |dir: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.toggle_tree_dir(&dir);
+                        cx.notify();
+                    });
+                }
+            })),
+            select_review_turn: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |turn: Option<usize>, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.review_turn_filter = turn;
+                        cx.notify();
+                    });
+                }
+            })),
+            inspect_worker: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |session_id: SessionId, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.dispatch(BridgeCommand::LoadWorkerTranscript { session_id }, cx);
+                    });
+                }
             })),
             set_strategy: Some(std::rc::Rc::new({
                 let weak = weak.clone();
@@ -3719,8 +3962,11 @@ impl QuenchApp {
                 self.workbench.mcp_connected_tools,
                 &self.workbench.mcp_failures,
                 self.workbench.mcp_raw_json_open,
+                self.workbench.external_import_feedback.as_deref(),
                 &self.workbench.discovered_skills,
                 self.workbench.skill_save_feedback.as_ref(),
+                self.workbench.storage_stats.as_ref(),
+                self.workbench.storage_cleanup_feedback.as_deref(),
                 self.workbench.active_context_window_tokens,
                 self.workbench.active_auto_compact_ratio,
                 &self.settings_inputs,
@@ -3767,6 +4013,22 @@ impl QuenchApp {
             .active_state()
             .map(|state| session_touched_files(&state.items))
             .unwrap_or_default();
+        let review_turn_files = self
+            .workbench
+            .active_state()
+            .map(|state| crate::state::turn_modified_files_by_turn(&state.items))
+            .unwrap_or_default();
+        let workers: Vec<quench_core::SessionMeta> = self
+            .workbench
+            .sessions
+            .iter()
+            .filter(|m| {
+                m.parent_session_id.is_some()
+                    && (self.workbench.active_session_id.is_none()
+                        || m.parent_session_id == self.workbench.active_session_id)
+            })
+            .cloned()
+            .collect();
         Some(
             crate::views::worktree_drawer::render(
                 self.workbench.locale,
@@ -3782,8 +4044,13 @@ impl QuenchApp {
                 self.workbench.review_selected_file.as_deref(),
                 self.workbench.review_file_diff.as_deref(),
                 self.workbench.review_file_error.as_deref(),
+                &review_turn_files,
+                self.workbench.review_turn_filter,
                 &touched,
                 &self.workbench.workspace_tree_files,
+                &self.workbench.collapsed_tree_dirs,
+                &workers,
+                self.workbench.inspected_worker.as_ref(),
                 self.workbench.preview_path.clone(),
                 self.workbench.preview.clone(),
                 self.commit_message_input.clone(),
@@ -3792,6 +4059,208 @@ impl QuenchApp {
                 tokens,
             )
             .into_any_element(),
+        )
+    }
+
+    /// Compact PI-Desktop TaskDock bar above the composer showing managed background shell tasks.
+    fn render_task_dock(
+        &self,
+        weak: WeakEntity<Self>,
+        tokens: &ThemeTokens,
+    ) -> Option<gpui_kit::AnyElement> {
+        if self.workbench.background_tasks.is_empty() && self.workbench.bg_task_error.is_none() {
+            return None;
+        }
+        let locale = self.workbench.locale;
+        let refresh_h = weak.clone();
+        let mut dock = div()
+            .id("background-task-dock")
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .w_full()
+            .max_w(px(tokens.reading_width))
+            .p(px(10.0))
+            .rounded(px(crate::theme::CARD_RADIUS))
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(Icons::square_terminal(13.0, tokens.accent))
+                            .child(
+                                Label::new(SharedString::from(format!(
+                                    "{} ({})",
+                                    t(locale, TextKey::BackgroundTasksTitle),
+                                    self.workbench.background_tasks.len()
+                                )))
+                                .id("task-dock-title")
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_primary),
+                            ),
+                    )
+                    .child(
+                        Button::new("task-dock-refresh")
+                            .icon(Icons::refresh(11.0, tokens.text_muted))
+                            .xsmall()
+                            .ghost()
+                            .on_click(move |_, _window, cx| {
+                                let _ = refresh_h.update(cx, |app, cx| {
+                                    app.dispatch(BridgeCommand::ListBackgroundTasks, cx);
+                                });
+                            }),
+                    ),
+            );
+        if let Some(err) = &self.workbench.bg_task_error {
+            dock = dock.child(
+                Label::new(SharedString::from(err.clone()))
+                    .id("task-dock-error")
+                    .text_size(px(crate::theme::TEXT_MICRO_PX))
+                    .text_color(tokens.status_error),
+            );
+        }
+        for (idx, task) in self.workbench.background_tasks.iter().enumerate() {
+            let is_expanded = self.workbench.expanded_bg_task.as_deref() == Some(task.id.as_str());
+            let toggle_h = weak.clone();
+            let stop_h = weak.clone();
+            let rem_h = weak.clone();
+            let toggle_id = task.id.clone();
+            let stop_id = task.id.clone();
+            let rem_id = task.id.clone();
+            let dot_color = if task.running {
+                tokens.accent
+            } else if task.exit_code == Some(0) {
+                tokens.status_ok
+            } else {
+                tokens.status_error
+            };
+            let mut row_box = div().flex().flex_col().gap(px(4.0)).child(
+                div()
+                    .id(SharedString::from(format!("bg-task-row-{idx}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(crate::theme::ITEM_RADIUS))
+                    .bg(tokens.surface_deep)
+                    .cursor_pointer()
+                    .on_click(move |_, _window, cx| {
+                        let _ = toggle_h.update(cx, |app, cx| {
+                            if app.workbench.expanded_bg_task.as_deref() == Some(toggle_id.as_str())
+                            {
+                                app.workbench.expanded_bg_task = None;
+                            } else {
+                                app.workbench.expanded_bg_task = Some(toggle_id.clone());
+                                app.dispatch(BridgeCommand::ListBackgroundTasks, cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(div().size(px(7.0)).rounded_full().bg(dot_color))
+                            .child(
+                                Label::new(SharedString::from(format!(
+                                    "{} · {}",
+                                    task.id, task.command
+                                )))
+                                .id(SharedString::from(format!("bg-task-cmd-{idx}")))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(crate::theme::TEXT_MONO_PX))
+                                .text_color(tokens.text_primary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(task.running.then(|| {
+                                Button::new(SharedString::from(format!("bg-stop-{idx}")))
+                                    .icon(Icons::stop(11.0, tokens.status_error))
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(move |_, _window, cx| {
+                                        cx.stop_propagation();
+                                        let _ = stop_h.update(cx, |app, cx| {
+                                            app.dispatch(
+                                                BridgeCommand::StopBackgroundTask {
+                                                    id: stop_id.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    })
+                            }))
+                            .children((!task.running).then(|| {
+                                Button::new(SharedString::from(format!("bg-rem-{idx}")))
+                                    .icon(Icons::close(11.0, tokens.text_muted))
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(move |_, _window, cx| {
+                                        cx.stop_propagation();
+                                        let _ = rem_h.update(cx, |app, cx| {
+                                            app.dispatch(
+                                                BridgeCommand::RemoveBackgroundTask {
+                                                    id: rem_id.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    })
+                            })),
+                    ),
+            );
+            if is_expanded && !task.logs.trim().is_empty() {
+                row_box = row_box.child(
+                    div()
+                        .id(SharedString::from(format!("bg-task-log-{idx}")))
+                        .max_h(px(120.0))
+                        .overflow_y_scroll()
+                        .p(px(8.0))
+                        .rounded(px(crate::theme::ITEM_RADIUS))
+                        .bg(tokens.canvas)
+                        .text_size(px(crate::theme::TEXT_MONO_PX))
+                        .text_color(tokens.text_secondary)
+                        .child(SharedString::from(crate::state::tail_lines(&task.logs, 24))),
+                );
+            }
+            dock = dock.child(row_box);
+        }
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .justify_center()
+                .w_full()
+                .px(px(crate::theme::CONTENT_PX))
+                .pb(px(6.0))
+                .child(dock)
+                .into_any_element(),
         )
     }
 }
@@ -3987,6 +4456,7 @@ impl Render for QuenchApp {
                     textarea: self.textarea.clone(),
                     draft_text: &draft_text,
                     image_bytes: self.pending_image_bytes(),
+                    image_preview_url: self.pending_images.first().map(String::as_str),
                     busy,
                     focused: composer_focused,
                     centered_welcome: is_empty_welcome,
@@ -4046,6 +4516,7 @@ impl Render for QuenchApp {
             let compact_h = weak.clone();
             crate::views::context_popover::render(
                 locale,
+                &model,
                 usage,
                 context_tokens_used,
                 self.workbench.active_context_window_tokens,
@@ -4140,6 +4611,7 @@ impl Render for QuenchApp {
                                 .text_color(tokens.text_primary),
                         ),
                 )
+                .children(self.render_task_dock(weak.clone(), &tokens))
                 .child(composer)
                 .child(chips)
                 .into_any_element()
@@ -4149,8 +4621,11 @@ impl Render for QuenchApp {
             let toggle_group_handle = weak.clone();
             let copy_code_handle = weak.clone();
             let open_timeline_handle = weak.clone();
+            let mermaid_handle = weak.clone();
+            let inspect_sub_handle = weak.clone();
             let timeline = crate::views::timeline::render(
                 self.workbench.locale,
+                model.clone(),
                 self.workbench.font_scale,
                 self.workbench.show_thinking,
                 &items,
@@ -4216,6 +4691,32 @@ impl Render for QuenchApp {
                 move |key: String, cx: &mut App| {
                     let _ = copy_code_handle.update(cx, |app, cx| {
                         app.on_code_copied(key, cx);
+                    });
+                },
+                move |src: String, window: &mut Window, cx: &mut App| {
+                    let _ = mermaid_handle.update(cx, |app, cx| {
+                        app.preview_mermaid_diagram(src, window, cx);
+                    });
+                },
+                move |_window: &mut Window, cx: &mut App| {
+                    let _ = inspect_sub_handle.update(cx, |app, cx| {
+                        app.workbench.open_drawer(WorkDrawerTab::Subagents);
+                        if let Some(worker) = app
+                            .workbench
+                            .sessions
+                            .iter()
+                            .find(|m| {
+                                m.parent_session_id.is_some()
+                                    && m.parent_session_id == app.workbench.active_session_id
+                            })
+                            .map(|m| m.id.clone())
+                        {
+                            app.dispatch(
+                                BridgeCommand::LoadWorkerTranscript { session_id: worker },
+                                cx,
+                            );
+                        }
+                        cx.notify();
                     });
                 },
                 move |path: String, line: Option<u32>, _window: &mut Window, cx: &mut App| {
@@ -4577,6 +5078,7 @@ impl Render for QuenchApp {
                 .children(ask_card)
                 .children(plan_bar)
                 .children(todo_strip)
+                .children(self.render_task_dock(weak.clone(), &tokens))
                 .child(composer)
                 .into_any_element()
         };
@@ -4912,19 +5414,31 @@ impl Render for QuenchApp {
                                             }),
                                     ),
                             )
-                            .child(
+                            .child({
+                                let decoded = crate::views::gpui_image_from_data_url(url);
                                 div()
                                     .flex()
                                     .flex_col()
                                     .items_center()
                                     .justify_center()
                                     .gap(px(8.0))
-                                    .h(px(180.0))
+                                    .min_h(px(200.0))
+                                    .max_h(px(480.0))
+                                    .p(px(10.0))
                                     .rounded(px(crate::theme::ITEM_RADIUS))
                                     .bg(tokens.surface_deep)
                                     .border_1()
                                     .border_color(tokens.border_subtle)
-                                    .child(Icons::paperclip(24.0, tokens.accent))
+                                    .child(match decoded {
+                                        Some(img) => gpui_kit::img(img)
+                                            .max_w_full()
+                                            .max_h(px(400.0))
+                                            .rounded(px(crate::theme::ITEM_RADIUS))
+                                            .into_any_element(),
+                                        None => {
+                                            Icons::paperclip(24.0, tokens.accent).into_any_element()
+                                        }
+                                    })
                                     .child(
                                         Label::new(SharedString::from(format!(
                                             "{mime} · {}",
@@ -4933,8 +5447,8 @@ impl Render for QuenchApp {
                                         .id("lightbox-meta")
                                         .text_size(px(TEXT_SMALL_PX))
                                         .text_color(tokens.text_secondary),
-                                    ),
-                            ),
+                                    )
+                            }),
                     )
             }))
     }

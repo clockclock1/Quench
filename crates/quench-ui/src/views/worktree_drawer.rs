@@ -7,6 +7,7 @@
 //!   `Merge to Base` (with 2-step confirm + conflict feedback), and `Copy git command`;
 //! - `Files` tab: unique files read/edited/written in the active session with one-click editor jump.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::component::Disableable as _;
@@ -19,12 +20,13 @@ use gpui_kit::{
     AnyElement, App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
-use quench_core::{MergeStrategy, WorkspacePreview, WorktreeDiffSummary};
+use quench_core::{MergeStrategy, SessionId, SessionMeta, WorkspacePreview, WorktreeDiffSummary};
 
 use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
 use crate::state::{
-    FileTouchKind, PreviewState, TouchedFile, WorkDrawerTab, WorktreeMergeFeedback,
+    FileTouchKind, PreviewState, TimelineItem, TouchedFile, WorkDrawerTab, WorktreeMergeFeedback,
+    build_folder_tree,
 };
 use crate::theme::{
     CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_MONO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
@@ -165,6 +167,8 @@ type TabHandler = Rc<dyn Fn(WorkDrawerTab, &mut Window, &mut App)>;
 type OpenHandler = Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
 type PreviewHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type BrowserHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type TurnFilterHandler = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
+type WorkerHandler = Rc<dyn Fn(SessionId, &mut Window, &mut App)>;
 
 /// Actions emitted by the right Worktree & Files inspector drawer.
 #[derive(Clone, Default)]
@@ -188,6 +192,12 @@ pub struct WorktreePanelActions {
     pub revert_review_file: Option<PreviewHandler>,
     /// Refresh the workspace file tree.
     pub refresh_tree: Option<Handler>,
+    /// Toggle a collapsed folder row inside the workspace file tree.
+    pub toggle_tree_dir: Option<PreviewHandler>,
+    /// Filter Git Review files to one 1-based user turn, or `None` for all changes.
+    pub select_review_turn: Option<TurnFilterHandler>,
+    /// Inspect one worker/subagent session's persisted transcript.
+    pub inspect_worker: Option<WorkerHandler>,
     /// Opens the read-only preview for a workspace-relative path.
     pub preview_file: Option<PreviewHandler>,
     /// Closes the read-only preview.
@@ -220,8 +230,13 @@ pub fn render(
     review_selected_file: Option<&str>,
     review_file_diff: Option<&str>,
     review_file_error: Option<&str>,
+    review_turn_files: &[(usize, Vec<String>)],
+    review_turn_filter: Option<usize>,
     touched_files: &[TouchedFile],
     workspace_tree_files: &[String],
+    collapsed_tree_dirs: &HashSet<String>,
+    worker_sessions: &[SessionMeta],
+    inspected_worker: Option<&(SessionMeta, Vec<TimelineItem>)>,
     preview_path: Option<String>,
     preview: Option<PreviewState>,
     commit_message: Entity<InputState>,
@@ -236,6 +251,7 @@ pub fn render(
         .and_then(|v| v.diff.as_ref())
         .map_or(0, |d| d.files.len());
     let files_count = touched_files.len();
+    let workers_count = worker_sessions.len();
 
     let header = div()
         .flex()
@@ -301,6 +317,21 @@ pub fn render(
                     tokens,
                 ))
                 .child(drawer_tab_button(
+                    WorkDrawerTab::Subagents,
+                    "drawer-tab-subagents",
+                    {
+                        let base = i18n::t(locale, TextKey::SubagentsTab);
+                        if workers_count > 0 {
+                            format!("{base} ({workers_count})")
+                        } else {
+                            base.to_string()
+                        }
+                    },
+                    active_tab == WorkDrawerTab::Subagents,
+                    &actions,
+                    tokens,
+                ))
+                .child(drawer_tab_button(
                     WorkDrawerTab::Browser,
                     "drawer-tab-browser",
                     i18n::t(locale, TextKey::BrowserTab).to_string(),
@@ -326,6 +357,8 @@ pub fn render(
             review_selected_file,
             review_file_diff,
             review_file_error,
+            review_turn_files,
+            review_turn_filter,
             &actions,
             tokens,
         )
@@ -340,12 +373,17 @@ pub fn render(
             locale,
             touched_files,
             workspace_tree_files,
+            collapsed_tree_dirs,
             preview_path,
             preview.as_ref(),
             &actions,
             tokens,
         )
         .into_any_element(),
+        WorkDrawerTab::Subagents => {
+            render_subagents_tab(locale, worker_sessions, inspected_worker, &actions, tokens)
+                .into_any_element()
+        }
         WorkDrawerTab::Browser => {
             render_browser_tab(locale, browser_address, &actions, tokens).into_any_element()
         }
@@ -408,6 +446,7 @@ fn drawer_tab_button(
             WorkDrawerTab::Review => Icons::check(12.0, fg),
             WorkDrawerTab::Worktree => Icons::branch(12.0, fg),
             WorkDrawerTab::Files => Icons::files(12.0, fg),
+            WorkDrawerTab::Subagents => Icons::bot(12.0, fg),
             WorkDrawerTab::Browser => Icons::globe(12.0, fg),
         })
         .child(
@@ -557,12 +596,15 @@ fn render_no_worktree_state(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_review_tab(
     locale: Locale,
     summary: Option<&WorktreeDiffSummary>,
     selected_file: Option<&str>,
     file_diff: Option<&str>,
     file_error: Option<&str>,
+    turn_files: &[(usize, Vec<String>)],
+    turn_filter: Option<usize>,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -654,6 +696,66 @@ fn render_review_tab(
             .into_any_element();
     }
 
+    let allowed_paths: Option<&[String]> = turn_filter.and_then(|t_num| {
+        turn_files
+            .iter()
+            .find(|(n, _)| *n == t_num)
+            .map(|(_, paths)| paths.as_slice())
+    });
+
+    let mut turn_chips = (!turn_files.is_empty()).then(|| {
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0));
+        let all_cb = actions.select_review_turn.clone();
+        bar = bar.child(
+            Button::new("review-turn-all")
+                .label(i18n::t(locale, TextKey::ReviewAllTurns))
+                .xsmall()
+                .ghost()
+                .bg(if turn_filter.is_none() {
+                    tokens.active
+                } else {
+                    tokens.surface
+                })
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &all_cb {
+                        cb(None, window, cx);
+                    }
+                }),
+        );
+        for (turn_num, paths) in turn_files {
+            let num = *turn_num;
+            let cb = actions.select_review_turn.clone();
+            let active = turn_filter == Some(num);
+            bar = bar.child(
+                Button::new(SharedString::from(format!("review-turn-{num}")))
+                    .label(SharedString::from(format!("T{num} ({})", paths.len())))
+                    .xsmall()
+                    .ghost()
+                    .bg(if active {
+                        tokens.active
+                    } else {
+                        tokens.surface
+                    })
+                    .text_color(if active {
+                        tokens.accent
+                    } else {
+                        tokens.text_secondary
+                    })
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &cb {
+                            cb(Some(num), window, cx);
+                        }
+                    }),
+            );
+        }
+        bar
+    });
+
     let mut file_list = div()
         .id("review-file-list")
         .flex()
@@ -662,7 +764,17 @@ fn render_review_tab(
         .max_h(px(220.0))
         .overflow_y_scroll();
 
+    if let Some(chips) = turn_chips.take() {
+        file_list = file_list.child(chips);
+    }
+
     for (idx, file) in summary.files.iter().enumerate() {
+        if let Some(filter_set) = allowed_paths {
+            let norm = file.path.replace('\\', "/");
+            if !filter_set.iter().any(|p| p == &norm || norm.ends_with(p)) {
+                continue;
+            }
+        }
         let is_selected = selected_file == Some(file.path.as_str());
         let hover_bg = tokens.tile_hover;
         let row_bg = if is_selected {
@@ -873,10 +985,12 @@ fn render_review_tab(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_files_tab(
     locale: Locale,
     touched_files: &[TouchedFile],
     workspace_tree_files: &[String],
+    collapsed_tree_dirs: &HashSet<String>,
     preview_path: Option<String>,
     preview: Option<&PreviewState>,
     actions: &Rc<WorktreePanelActions>,
@@ -1032,12 +1146,53 @@ fn render_files_tab(
                         .on_click(move |_, window, cx| call(&refresh_cb.refresh_tree, window, cx)),
                 ),
         );
-        for (idx, rel) in workspace_tree_files.iter().take(250).enumerate() {
+        let tree_rows = build_folder_tree(workspace_tree_files, collapsed_tree_dirs);
+        for (idx, row) in tree_rows.into_iter().take(280).enumerate() {
+            let indent = (row.depth as f32) * 12.0;
+            let hover_bg = tokens.tile_hover;
+            if row.is_dir {
+                let toggle_cb = actions.toggle_tree_dir.clone();
+                let dir_path = row.path.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("ws-tree-dir-{idx}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(26.0))
+                        .pl(px(8.0 + indent))
+                        .pr(px(8.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &toggle_cb {
+                                cb(dir_path.clone(), window, cx);
+                            }
+                        })
+                        .child(if row.collapsed {
+                            Icons::chevron_right(11.0, tokens.text_muted)
+                        } else {
+                            Icons::chevron_down(11.0, tokens.text_muted)
+                        })
+                        .child(Icons::folder(12.0, tokens.accent))
+                        .child(
+                            Label::new(SharedString::from(row.label))
+                                .id(SharedString::from(format!("ws-tree-dir-lbl-{idx}")))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_MONO_PX))
+                                .text_color(tokens.text_primary),
+                        ),
+                );
+                continue;
+            }
             let preview_cb = actions.preview_file.clone();
             let open_cb = actions.open_editor.clone();
-            let path_preview = rel.clone();
-            let path_open = rel.clone();
-            let hover_bg = tokens.tile_hover;
+            let path_preview = row.path.clone();
+            let path_open = row.path.clone();
             list = list.child(
                 div()
                     .id(SharedString::from(format!("ws-tree-file-{idx}")))
@@ -1046,8 +1201,9 @@ fn render_files_tab(
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .h(px(28.0))
-                    .px(px(8.0))
+                    .h(px(26.0))
+                    .pl(px(20.0 + indent))
+                    .pr(px(8.0))
                     .rounded(px(ITEM_RADIUS))
                     .hover(move |s| s.bg(hover_bg))
                     .cursor_pointer()
@@ -1067,7 +1223,7 @@ fn render_files_tab(
                             .child(Icons::file(12.0, tokens.text_muted))
                             .child(
                                 div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                                    Label::new(SharedString::from(rel.clone()))
+                                    Label::new(SharedString::from(row.label))
                                         .id(SharedString::from(format!("ws-tree-path-{idx}")))
                                         .whitespace_nowrap()
                                         .overflow_hidden()
@@ -1211,26 +1367,50 @@ fn render_preview_pane(
                 )
                 .into_any_element()
         }
-        Some(PreviewState::Ready(WorkspacePreview::Image { mime, bytes, .. })) => div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .p(px(12.0))
-            .child(
-                Label::new(SharedString::from(format!(
-                    "{mime} · {}",
-                    format_kib(bytes.len())
-                )))
-                .id("drawer-preview-image")
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_primary),
-            )
-            .child(
-                Label::new(i18n::t(locale, TextKey::PreviewImageHint))
+        Some(PreviewState::Ready(WorkspacePreview::Image { mime, bytes, .. })) => {
+            let decoded = crate::views::gpui_image_from_mime_bytes(mime, bytes.clone());
+            div()
+                .id("drawer-preview-image-scroll")
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(10.0))
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .child(
+                    Label::new(SharedString::from(format!(
+                        "{mime} · {}",
+                        format_kib(bytes.len())
+                    )))
+                    .id("drawer-preview-image")
                     .text_size(px(TEXT_MICRO_PX))
                     .text_color(tokens.text_muted),
-            )
-            .into_any_element(),
+                )
+                .child(match decoded {
+                    Some(img) => div()
+                        .p(px(6.0))
+                        .rounded(px(CARD_RADIUS))
+                        .bg(tokens.surface_deep)
+                        .border_1()
+                        .border_color(tokens.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            gpui_kit::img(img)
+                                .max_w_full()
+                                .max_h(px(360.0))
+                                .rounded(px(ITEM_RADIUS)),
+                        )
+                        .into_any_element(),
+                    None => Label::new(i18n::t(locale, TextKey::PreviewImageHint))
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted)
+                        .into_any_element(),
+                })
+                .into_any_element()
+        }
         Some(PreviewState::Ready(WorkspacePreview::Binary { bytes, .. })) => div()
             .flex()
             .flex_col()
@@ -1256,6 +1436,145 @@ fn render_preview_pane(
         .gap(px(8.0))
         .child(header)
         .child(body)
+}
+
+fn render_subagents_tab(
+    locale: Locale,
+    workers: &[SessionMeta],
+    inspected: Option<&(SessionMeta, Vec<TimelineItem>)>,
+    actions: &Rc<WorktreePanelActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let mut root = div()
+        .id("drawer-subagents-scroll")
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .size_full()
+        .overflow_y_scroll();
+
+    if workers.is_empty() && inspected.is_none() {
+        return root.child(
+            div()
+                .p(px(14.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface)
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .child(
+                    Label::new(i18n::t(locale, TextKey::SubagentEmptyState))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_muted),
+                ),
+        );
+    }
+
+    for (idx, worker) in workers.iter().enumerate() {
+        let is_selected = inspected.is_some_and(|(m, _)| m.id == worker.id);
+        let inspect_cb = actions.inspect_worker.clone();
+        let worker_id = worker.id.clone();
+        let hover_bg = tokens.tile_hover;
+        root = root.child(
+            div()
+                .id(SharedString::from(format!("drawer-worker-{idx}")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(ITEM_RADIUS))
+                .bg(if is_selected {
+                    tokens.active
+                } else {
+                    tokens.surface
+                })
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &inspect_cb {
+                        cb(worker_id.clone(), window, cx);
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(Icons::bot(13.0, tokens.accent))
+                        .child(
+                            Label::new(SharedString::from(worker.title.clone()))
+                                .id(SharedString::from(format!("drawer-worker-title-{idx}")))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_primary),
+                        ),
+                )
+                .child(
+                    Label::new(SharedString::from(format!(
+                        "{} tok",
+                        worker.prompt_tokens + worker.completion_tokens
+                    )))
+                    .id(SharedString::from(format!("drawer-worker-tok-{idx}")))
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted),
+                ),
+        );
+    }
+
+    if let Some((meta, items)) = inspected {
+        let mut transcript = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(10.0))
+            .rounded(px(CARD_RADIUS))
+            .bg(tokens.surface_deep)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .child(
+                Label::new(SharedString::from(format!(
+                    "{} · {}",
+                    meta.title, meta.model
+                )))
+                .id("drawer-worker-inspected-hdr")
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.accent),
+            );
+        for (i, item) in items.iter().take(40).enumerate() {
+            let line = match item {
+                TimelineItem::UserMessage { text, .. } => {
+                    format!("Task: {}", clamp_preview_text(text, 220))
+                }
+                TimelineItem::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                    format!("Reply: {}", clamp_preview_text(text, 300))
+                }
+                TimelineItem::ToolCallCard {
+                    tool_name,
+                    summary,
+                    status,
+                    ..
+                } => format!("[{}] {} {}", status.label(), tool_name, summary),
+                _ => continue,
+            };
+            transcript = transcript.child(
+                Label::new(SharedString::from(line))
+                    .id(SharedString::from(format!("drawer-worker-row-{i}")))
+                    .text_size(px(TEXT_MONO_PX))
+                    .text_color(tokens.text_secondary),
+            );
+        }
+        root = root.child(transcript);
+    }
+    root
 }
 
 fn render_worktree_tab(

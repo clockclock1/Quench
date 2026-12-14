@@ -234,6 +234,25 @@ impl PluginSet {
         &self.plugins
     }
 
+    /// Returns a copy of this set with any skill whose `id` is in `disabled` removed.
+    pub fn without_skills(&self, disabled: &[String]) -> Self {
+        if disabled.is_empty() {
+            return self.clone();
+        }
+        let plugins = self
+            .plugins
+            .iter()
+            .map(|plugin| {
+                let mut cloned = plugin.clone();
+                cloned
+                    .skills
+                    .retain(|skill| !disabled.iter().any(|id| id == &skill.id));
+                cloned
+            })
+            .collect();
+        Self { plugins }
+    }
+
     /// Every skill contributed by every plugin, sorted by id.
     pub fn skills(&self) -> Vec<&PluginSkill> {
         let mut skills: Vec<&PluginSkill> =
@@ -895,6 +914,49 @@ pub fn save_workspace_skill(
         plugin: LOCAL_SKILLS_PLUGIN.to_string(),
         path: skill_path,
     })
+}
+
+/// Deletes a workspace-local skill saved under `.quench/plugins/workspace-skills/` and removes
+/// it from `plugin.json`. Refuses to delete skills from outside the local workspace plugin.
+pub fn delete_workspace_skill(
+    workspace: &WorkspaceRoot,
+    skill_id: &str,
+) -> Result<bool, ToolError> {
+    let prefix = format!("{LOCAL_SKILLS_PLUGIN}/");
+    let Some(slug) = skill_id.strip_prefix(&prefix) else {
+        return Ok(false);
+    };
+    if slug.is_empty() || slug.contains('/') || slug.contains('\\') || slug.contains("..") {
+        return Err(ToolError::InvalidInput(format!(
+            "invalid workspace skill id `{skill_id}`"
+        )));
+    }
+    let rel_skill = format!("skills/{slug}.md");
+    let skill_rel_ws = format!(".quench/{PLUGINS_SUBDIR}/{LOCAL_SKILLS_PLUGIN}/{rel_skill}");
+    let manifest_rel_ws =
+        format!(".quench/{PLUGINS_SUBDIR}/{LOCAL_SKILLS_PLUGIN}/{PLUGIN_MANIFEST}");
+
+    let mut removed = false;
+    if let Ok(resolved) = workspace.resolve_existing(&skill_rel_ws)
+        && resolved.is_file()
+    {
+        std::fs::remove_file(&resolved).map_err(|err| ToolError::io(&resolved, err))?;
+        removed = true;
+    }
+    if let Ok(manifest_path) = workspace.resolve_existing(&manifest_rel_ws)
+        && let Ok(raw) = std::fs::read_to_string(&manifest_path)
+        && let Ok(mut manifest) = serde_json::from_str::<PluginManifest>(&raw)
+    {
+        let before = manifest.skills.len();
+        manifest.skills.retain(|item| item != &rel_skill);
+        if manifest.skills.len() != before {
+            removed = true;
+            if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+                let _ = std::fs::write(&manifest_path, json.as_bytes());
+            }
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]

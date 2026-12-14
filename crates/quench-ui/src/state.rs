@@ -16,9 +16,10 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 
 use quench_core::{
     AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest, AskQuestion,
-    DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, MergeStrategy, PermissionMode,
-    SessionId, SessionMeta, SessionRecord, ThinkingLevel, TurnId, UserCommand, WorktreeDiffSummary,
-    WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, parse_ask_questions,
+    BackgroundTaskInfo, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, MergeStrategy,
+    PermissionMode, SessionId, SessionMeta, SessionRecord, SessionSearchHit, StorageStats,
+    ThinkingLevel, TurnId, UserCommand, WorktreeDiffSummary, WorktreeMergeOptions,
+    WorktreeMergeResult, WorktreeRecord, parse_ask_questions,
 };
 use serde_json::Value;
 
@@ -39,6 +40,7 @@ pub(crate) enum PaletteTarget {
     Command(CommandAction),
     Setting(SettingsTab, TextKey),
     Session(SessionId),
+    TranscriptHit(SessionId, usize),
     File(String),
 }
 
@@ -1758,6 +1760,8 @@ pub enum SettingsTab {
     Mcp,
     /// Discovered user & workspace Skills catalog + inline creator.
     Skills,
+    /// Custom reusable subagent personas (`CustomSubagent` with model & fallback model).
+    Subagents,
     /// Theme selection (PI Dark / PI Light / Warm Dark / Warm Light) and language.
     Appearance,
     /// External editor command configuration.
@@ -1775,6 +1779,7 @@ impl SettingsTab {
             Self::Providers => "Providers",
             Self::Mcp => "MCP",
             Self::Skills => "Skills",
+            Self::Subagents => "Subagents",
             Self::Appearance => "Appearance",
             Self::Editor => "Editor",
             Self::Shortcuts => "Shortcuts",
@@ -1793,6 +1798,8 @@ pub enum WorkDrawerTab {
     Worktree,
     /// Workspace file tree & files read/edited during the active session.
     Files,
+    /// Subagent / worker transcript inspector.
+    Subagents,
     /// Embedded WebView2 browser panel (Windows only; elsewhere the system browser opens).
     Browser,
 }
@@ -1804,6 +1811,7 @@ impl WorkDrawerTab {
             Self::Review => "Review",
             Self::Worktree => "Worktree",
             Self::Files => "Files",
+            Self::Subagents => "Subagents",
             Self::Browser => "Browser",
         }
     }
@@ -1880,7 +1888,7 @@ impl ComposerCompletion {
 }
 
 /// Built-in workbench slash commands (English fallback for headless tests).
-pub const SLASH_COMMANDS: [SlashCommand; 10] = [
+pub const SLASH_COMMANDS: [SlashCommand; 11] = [
     SlashCommand {
         name: "/compact",
         description: "Summarize older turns to free context budget",
@@ -1921,10 +1929,14 @@ pub const SLASH_COMMANDS: [SlashCommand; 10] = [
         name: "/import",
         description: "Import a transcript file as a new session",
     },
+    SlashCommand {
+        name: "/bg",
+        description: "Start a background shell command in TaskDock",
+    },
 ];
 
 /// Localized built-in workbench slash commands.
-pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 10] {
+pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 11] {
     [
         SlashCommand {
             name: "/compact",
@@ -1965,6 +1977,10 @@ pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 10] {
         SlashCommand {
             name: "/import",
             description: t(locale, TextKey::SlashImportDesc),
+        },
+        SlashCommand {
+            name: "/bg",
+            description: t(locale, TextKey::SlashBgDesc),
         },
     ]
 }
@@ -2111,6 +2127,139 @@ pub struct TouchedFile {
     pub path: String,
     pub line: Option<u32>,
     pub kind: FileTouchKind,
+}
+
+/// One visible row in the collapsible workspace directory tree (`Drawer -> Files`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTreeRow {
+    /// Workspace-relative forward-slashed path (`crates/quench-core` or `Cargo.toml`).
+    pub path: String,
+    /// Display basename for this level (`quench-core` or `Cargo.toml`).
+    pub label: String,
+    /// Zero-based indentation depth.
+    pub depth: usize,
+    /// `true` for folder rows, `false` for files.
+    pub is_dir: bool,
+    /// `true` when `is_dir` and currently collapsed.
+    pub collapsed: bool,
+}
+
+/// Converts a flat list of workspace-relative file paths into an indented collapsible folder tree.
+pub fn build_folder_tree(files: &[String], collapsed: &HashSet<String>) -> Vec<FileTreeRow> {
+    use std::collections::BTreeSet;
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    let mut sorted_files: Vec<&str> = files.iter().map(String::as_str).collect();
+    sorted_files.sort_unstable();
+    sorted_files.dedup();
+    for file in &sorted_files {
+        let mut prefix = String::new();
+        let parts: Vec<&str> = file.split('/').collect();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            dirs.insert(prefix.clone());
+        }
+    }
+    let mut entries: Vec<(String, bool)> = Vec::with_capacity(dirs.len() + sorted_files.len());
+    for d in dirs {
+        entries.push((d, true));
+    }
+    for f in sorted_files {
+        entries.push((f.to_string(), false));
+    }
+    entries.sort_by(|(a_path, a_dir), (b_path, b_dir)| {
+        let a_parts: Vec<&str> = a_path.split('/').collect();
+        let b_parts: Vec<&str> = b_path.split('/').collect();
+        let common = a_parts.len().min(b_parts.len());
+        for i in 0..common {
+            let a_is_folder_here = *a_dir || i + 1 < a_parts.len();
+            let b_is_folder_here = *b_dir || i + 1 < b_parts.len();
+            if a_parts[i] != b_parts[i] {
+                if a_is_folder_here != b_is_folder_here {
+                    return b_is_folder_here.cmp(&a_is_folder_here);
+                }
+                return a_parts[i].cmp(b_parts[i]);
+            }
+        }
+        a_parts.len().cmp(&b_parts.len())
+    });
+    let mut out = Vec::with_capacity(entries.len());
+    for (path, is_dir) in entries {
+        // Hide entries whose ancestor directory is collapsed.
+        let mut hidden = false;
+        let mut anc = String::new();
+        let parts: Vec<&str> = path.split('/').collect();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            if !anc.is_empty() {
+                anc.push('/');
+            }
+            anc.push_str(part);
+            if collapsed.contains(&anc) {
+                hidden = true;
+                break;
+            }
+        }
+        if hidden {
+            continue;
+        }
+        let depth = parts.len().saturating_sub(1);
+        let label = parts.last().copied().unwrap_or(path.as_str()).to_string();
+        let is_collapsed = is_dir && collapsed.contains(&path);
+        out.push(FileTreeRow {
+            path,
+            label,
+            depth,
+            is_dir,
+            collapsed: is_collapsed,
+        });
+    }
+    out
+}
+
+/// Groups unique edited/written files by 1-based user turn number for Per-Turn Git Review filtering.
+pub fn turn_modified_files_by_turn(items: &[TimelineItem]) -> Vec<(usize, Vec<String>)> {
+    let mut turns: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut current_turn = 0usize;
+    for item in items {
+        match item {
+            TimelineItem::UserMessage { .. } => {
+                current_turn += 1;
+            }
+            TimelineItem::ToolCallCard {
+                tool_name,
+                file_path: Some(path),
+                status: ToolCardStatus::Succeeded,
+                ..
+            } if matches!(tool_name.as_str(), "edit_file" | "write_file") && current_turn > 0 => {
+                let norm = path.replace('\\', "/");
+                if let Some(entry) = turns.iter_mut().find(|(t, _)| *t == current_turn) {
+                    if !entry.1.contains(&norm) {
+                        entry.1.push(norm);
+                    }
+                } else {
+                    turns.push((current_turn, vec![norm]));
+                }
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+/// Decodes a `data:image/<ext>;base64,<payload>` URL into `(mime_type, raw_bytes)` for real GPUI rendering.
+pub fn decode_data_url_image(data_url: &str) -> Option<(String, Vec<u8>)> {
+    use base64::Engine as _;
+    let rest = data_url.strip_prefix("data:")?;
+    let (header, b64) = rest.split_once(";base64,")?;
+    if !header.starts_with("image/") {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .ok()?;
+    Some((header.to_string(), bytes))
 }
 
 /// Collects unique files touched via `read_file`, `edit_file`, or `write_file`, newest touch first.
@@ -2433,6 +2582,26 @@ pub struct WorkbenchState {
     pub skill_save_feedback: Option<(bool, String)>,
     /// Data URL of an image currently zoomed in the full-screen lightbox, if any.
     pub lightbox_image: Option<String>,
+    /// Managed background shell tasks displayed in the bottom TaskDock.
+    pub background_tasks: Vec<BackgroundTaskInfo>,
+    /// Currently expanded background task id showing its live log box.
+    pub expanded_bg_task: Option<String>,
+    /// Last error from starting/stopping a background task.
+    pub bg_task_error: Option<String>,
+    /// Full-text transcript search hits for the active `Ctrl+K` query.
+    pub transcript_hits: Vec<SessionSearchHit>,
+    /// Persisted session store disk usage summary for Settings -> Tools/Storage.
+    pub storage_stats: Option<StorageStats>,
+    /// Feedback message after importing external MCP configs or clearing archived sessions.
+    pub external_import_feedback: Option<String>,
+    /// Feedback after clearing archived sessions.
+    pub storage_cleanup_feedback: Option<String>,
+    /// Optional 1-based turn index filtering the Git Review changed-files list.
+    pub review_turn_filter: Option<usize>,
+    /// Collapsed directory paths inside the right-drawer collapsible workspace tree.
+    pub collapsed_tree_dirs: HashSet<String>,
+    /// Inspected worker/subagent session metadata and timeline rows in Drawer -> Subagents.
+    pub inspected_worker: Option<(SessionMeta, Vec<TimelineItem>)>,
 }
 
 impl WorkbenchState {
@@ -2541,6 +2710,16 @@ impl WorkbenchState {
             discovered_skills: Vec::new(),
             skill_save_feedback: None,
             lightbox_image: None,
+            background_tasks: Vec::new(),
+            expanded_bg_task: None,
+            bg_task_error: None,
+            transcript_hits: Vec::new(),
+            storage_stats: None,
+            external_import_feedback: None,
+            storage_cleanup_feedback: None,
+            review_turn_filter: None,
+            collapsed_tree_dirs: HashSet::new(),
+            inspected_worker: None,
         }
     }
 
@@ -3659,6 +3838,7 @@ impl WorkbenchState {
         self.search_query = query.into();
         self.selection = None;
         self.file_hits.clear();
+        self.transcript_hits.clear();
         self.search_revision = self.search_revision.wrapping_add(1);
     }
 
@@ -3671,6 +3851,25 @@ impl WorkbenchState {
             query: query.to_owned(),
             revision: self.search_revision,
         })
+    }
+
+    /// Prepares a full-text transcript search command for the active `Ctrl+K` query.
+    pub fn refresh_transcript_hits(&mut self) -> Option<BridgeCommand> {
+        self.transcript_hits.clear();
+        let query = self.search_query.trim();
+        (query.chars().count() >= FILE_HIT_MIN_QUERY_CHARS).then(|| {
+            BridgeCommand::SearchTranscripts {
+                query: query.to_owned(),
+                revision: self.search_revision,
+            }
+        })
+    }
+
+    /// Toggles collapsed state of one folder path in the right-drawer workspace file tree.
+    pub fn toggle_tree_dir(&mut self, dir: &str) {
+        if !self.collapsed_tree_dirs.remove(dir) {
+            self.collapsed_tree_dirs.insert(dir.to_string());
+        }
     }
 
     /// Filters sessions by case-insensitive title or workspace path substring.
@@ -4253,6 +4452,53 @@ impl WorkbenchState {
                     (_, Some(msg)) => Some((false, msg)),
                     _ => None,
                 };
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::SkillDeleted {
+                skill_id, error, ..
+            } => {
+                self.skill_save_feedback = match error {
+                    None => Some((true, format!("Deleted {skill_id}"))),
+                    Some(msg) => Some((false, msg)),
+                };
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::ExternalConfigsImported { added, sources } => {
+                self.external_import_feedback = Some(if added > 0 {
+                    format!("+{added} MCP ({})", sources.len())
+                } else if sources.is_empty() {
+                    "No Claude / Cursor MCP config files found".to_string()
+                } else {
+                    "All discovered MCP servers already configured".to_string()
+                });
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::BackgroundTasksUpdated { tasks, error } => {
+                self.background_tasks = tasks;
+                self.bg_task_error = error;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::TranscriptSearchResults { revision, hits } => {
+                if self.search_open && revision == self.search_revision {
+                    self.transcript_hits = hits;
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
+            BridgeEvent::StorageStatsLoaded { stats } => {
+                self.storage_stats = Some(stats);
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::ArchivedSessionsCleared { removed } => {
+                self.storage_cleanup_feedback = Some(format!("-{removed}"));
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::WorkerTranscriptLoaded { meta, records } => {
+                let state = AppState::from_meta_and_records(&meta, &records);
+                self.inspected_worker = Some((meta, state.items));
+                self.drawer_open = true;
+                self.drawer_tab = WorkDrawerTab::Subagents;
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::McpStatusUpdated {
@@ -7043,5 +7289,65 @@ mod plan_panel_tests {
         assert!(!wb.is_skill_enabled("ws/review"));
         wb.toggle_skill_enabled("ws/review");
         assert!(wb.is_skill_enabled("ws/review"));
+    }
+
+    #[test]
+    fn batch1_folder_tree_turn_review_and_image_decode_work() {
+        let files = vec![
+            "Cargo.toml".to_string(),
+            "crates/core/src/lib.rs".to_string(),
+            "crates/core/Cargo.toml".to_string(),
+            "README.md".to_string(),
+        ];
+        let mut collapsed = HashSet::new();
+        let open_rows = build_folder_tree(&files, &collapsed);
+        assert!(open_rows.iter().any(|r| r.is_dir && r.path == "crates"));
+        assert!(
+            open_rows
+                .iter()
+                .any(|r| !r.is_dir && r.path == "crates/core/src/lib.rs" && r.depth == 3)
+        );
+        collapsed.insert("crates".to_string());
+        let folded_rows = build_folder_tree(&files, &collapsed);
+        assert!(
+            !folded_rows
+                .iter()
+                .any(|r| r.path == "crates/core/src/lib.rs")
+        );
+        assert!(folded_rows.iter().any(|r| r.path == "Cargo.toml"));
+
+        // Data URL image decoding
+        let png_b64 = "data:image/png;base64,iVBORw0KGgo=";
+        let (mime, bytes) = decode_data_url_image(png_b64).expect("valid data url");
+        assert_eq!(mime, "image/png");
+        assert!(!bytes.is_empty());
+        assert!(decode_data_url_image("https://example.com/a.png").is_none());
+
+        // Turn modified files grouping
+        let items = vec![
+            TimelineItem::UserMessage {
+                id: 1,
+                text: "turn 1".into(),
+            },
+            TimelineItem::ToolCallCard {
+                id: 2,
+                turn_id: 1,
+                call_id: "c1".into(),
+                tool_name: "edit_file".into(),
+                summary: "src/a.rs".into(),
+                file_path: Some("src/a.rs".into()),
+                line: None,
+                arguments_pretty: "{}".into(),
+                status: ToolCardStatus::Succeeded,
+                expanded: false,
+                duration_ms: Some(10),
+                output: "ok".into(),
+                command_output: String::new(),
+                command_output_truncated: false,
+                started_at: None,
+            },
+        ];
+        let by_turn = turn_modified_files_by_turn(&items);
+        assert_eq!(by_turn, vec![(1, vec!["src/a.rs".to_string()])]);
     }
 }

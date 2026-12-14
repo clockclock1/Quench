@@ -34,12 +34,44 @@ pub mod top_bar;
 pub mod worktree_drawer;
 pub mod worktree_panel;
 
-use gpui_kit::Hsla;
+use std::sync::Arc;
 
-use crate::state::ToolCardStatus;
+use gpui_kit::{Hsla, Image, ImageFormat};
+
+use crate::state::{ToolCardStatus, decode_data_url_image};
 use crate::theme::ThemeTokens;
 
 /// Colour of a tool status indicator dot resolved from the active palette.
 pub fn status_color(status: ToolCardStatus, tokens: &ThemeTokens) -> Hsla {
     tokens.tool_status_color(status)
+}
+
+/// Converts raw image bytes and a MIME type into a GPUI [`Image`] handle for real pixel rendering.
+pub(crate) fn gpui_image_from_mime_bytes(mime: &str, bytes: Vec<u8>) -> Option<Arc<Image>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let lower = mime.to_ascii_lowercase();
+    let format = if lower.contains("png") {
+        ImageFormat::Png
+    } else if lower.contains("jpeg") || lower.contains("jpg") {
+        ImageFormat::Jpeg
+    } else if lower.contains("webp") {
+        ImageFormat::Webp
+    } else if lower.contains("gif") {
+        ImageFormat::Gif
+    } else if lower.contains("bmp") {
+        ImageFormat::Bmp
+    } else if lower.contains("svg") {
+        ImageFormat::Svg
+    } else {
+        return None;
+    };
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+/// Decodes a `data:image/...;base64,...` URL into a renderable GPUI [`Image`].
+pub(crate) fn gpui_image_from_data_url(data_url: &str) -> Option<Arc<Image>> {
+    let (mime, bytes) = decode_data_url_image(data_url)?;
+    gpui_image_from_mime_bytes(&mime, bytes)
 }

@@ -48,8 +48,9 @@ pub use filesearch::{
     FileHit, find_file_paths, find_files,
 };
 pub use import::{
-    ImportedTranscript, MAX_IMPORTED_TITLE_CHARS, TranscriptFormat, import_transcript,
-    parse_timestamp_ms, parse_transcript, transcript_title,
+    ExternalConfigImport, ImportedTranscript, MAX_IMPORTED_TITLE_CHARS, TranscriptFormat,
+    import_external_tool_configs, import_transcript, parse_external_mcp_json, parse_timestamp_ms,
+    parse_transcript, transcript_title,
 };
 pub use instructions::{
     INSTRUCTION_DIR, INSTRUCTION_FILES, INSTRUCTIONS_HEADER, MAX_INSTRUCTION_BYTES,
@@ -64,7 +65,8 @@ pub use mcp::{
     McpToolSet, parse_server_configs, register_mcp_tools, registry_with_mcp, render_server_configs,
 };
 pub use models::{
-    CATALOG, DEFAULT_CAPABILITIES, ModelCapabilities, context_window_or, lookup, resolve,
+    CATALOG, DEFAULT_CAPABILITIES, ModelCapabilities, ModelPricing, PRICING_CATALOG,
+    context_window_or, estimate_cost_usd, format_cost_usd, lookup, pricing, resolve,
     supports_reasoning, supports_vision,
 };
 pub use modes::{
@@ -79,19 +81,23 @@ pub use plans::{
     sanitize_segment, save_plan,
 };
 pub use quench_tools::{
-    AskQuestion, DiffPreview, LOCAL_SKILLS_PLUGIN, MAX_SKILL_CATALOG_BYTES,
+    AskQuestion, BackgroundTaskInfo, BackgroundTaskManager, DiffPreview, LOCAL_SKILLS_PLUGIN,
+    MAX_BG_LOG_BYTES, MAX_CONCURRENT_BG_TASKS, MAX_SKILL_CATALOG_BYTES,
     MAX_SKILL_DESCRIPTION_CHARS, McpServerConfig, OutputStream, Plugin, PluginSet, PluginSkill,
     PluginSource, SKILL_TOOL_NAME, SkillTool, TodoItem, TodoStatus, ToolRegistry, WorkspacePreview,
     WorkspaceRoot, builtin_registry, builtin_tool_names, computer_tools, default_plugins_dir,
-    parse_ask_questions, read_skill_document, render_todo_list, save_workspace_skill,
+    delete_workspace_skill, parse_ask_questions, read_skill_document, render_todo_list,
+    save_workspace_skill,
 };
 pub use runtime::{AgentHandle, AgentRuntime, SessionPersistence};
 pub use session::{
-    FileSessionStore, SessionId, SessionMeta, SessionRecord, SessionStore, rebuild_conversation,
+    FileSessionStore, SessionId, SessionMeta, SessionRecord, SessionSearchHit, SessionStore,
+    StorageStats, rebuild_conversation,
 };
 pub use settings::{
-    AppSettings, ConnectionTestResult, FileSettingsStore, MAX_FETCHED_MODELS, ProviderProfile,
-    SettingsStore, fetch_provider_models, mask_api_key, parse_model_list, test_provider_connection,
+    AppSettings, ConnectionTestResult, CustomSubagent, FileSettingsStore, MAX_FETCHED_MODELS,
+    ProviderProfile, SettingsStore, fetch_provider_models, mask_api_key, parse_model_list,
+    test_provider_connection,
 };
 pub use subagent::{
     DEFAULT_SUBAGENT_STEPS, DEFAULT_SUBAGENT_TIMEOUT, MAX_SUBAGENT_REPORT_CHARS,

@@ -249,6 +249,8 @@ pub struct AgentConfig {
     pub custom_mode: Option<crate::modes::ModeDefinition>,
     /// Extra `(name, value)` headers attached to every request to this endpoint.
     pub headers: Vec<(String, String)>,
+    /// Skill ids explicitly disabled by the user (filtered out of [`Self::plugin_set`]).
+    pub disabled_skills: Vec<String>,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -276,6 +278,7 @@ impl std::fmt::Debug for AgentConfig {
                 "headers",
                 &self.headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
             )
+            .field("disabled_skills", &self.disabled_skills)
             .finish()
     }
 }
@@ -303,7 +306,14 @@ impl AgentConfig {
             max_subagent_depth: DEFAULT_MAX_SUBAGENT_DEPTH,
             tool_permissions: std::collections::BTreeMap::new(),
             headers: Vec::new(),
+            disabled_skills: Vec::new(),
         }
+    }
+
+    /// Builder helper: marks skill ids as disabled so they are hidden from the prompt and `skill` tool.
+    pub fn with_disabled_skills(mut self, disabled: Vec<String>) -> Self {
+        self.disabled_skills = disabled;
+        self
     }
 
     /// Builder helper: attaches extra `(name, value)` request headers.
@@ -540,7 +550,7 @@ impl AgentConfig {
             prompt.push_str(&block);
         }
         if self.plugins
-            && let Some(catalog) = quench_tools::PluginSet::load(Some(&root)).render_catalog()
+            && let Some(catalog) = self.plugin_set().render_catalog()
         {
             prompt.push_str("\n\n");
             prompt.push_str(&catalog);
@@ -549,15 +559,16 @@ impl AgentConfig {
     }
 
     /// Loads the plugin set for this workspace, or an empty set when the path is not a
-    /// directory.
+    /// directory, with [`Self::disabled_skills`] filtered out.
     ///
     /// Both the system prompt and the tool registry use this, so the catalog and the `skill`
     /// tool can never disagree about which skills exist.
     pub fn plugin_set(&self) -> quench_tools::PluginSet {
-        match quench_tools::WorkspaceRoot::new(&self.workspace) {
+        let set = match quench_tools::WorkspaceRoot::new(&self.workspace) {
             Ok(root) => quench_tools::PluginSet::load(Some(&root)),
             Err(_) => quench_tools::PluginSet::new(),
-        }
+        };
+        set.without_skills(&self.disabled_skills)
     }
 
     /// Returns the API key, or a [`CoreError::Config`] when it is empty.

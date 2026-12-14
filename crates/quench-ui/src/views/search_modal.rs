@@ -92,6 +92,17 @@ fn rows(state: &WorkbenchState) -> Vec<Row> {
             enabled: true,
         });
     }
+    for hit in state.transcript_hits.iter().take(6) {
+        if let Some(rec_idx) = hit.record_index {
+            rows.push(Row {
+                section: TranscriptMatchesSection,
+                title: hit.snippet.clone(),
+                detail: i18n::session_title(locale, &hit.title).to_string(),
+                target: Target::TranscriptHit(hit.id.clone(), rec_idx),
+                enabled: true,
+            });
+        }
+    }
     rows
 }
 
@@ -210,6 +221,7 @@ pub(crate) fn render(
             Target::Setting(..) => Icons::settings(13., fg),
             Target::File(_) => Icons::file(13., fg),
             Target::Session(_) => Icons::folder(13., fg),
+            Target::TranscriptHit(..) => Icons::search(13., fg),
         };
         let mut item = div()
             .id(("search-result", index))

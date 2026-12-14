@@ -3,6 +3,7 @@
 //! This crate must stay free of GUI dependencies and must never depend on `quench-core`
 //! (see `AGENTS.md`).
 
+pub mod background;
 pub mod builtin;
 pub mod computer;
 pub mod error;
@@ -23,6 +24,9 @@ pub use worktree::{
     workspace_git_status,
 };
 
+pub use background::{
+    BackgroundTaskInfo, BackgroundTaskManager, MAX_BG_LOG_BYTES, MAX_CONCURRENT_BG_TASKS,
+};
 pub use builtin::{
     AskQuestion, AskTool, GlobTool, MAX_ASK_LABEL_CHARS, MAX_ASK_OPTIONS, MAX_ASK_QUESTIONS,
     MAX_TODO_ITEMS, TodoItem, TodoStatus, TodoTool, WEB_FETCH_DEFAULT_CHARS, WEB_FETCH_MAX_BYTES,
@@ -48,8 +52,8 @@ pub use plugins::{
     MAX_PLUGINS, MAX_SKILL_BYTES, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS,
     MAX_SKILLS_PER_PLUGIN, PLUGIN_MANIFEST, PLUGIN_SCHEMA_VERSION, PLUGINS_SUBDIR, Plugin,
     PluginManifest, PluginMode, PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME,
-    SKILLS_HEADER, SkillTool, default_plugins_dir, load_plugin, load_plugins_in,
-    read_skill_document, save_workspace_skill,
+    SKILLS_HEADER, SkillTool, default_plugins_dir, delete_workspace_skill, load_plugin,
+    load_plugins_in, read_skill_document, save_workspace_skill,
 };
 
 pub use registry::ToolRegistry;

@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use quench_core::{
     AppSettings, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_STEPS,
-    ProviderKind, ProviderProfile, ToolPermission,
+    PluginSource, ProviderKind, ProviderProfile, StorageStats, ToolPermission,
 };
 
 use crate::bridge::SkillSummary;
@@ -89,6 +89,16 @@ pub struct SettingsInputs {
     pub skill_desc: Entity<InputState>,
     /// Skills tab creator: Markdown instruction body.
     pub skill_body: Entity<TextareaState>,
+    /// Subagents tab creator: persona display name.
+    pub subagent_name: Entity<InputState>,
+    /// Subagents tab creator: short description.
+    pub subagent_desc: Entity<InputState>,
+    /// Subagents tab creator: optional preferred model override.
+    pub subagent_model: Entity<InputState>,
+    /// Subagents tab creator: optional fallback model.
+    pub subagent_fallback: Entity<InputState>,
+    /// Subagents tab creator: persona system prompt.
+    pub subagent_prompt: Entity<TextareaState>,
     /// Command id of the shortcut currently being recorded, if any.
     pub recording_shortcut: Option<String>,
 }
@@ -152,6 +162,18 @@ impl SettingsInputs {
             skill_body: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .placeholder("Write reusable Markdown instructions...")
+            }),
+            subagent_name: cx.new(|cx| InputState::new(window, cx).placeholder("Code Reviewer")),
+            subagent_desc: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Audits diffs for regressions & edge cases")
+            }),
+            subagent_model: cx
+                .new(|cx| InputState::new(window, cx).placeholder("claude-sonnet-4 (optional)")),
+            subagent_fallback: cx
+                .new(|cx| InputState::new(window, cx).placeholder("gpt-4o-mini (optional)")),
+            subagent_prompt: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("System instructions for this subagent persona...")
             }),
             recording_shortcut: None,
         }
@@ -368,14 +390,26 @@ pub struct SettingsActions {
     pub add_mcp_server: Option<Handler>,
     /// Removes one MCP server by name.
     pub remove_mcp_server: Option<ProfileHandler>,
+    /// Imports MCP server configs from Claude Code / Cursor / workspace `.mcp.json`.
+    pub import_external_mcp: Option<Handler>,
     /// Toggles the raw JSON disclosure inside the MCP tab.
     pub toggle_mcp_raw_json: Option<Handler>,
     /// Toggles whether a skill id is enabled.
     pub toggle_skill: Option<ProfileHandler>,
+    /// Loads a skill into the editor form for updating.
+    pub edit_skill: Option<ProfileHandler>,
+    /// Deletes a workspace-local skill file.
+    pub delete_skill: Option<ProfileHandler>,
     /// Saves a new workspace skill from the Skills tab form.
     pub save_skill: Option<Handler>,
     /// Reloads discovered skills from disk.
     pub refresh_skills: Option<Handler>,
+    /// Saves or updates a custom subagent persona from the Subagents tab form.
+    pub save_subagent: Option<Handler>,
+    /// Deletes a custom subagent persona by id.
+    pub delete_subagent: Option<ProfileHandler>,
+    /// Permanently clears all archived sessions and refreshes disk usage stats.
+    pub clear_archived: Option<Handler>,
     /// Makes the edited profile the active one.
     pub activate: Option<Handler>,
     /// Selects a profile to edit.
@@ -411,6 +445,7 @@ fn tab_icon(tab: SettingsTab, size: f32, color: Hsla) -> gpui_kit::component::Ic
         SettingsTab::Providers => Icons::cpu(size, color),
         SettingsTab::Mcp => Icons::layers(size, color),
         SettingsTab::Skills => Icons::book_open(size, color),
+        SettingsTab::Subagents => Icons::bot(size, color),
         SettingsTab::Appearance => Icons::palette(size, color),
         SettingsTab::Editor => Icons::square_terminal(size, color),
         SettingsTab::Shortcuts => Icons::command(size, color),
@@ -423,6 +458,7 @@ fn tab_label(locale: Locale, tab: SettingsTab) -> &'static str {
         SettingsTab::Providers => t(locale, TextKey::TabProviders),
         SettingsTab::Mcp => t(locale, TextKey::McpTab),
         SettingsTab::Skills => t(locale, TextKey::SkillsTab),
+        SettingsTab::Subagents => t(locale, TextKey::SubagentsTab),
         SettingsTab::Appearance => t(locale, TextKey::TabAppearance),
         SettingsTab::Editor => t(locale, TextKey::TabEditor),
         SettingsTab::Shortcuts => t(locale, TextKey::TabShortcuts),
@@ -475,8 +511,11 @@ pub fn render(
     mcp_connected_tools: usize,
     mcp_failures: &[(String, String)],
     mcp_raw_json_open: bool,
+    external_import_feedback: Option<&str>,
     discovered_skills: &[SkillSummary],
     skill_save_feedback: Option<&(bool, String)>,
+    storage_stats: Option<&StorageStats>,
+    storage_cleanup_feedback: Option<&str>,
     context_window_tokens: u32,
     auto_compact_ratio: f32,
     inputs: &SettingsInputs,
@@ -494,6 +533,7 @@ pub fn render(
         SettingsTab::Providers,
         SettingsTab::Mcp,
         SettingsTab::Skills,
+        SettingsTab::Subagents,
         SettingsTab::Appearance,
         SettingsTab::Editor,
         SettingsTab::Shortcuts,
@@ -589,6 +629,7 @@ pub fn render(
             mcp_connected_tools,
             mcp_failures,
             mcp_raw_json_open,
+            external_import_feedback,
             inputs,
             &actions,
             tokens,
@@ -604,6 +645,9 @@ pub fn render(
             tokens,
         )
         .into_any_element(),
+        SettingsTab::Subagents => {
+            render_subagents_tab(locale, settings, inputs, &actions, tokens).into_any_element()
+        }
         SettingsTab::Appearance => render_appearance_tab(
             locale,
             theme_mode,
@@ -627,6 +671,8 @@ pub fn render(
             settings
                 .max_subagent_depth
                 .unwrap_or(quench_core::DEFAULT_MAX_SUBAGENT_DEPTH),
+            storage_stats,
+            storage_cleanup_feedback,
             &actions,
             tokens,
         )
@@ -1262,6 +1308,7 @@ fn render_mcp_tab(
     connected_tools: usize,
     failures: &[(String, String)],
     raw_json_open: bool,
+    import_feedback: Option<&str>,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
@@ -1462,20 +1509,49 @@ fn render_mcp_tab(
 
     let raw_toggle_actions = actions.clone();
     let raw_save_actions = actions.clone();
-    let mut raw_section = div().flex().flex_col().gap(px(8.0)).w_full().child(
-        Button::new("mcp-toggle-raw-json")
-            .ghost()
-            .small()
-            .icon(if raw_json_open {
-                Icons::chevron_down(12.0, tokens.text_muted)
-            } else {
-                Icons::chevron_right(12.0, tokens.text_muted)
-            })
-            .label(t(locale, TextKey::McpRawJsonToggle))
-            .on_click(move |_, window, cx| {
-                call(&raw_toggle_actions.toggle_mcp_raw_json, window, cx)
-            }),
-    );
+    let import_actions = actions.clone();
+    let import_bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            Button::new("mcp-import-external")
+                .icon(Icons::download(12.0, tokens.accent))
+                .label(t(locale, TextKey::ImportExternalMcp))
+                .small()
+                .outline()
+                .on_click(move |_, window, cx| {
+                    call(&import_actions.import_external_mcp, window, cx)
+                }),
+        )
+        .children(import_feedback.map(|msg| {
+            Label::new(SharedString::from(msg.to_string()))
+                .id("mcp-import-feedback")
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(tokens.text_secondary)
+        }));
+    let mut raw_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .w_full()
+        .child(import_bar)
+        .child(
+            Button::new("mcp-toggle-raw-json")
+                .ghost()
+                .small()
+                .icon(if raw_json_open {
+                    Icons::chevron_down(12.0, tokens.text_muted)
+                } else {
+                    Icons::chevron_right(12.0, tokens.text_muted)
+                })
+                .label(t(locale, TextKey::McpRawJsonToggle))
+                .on_click(move |_, window, cx| {
+                    call(&raw_toggle_actions.toggle_mcp_raw_json, window, cx)
+                }),
+        );
     if raw_json_open {
         raw_section = raw_section.child(
             settings_card(tokens)
@@ -1562,78 +1638,123 @@ fn render_skills_tab(
             let toggle_actions = actions.clone();
             let toggle_id = skill.id.clone();
             let source_label = skill.source.as_str();
-            catalog = catalog.child(
-                div()
-                    .id(SharedString::from(format!("skill-card-{idx}")))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .p(px(10.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.surface_deep)
-                    .border_1()
-                    .border_color(tokens.border_subtle)
-                    .opacity(if enabled { 1.0 } else { 0.6 })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .child(Icons::book_open(13.0, tokens.accent))
-                                    .child(
-                                        Label::new(SharedString::from(skill.name.clone()))
-                                            .id(SharedString::from(format!("skill-name-{idx}")))
-                                            .text_size(px(TEXT_UI_PX))
-                                            .text_color(tokens.text_primary),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(PILL_RADIUS))
-                                            .bg(tokens.tile)
-                                            .child(
-                                                Label::new(SharedString::from(format!(
-                                                    "{source_label} · {}",
-                                                    skill.plugin
+            catalog =
+                catalog.child(
+                    div()
+                        .id(SharedString::from(format!("skill-card-{idx}")))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .p(px(10.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(tokens.surface_deep)
+                        .border_1()
+                        .border_color(tokens.border_subtle)
+                        .opacity(if enabled { 1.0 } else { 0.6 })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(Icons::book_open(13.0, tokens.accent))
+                                        .child(
+                                            Label::new(SharedString::from(skill.name.clone()))
+                                                .id(SharedString::from(format!("skill-name-{idx}")))
+                                                .text_size(px(TEXT_UI_PX))
+                                                .text_color(tokens.text_primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(PILL_RADIUS))
+                                                .bg(tokens.tile)
+                                                .child(
+                                                    Label::new(SharedString::from(format!(
+                                                        "{source_label} · {}",
+                                                        skill.plugin
+                                                    )))
+                                                    .text_size(px(TEXT_MICRO_PX))
+                                                    .text_color(tokens.text_muted),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .children((skill.source == PluginSource::Workspace).then(
+                                            || {
+                                                let edit_actions = actions.clone();
+                                                let edit_id = skill.id.clone();
+                                                Button::new(SharedString::from(format!(
+                                                    "skill-edit-{idx}"
                                                 )))
-                                                .text_size(px(TEXT_MICRO_PX))
-                                                .text_color(tokens.text_muted),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("skill-toggle-{idx}")))
-                                    .label(if enabled {
-                                        t(locale, TextKey::EnabledLabel)
-                                    } else {
-                                        t(locale, TextKey::DisabledLabel)
-                                    })
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &toggle_actions.toggle_skill {
-                                            cb(toggle_id.clone(), window, cx);
-                                        }
-                                    }),
-                            ),
-                    )
-                    .children((!skill.description.is_empty()).then(|| {
-                        Label::new(SharedString::from(skill.description.clone()))
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_secondary)
-                    })),
-            );
+                                                .label(t(locale, TextKey::EditLabel))
+                                                .xsmall()
+                                                .ghost()
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(cb) = &edit_actions.edit_skill {
+                                                        cb(edit_id.clone(), window, cx);
+                                                    }
+                                                })
+                                            },
+                                        ))
+                                        .children((skill.source == PluginSource::Workspace).then(
+                                            || {
+                                                let del_actions = actions.clone();
+                                                let del_id = skill.id.clone();
+                                                Button::new(SharedString::from(format!(
+                                                    "skill-del-{idx}"
+                                                )))
+                                                .icon(Icons::trash(11.0, tokens.status_error))
+                                                .xsmall()
+                                                .ghost()
+                                                .tooltip(t(locale, TextKey::DeleteLabel))
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(cb) = &del_actions.delete_skill {
+                                                        cb(del_id.clone(), window, cx);
+                                                    }
+                                                })
+                                            },
+                                        ))
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "skill-toggle-{idx}"
+                                            )))
+                                            .label(if enabled {
+                                                t(locale, TextKey::EnabledLabel)
+                                            } else {
+                                                t(locale, TextKey::DisabledLabel)
+                                            })
+                                            .xsmall()
+                                            .outline()
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &toggle_actions.toggle_skill {
+                                                    cb(toggle_id.clone(), window, cx);
+                                                }
+                                            }),
+                                        ),
+                                ),
+                        )
+                        .children((!skill.description.is_empty()).then(|| {
+                            Label::new(SharedString::from(skill.description.clone()))
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary)
+                        })),
+                );
         }
     }
 
@@ -1698,6 +1819,176 @@ fn render_skills_tab(
         .gap(px(14.0))
         .w_full()
         .child(catalog)
+        .child(create_card)
+}
+
+fn render_subagents_tab(
+    locale: Locale,
+    settings: &AppSettings,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let mut list_card = settings_card(tokens).child(
+        Label::new(SharedString::from(format!(
+            "{} ({})",
+            t(locale, TextKey::SubagentsTab),
+            settings.custom_subagents.len()
+        )))
+        .id("subagents-list-heading")
+        .text_size(px(TEXT_UI_PX))
+        .text_color(tokens.text_primary),
+    );
+    if settings.custom_subagents.is_empty() {
+        list_card = list_card.child(
+            Label::new(t(locale, TextKey::SubagentEmptyState))
+                .id("subagents-empty")
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
+        );
+    } else {
+        for (idx, sub) in settings.custom_subagents.iter().enumerate() {
+            let del_actions = actions.clone();
+            let del_id = sub.id.clone();
+            let model_summary = match (&sub.model, &sub.fallback_model) {
+                (Some(m), Some(f)) => format!("{m} → {f}"),
+                (Some(m), None) => m.clone(),
+                (None, Some(f)) => format!("default → {f}"),
+                (None, None) => "inherit".to_string(),
+            };
+            list_card = list_card.child(
+                div()
+                    .id(SharedString::from(format!("subagent-card-{idx}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(10.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(tokens.surface_deep)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(Icons::bot(13.0, tokens.accent))
+                                    .child(
+                                        Label::new(SharedString::from(sub.name.clone()))
+                                            .id(SharedString::from(format!("subagent-name-{idx}")))
+                                            .text_size(px(TEXT_UI_PX))
+                                            .text_color(tokens.text_primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(PILL_RADIUS))
+                                            .bg(tokens.tile)
+                                            .child(
+                                                Label::new(SharedString::from(model_summary))
+                                                    .text_size(px(TEXT_MICRO_PX))
+                                                    .text_color(tokens.text_muted),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("subagent-del-{idx}")))
+                                    .icon(Icons::trash(12.0, tokens.status_error))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(t(locale, TextKey::DeleteLabel))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &del_actions.delete_subagent {
+                                            cb(del_id.clone(), window, cx);
+                                        }
+                                    }),
+                            ),
+                    )
+                    .children((!sub.description.is_empty()).then(|| {
+                        Label::new(SharedString::from(sub.description.clone()))
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_secondary)
+                    })),
+            );
+        }
+    }
+
+    let save_actions = actions.clone();
+    let create_card = settings_card(tokens)
+        .child(
+            Label::new(t(locale, TextKey::AddSubagent))
+                .id("subagent-add-heading")
+                .text_size(px(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(field(
+                    "subagent_new_name",
+                    t(locale, TextKey::SkillNameLabel),
+                    &inputs.subagent_name,
+                    tokens,
+                ))
+                .child(field(
+                    "subagent_new_desc",
+                    t(locale, TextKey::SkillDescLabel),
+                    &inputs.subagent_desc,
+                    tokens,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(field(
+                    "subagent_new_model",
+                    t(locale, TextKey::SubagentModelLabel),
+                    &inputs.subagent_model,
+                    tokens,
+                ))
+                .child(field(
+                    "subagent_new_fallback",
+                    t(locale, TextKey::SubagentFallbackLabel),
+                    &inputs.subagent_fallback,
+                    tokens,
+                )),
+        )
+        .child(textarea_field(
+            "subagent_new_prompt",
+            t(locale, TextKey::SkillBodyLabel),
+            &inputs.subagent_prompt,
+            90.0,
+            tokens,
+        ))
+        .child(
+            div().flex().flex_row().justify_end().child(
+                Button::new("subagent-save-btn")
+                    .label(t(locale, TextKey::AddSubagent))
+                    .small()
+                    .primary()
+                    .on_click(move |_, window, cx| call(&save_actions.save_subagent, window, cx)),
+            ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w_full()
+        .child(list_card)
         .child(create_card)
 }
 
@@ -2281,11 +2572,14 @@ fn render_shortcuts_tab(
         .child(list)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tools_tab(
     locale: Locale,
     computer_use: bool,
     tool_permissions: &std::collections::BTreeMap<String, ToolPermission>,
     subagent_depth: usize,
+    storage_stats: Option<&StorageStats>,
+    storage_cleanup_feedback: Option<&str>,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -2466,6 +2760,66 @@ fn render_tools_tab(
                 )
                 .child(depth_chips),
         )
+        .child({
+            let clear_actions = actions.clone();
+            let stats_line = match storage_stats {
+                Some(s) => {
+                    let size = if s.total_bytes >= 1024 * 1024 {
+                        format!("{:.1} MB", s.total_bytes as f64 / (1024.0 * 1024.0))
+                    } else {
+                        format!("{:.1} KB", s.total_bytes as f64 / 1024.0)
+                    };
+                    format!(
+                        "{} sessions ({} archived) · {size}",
+                        s.session_count, s.archived_count
+                    )
+                }
+                None => "—".to_string(),
+            };
+            let archived_count = storage_stats.map_or(0, |s| s.archived_count);
+            let can_clear = archived_count > 0 || storage_stats.is_none();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .p(px(12.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface_deep)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            Label::new(t(locale, TextKey::StorageCleanupTitle))
+                                .id("settings-storage-title")
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_primary),
+                        )
+                        .child(
+                            Label::new(SharedString::from(match storage_cleanup_feedback {
+                                Some(fb) => format!("{stats_line} · {fb}"),
+                                None => stats_line,
+                            }))
+                            .id("settings-storage-stats")
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                        ),
+                )
+                .child(
+                    Button::new("settings-clear-archived")
+                        .label(t(locale, TextKey::ClearArchivedButton))
+                        .small()
+                        .outline()
+                        .on_click(move |_, window, cx| {
+                            if can_clear {
+                                call(&clear_actions.clear_archived, window, cx);
+                            }
+                        }),
+                )
+        })
 }
 
 /// One pill-shaped choice in the Tools tab, mirroring the computer-use chips.

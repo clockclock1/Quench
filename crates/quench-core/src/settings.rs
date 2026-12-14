@@ -149,6 +149,27 @@ impl ProviderProfile {
     }
 }
 
+/// User-defined reusable subagent persona (role, prompt, model and fallback model).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSubagent {
+    /// Stable slug identifier (e.g. `reviewer`, `tester`).
+    pub id: String,
+    /// Display name shown in the UI.
+    pub name: String,
+    /// Short description of when to invoke this subagent.
+    #[serde(default)]
+    pub description: String,
+    /// Extra system instructions appended when running this subagent.
+    #[serde(default)]
+    pub system_prompt: String,
+    /// Optional preferred model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional fallback model when the primary model fails or is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_model: Option<String>,
+}
+
 /// Persisted user settings: provider profiles, UI preferences and agent defaults.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AppSettings {
@@ -209,6 +230,9 @@ pub struct AppSettings {
     /// User overrides for built-in shortcuts, keyed by command id, valued by keystroke.
     #[serde(default)]
     pub keybindings: std::collections::BTreeMap<String, String>,
+    /// User-defined subagent personas configurable in Settings -> Subagents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_subagents: Vec<CustomSubagent>,
 }
 
 impl fmt::Debug for AppSettings {
@@ -230,6 +254,7 @@ impl fmt::Debug for AppSettings {
             .field("max_subagent_depth", &self.max_subagent_depth)
             .field("tool_permissions", &self.tool_permissions)
             .field("keybindings", &self.keybindings)
+            .field("custom_subagents", &self.custom_subagents)
             .finish()
     }
 }
@@ -252,6 +277,7 @@ impl AppSettings {
             .with_max_subagent_depth(max_depth)
             .with_tool_permissions(self.tool_permissions.clone())
             .with_thinking_level(self.thinking_level)
+            .with_disabled_skills(self.disabled_skills.clone())
     }
 
     /// Returns the active profile when [`Self::active_profile_id`] resolves to one.
@@ -821,6 +847,14 @@ mod tests {
                 "search".to_string(),
                 "ctrl+f".to_string(),
             )]),
+            custom_subagents: vec![CustomSubagent {
+                id: "reviewer".to_string(),
+                name: "Code Reviewer".to_string(),
+                description: "Audits diffs for regressions".to_string(),
+                system_prompt: "Focus on edge cases and tests.".to_string(),
+                model: Some("claude-sonnet-4".to_string()),
+                fallback_model: Some("gpt-4o-mini".to_string()),
+            }],
         };
         store.save_settings(&settings).expect("save");
         assert!(store.path().exists());

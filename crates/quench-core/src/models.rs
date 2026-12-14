@@ -270,6 +270,150 @@ pub fn supports_reasoning(model: &str) -> bool {
     resolve(model).reasoning
 }
 
+/// Public list pricing of one model family, in USD per 1,000,000 tokens.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ModelPricing {
+    /// Input (prompt) price in USD per 1M tokens.
+    pub input_per_million_usd: f64,
+    /// Output (completion) price in USD per 1M tokens.
+    pub output_per_million_usd: f64,
+}
+
+impl ModelPricing {
+    /// Constructs a pricing entry in `const` context.
+    pub const fn new(input_per_million_usd: f64, output_per_million_usd: f64) -> Self {
+        Self {
+            input_per_million_usd,
+            output_per_million_usd,
+        }
+    }
+}
+
+/// Approximate public USD/1M-token pricing catalog keyed by canonical lowercase model family.
+pub static PRICING_CATALOG: &[(&str, ModelPricing)] = &[
+    // OpenAI
+    ("gpt-4o", ModelPricing::new(2.50, 10.00)),
+    ("gpt-4o-mini", ModelPricing::new(0.15, 0.60)),
+    ("gpt-4.1", ModelPricing::new(2.00, 8.00)),
+    ("gpt-4.1-mini", ModelPricing::new(0.40, 1.60)),
+    ("gpt-4.1-nano", ModelPricing::new(0.10, 0.40)),
+    ("o3", ModelPricing::new(2.00, 8.00)),
+    ("o3-mini", ModelPricing::new(1.10, 4.40)),
+    ("o4-mini", ModelPricing::new(1.10, 4.40)),
+    // Anthropic
+    ("claude-opus-4", ModelPricing::new(15.00, 75.00)),
+    ("claude-sonnet-4", ModelPricing::new(3.00, 15.00)),
+    ("claude-3-7-sonnet", ModelPricing::new(3.00, 15.00)),
+    ("claude-3-5-sonnet", ModelPricing::new(3.00, 15.00)),
+    ("claude-3-5-haiku", ModelPricing::new(0.80, 4.00)),
+    // DeepSeek
+    ("deepseek-chat", ModelPricing::new(0.27, 1.10)),
+    ("deepseek-reasoner", ModelPricing::new(0.55, 2.19)),
+    ("deepseek-flash", ModelPricing::new(0.14, 0.28)),
+    // Google
+    ("gemini-2.5-pro", ModelPricing::new(1.25, 10.00)),
+    ("gemini-2.5-flash", ModelPricing::new(0.30, 2.50)),
+    ("gemini-2.0-flash", ModelPricing::new(0.10, 0.40)),
+    // Qwen / Moonshot / Zhipu / xAI / Mistral
+    ("qwen-max", ModelPricing::new(1.60, 6.40)),
+    ("qwen2.5-coder", ModelPricing::new(0.20, 0.60)),
+    ("kimi-k2", ModelPricing::new(0.60, 2.50)),
+    ("glm-4.5", ModelPricing::new(0.60, 2.20)),
+    ("mistral-large", ModelPricing::new(2.00, 6.00)),
+    ("grok-3", ModelPricing::new(3.00, 15.00)),
+    ("grok-4", ModelPricing::new(3.00, 15.00)),
+];
+
+/// Looks up approximate pricing for `model` using the same prefix/suffix stripping rules as [`lookup`].
+pub fn pricing(model: &str) -> Option<ModelPricing> {
+    let candidate = model.trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    let views = [
+        candidate,
+        tail_after(candidate, ':'),
+        tail_after(candidate, '/'),
+    ];
+    for view in views {
+        for &(key, price) in PRICING_CATALOG {
+            if key.eq_ignore_ascii_case(view) {
+                return Some(price);
+            }
+        }
+    }
+    let mut best: Option<ModelPricing> = None;
+    let mut best_len = 0usize;
+    for view in views {
+        for &(key, price) in PRICING_CATALOG {
+            if key.len() > best_len && starts_with_ignore_ascii_case(view, key) {
+                best_len = key.len();
+                best = Some(price);
+            }
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    // Also match well-known model family names embedded after a custom gateway prefix (e.g. `fast-deepseek-flash`).
+    let lower = tail_after(candidate, '/').to_ascii_lowercase();
+    for &(key, price) in PRICING_CATALOG {
+        if key.len() > best_len && lower.contains(key) {
+            best_len = key.len();
+            best = Some(price);
+        }
+    }
+    best
+}
+
+/// Estimates total USD cost for `prompt_tokens` and `completion_tokens` on `model`.
+pub fn estimate_cost_usd(model: &str, prompt_tokens: u64, completion_tokens: u64) -> Option<f64> {
+    let p = pricing(model)?;
+    let input = (prompt_tokens as f64 / 1_000_000.0) * p.input_per_million_usd;
+    let output = (completion_tokens as f64 / 1_000_000.0) * p.output_per_million_usd;
+    Some(input + output)
+}
+
+/// Formats a USD cost compactly for UI badges (`<$0.001`, `$0.0042`, `$1.25`).
+pub fn format_cost_usd(usd: f64) -> String {
+    if !usd.is_finite() || usd <= 0.0 {
+        return "$0.00".to_string();
+    }
+    if usd < 0.0001 {
+        return "<$0.0001".to_string();
+    }
+    if usd < 0.01 {
+        return format!("${usd:.4}");
+    }
+    if usd < 1.0 {
+        return format!("${usd:.3}");
+    }
+    format!("${usd:.2}")
+}
+
+#[cfg(test)]
+mod pricing_tests {
+    use super::*;
+
+    #[test]
+    fn pricing_matches_exact_prefixed_and_gateway_models() {
+        assert!(pricing("claude-sonnet-4-20250514").is_some());
+        assert!(pricing("openrouter/openai/gpt-4o-mini").is_some());
+        assert!(pricing("group/fast-deepseek-flash").is_some());
+        assert!(pricing("totally-unknown-custom-model-xyz").is_none());
+    }
+
+    #[test]
+    fn estimate_and_format_cost_usd() {
+        let usd = estimate_cost_usd("claude-sonnet-4", 1_000_000, 1_000_000).unwrap();
+        assert!((usd - 18.0).abs() < 1e-6);
+        assert_eq!(format_cost_usd(usd), "$18.00");
+        assert_eq!(format_cost_usd(0.00001), "<$0.0001");
+        assert_eq!(format_cost_usd(0.0042), "$0.0042");
+        assert_eq!(format_cost_usd(0.125), "$0.125");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

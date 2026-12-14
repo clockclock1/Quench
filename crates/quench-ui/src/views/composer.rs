@@ -243,6 +243,8 @@ pub struct ComposerProps<'a> {
     pub model_menu_open: bool,
     /// Approximate decoded size of the staged images, shown in the chip tooltip.
     pub image_bytes: usize,
+    /// First staged image data URL, decoded into a real thumbnail inside the composer chip.
+    pub image_preview_url: Option<&'a str>,
     pub attachments: &'a [String],
     /// Number of inline vision images staged for the next message.
     pub image_count: usize,
@@ -356,6 +358,7 @@ fn render_capsule(
         attachments,
         image_count,
         image_bytes,
+        image_preview_url,
         queued_prompts,
         mention_query,
         mention_candidates,
@@ -1357,6 +1360,7 @@ fn render_capsule(
     let image_chip = (image_count > 0).then(|| {
         let preview_ref = actions.clone();
         let clear_ref = actions.clone();
+        let thumb = image_preview_url.and_then(crate::views::gpui_image_from_data_url);
         div()
             .id("composer-image-chip-row")
             .flex()
@@ -1373,7 +1377,7 @@ fn render_capsule(
                         t(locale, TextKey::ImagePreviewTitle),
                         crate::attachments::image_size_label(image_bytes)
                     )))
-                    .px(px(7.0))
+                    .px(px(6.0))
                     .rounded(px(PILL_RADIUS))
                     .on_click(move |_, window, cx| call(&preview_ref.preview_image, window, cx))
                     .child(
@@ -1382,7 +1386,14 @@ fn render_capsule(
                             .flex_row()
                             .items_center()
                             .gap(px(5.0))
-                            .child(Icons::paperclip(11.0, tokens.accent))
+                            .child(match thumb {
+                                Some(img) => gpui_kit::img(img)
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded(px(3.0))
+                                    .into_any_element(),
+                                None => Icons::paperclip(11.0, tokens.accent).into_any_element(),
+                            })
                             .child(
                                 Label::new(SharedString::from(format!(
                                     "{image_count} {}",

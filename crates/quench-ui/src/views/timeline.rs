@@ -249,9 +249,12 @@ type ToggleGroupFn = std::rc::Rc<dyn Fn(ItemId, bool, bool, &mut Window, &mut Ap
 type CopyFn = std::rc::Rc<dyn Fn(String, &mut App)>;
 type OpenFn = std::rc::Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
 type CodeCopyFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
+type MermaidPreviewFn = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
+type InspectSubagentFn = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
 struct TimelineRenderCtx<'a> {
     locale: Locale,
+    model_name: &'a str,
     font_scale: FontScale,
     show_thinking: bool,
     turn_action: &'a TurnFn,
@@ -261,6 +264,8 @@ struct TimelineRenderCtx<'a> {
     copy: &'a CopyFn,
     open: &'a OpenFn,
     on_code_copied: &'a CodeCopyFn,
+    on_preview_mermaid: &'a MermaidPreviewFn,
+    on_inspect_subagent: &'a InspectSubagentFn,
     copied_code_key: Option<&'a str>,
     expanded_groups: &'a HashSet<ItemId>,
     collapsed_groups: &'a HashSet<ItemId>,
@@ -284,6 +289,7 @@ impl TimelineRenderCtx<'_> {
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     locale: Locale,
+    model_name: String,
     font_scale: FontScale,
     show_thinking: bool,
     items: &[TimelineItem],
@@ -297,6 +303,8 @@ pub fn render(
     on_toggle_group: impl Fn(ItemId, bool, bool, &mut Window, &mut App) + 'static,
     on_copy: impl Fn(String, &mut App) + 'static,
     on_code_copied: impl Fn(String, &mut App) + Send + Sync + 'static,
+    on_preview_mermaid: impl Fn(String, &mut Window, &mut App) + Send + Sync + 'static,
+    on_inspect_subagent: impl Fn(&mut Window, &mut App) + 'static,
     on_open: impl Fn(String, Option<u32>, &mut Window, &mut App) + 'static,
     tokens: &ThemeTokens,
     gpui_theme: &Theme,
@@ -311,6 +319,8 @@ pub fn render(
     let copy: CopyFn = std::rc::Rc::new(on_copy);
     let open: OpenFn = std::rc::Rc::new(on_open);
     let code_copied: CodeCopyFn = Arc::new(on_code_copied);
+    let preview_mermaid: MermaidPreviewFn = Arc::new(on_preview_mermaid);
+    let inspect_subagent: InspectSubagentFn = std::rc::Rc::new(on_inspect_subagent);
     let tokens = tokens.clone();
     let gpui_theme = gpui_theme.clone();
 
@@ -333,6 +343,7 @@ pub fn render(
                     turn_action: &turn_action,
                     turn: if busy { None } else { turn },
                     locale,
+                    model_name: &model_name,
                     font_scale,
                     show_thinking,
                     toggle: &toggle,
@@ -340,6 +351,8 @@ pub fn render(
                     copy: &copy,
                     open: &open,
                     on_code_copied: &code_copied,
+                    on_preview_mermaid: &preview_mermaid,
+                    on_inspect_subagent: &inspect_subagent,
                     copied_code_key: copied_code_key.as_deref(),
                     expanded_groups: &expanded_groups,
                     collapsed_groups: &collapsed_groups,
@@ -934,6 +947,7 @@ fn render_item(
                 block
             });
 
+            let on_preview_mermaid = ctx.on_preview_mermaid.clone();
             let mut view = TextView::markdown(
                 ElementId::Name(format!("assistant-{id}").into()),
                 text.clone(),
@@ -945,7 +959,10 @@ fn render_item(
                     .lang()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| SharedString::from("code"));
+                let is_mermaid = lang.trim().eq_ignore_ascii_case("mermaid");
                 let snippet = code_block.code().to_string();
+                let mermaid_src = snippet.clone();
+                let preview_cb = on_preview_mermaid.clone();
                 let block_key = format!("code-{id}-{}", snippet.len());
                 let is_copied = copied_code_key.as_deref() == Some(block_key.as_str());
                 let notify_copy = on_code_copied.clone();
@@ -967,6 +984,18 @@ fn render_item(
                             .text_size(px(TEXT_MICRO_PX))
                             .text_color(text_muted),
                     )
+                    .children(is_mermaid.then(|| {
+                        let key_preview = block_key.clone();
+                        Button::new(SharedString::from(format!("mermaid-{key_preview}")))
+                            .icon(Icons::globe(11.0, accent))
+                            .label(i18n::t(locale, TextKey::PreviewMermaid))
+                            .small()
+                            .ghost()
+                            .text_color(accent)
+                            .on_click(move |_, window, cx| {
+                                preview_cb(mermaid_src.clone(), window, cx);
+                            })
+                    }))
                     .child(
                         Button::new(SharedString::from(format!("copy-{block_key}")))
                             .icon(if is_copied {
@@ -1015,7 +1044,8 @@ fn render_item(
                     ),
                 );
             } else if !value.trim().is_empty() {
-                let turn_capsule = format_turn_stats(elapsed_ms, turn_tokens);
+                let turn_capsule =
+                    format_turn_stats_with_cost(ctx.model_name, elapsed_ms, turn_tokens);
                 body = body.child(
                     div()
                         .flex()
@@ -1212,6 +1242,8 @@ fn render_tool_step(
     let card_id = call_id.clone();
     let hover_bg = tokens.tile_hover;
 
+    let is_subagent = tool_name == "task";
+    let inspect_cb = ctx.on_inspect_subagent.clone();
     let step_bar = div()
         .id(SharedString::from(format!("step-{call_id}")))
         .flex()
@@ -1223,6 +1255,17 @@ fn render_tool_step(
         .h(px(TOOL_ROW_HEIGHT))
         .px(px(8.0))
         .rounded(px(STEP_RADIUS))
+        .bg(if is_subagent {
+            tokens.tile
+        } else {
+            tokens.canvas.opacity(0.0)
+        })
+        .border_1()
+        .border_color(if is_subagent {
+            tokens.border_subtle
+        } else {
+            tokens.canvas.opacity(0.0)
+        })
         .cursor_pointer()
         .hover(move |style| style.bg(hover_bg))
         .on_click(move |_, window, cx| toggle(index, window, cx))
@@ -1234,12 +1277,20 @@ fn render_tool_step(
                 .gap(px(8.0))
                 .flex_1()
                 .min_w(px(0.0))
-                .child(tool_status_icon(status, tokens))
+                .child(if is_subagent {
+                    Icons::bot(14.0, tokens.accent).into_any_element()
+                } else {
+                    tool_status_icon(status, tokens).into_any_element()
+                })
                 .child(
                     Label::new(verb)
                         .id(SharedString::from(format!("tool-verb-{card_id}")))
                         .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_primary),
+                        .text_color(if is_subagent {
+                            tokens.accent
+                        } else {
+                            tokens.text_primary
+                        }),
                 )
                 .child(
                     div().flex_1().min_w(px(0.0)).overflow_hidden().child(
@@ -1260,6 +1311,19 @@ fn render_tool_step(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
+                .children(is_subagent.then(|| {
+                    let inspect = inspect_cb.clone();
+                    let button_id = SharedString::from(format!("inspect-sub-{card_id}"));
+                    Button::new(button_id)
+                        .label(i18n::t(locale, TextKey::InspectWorkerLabel))
+                        .xsmall()
+                        .ghost()
+                        .text_color(tokens.accent)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            inspect(window, cx);
+                        })
+                }))
                 .children(open_target.map(|(path, line)| {
                     let open = open.clone();
                     let button_id = SharedString::from(format!("open-{card_id}"));
@@ -1478,6 +1542,15 @@ pub fn format_turn_stats(
     elapsed_ms: Option<u128>,
     turn_tokens: Option<(u32, u32)>,
 ) -> Option<String> {
+    format_turn_stats_with_cost("", elapsed_ms, turn_tokens)
+}
+
+/// Formats a completed turn's elapsed duration, token count, and estimated USD cost.
+pub fn format_turn_stats_with_cost(
+    model_name: &str,
+    elapsed_ms: Option<u128>,
+    turn_tokens: Option<(u32, u32)>,
+) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(ms) = elapsed_ms {
         let dur = format_duration(Some(ms));
@@ -1491,6 +1564,12 @@ pub fn format_turn_stats(
             parts.push(format!("{:.1}k tok", total as f64 / 1_000.0));
         } else if total > 0 {
             parts.push(format!("{total} tok"));
+        }
+        if !model_name.is_empty()
+            && let Some(usd) =
+                quench_core::estimate_cost_usd(model_name, u64::from(prompt), u64::from(completion))
+        {
+            parts.push(quench_core::format_cost_usd(usd));
         }
     }
     if parts.is_empty() {

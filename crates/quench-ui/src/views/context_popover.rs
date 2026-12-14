@@ -11,7 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::{
     App, InteractiveElement as _, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, Window, div, px,
+    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::i18n::{Locale, TextKey, t};
@@ -34,6 +34,7 @@ pub struct ContextPopoverActions {
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     locale: Locale,
+    model_name: &str,
     usage: TokenUsage,
     context_tokens_used: u64,
     context_window_tokens: u32,
@@ -44,6 +45,8 @@ pub fn render(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let actions = Rc::new(actions);
+    let est_cost = quench_core::estimate_cost_usd(model_name, usage.prompt, usage.completion)
+        .map(quench_core::format_cost_usd);
     let pct = (context_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
     let fill_color = if context_ratio >= auto_compact_ratio {
         tokens.status_approval
@@ -176,7 +179,15 @@ pub fn render(
                             t(locale, TextKey::ContextAutoCompactTrigger),
                             format!("{compact_pct}%"),
                             tokens,
-                        )),
+                        ))
+                        .when_some(est_cost, |el, cost| {
+                            el.child(metric_row(
+                                "cost",
+                                t(locale, TextKey::EstimatedCostLabel),
+                                cost,
+                                tokens,
+                            ))
+                        }),
                 )
                 .child(
                     Button::new("ctx-popover-compact")
