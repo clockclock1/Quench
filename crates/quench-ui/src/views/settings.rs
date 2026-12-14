@@ -20,6 +20,8 @@ use quench_core::{
     ProviderKind, ProviderProfile, ToolPermission,
 };
 
+use crate::bridge::SkillSummary;
+
 use crate::i18n::{
     ALL_LOCALES, LanguageSetting, Locale, TextKey, detect_system_locale, fmt_active_budget,
     fmt_follow_system, t,
@@ -75,6 +77,18 @@ pub struct SettingsInputs {
     pub headers: Entity<TextareaState>,
     /// MCP servers as JSON, in the shape `parse_server_configs` accepts (multiline textarea).
     pub mcp_servers: Entity<TextareaState>,
+    /// Visual MCP form: new server name.
+    pub mcp_name: Entity<InputState>,
+    /// Visual MCP form: stdio command or HTTP URL.
+    pub mcp_target: Entity<InputState>,
+    /// Visual MCP form: space-separated arguments for stdio servers.
+    pub mcp_args: Entity<InputState>,
+    /// Skills tab creator: skill display name.
+    pub skill_name: Entity<InputState>,
+    /// Skills tab creator: short one-line description.
+    pub skill_desc: Entity<InputState>,
+    /// Skills tab creator: Markdown instruction body.
+    pub skill_body: Entity<TextareaState>,
     /// Command id of the shortcut currently being recorded, if any.
     pub recording_shortcut: Option<String>,
 }
@@ -127,6 +141,18 @@ impl SettingsInputs {
             }),
             headers: cx
                 .new(|cx| TextareaState::new(window, cx).placeholder("X-Custom-Header: value")),
+            mcp_name: cx.new(|cx| InputState::new(window, cx).placeholder("filesystem")),
+            mcp_target: cx.new(|cx| InputState::new(window, cx).placeholder("npx or https://...")),
+            mcp_args: cx
+                .new(|cx| InputState::new(window, cx).placeholder("-y @modelcontextprotocol/...")),
+            skill_name: cx.new(|cx| InputState::new(window, cx).placeholder("Code Review")),
+            skill_desc: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Checklist for reviewing changes")
+            }),
+            skill_body: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("Write reusable Markdown instructions...")
+            }),
             recording_shortcut: None,
         }
     }
@@ -332,6 +358,24 @@ pub struct SettingsActions {
     pub save: Option<Handler>,
     /// Probes the profile on screen.
     pub test: Option<Handler>,
+    /// Fetches live model IDs from `GET <api_base>/models`.
+    pub fetch_models: Option<Handler>,
+    /// Applies one fetched model ID to the current model input & profile.
+    pub pick_fetched_model: Option<ProfileHandler>,
+    /// Toggles showing collapsible thinking blocks in the timeline.
+    pub set_show_thinking: Option<BoolHandler>,
+    /// Adds one MCP server from the visual MCP form.
+    pub add_mcp_server: Option<Handler>,
+    /// Removes one MCP server by name.
+    pub remove_mcp_server: Option<ProfileHandler>,
+    /// Toggles the raw JSON disclosure inside the MCP tab.
+    pub toggle_mcp_raw_json: Option<Handler>,
+    /// Toggles whether a skill id is enabled.
+    pub toggle_skill: Option<ProfileHandler>,
+    /// Saves a new workspace skill from the Skills tab form.
+    pub save_skill: Option<Handler>,
+    /// Reloads discovered skills from disk.
+    pub refresh_skills: Option<Handler>,
     /// Makes the edited profile the active one.
     pub activate: Option<Handler>,
     /// Selects a profile to edit.
@@ -365,6 +409,8 @@ pub fn editing_profile(settings: &AppSettings, id: Option<&str>) -> Option<Provi
 fn tab_icon(tab: SettingsTab, size: f32, color: Hsla) -> gpui_kit::component::Icon {
     match tab {
         SettingsTab::Providers => Icons::cpu(size, color),
+        SettingsTab::Mcp => Icons::layers(size, color),
+        SettingsTab::Skills => Icons::book_open(size, color),
         SettingsTab::Appearance => Icons::palette(size, color),
         SettingsTab::Editor => Icons::square_terminal(size, color),
         SettingsTab::Shortcuts => Icons::command(size, color),
@@ -375,6 +421,8 @@ fn tab_icon(tab: SettingsTab, size: f32, color: Hsla) -> gpui_kit::component::Ic
 fn tab_label(locale: Locale, tab: SettingsTab) -> &'static str {
     match tab {
         SettingsTab::Providers => t(locale, TextKey::TabProviders),
+        SettingsTab::Mcp => t(locale, TextKey::McpTab),
+        SettingsTab::Skills => t(locale, TextKey::SkillsTab),
         SettingsTab::Appearance => t(locale, TextKey::TabAppearance),
         SettingsTab::Editor => t(locale, TextKey::TabEditor),
         SettingsTab::Shortcuts => t(locale, TextKey::TabShortcuts),
@@ -419,8 +467,16 @@ pub fn render(
     theme_mode: UiThemeMode,
     language_setting: LanguageSetting,
     font_scale: FontScale,
+    show_thinking: bool,
     computer_use: bool,
     connection: &ConnectionTestState,
+    fetching_models: bool,
+    fetched_models_error: Option<&str>,
+    mcp_connected_tools: usize,
+    mcp_failures: &[(String, String)],
+    mcp_raw_json_open: bool,
+    discovered_skills: &[SkillSummary],
+    skill_save_feedback: Option<&(bool, String)>,
     context_window_tokens: u32,
     auto_compact_ratio: f32,
     inputs: &SettingsInputs,
@@ -436,6 +492,8 @@ pub fn render(
 
     let nav_tabs = [
         SettingsTab::Providers,
+        SettingsTab::Mcp,
+        SettingsTab::Skills,
         SettingsTab::Appearance,
         SettingsTab::Editor,
         SettingsTab::Shortcuts,
@@ -516,8 +574,31 @@ pub fn render(
             settings,
             editing_profile_id,
             onboarding,
+            fetching_models,
+            fetched_models_error,
             context_window_tokens,
             auto_compact_ratio,
+            inputs,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
+        SettingsTab::Mcp => render_mcp_tab(
+            locale,
+            settings,
+            mcp_connected_tools,
+            mcp_failures,
+            mcp_raw_json_open,
+            inputs,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
+        SettingsTab::Skills => render_skills_tab(
+            locale,
+            settings,
+            discovered_skills,
+            skill_save_feedback,
             inputs,
             &actions,
             tokens,
@@ -528,6 +609,7 @@ pub fn render(
             theme_mode,
             language_setting,
             font_scale,
+            show_thinking,
             &actions,
             tokens,
         )
@@ -809,6 +891,8 @@ fn render_providers_tab(
     settings: &AppSettings,
     editing_profile_id: Option<&str>,
     onboarding: bool,
+    fetching_models: bool,
+    fetched_models_error: Option<&str>,
     context_window_tokens: u32,
     auto_compact_ratio: f32,
     inputs: &SettingsInputs,
@@ -948,6 +1032,104 @@ fn render_providers_tab(
                             tokens,
                         )),
                 )
+                .child({
+                    let fetched_models = editing_profile(settings, editing_profile_id)
+                        .map(|p| p.available_models)
+                        .unwrap_or_default();
+                    let fetch_actions = actions.clone();
+                    let mut models_box = div().flex().flex_col().gap(px(6.0)).w_full().child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                Label::new(t(locale, TextKey::ProviderModelsLabel))
+                                    .id("settings-models-heading")
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted),
+                            )
+                            .child(
+                                Button::new("settings-fetch-models")
+                                    .icon(Icons::refresh(11.0, tokens.text_secondary))
+                                    .label(if fetching_models {
+                                        t(locale, TextKey::FetchingModels)
+                                    } else {
+                                        t(locale, TextKey::FetchModels)
+                                    })
+                                    .xsmall()
+                                    .outline()
+                                    .on_click(move |_, window, cx| {
+                                        call(&fetch_actions.fetch_models, window, cx)
+                                    }),
+                            ),
+                    );
+                    if let Some(err) = fetched_models_error {
+                        models_box = models_box.child(
+                            Label::new(SharedString::from(err.to_string()))
+                                .id("settings-fetch-models-err")
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.status_error),
+                        );
+                    }
+                    if !fetched_models.is_empty() {
+                        let current_model = editing_profile(settings, editing_profile_id)
+                            .map(|p| p.model)
+                            .unwrap_or_default();
+                        let mut chips = div()
+                            .id("settings-fetched-models")
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .max_h(px(110.0))
+                            .overflow_y_scroll();
+                        for (idx, model_id) in fetched_models.iter().take(40).enumerate() {
+                            let is_active = model_id == &current_model;
+                            let picked = model_id.clone();
+                            let pick_actions = actions.clone();
+                            let hover_bg = tokens.tile_hover;
+                            chips = chips.child(
+                                div()
+                                    .id(SharedString::from(format!("fetched-model-{idx}")))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(PILL_RADIUS))
+                                    .bg(if is_active {
+                                        tokens.active
+                                    } else {
+                                        tokens.surface_deep
+                                    })
+                                    .border_1()
+                                    .border_color(if is_active {
+                                        tokens.accent
+                                    } else {
+                                        tokens.border_subtle
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &pick_actions.pick_fetched_model {
+                                            cb(picked.clone(), window, cx);
+                                        }
+                                    })
+                                    .child(
+                                        Label::new(SharedString::from(model_id.clone()))
+                                            .id(SharedString::from(format!("fetched-m-lbl-{idx}")))
+                                            .text_size(px(TEXT_MICRO_PX))
+                                            .text_color(if is_active {
+                                                tokens.text_primary
+                                            } else {
+                                                tokens.text_secondary
+                                            }),
+                                    ),
+                            );
+                        }
+                        models_box = models_box.child(chips);
+                    }
+                    models_box
+                })
                 .child(div().flex().flex_row().w_full().child(field(
                     "api_base",
                     t(locale, TextKey::ApiBaseUrlLabel),
@@ -1073,11 +1255,458 @@ fn render_providers_tab(
         }))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_mcp_tab(
+    locale: Locale,
+    settings: &AppSettings,
+    connected_tools: usize,
+    failures: &[(String, String)],
+    raw_json_open: bool,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let mut server_list = settings_card(tokens).child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                Label::new(t(locale, TextKey::McpTab))
+                    .id("mcp-list-heading")
+                    .text_size(px(TEXT_UI_PX))
+                    .text_color(tokens.text_primary),
+            )
+            .child(
+                Label::new(SharedString::from(format!(
+                    "{} · {} tools",
+                    settings.mcp_servers.len(),
+                    connected_tools
+                )))
+                .id("mcp-tools-badge")
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(if connected_tools > 0 {
+                    tokens.status_ok
+                } else {
+                    tokens.text_muted
+                }),
+            ),
+    );
+
+    if settings.mcp_servers.is_empty() {
+        server_list = server_list.child(
+            Label::new(t(locale, TextKey::McpEmptyState))
+                .id("mcp-empty-label")
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
+        );
+    } else {
+        for (idx, server) in settings.mcp_servers.iter().enumerate() {
+            let name = server.name.clone();
+            let transport_badge = if server.url.is_some() {
+                "HTTP"
+            } else {
+                "stdio"
+            };
+            let target_summary = server.url.clone().unwrap_or_else(|| {
+                if server.args.is_empty() {
+                    server.command.clone()
+                } else {
+                    format!("{} {}", server.command, server.args.join(" "))
+                }
+            });
+            let fail_msg = failures
+                .iter()
+                .find(|(n, _)| n == &server.name)
+                .map(|(_, err)| err.clone());
+            let remove_actions = actions.clone();
+            let remove_name = name.clone();
+            server_list = server_list.child(
+                div()
+                    .id(SharedString::from(format!("mcp-server-card-{idx}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(10.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(tokens.surface_deep)
+                    .border_1()
+                    .border_color(if fail_msg.is_some() {
+                        tokens.status_error.opacity(0.6)
+                    } else {
+                        tokens.border_subtle
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(div().size(px(7.0)).rounded_full().bg(
+                                        if fail_msg.is_some() {
+                                            tokens.status_error
+                                        } else {
+                                            tokens.status_ok
+                                        },
+                                    ))
+                                    .child(
+                                        Label::new(SharedString::from(name))
+                                            .id(SharedString::from(format!("mcp-name-{idx}")))
+                                            .text_size(px(TEXT_UI_PX))
+                                            .text_color(tokens.text_primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(PILL_RADIUS))
+                                            .bg(tokens.tile)
+                                            .child(
+                                                Label::new(transport_badge)
+                                                    .text_size(px(TEXT_MICRO_PX))
+                                                    .text_color(tokens.text_muted),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("mcp-del-{idx}")))
+                                    .icon(Icons::trash(12.0, tokens.status_error))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(t(locale, TextKey::Delete))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &remove_actions.remove_mcp_server {
+                                            cb(remove_name.clone(), window, cx);
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Label::new(SharedString::from(target_summary))
+                            .id(SharedString::from(format!("mcp-cmd-{idx}")))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_secondary),
+                    )
+                    .children(fail_msg.map(|err| {
+                        Label::new(SharedString::from(err))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.status_error)
+                    })),
+            );
+        }
+    }
+
+    let add_actions = actions.clone();
+    let add_card = settings_card(tokens)
+        .child(
+            Label::new(t(locale, TextKey::AddMcpServer))
+                .id("mcp-add-heading")
+                .text_size(px(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(field(
+                    "mcp_new_name",
+                    t(locale, TextKey::McpNameLabel),
+                    &inputs.mcp_name,
+                    tokens,
+                ))
+                .child(field(
+                    "mcp_new_target",
+                    t(locale, TextKey::McpCommandOrUrlLabel),
+                    &inputs.mcp_target,
+                    tokens,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(px(10.0))
+                .child(field(
+                    "mcp_new_args",
+                    t(locale, TextKey::McpArgsLabel),
+                    &inputs.mcp_args,
+                    tokens,
+                ))
+                .child(
+                    Button::new("mcp-add-submit")
+                        .icon(Icons::plus(12.0, tokens.accent_fg))
+                        .label(t(locale, TextKey::AddMcpServer))
+                        .small()
+                        .primary()
+                        .on_click(move |_, window, cx| {
+                            call(&add_actions.add_mcp_server, window, cx)
+                        }),
+                ),
+        );
+
+    let raw_toggle_actions = actions.clone();
+    let raw_save_actions = actions.clone();
+    let mut raw_section = div().flex().flex_col().gap(px(8.0)).w_full().child(
+        Button::new("mcp-toggle-raw-json")
+            .ghost()
+            .small()
+            .icon(if raw_json_open {
+                Icons::chevron_down(12.0, tokens.text_muted)
+            } else {
+                Icons::chevron_right(12.0, tokens.text_muted)
+            })
+            .label(t(locale, TextKey::McpRawJsonToggle))
+            .on_click(move |_, window, cx| {
+                call(&raw_toggle_actions.toggle_mcp_raw_json, window, cx)
+            }),
+    );
+    if raw_json_open {
+        raw_section = raw_section.child(
+            settings_card(tokens)
+                .child(textarea_field(
+                    "mcp_servers_raw",
+                    t(locale, TextKey::McpServersLabel),
+                    &inputs.mcp_servers,
+                    120.0,
+                    tokens,
+                ))
+                .child(
+                    div().flex().flex_row().justify_end().child(
+                        Button::new("mcp-save-raw")
+                            .label(t(locale, TextKey::SaveAndApply))
+                            .small()
+                            .primary()
+                            .on_click(move |_, window, cx| {
+                                call(&raw_save_actions.save, window, cx)
+                            }),
+                    ),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w_full()
+        .child(server_list)
+        .child(add_card)
+        .child(raw_section)
+}
+
+fn render_skills_tab(
+    locale: Locale,
+    settings: &AppSettings,
+    skills: &[SkillSummary],
+    feedback: Option<&(bool, String)>,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let refresh_actions = actions.clone();
+    let mut catalog = settings_card(tokens).child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                Label::new(SharedString::from(format!(
+                    "{} ({})",
+                    t(locale, TextKey::SkillsTab),
+                    skills.len()
+                )))
+                .id("skills-list-heading")
+                .text_size(px(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+            )
+            .child(
+                Button::new("skills-refresh")
+                    .icon(Icons::refresh(12.0, tokens.text_secondary))
+                    .xsmall()
+                    .ghost()
+                    .tooltip(t(locale, TextKey::RefreshTip))
+                    .on_click(move |_, window, cx| {
+                        call(&refresh_actions.refresh_skills, window, cx)
+                    }),
+            ),
+    );
+
+    if skills.is_empty() {
+        catalog = catalog.child(
+            Label::new(t(locale, TextKey::SkillsEmptyState))
+                .id("skills-empty-label")
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
+        );
+    } else {
+        for (idx, skill) in skills.iter().enumerate() {
+            let enabled = !settings.disabled_skills.iter().any(|id| id == &skill.id);
+            let toggle_actions = actions.clone();
+            let toggle_id = skill.id.clone();
+            let source_label = skill.source.as_str();
+            catalog = catalog.child(
+                div()
+                    .id(SharedString::from(format!("skill-card-{idx}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(10.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(tokens.surface_deep)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .opacity(if enabled { 1.0 } else { 0.6 })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(Icons::book_open(13.0, tokens.accent))
+                                    .child(
+                                        Label::new(SharedString::from(skill.name.clone()))
+                                            .id(SharedString::from(format!("skill-name-{idx}")))
+                                            .text_size(px(TEXT_UI_PX))
+                                            .text_color(tokens.text_primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(PILL_RADIUS))
+                                            .bg(tokens.tile)
+                                            .child(
+                                                Label::new(SharedString::from(format!(
+                                                    "{source_label} · {}",
+                                                    skill.plugin
+                                                )))
+                                                .text_size(px(TEXT_MICRO_PX))
+                                                .text_color(tokens.text_muted),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("skill-toggle-{idx}")))
+                                    .label(if enabled {
+                                        t(locale, TextKey::EnabledLabel)
+                                    } else {
+                                        t(locale, TextKey::DisabledLabel)
+                                    })
+                                    .xsmall()
+                                    .outline()
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &toggle_actions.toggle_skill {
+                                            cb(toggle_id.clone(), window, cx);
+                                        }
+                                    }),
+                            ),
+                    )
+                    .children((!skill.description.is_empty()).then(|| {
+                        Label::new(SharedString::from(skill.description.clone()))
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_secondary)
+                    })),
+            );
+        }
+    }
+
+    let save_actions = actions.clone();
+    let mut create_card = settings_card(tokens)
+        .child(
+            Label::new(t(locale, TextKey::CreateSkillTitle))
+                .id("skills-create-heading")
+                .text_size(px(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(field(
+                    "skill_new_name",
+                    t(locale, TextKey::SkillNameLabel),
+                    &inputs.skill_name,
+                    tokens,
+                ))
+                .child(field(
+                    "skill_new_desc",
+                    t(locale, TextKey::SkillDescLabel),
+                    &inputs.skill_desc,
+                    tokens,
+                )),
+        )
+        .child(textarea_field(
+            "skill_new_body",
+            t(locale, TextKey::SkillBodyLabel),
+            &inputs.skill_body,
+            100.0,
+            tokens,
+        ));
+    if let Some((ok, msg)) = feedback {
+        create_card = create_card.child(
+            Label::new(SharedString::from(msg.clone()))
+                .id("skill-save-feedback")
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(if *ok {
+                    tokens.status_ok
+                } else {
+                    tokens.status_error
+                }),
+        );
+    }
+    create_card = create_card.child(
+        div().flex().flex_row().justify_end().child(
+            Button::new("skill-save-btn")
+                .label(t(locale, TextKey::SaveSkill))
+                .small()
+                .primary()
+                .on_click(move |_, window, cx| call(&save_actions.save_skill, window, cx)),
+        ),
+    );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w_full()
+        .child(catalog)
+        .child(create_card)
+}
+
 fn render_appearance_tab(
     locale: Locale,
     theme_mode: UiThemeMode,
     language_setting: LanguageSetting,
     font_scale: FontScale,
+    show_thinking: bool,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -1425,6 +2054,53 @@ fn render_appearance_tab(
                 )
                 .child(font_chips),
         )
+        .child({
+            let toggle_actions = actions.clone();
+            let next = !show_thinking;
+            settings_card(tokens).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                Label::new(t(locale, TextKey::ShowThinkingLabel))
+                                    .id("settings-show-thinking-label")
+                                    .text_size(px(TEXT_UI_PX))
+                                    .text_color(tokens.text_primary),
+                            )
+                            .child(
+                                Label::new(t(locale, TextKey::ShowThinkingDesc))
+                                    .id("settings-show-thinking-desc")
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted),
+                            ),
+                    )
+                    .child(
+                        Button::new("settings-toggle-show-thinking")
+                            .label(if show_thinking {
+                                t(locale, TextKey::EnabledLabel)
+                            } else {
+                                t(locale, TextKey::DisabledLabel)
+                            })
+                            .small()
+                            .outline()
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &toggle_actions.set_show_thinking {
+                                    cb(next, window, cx);
+                                }
+                            }),
+                    ),
+            )
+        })
 }
 
 fn render_editor_tab(
@@ -1925,6 +2601,7 @@ mod tests {
             supports_vision: true,
             supports_tools: true,
             supports_reasoning: false,
+            available_models: Vec::new(),
         }
     }
 

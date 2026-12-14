@@ -458,6 +458,9 @@ pub fn build_body(request: &LlmRequest) -> Value {
         "stream": true,
         "stream_options": { "include_usage": true },
     });
+    if let Some(effort) = request.thinking_level.openai_effort() {
+        body["reasoning_effort"] = Value::String(effort.to_string());
+    }
     if !request.tools.is_empty() {
         let tools: Vec<Value> = request
             .tools

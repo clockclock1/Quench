@@ -164,17 +164,24 @@ fn section_header(label: &'static str, tokens: &ThemeTokens) -> impl IntoElement
 }
 
 #[derive(Clone)]
-struct ProjectDrag(PathBuf);
+struct ProjectDrag {
+    path: PathBuf,
+    bg: Hsla,
+    fg: Hsla,
+    border: Hsla,
+}
 impl gpui_kit::Render for ProjectDrag {
     fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
         div()
             .px(px(10.))
             .py(px(5.))
             .rounded(px(8.))
-            .bg(gpui_kit::rgb(0x303437))
-            .text_color(gpui_kit::rgb(0xffffff))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .text_color(self.fg)
             .child(
-                self.0
+                self.path
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
@@ -218,11 +225,19 @@ fn workspace_header(
         .cursor_pointer()
         .group("project-heading")
         .hover(move |s| s.bg(hover))
-        .on_drag(ProjectDrag(path.clone()), |drag, _, _, cx| {
-            cx.new(|_| drag.clone())
-        })
+        .on_drag(
+            ProjectDrag {
+                path: path.clone(),
+                bg: tokens.surface,
+                fg: tokens.text_primary,
+                border: tokens.border_subtle,
+            },
+            |drag, _, _, cx| cx.new(|_| drag.clone()),
+        )
         .drag_over::<ProjectDrag>(move |style, _, _, _| style.bg(accent))
-        .on_drop(move |drag: &ProjectDrag, _, cx| reorder(target.clone(), Some(drag.0.clone()), cx))
+        .on_drop(move |drag: &ProjectDrag, _, cx| {
+            reorder(target.clone(), Some(drag.path.clone()), cx)
+        })
         .on_click(move |_, _, cx| toggle(path.clone(), None, cx))
         .child(if folded {
             Icons::chevron_right(11., tokens.text_muted)

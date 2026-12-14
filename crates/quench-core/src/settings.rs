@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{
     AgentConfig, AgentMode, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_MAX_STEPS,
-    DEFAULT_MAX_SUBAGENT_DEPTH, PermissionMode, ProviderKind, ToolPermission,
+    DEFAULT_MAX_SUBAGENT_DEPTH, PermissionMode, ProviderKind, ThinkingLevel, ToolPermission,
 };
 use crate::error::{CoreError, LlmError};
 use crate::llm::chat_completions_url;
@@ -77,6 +77,9 @@ pub struct ProviderProfile {
     /// Whether the endpoint streams reasoning content alongside the answer.
     #[serde(default)]
     pub supports_reasoning: bool,
+    /// Cached model identifiers discovered from `GET /models` or pinned by the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_models: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -182,6 +185,15 @@ pub struct AppSettings {
     /// Default tool permission policy (`ask`, `accept-edits`, `auto`).
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    /// Default reasoning effort level (`off`, `low`, `medium`, `high`).
+    #[serde(default)]
+    pub thinking_level: ThinkingLevel,
+    /// Whether assistant reasoning / thinking blocks are shown in the timeline (`None` = true).
+    #[serde(default)]
+    pub show_thinking: Option<bool>,
+    /// Skill ids explicitly disabled by the user in Settings -> Skills.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_skills: Vec<String>,
     /// MCP servers started with every session.
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
@@ -210,6 +222,9 @@ impl fmt::Debug for AppSettings {
             .field("font_scale", &self.font_scale)
             .field("agent_mode", &self.agent_mode)
             .field("permission_mode", &self.permission_mode)
+            .field("thinking_level", &self.thinking_level)
+            .field("show_thinking", &self.show_thinking)
+            .field("disabled_skills", &self.disabled_skills)
             .field("mcp_servers", &self.mcp_servers)
             .field("computer_use", &self.computer_use)
             .field("max_subagent_depth", &self.max_subagent_depth)
@@ -236,6 +251,7 @@ impl AppSettings {
         config
             .with_max_subagent_depth(max_depth)
             .with_tool_permissions(self.tool_permissions.clone())
+            .with_thinking_level(self.thinking_level)
     }
 
     /// Returns the active profile when [`Self::active_profile_id`] resolves to one.
@@ -288,6 +304,7 @@ impl AppSettings {
             supports_vision: true,
             supports_tools: true,
             supports_reasoning: false,
+            available_models: Vec::new(),
         };
         Some(Self {
             active_profile_id: Some(profile.id.clone()),
@@ -313,6 +330,7 @@ impl AppSettings {
                 supports_vision: true,
                 supports_tools: true,
                 supports_reasoning: false,
+                available_models: Vec::new(),
             },
             ProviderProfile {
                 kind: ProviderKind::OpenAi,
@@ -328,6 +346,7 @@ impl AppSettings {
                 supports_vision: false,
                 supports_tools: true,
                 supports_reasoning: true,
+                available_models: Vec::new(),
             },
             ProviderProfile {
                 kind: ProviderKind::OpenAi,
@@ -343,6 +362,7 @@ impl AppSettings {
                 supports_vision: true,
                 supports_tools: true,
                 supports_reasoning: true,
+                available_models: Vec::new(),
             },
             ProviderProfile {
                 kind: ProviderKind::OpenAi,
@@ -358,6 +378,7 @@ impl AppSettings {
                 supports_vision: false,
                 supports_tools: true,
                 supports_reasoning: false,
+                available_models: Vec::new(),
             },
         ]
     }
@@ -593,6 +614,106 @@ pub async fn test_provider_connection(
     )))
 }
 
+/// Maximum number of model identifiers returned by [`fetch_provider_models`].
+pub const MAX_FETCHED_MODELS: usize = 200;
+
+/// Fetches available model IDs from `GET <api_base>/models`.
+///
+/// Supports standard OpenAI (`{ "data": [{ "id": "..." }] }`), Anthropic (`x-api-key` +
+/// `anthropic-version`), and Ollama (`{ "models": [{ "name": "..." }] }`) responses.
+/// API keys are never included in returned errors.
+pub async fn fetch_provider_models(
+    profile: &ProviderProfile,
+    cancel: CancellationToken,
+) -> Result<Vec<String>, LlmError> {
+    let base = profile.api_base.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return Err(LlmError::Config("api base url is empty".to_string()));
+    }
+    if profile.api_key.trim().is_empty() && !is_local_endpoint(&base) {
+        return Err(LlmError::Config(
+            "api key is not set for a remote provider endpoint".to_string(),
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))?;
+
+    let models_url = format!("{base}/models");
+    let fetch = async {
+        let mut request = client.get(&models_url);
+        let key = profile.api_key.trim();
+        if !key.is_empty() {
+            match profile.kind {
+                ProviderKind::OpenAi => request = request.bearer_auth(key),
+                ProviderKind::Anthropic => {
+                    request = request
+                        .header("x-api-key", key)
+                        .header("anthropic-version", "2023-06-01");
+                }
+            }
+        }
+        for (name, value) in profile.header_pairs() {
+            request = request.header(&name, &value);
+        }
+        request.send().await
+    };
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+        result = fetch => result.map_err(|error| LlmError::Api(format!("request to {models_url} failed: {error}")))?,
+    };
+    let status = response.status();
+    if !status.is_success() {
+        return Err(LlmError::Api(format!(
+            "HTTP {} from {models_url}",
+            status.as_u16()
+        )));
+    }
+    let body = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+        result = response.text() => result.map_err(|error| LlmError::Api(format!("failed reading {models_url}: {error}")))?,
+    };
+    parse_model_list(&body)
+        .ok_or_else(|| LlmError::Api(format!("unexpected JSON payload from {models_url}")))
+}
+
+/// Extracts sorted, deduplicated model IDs from an OpenAI / Anthropic / Ollama `/models` JSON body.
+pub fn parse_model_list(raw: &str) -> Option<Vec<String>> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let mut ids = Vec::new();
+    if let Some(items) = value.get("data").and_then(serde_json::Value::as_array) {
+        for item in items {
+            if let Some(id) = item.get("id").and_then(serde_json::Value::as_str) {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    ids.push(trimmed.to_string());
+                }
+            }
+        }
+    } else {
+        let items = value.get("models").and_then(serde_json::Value::as_array)?;
+        for item in items {
+            let candidate = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(serde_json::Value::as_str);
+            if let Some(id) = candidate {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    ids.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids.truncate(MAX_FETCHED_MODELS);
+    Some(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,6 +735,7 @@ mod tests {
             supports_vision: true,
             supports_tools: true,
             supports_reasoning: false,
+            available_models: Vec::new(),
         }
     }
 
@@ -685,6 +807,9 @@ mod tests {
             project_order: vec!["work/b".into(), "work/a".into()],
             agent_mode: AgentMode::Plan,
             permission_mode: PermissionMode::AcceptEdits,
+            thinking_level: ThinkingLevel::Medium,
+            show_thinking: Some(true),
+            disabled_skills: vec!["local/draft".to_string()],
             mcp_servers: vec![McpServerConfig::new("docs", "npx", ["-y", "docs-server"])],
             computer_use: true,
             max_subagent_depth: Some(3),
@@ -986,5 +1111,46 @@ mod tests {
         assert_eq!(parsed.language, None);
         assert_eq!(parsed.agent_mode, AgentMode::Agent);
         assert_eq!(parsed.permission_mode, PermissionMode::Ask);
+        assert_eq!(parsed.thinking_level, ThinkingLevel::Off);
+        assert_eq!(parsed.show_thinking, None);
+    }
+
+    #[test]
+    fn parse_model_list_handles_openai_ollama_and_deduplicates() {
+        let openai = r#"{"data":[{"id":"gpt-4o"},{"id":"o3-mini"},{"id":"gpt-4o"},{"id":"  "}]}"#;
+        assert_eq!(
+            parse_model_list(openai),
+            Some(vec!["gpt-4o".to_string(), "o3-mini".to_string()])
+        );
+        let ollama = r#"{"models":[{"name":"qwen2.5-coder:14b"},{"name":"llama3.3"}]}"#;
+        assert_eq!(
+            parse_model_list(ollama),
+            Some(vec![
+                "llama3.3".to_string(),
+                "qwen2.5-coder:14b".to_string()
+            ])
+        );
+        assert_eq!(parse_model_list(r#"{"unexpected":true}"#), None);
+    }
+
+    #[test]
+    fn thinking_level_maps_to_provider_request_bodies() {
+        use crate::conversation::Message;
+        use crate::llm::{LlmRequest, anthropic, openai};
+
+        let off = LlmRequest::new("m", vec![Message::user("hi")], Vec::new());
+        assert!(openai::build_body(&off).get("reasoning_effort").is_none());
+        assert!(
+            anthropic::build_request_body(&off, 4096)
+                .get("thinking")
+                .is_none()
+        );
+
+        let high = off.with_thinking_level(ThinkingLevel::High);
+        assert_eq!(openai::build_body(&high)["reasoning_effort"], "high");
+        let ant = anthropic::build_request_body(&high, 4096);
+        assert_eq!(ant["thinking"]["type"], "enabled");
+        assert_eq!(ant["thinking"]["budget_tokens"], 16_384);
+        assert!(ant["max_tokens"].as_u64().unwrap_or(0) >= 20_480);
     }
 }

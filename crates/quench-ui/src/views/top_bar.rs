@@ -142,6 +142,7 @@ fn short_tokens(tokens: u64) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     locale: Locale,
+    viewport_width: f32,
     session_title: &str,
     has_messages: bool,
     sidebar_collapsed: bool,
@@ -156,7 +157,21 @@ pub fn render(
     on_open_plans: impl Fn(&mut Window, &mut App) + 'static,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let visible_title = display_session_title(session_title, has_messages).map(str::to_string);
+    let left_reserved = if sidebar_collapsed {
+        118.0
+    } else {
+        sidebar_width
+    };
+    let branch_reserved = if worktree_branch.is_some() {
+        140.0
+    } else {
+        0.0
+    };
+    // Right action buttons (~108px) + native Windows controls (~148px) + padding (~32px).
+    let title_budget = (viewport_width - left_reserved - branch_reserved - 288.0).clamp(0.0, 460.0);
+    let visible_title = (title_budget >= 48.0)
+        .then(|| display_session_title(session_title, has_messages).map(str::to_string))
+        .flatten();
 
     let brand_group = div()
         .flex()
@@ -217,11 +232,13 @@ pub fn render(
         .gap(px(10.0))
         .flex_1()
         .min_w(px(0.0))
+        .overflow_hidden()
         .pl(px(16.0))
+        .pr(px(8.0))
         .children(visible_title.map(|title| {
             div()
-                .min_w(px(0.0))
-                .max_w(px(460.0))
+                .flex_none()
+                .max_w(px(title_budget))
                 .overflow_hidden()
                 .child(
                     Label::new(SharedString::from(title))
@@ -237,6 +254,7 @@ pub fn render(
             let hover_bg = tokens.tile_hover;
             div()
                 .id("open-worktree-panel")
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -317,6 +335,7 @@ pub fn render(
                 .items_center()
                 .flex_1()
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .h_full()
                 .child(left_header)
                 .child(center_cluster),

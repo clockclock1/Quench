@@ -23,7 +23,9 @@ use std::time::Duration;
 
 use gpui_kit::AnimationExt as _;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::message_scroller::MessageScrollerState;
@@ -58,8 +60,8 @@ use crate::views::sidebar::SidebarActions;
 use crate::views::top_bar::TokenUsage;
 use crate::views::worktree_drawer::{WorktreePanelActions, WorktreePanelView};
 use quench_core::{
-    AgentConfig, AgentEvent, AgentMode, MergeStrategy, PermissionMode, ProviderKind,
-    ProviderProfile, SessionId, ToolPermission,
+    AgentConfig, AgentEvent, AgentMode, McpServerConfig, MergeStrategy, PermissionMode,
+    ProviderKind, ProviderProfile, SessionId, ThinkingLevel, ToolPermission,
 };
 
 actions!(
@@ -294,9 +296,10 @@ pub fn window_options() -> WindowOptions {
     }
 }
 
-/// Target of a timeline toggle click (a tool card or a compaction divider).
+/// Target of a timeline toggle click (a tool card, a thinking block, or a compaction divider).
 enum TimelineToggleKey {
     Tool(String),
+    Reasoning(crate::state::ItemId),
     Compacted(crate::state::ItemId),
 }
 
@@ -304,6 +307,9 @@ fn timeline_toggle_key(item: &crate::state::TimelineItem) -> Option<TimelineTogg
     match item {
         crate::state::TimelineItem::ToolCallCard { call_id, .. } => {
             Some(TimelineToggleKey::Tool(call_id.clone()))
+        }
+        crate::state::TimelineItem::AssistantMessage { id, .. } => {
+            Some(TimelineToggleKey::Reasoning(*id))
         }
         crate::state::TimelineItem::ContextCompacted { id, .. } => {
             Some(TimelineToggleKey::Compacted(*id))
@@ -857,10 +863,20 @@ impl QuenchApp {
         // clicks refresh by hand.
         if (created || opened.is_some() || wrote_files || worktree_changed)
             && self.workbench.drawer_open
-            && self.workbench.drawer_tab == WorkDrawerTab::Worktree
         {
-            self.pending_worktree_msg_sync = true;
-            self.refresh_worktree_diff(cx);
+            match self.workbench.drawer_tab {
+                WorkDrawerTab::Worktree => {
+                    self.pending_worktree_msg_sync = true;
+                    self.refresh_worktree_diff(cx);
+                }
+                WorkDrawerTab::Review => {
+                    self.refresh_workspace_review(cx);
+                }
+                WorkDrawerTab::Files => {
+                    self.refresh_workspace_tree(cx);
+                }
+                WorkDrawerTab::Browser => {}
+            }
         }
         if effect.repaint {
             cx.notify();
@@ -1328,6 +1344,12 @@ impl QuenchApp {
             clear_images: Some(callback(weak.clone(), |app, _window, cx| {
                 app.clear_pending_images(cx)
             })),
+            preview_image: Some(callback(weak.clone(), |app, _window, cx| {
+                if let Some(first) = app.pending_images.first().cloned() {
+                    app.workbench.lightbox_image = Some(first);
+                    cx.notify();
+                }
+            })),
             toggle_mode_menu: Some(callback(weak.clone(), |app, _window, cx| {
                 app.workbench.toggle_mode_menu();
                 cx.notify();
@@ -1348,6 +1370,16 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| app.choose_permission_mode(mode, cx));
                 }
             })),
+            toggle_thinking_menu: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.toggle_thinking_menu();
+                cx.notify();
+            })),
+            select_thinking_level: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |level: ThinkingLevel, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.choose_thinking_level(level, cx));
+                }
+            })),
             switch_workspace: Some(callback(weak.clone(), |app, window, cx| {
                 app.switch_workspace(window, cx)
             })),
@@ -1363,6 +1395,12 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |profile_id: String, _window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| app.activate_profile_by_id(profile_id, cx));
+                }
+            })),
+            select_model_id: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |model_id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.select_active_model_id(model_id, cx));
                 }
             })),
             open_settings: Some(callback(weak.clone(), |app, window, cx| {
@@ -1484,6 +1522,16 @@ impl QuenchApp {
     /// Toggles the right Worktree & Files inspector drawer, loading git diff stats if on a worktree.
     fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
         self.workbench.toggle_drawer();
+        if self.workbench.drawer_open {
+            let workspace = self.workbench.active_workspace_path();
+            self.dispatch(
+                BridgeCommand::LoadWorkspaceGitStatus {
+                    workspace: workspace.clone(),
+                },
+                cx,
+            );
+            self.dispatch(BridgeCommand::ListWorkspaceTree { workspace }, cx);
+        }
         if self.workbench.worktree_panel_open
             && let Some(session_id) = self.workbench.active_session_id.clone()
         {
@@ -1521,7 +1569,7 @@ impl QuenchApp {
             Target::Session(id) => self.select_session(id, cx),
             Target::Setting(tab, key) => {
                 self.set_settings_tab(tab, cx);
-                self.toggle_settings(window, cx);
+                self.ensure_settings_open(window, cx);
                 self.settings_focus.reveal(key, window, cx);
                 let revision = self.workbench.search_revision;
                 cx.spawn(async move |this, cx| {
@@ -2027,7 +2075,211 @@ impl QuenchApp {
     fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.settings_focus = Default::default();
         self.workbench.set_settings_tab(tab);
+        if tab == SettingsTab::Skills {
+            let workspace = self.workbench.active_workspace_path();
+            self.dispatch(BridgeCommand::LoadSkills { workspace }, cx);
+        }
         cx.notify();
+    }
+
+    /// Switches reasoning effort level for the active session and persists it.
+    fn choose_thinking_level(&mut self, level: ThinkingLevel, cx: &mut Context<Self>) {
+        if let Some(command) = self.workbench.set_thinking_level(level) {
+            self.dispatch(command, cx);
+        } else {
+            let settings = self.workbench.settings.clone();
+            self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        }
+        cx.notify();
+    }
+
+    /// Quick-switches the active profile's model ID from the Composer model popover.
+    fn select_active_model_id(&mut self, model_id: String, cx: &mut Context<Self>) {
+        self.workbench.close_model_menu();
+        let mut settings = self.workbench.settings.clone();
+        let Some(active_id) = settings.active_profile_id.clone() else {
+            return;
+        };
+        if let Some(profile) = settings.profiles.iter_mut().find(|p| p.id == active_id) {
+            profile.model = model_id;
+            self.workbench.settings = settings.clone();
+            self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+            cx.notify();
+        }
+    }
+
+    /// Fetches live models from `GET <api_base>/models` for the profile currently in Settings.
+    fn fetch_provider_models(&mut self, cx: &mut Context<Self>) {
+        let (profile, _) = self.composed_profile(cx);
+        self.workbench.fetching_models = true;
+        self.workbench.fetched_models_error = None;
+        self.dispatch(BridgeCommand::FetchProviderModels { profile }, cx);
+        cx.notify();
+    }
+
+    /// Applies one fetched model ID inside Settings -> Providers.
+    fn pick_fetched_model(
+        &mut self,
+        model_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_inputs.model.update(cx, |state, cx| {
+            state.set_value(model_id.clone(), window, cx);
+        });
+        let (mut profile, editor) = self.composed_profile(cx);
+        profile.model = model_id;
+        self.persist_profile(profile, editor, false, cx);
+    }
+
+    /// Toggles whether collapsible thinking blocks appear in the timeline.
+    fn set_show_thinking(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.workbench.show_thinking = enabled;
+        let mut settings = self.workbench.settings.clone();
+        settings.show_thinking = Some(enabled);
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    /// Adds one MCP server from the visual Settings -> MCP form.
+    fn add_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .settings_inputs
+            .mcp_name
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let target = self
+            .settings_inputs
+            .mcp_target
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let args_raw = self.settings_inputs.mcp_args.read(cx).value().to_string();
+        if name.is_empty() || target.is_empty() {
+            return;
+        }
+        let server = if target.starts_with("http://") || target.starts_with("https://") {
+            McpServerConfig::http(name.clone(), target, std::iter::empty::<(String, String)>())
+        } else {
+            let args: Vec<String> = args_raw.split_whitespace().map(str::to_string).collect();
+            McpServerConfig::new(name.clone(), target, args)
+        };
+        let mut settings = self.workbench.settings.clone();
+        settings.mcp_servers.retain(|s| s.name != name);
+        settings.mcp_servers.push(server);
+        self.workbench.settings = settings.clone();
+        self.settings_inputs.load_mcp_servers(&settings, window, cx);
+        self.settings_inputs
+            .mcp_name
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .mcp_target
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .mcp_args
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    /// Removes one MCP server by name and persists settings.
+    fn remove_mcp_server(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let mut settings = self.workbench.settings.clone();
+        settings.mcp_servers.retain(|s| s.name != name);
+        self.workbench.settings = settings.clone();
+        self.settings_inputs.load_mcp_servers(&settings, window, cx);
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    /// Toggles whether a skill is enabled and persists settings.
+    fn toggle_skill_enabled(&mut self, skill_id: String, cx: &mut Context<Self>) {
+        self.workbench.toggle_skill_enabled(&skill_id);
+        let settings = self.workbench.settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    /// Saves a new workspace skill from Settings -> Skills.
+    fn save_workspace_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .settings_inputs
+            .skill_name
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let description = self
+            .settings_inputs
+            .skill_desc
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let body = self
+            .settings_inputs
+            .skill_body
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() || body.is_empty() {
+            return;
+        }
+        let workspace = self.workbench.active_workspace_path();
+        self.workbench.skill_save_feedback = None;
+        self.settings_inputs
+            .skill_name
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .skill_desc
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_inputs
+            .skill_body
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.dispatch(
+            BridgeCommand::SaveWorkspaceSkill {
+                workspace,
+                name,
+                description,
+                body,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Refreshes uncommitted Git changes for the active workspace.
+    fn refresh_workspace_review(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.workbench.active_workspace_path();
+        self.dispatch(BridgeCommand::LoadWorkspaceGitStatus { workspace }, cx);
+    }
+
+    /// Loads the inline unified diff of one file in the Review drawer tab.
+    fn select_review_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let workspace = self.workbench.active_workspace_path();
+        self.workbench.review_selected_file = Some(path.clone());
+        self.workbench.review_file_diff = None;
+        self.workbench.review_file_error = None;
+        self.dispatch(BridgeCommand::LoadWorkspaceFileDiff { workspace, path }, cx);
+        cx.notify();
+    }
+
+    /// Reverts uncommitted modifications to one file in the Review drawer tab.
+    fn revert_review_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let workspace = self.workbench.active_workspace_path();
+        self.dispatch(BridgeCommand::RevertWorkspaceFile { workspace, path }, cx);
+        cx.notify();
+    }
+
+    /// Refreshes the full workspace file tree shown in the Files drawer tab.
+    fn refresh_workspace_tree(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.workbench.active_workspace_path();
+        self.dispatch(BridgeCommand::ListWorkspaceTree { workspace }, cx);
     }
 
     /// Activates an existing profile directly from the inline composer quick switcher.
@@ -2410,6 +2662,11 @@ impl QuenchApp {
                     cx.notify();
                 }
             }
+            TimelineToggleKey::Reasoning(id) => {
+                if state.toggle_reasoning(id) {
+                    cx.notify();
+                }
+            }
             TimelineToggleKey::Compacted(id) => {
                 state.toggle_compacted_card(id);
                 cx.notify();
@@ -2590,6 +2847,15 @@ impl QuenchApp {
 
     // ----------------------------------------------------------------- provider settings
 
+    /// Opens the settings overlay if it is currently closed, keeping it open if already visible.
+    fn ensure_settings_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.workbench.settings_open {
+            self.workbench.toggle_settings();
+            self.load_settings_fields(window, cx);
+        }
+        cx.notify();
+    }
+
     /// Flips the settings overlay, reloading the fields whenever it opens.
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_focus = Default::default();
@@ -2616,6 +2882,7 @@ impl QuenchApp {
             supports_vision: true,
             supports_tools: true,
             supports_reasoning: false,
+            available_models: Vec::new(),
         });
         self.workbench.editing_profile_id = Some(profile.id.clone());
         self.settings_inputs.load(
@@ -2653,6 +2920,7 @@ impl QuenchApp {
             supports_vision: true,
             supports_tools: true,
             supports_reasoning: false,
+            available_models: Vec::new(),
         });
         let mut editor = self.workbench.settings.editor_command.clone();
         self.settings_inputs.apply(&mut profile, &mut editor, cx);
@@ -3095,6 +3363,47 @@ impl QuenchApp {
             test: Some(callback(weak.clone(), |app, _window, cx| {
                 app.test_connection(cx);
             })),
+            fetch_models: Some(callback(weak.clone(), |app, _window, cx| {
+                app.fetch_provider_models(cx);
+            })),
+            pick_fetched_model: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |model_id: String, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.pick_fetched_model(model_id, window, cx));
+                }
+            })),
+            set_show_thinking: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |enabled: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.set_show_thinking(enabled, cx));
+                }
+            })),
+            add_mcp_server: Some(callback(weak.clone(), |app, window, cx| {
+                app.add_mcp_server(window, cx);
+            })),
+            remove_mcp_server: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |name: String, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.remove_mcp_server(name, window, cx));
+                }
+            })),
+            toggle_mcp_raw_json: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.mcp_raw_json_open = !app.workbench.mcp_raw_json_open;
+                cx.notify();
+            })),
+            toggle_skill: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |skill_id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.toggle_skill_enabled(skill_id, cx));
+                }
+            })),
+            save_skill: Some(callback(weak.clone(), |app, window, cx| {
+                app.save_workspace_skill(window, cx);
+            })),
+            refresh_skills: Some(callback(weak.clone(), |app, _window, cx| {
+                let workspace = app.workbench.active_workspace_path();
+                app.dispatch(BridgeCommand::LoadSkills { workspace }, cx);
+            })),
             activate: Some(callback(weak.clone(), |app, window, cx| {
                 app.activate_profile(window, cx);
             })),
@@ -3157,12 +3466,22 @@ impl QuenchApp {
                 move |tab: WorkDrawerTab, _window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
                         app.workbench.set_drawer_tab(tab);
-                        if tab == WorkDrawerTab::Worktree
-                            && app.workbench.worktree_panel_open
-                            && let Some(session_id) = app.workbench.active_session_id.clone()
-                        {
-                            app.pending_worktree_msg_sync = true;
-                            app.dispatch(BridgeCommand::QueryWorktreeDiff { session_id }, cx);
+                        match tab {
+                            WorkDrawerTab::Review => app.refresh_workspace_review(cx),
+                            WorkDrawerTab::Files => app.refresh_workspace_tree(cx),
+                            WorkDrawerTab::Worktree => {
+                                if app.workbench.worktree_panel_open
+                                    && let Some(session_id) =
+                                        app.workbench.active_session_id.clone()
+                                {
+                                    app.pending_worktree_msg_sync = true;
+                                    app.dispatch(
+                                        BridgeCommand::QueryWorktreeDiff { session_id },
+                                        cx,
+                                    );
+                                }
+                            }
+                            WorkDrawerTab::Browser => {}
                         }
                         cx.notify();
                     });
@@ -3170,6 +3489,26 @@ impl QuenchApp {
             })),
             refresh: Some(callback(weak.clone(), |app, _window, cx| {
                 app.refresh_worktree_diff(cx);
+                cx.notify();
+            })),
+            refresh_review: Some(callback(weak.clone(), |app, _window, cx| {
+                app.refresh_workspace_review(cx);
+                cx.notify();
+            })),
+            select_review_file: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |path: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.select_review_file(path, cx));
+                }
+            })),
+            revert_review_file: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |path: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.revert_review_file(path, cx));
+                }
+            })),
+            refresh_tree: Some(callback(weak.clone(), |app, _window, cx| {
+                app.refresh_workspace_tree(cx);
                 cx.notify();
             })),
             set_strategy: Some(std::rc::Rc::new({
@@ -3372,8 +3711,16 @@ impl QuenchApp {
                 self.workbench.theme_mode,
                 self.workbench.language_setting,
                 self.workbench.font_scale,
+                self.workbench.show_thinking,
                 self.workbench.settings.computer_use,
                 &self.workbench.connection_test,
+                self.workbench.fetching_models,
+                self.workbench.fetched_models_error.as_deref(),
+                self.workbench.mcp_connected_tools,
+                &self.workbench.mcp_failures,
+                self.workbench.mcp_raw_json_open,
+                &self.workbench.discovered_skills,
+                self.workbench.skill_save_feedback.as_ref(),
                 self.workbench.active_context_window_tokens,
                 self.workbench.active_auto_compact_ratio,
                 &self.settings_inputs,
@@ -3431,7 +3778,12 @@ impl QuenchApp {
                 self.workbench.drawer_tab,
                 self.workbench.worktree_available,
                 worktree_view,
+                self.workbench.workspace_git_status.as_ref(),
+                self.workbench.review_selected_file.as_deref(),
+                self.workbench.review_file_diff.as_deref(),
+                self.workbench.review_file_error.as_deref(),
                 &touched,
+                &self.workbench.workspace_tree_files,
                 self.workbench.preview_path.clone(),
                 self.workbench.preview.clone(),
                 self.commit_message_input.clone(),
@@ -3589,6 +3941,7 @@ impl Render for QuenchApp {
             let plans_handle = weak.clone();
             crate::views::top_bar::render(
                 locale,
+                width,
                 &session_title,
                 !is_empty_welcome,
                 !sidebar_visible,
@@ -3643,8 +3996,10 @@ impl Render for QuenchApp {
                     settings: &self.workbench.settings,
                     agent_mode: self.workbench.agent_mode,
                     permission_mode: self.workbench.permission_mode,
+                    thinking_level: self.workbench.thinking_level,
                     mode_menu_open: self.workbench.mode_menu_open,
                     permission_menu_open: self.workbench.permission_menu_open,
+                    thinking_menu_open: self.workbench.thinking_menu_open,
                     model_menu_open: self.workbench.model_menu_open,
                     attachments: self.workbench.active_attachments(),
                     image_count: self.pending_image_count(),
@@ -3797,6 +4152,7 @@ impl Render for QuenchApp {
             let timeline = crate::views::timeline::render(
                 self.workbench.locale,
                 self.workbench.font_scale,
+                self.workbench.show_thinking,
                 &items,
                 self.scroller.clone(),
                 self.workbench.copied_code_key.clone(),
@@ -3903,12 +4259,306 @@ impl Render for QuenchApp {
                 )
             });
 
+            let goal_bar = (self.workbench.agent_mode == AgentMode::Goal).then(|| {
+                let exit_h = weak.clone();
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .w_full()
+                    .px(px(crate::theme::CONTENT_PX))
+                    .pt(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .w_full()
+                            .max_w(px(tokens.reading_width))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(crate::theme::ITEM_RADIUS))
+                            .bg(tokens.tile)
+                            .border_1()
+                            .border_color(tokens.accent.opacity(0.4))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(Icons::target(13.0, tokens.accent))
+                                    .child(
+                                        Label::new(t(locale, TextKey::GoalActiveBanner))
+                                            .id("goal-active-banner")
+                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_color(tokens.text_primary),
+                                    ),
+                            )
+                            .child(
+                                Button::new("goal-exit-btn")
+                                    .label(t(locale, TextKey::GoalSwitchToAgent))
+                                    .xsmall()
+                                    .outline()
+                                    .on_click(move |_, _window, cx| {
+                                        let _ = exit_h.update(cx, |app, cx| {
+                                            app.choose_agent_mode(AgentMode::Agent, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+            });
+
+            let active_ask = active_state.and_then(|s| s.active_ask_form());
+            let ask_card = active_ask.as_ref().map(|form| {
+                let call_id = form.call_id.clone();
+                let formatted = self.workbench.format_ask_answer(form);
+                let can_submit = formatted.is_some();
+                let mut card = div()
+                    .id("ask-tool-card")
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .w_full()
+                    .max_w(px(tokens.reading_width))
+                    .p(px(14.0))
+                    .rounded(px(crate::theme::CARD_RADIUS))
+                    .bg(tokens.surface)
+                    .border_1()
+                    .border_color(tokens.accent.opacity(0.45))
+                    .shadow(tokens.shadow_popover())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(Icons::sparkles(14.0, tokens.accent))
+                            .child(
+                                Label::new(SharedString::from(form.header.clone()))
+                                    .id("ask-card-header")
+                                    .text_size(px(crate::theme::TEXT_UI_PX))
+                                    .text_color(tokens.text_primary),
+                            ),
+                    );
+                for (q_idx, q) in form.questions.iter().enumerate() {
+                    let selected_list =
+                        if self.workbench.ask_form_call_id.as_deref() == Some(call_id.as_str()) {
+                            self.workbench
+                                .ask_selections
+                                .get(&q_idx)
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                    let mut q_box = div().flex().flex_col().gap(px(6.0)).child(
+                        Label::new(SharedString::from(format!("{}. {}", q_idx + 1, q.question)))
+                            .id(SharedString::from(format!("ask-q-{q_idx}")))
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_primary),
+                    );
+                    if !q.options.is_empty() {
+                        let mut opts = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                        for (o_idx, opt) in q.options.iter().enumerate() {
+                            let is_picked = selected_list.iter().any(|s| s == opt);
+                            let pick_h = weak.clone();
+                            let cid = call_id.clone();
+                            let opt_val = opt.clone();
+                            let multi = q.multi_select;
+                            let hover_bg = tokens.tile_hover;
+                            opts = opts.child(
+                                div()
+                                    .id(SharedString::from(format!("ask-opt-{q_idx}-{o_idx}")))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(PILL_RADIUS))
+                                    .bg(if is_picked {
+                                        tokens.active
+                                    } else {
+                                        tokens.surface_deep
+                                    })
+                                    .border_1()
+                                    .border_color(if is_picked {
+                                        tokens.accent
+                                    } else {
+                                        tokens.border_subtle
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(move |_, _window, cx| {
+                                        let _ = pick_h.update(cx, |app, cx| {
+                                            app.workbench.toggle_ask_option(
+                                                &cid,
+                                                q_idx,
+                                                opt_val.clone(),
+                                                multi,
+                                            );
+                                            cx.notify();
+                                        });
+                                    })
+                                    .children(is_picked.then(|| Icons::check(11.0, tokens.accent)))
+                                    .child(
+                                        Label::new(SharedString::from(opt.clone()))
+                                            .id(SharedString::from(format!(
+                                                "ask-opt-lbl-{q_idx}-{o_idx}"
+                                            )))
+                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_color(if is_picked {
+                                                tokens.text_primary
+                                            } else {
+                                                tokens.text_secondary
+                                            }),
+                                    ),
+                            );
+                        }
+                        q_box = q_box.child(opts);
+                    }
+                    card = card.child(q_box);
+                }
+                let submit_h = weak.clone();
+                let answer_payload = formatted.clone();
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(
+                            Label::new(t(locale, TextKey::AskCustomPlaceholder))
+                                .id("ask-custom-hint")
+                                .text_size(px(crate::theme::TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted),
+                        )
+                        .children(can_submit.then(|| {
+                            Button::new("ask-submit-btn")
+                                .label(t(locale, TextKey::AskSubmit))
+                                .small()
+                                .primary()
+                                .on_click(move |_, _window, cx| {
+                                    if let Some(answer) = answer_payload.clone() {
+                                        let _ = submit_h.update(cx, |app, cx| {
+                                            app.workbench.clear_ask_selections();
+                                            app.submit_or_queue(answer, cx);
+                                        });
+                                    }
+                                })
+                        })),
+                );
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .justify_center()
+                    .w_full()
+                    .px(px(crate::theme::CONTENT_PX))
+                    .pb(px(6.0))
+                    .child(card)
+            });
+
+            let plan_ready = if pending.is_none() && ask_card.is_none() {
+                active_state.and_then(|s| s.plan_ready_for_execution(self.workbench.agent_mode))
+            } else {
+                None
+            };
+            let plan_bar = plan_ready.map(|_plan_text| {
+                let exec_h = weak.clone();
+                let refine_h = weak.clone();
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .justify_center()
+                    .w_full()
+                    .px(px(crate::theme::CONTENT_PX))
+                    .pb(px(6.0))
+                    .child(
+                        div()
+                            .id("plan-approval-bar")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .w_full()
+                            .max_w(px(tokens.reading_width))
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .rounded(px(crate::theme::CARD_RADIUS))
+                            .bg(tokens.surface)
+                            .border_1()
+                            .border_color(tokens.accent.opacity(0.5))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(Icons::compass(14.0, tokens.accent))
+                                    .child(
+                                        Label::new(t(locale, TextKey::PlanReadyBanner))
+                                            .id("plan-ready-label")
+                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_color(tokens.text_primary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Button::new("plan-refine-btn")
+                                            .label(t(locale, TextKey::PlanEditInComposer))
+                                            .xsmall()
+                                            .outline()
+                                            .on_click(move |_, window, cx| {
+                                                let _ = refine_h.update(cx, |app, cx| {
+                                                    app.textarea.update(cx, |s, cx| {
+                                                        s.focus(window, cx);
+                                                    });
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("plan-execute-now-btn")
+                                            .icon(Icons::play(11.0, tokens.accent_fg))
+                                            .label(t(locale, TextKey::PlanExecuteNow))
+                                            .xsmall()
+                                            .primary()
+                                            .on_click(move |_, _window, cx| {
+                                                let _ = exec_h.update(cx, |app, cx| {
+                                                    app.choose_agent_mode(AgentMode::Agent, cx);
+                                                    app.submit_or_queue(
+                                                        "Proceed and implement the approved plan above."
+                                                            .to_string(),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    )
+            });
+
             div()
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
                 .flex()
                 .flex_col()
+                .children(goal_bar)
                 .child(
                     div()
                         .flex()
@@ -3924,11 +4574,34 @@ impl Render for QuenchApp {
                         ),
                 )
                 .children(approval)
+                .children(ask_card)
+                .children(plan_bar)
                 .children(todo_strip)
                 .child(composer)
                 .into_any_element()
         };
 
+        let overlay_active = layout.overlay && (sidebar.is_some() || worktree_panel.is_some());
+        let overlay_scrim = overlay_active.then(|| {
+            let dismiss = weak.clone();
+            div()
+                .id("overlay-pane-scrim")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(tokens.scrim)
+                .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                    let _ = dismiss.update(cx, |app, cx| {
+                        if app.workbench.drawer_open {
+                            app.workbench.close_drawer();
+                        } else if !app.workbench.sidebar_collapsed {
+                            app.workbench.toggle_sidebar();
+                        }
+                        cx.notify();
+                    });
+                })
+        });
         let mut sidebar = sidebar.map(|rail| {
             let shell = div()
                 .flex_none()
@@ -3938,7 +4611,12 @@ impl Render for QuenchApp {
                 .bg(tokens.sidebar)
                 .child(rail);
             if layout.overlay {
-                shell.absolute().left_0().top_0().occlude()
+                shell
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .shadow(tokens.shadow_dialog())
+                    .occlude()
             } else {
                 shell
             }
@@ -3953,7 +4631,12 @@ impl Render for QuenchApp {
                 .opacity((right / layout.right.max(1.)).clamp(0., 1.))
                 .child(panel);
             if layout.overlay {
-                shell.absolute().right_0().top_0().occlude()
+                shell
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .shadow(tokens.shadow_dialog())
+                    .occlude()
             } else {
                 shell
             }
@@ -3997,8 +4680,8 @@ impl Render for QuenchApp {
         });
 
         let mut handles = Vec::new();
-        if layout.column() > 490. && !layout.overlay && !is_empty_welcome {
-            let reach = (layout.column().min(tokens.reading_width) * 0.5 - 6.).max(0.);
+        if layout.column() > tokens.reading_width + 32. && !layout.overlay && !is_empty_welcome {
+            let reach = tokens.reading_width * 0.5 + 6.;
             for (idx, x) in [layout.center() - reach, layout.center() + reach]
                 .into_iter()
                 .enumerate()
@@ -4011,8 +4694,8 @@ impl Render for QuenchApp {
                         .absolute()
                         .left(px(x - 3.))
                         .top_0()
+                        .bottom(px(140.))
                         .w(px(6.))
-                        .h_full()
                         .cursor_col_resize()
                         .hover(move |s| s.bg(tint))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -4043,6 +4726,7 @@ impl Render for QuenchApp {
             )
             .children(drawer_resize_handle)
             .children(handles)
+            .children(overlay_scrim)
             .children(sidebar)
             .children(worktree_panel);
 
@@ -4057,7 +4741,7 @@ impl Render for QuenchApp {
         let attach_h = weak.clone();
         let dismiss_h = weak.clone();
         let move_h = weak.clone();
-        let up_h = weak;
+        let up_h = weak.clone();
         div()
             .id("quench-root")
             .key_context("Quench")
@@ -4083,7 +4767,7 @@ impl Render for QuenchApp {
                     let x = f32::from(event.position.x);
                     match pane {
                         ResizePane::Reading => {
-                            let desired = ((x - app.layout.center()).abs() * 2. + 12.)
+                            let desired = ((x - app.layout.center()).abs() * 2. - 12.)
                                 .clamp(480., app.layout.column().clamp(480., 1400.));
                             app.workbench.settings.reading_width = Some(desired.round() as u16);
                             app.scroller
@@ -4165,6 +4849,94 @@ impl Render for QuenchApp {
             .children(search_modal)
             .children(shortcuts_overlay)
             .children(settings_panel)
+            .children(self.workbench.lightbox_image.as_ref().map(|url| {
+                let close_scrim = weak.clone();
+                let close_btn = weak.clone();
+                let size_bytes = url.len() * 3 / 4;
+                let mime = url
+                    .strip_prefix("data:")
+                    .and_then(|rest| rest.split(';').next())
+                    .unwrap_or("image");
+                div()
+                    .id("image-lightbox-overlay")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(32.0))
+                    .bg(tokens.scrim)
+                    .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                        let _ = close_scrim.update(cx, |app, cx| {
+                            app.workbench.lightbox_image = None;
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .id("image-lightbox-card")
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .w(px(460.0))
+                            .max_w_full()
+                            .p(px(16.0))
+                            .rounded(px(crate::theme::CARD_RADIUS))
+                            .bg(tokens.surface)
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .shadow(tokens.shadow_dialog())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        Label::new(t(locale, TextKey::ImagePreviewTitle))
+                                            .id("lightbox-title")
+                                            .text_size(px(crate::theme::TEXT_UI_PX))
+                                            .text_color(tokens.text_primary),
+                                    )
+                                    .child(
+                                        Button::new("lightbox-close")
+                                            .icon(Icons::close(14.0, tokens.text_secondary))
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(move |_, _window, cx| {
+                                                let _ = close_btn.update(cx, |app, cx| {
+                                                    app.workbench.lightbox_image = None;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8.0))
+                                    .h(px(180.0))
+                                    .rounded(px(crate::theme::ITEM_RADIUS))
+                                    .bg(tokens.surface_deep)
+                                    .border_1()
+                                    .border_color(tokens.border_subtle)
+                                    .child(Icons::paperclip(24.0, tokens.accent))
+                                    .child(
+                                        Label::new(SharedString::from(format!(
+                                            "{mime} · {}",
+                                            crate::attachments::image_size_label(size_bytes)
+                                        )))
+                                        .id("lightbox-meta")
+                                        .text_size(px(TEXT_SMALL_PX))
+                                        .text_color(tokens.text_secondary),
+                                    ),
+                            ),
+                    )
+            }))
     }
 }
 

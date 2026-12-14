@@ -253,6 +253,7 @@ type CodeCopyFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 struct TimelineRenderCtx<'a> {
     locale: Locale,
     font_scale: FontScale,
+    show_thinking: bool,
     turn_action: &'a TurnFn,
     turn: Option<usize>,
     toggle: &'a ToggleFn,
@@ -284,6 +285,7 @@ impl TimelineRenderCtx<'_> {
 pub fn render(
     locale: Locale,
     font_scale: FontScale,
+    show_thinking: bool,
     items: &[TimelineItem],
     state: Entity<MessageScrollerState>,
     copied_code_key: Option<String>,
@@ -332,6 +334,7 @@ pub fn render(
                     turn: if busy { None } else { turn },
                     locale,
                     font_scale,
+                    show_thinking,
                     toggle: &toggle,
                     toggle_group: &toggle_group,
                     copy: &copy,
@@ -826,7 +829,11 @@ fn render_item(
         TimelineItem::AssistantMessage {
             id,
             text,
+            reasoning,
+            reasoning_expanded,
             streaming,
+            elapsed_ms,
+            turn_tokens,
             ..
         } => {
             let value = text.clone();
@@ -838,6 +845,94 @@ fn render_item(
             let text_primary = tokens.text_primary;
             let accent = tokens.accent;
             let status_ok = tokens.status_ok;
+
+            let thinking_card = (ctx.show_thinking && !reasoning.trim().is_empty()).then(|| {
+                let is_actively_thinking = streaming && text.is_empty();
+                let expanded = reasoning_expanded;
+                let toggle_reasoning = toggle.clone();
+                let hover_bg = tokens.tile_hover;
+                let reasoning_text = clamp_for_display(&reasoning, locale);
+                let header_label = if is_actively_thinking {
+                    i18n::t(locale, TextKey::ThinkingActive)
+                } else {
+                    i18n::t(locale, TextKey::ThinkingDoneLabel)
+                };
+                let icon = if is_actively_thinking {
+                    div()
+                        .child(Icons::sparkles(12.0, accent))
+                        .with_animation("thinking-pulse", crate::motion::pulse(), |el, p| {
+                            el.opacity(p)
+                        })
+                        .into_any_element()
+                } else {
+                    Icons::sparkles(12.0, text_muted).into_any_element()
+                };
+                let mut block = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .w_full()
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(tokens.tile)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("thinking-header-{id}")))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .rounded(px(ITEM_RADIUS))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(move |_, window, cx| toggle_reasoning(index, window, cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icon)
+                                    .child(
+                                        Label::new(header_label)
+                                            .id(SharedString::from(format!("thinking-lbl-{id}")))
+                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_color(if is_actively_thinking {
+                                                text_primary
+                                            } else {
+                                                text_secondary
+                                            }),
+                                    ),
+                            )
+                            .child(caret(expanded, text_muted)),
+                    );
+                if expanded {
+                    block = block.child(
+                        div()
+                            .id(SharedString::from(format!("thinking-body-{id}")))
+                            .max_h(px(240.0))
+                            .overflow_y_scroll()
+                            .mx(px(10.0))
+                            .mb(px(8.0))
+                            .pl(px(10.0))
+                            .border_l_2()
+                            .border_color(border)
+                            .child(
+                                TextView::markdown(
+                                    ElementId::Name(format!("thinking-md-{id}").into()),
+                                    reasoning_text,
+                                )
+                                .style(rich_style.clone())
+                                .selectable(true)
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(text_secondary),
+                            ),
+                    );
+                }
+                block
+            });
 
             let mut view = TextView::markdown(
                 ElementId::Name(format!("assistant-{id}").into()),
@@ -908,7 +1003,8 @@ fn render_item(
                 .text_size(px(body_px))
                 .line_height(rems(ASSISTANT_LINE_HEIGHT_REMS))
                 .text_color(text_primary)
-                .child(view);
+                .children(thinking_card)
+                .children((!text.is_empty() || !streaming).then_some(view));
 
             if streaming {
                 body = body.child(
@@ -919,12 +1015,13 @@ fn render_item(
                     ),
                 );
             } else if !value.trim().is_empty() {
+                let turn_capsule = format_turn_stats(elapsed_ms, turn_tokens);
                 body = body.child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(2.0))
+                        .gap(px(4.0))
                         .pt(px(2.0))
                         .id(("assistant-tools", index))
                         .focusable()
@@ -942,6 +1039,13 @@ fn render_item(
                                 .tooltip(i18n::t(locale, TextKey::Copy))
                                 .on_click(move |_, _, cx| copy_msg(value.clone(), cx)),
                         )
+                        .children(turn_capsule.map(|meta| {
+                            Label::new(SharedString::from(meta))
+                                .id(SharedString::from(format!("turn-stats-{index}")))
+                                .pl(px(6.0))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(text_muted)
+                        }))
                         .with_animation(
                             ("assistant-actions", hovered as usize),
                             crate::motion::enter(crate::motion::FAST_MS),
@@ -1367,6 +1471,33 @@ fn centered_row(
                 .px(px(CONTENT_PX))
                 .child(content),
         )
+}
+
+/// Formats a completed turn's elapsed duration and token count (`"1.8s · 1.4k tok"`).
+pub fn format_turn_stats(
+    elapsed_ms: Option<u128>,
+    turn_tokens: Option<(u32, u32)>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(ms) = elapsed_ms {
+        let dur = format_duration(Some(ms));
+        if !dur.is_empty() {
+            parts.push(dur);
+        }
+    }
+    if let Some((prompt, completion)) = turn_tokens {
+        let total = u64::from(prompt) + u64::from(completion);
+        if total >= 1_000 {
+            parts.push(format!("{:.1}k tok", total as f64 / 1_000.0));
+        } else if total > 0 {
+            parts.push(format!("{total} tok"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
 }
 
 #[cfg(test)]

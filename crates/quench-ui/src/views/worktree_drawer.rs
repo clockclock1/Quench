@@ -180,6 +180,14 @@ pub struct WorktreePanelActions {
     pub copy_git_command: Option<Handler>,
     pub create_worktree: Option<Handler>,
     pub open_editor: Option<OpenHandler>,
+    /// Refresh workspace Git Review status.
+    pub refresh_review: Option<Handler>,
+    /// Select a changed file to load & show its inline unified diff.
+    pub select_review_file: Option<PreviewHandler>,
+    /// Revert uncommitted changes to one changed file.
+    pub revert_review_file: Option<PreviewHandler>,
+    /// Refresh the workspace file tree.
+    pub refresh_tree: Option<Handler>,
     /// Opens the read-only preview for a workspace-relative path.
     pub preview_file: Option<PreviewHandler>,
     /// Closes the read-only preview.
@@ -208,7 +216,12 @@ pub fn render(
     active_tab: WorkDrawerTab,
     worktree_available: bool,
     worktree_view: Option<WorktreePanelView>,
+    workspace_git_status: Option<&WorktreeDiffSummary>,
+    review_selected_file: Option<&str>,
+    review_file_diff: Option<&str>,
+    review_file_error: Option<&str>,
     touched_files: &[TouchedFile],
+    workspace_tree_files: &[String],
     preview_path: Option<String>,
     preview: Option<PreviewState>,
     commit_message: Entity<InputState>,
@@ -217,6 +230,7 @@ pub fn render(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let actions = Rc::new(actions);
+    let review_count = workspace_git_status.map_or(0, |d| d.files.len());
     let wt_count = worktree_view
         .as_ref()
         .and_then(|v| v.diff.as_ref())
@@ -237,22 +251,22 @@ pub fn render(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(2.0))
                 .p(px(2.0))
                 .rounded(px(ITEM_RADIUS))
                 .bg(tokens.surface_deep)
                 .child(drawer_tab_button(
-                    WorkDrawerTab::Worktree,
-                    "drawer-tab-worktree",
+                    WorkDrawerTab::Review,
+                    "drawer-tab-review",
                     {
-                        let base = i18n::t(locale, TextKey::WorktreeTab);
-                        if wt_count > 0 {
-                            format!("{base} ({wt_count})")
+                        let base = i18n::t(locale, TextKey::ReviewTab);
+                        if review_count > 0 {
+                            format!("{base} ({review_count})")
                         } else {
                             base.to_string()
                         }
                     },
-                    active_tab == WorkDrawerTab::Worktree,
+                    active_tab == WorkDrawerTab::Review,
                     &actions,
                     tokens,
                 ))
@@ -268,6 +282,21 @@ pub fn render(
                         }
                     },
                     active_tab == WorkDrawerTab::Files,
+                    &actions,
+                    tokens,
+                ))
+                .child(drawer_tab_button(
+                    WorkDrawerTab::Worktree,
+                    "drawer-tab-worktree",
+                    {
+                        let base = i18n::t(locale, TextKey::WorktreeTab);
+                        if wt_count > 0 {
+                            format!("{base} ({wt_count})")
+                        } else {
+                            base.to_string()
+                        }
+                    },
+                    active_tab == WorkDrawerTab::Worktree,
                     &actions,
                     tokens,
                 ))
@@ -291,6 +320,16 @@ pub fn render(
         });
 
     let body = match active_tab {
+        WorkDrawerTab::Review => render_review_tab(
+            locale,
+            workspace_git_status,
+            review_selected_file,
+            review_file_diff,
+            review_file_error,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
         WorkDrawerTab::Worktree => match worktree_view {
             Some(view) => render_worktree_tab(locale, view, commit_message, &actions, tokens)
                 .into_any_element(),
@@ -300,6 +339,7 @@ pub fn render(
         WorkDrawerTab::Files => render_files_tab(
             locale,
             touched_files,
+            workspace_tree_files,
             preview_path,
             preview.as_ref(),
             &actions,
@@ -354,7 +394,7 @@ fn drawer_tab_button(
         .items_center()
         .gap(px(5.0))
         .h(px(26.0))
-        .px(px(10.0))
+        .px(px(7.0))
         .rounded(px(6.0))
         .bg(bg)
         .hover(move |s| s.bg(hover_bg))
@@ -365,6 +405,7 @@ fn drawer_tab_button(
             }
         })
         .child(match tab {
+            WorkDrawerTab::Review => Icons::check(12.0, fg),
             WorkDrawerTab::Worktree => Icons::branch(12.0, fg),
             WorkDrawerTab::Files => Icons::files(12.0, fg),
             WorkDrawerTab::Browser => Icons::globe(12.0, fg),
@@ -516,9 +557,326 @@ fn render_no_worktree_state(
         )
 }
 
+fn render_review_tab(
+    locale: Locale,
+    summary: Option<&WorktreeDiffSummary>,
+    selected_file: Option<&str>,
+    file_diff: Option<&str>,
+    file_error: Option<&str>,
+    actions: &Rc<WorktreePanelActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let refresh_ref = actions.clone();
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(Icons::branch(12.0, tokens.text_secondary))
+                .child(
+                    Label::new(SharedString::from(
+                        summary
+                            .map(|s| {
+                                format!(
+                                    "{} · {} (+{} -{})",
+                                    s.base_branch,
+                                    s.files.len(),
+                                    s.total_insertions,
+                                    s.total_deletions
+                                )
+                            })
+                            .unwrap_or_else(|| i18n::t(locale, TextKey::ReviewTab).to_string()),
+                    ))
+                    .id("review-summary-label")
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_secondary),
+                ),
+        )
+        .child(
+            Button::new("review-refresh")
+                .icon(Icons::refresh(12.0, tokens.text_secondary))
+                .xsmall()
+                .ghost()
+                .tooltip(i18n::t(locale, TextKey::RefreshTip))
+                .on_click(move |_, window, cx| call(&refresh_ref.refresh_review, window, cx)),
+        );
+
+    let Some(summary) = summary else {
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .size_full()
+            .child(header)
+            .child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(CARD_RADIUS))
+                    .bg(tokens.surface)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .child(
+                        Label::new(i18n::t(locale, TextKey::ChangesEmpty))
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_muted),
+                    ),
+            )
+            .into_any_element();
+    };
+
+    if summary.files.is_empty() {
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .size_full()
+            .child(header)
+            .child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(CARD_RADIUS))
+                    .bg(tokens.surface)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .child(
+                        Label::new(i18n::t(locale, TextKey::ChangesEmpty))
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_muted),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    let mut file_list = div()
+        .id("review-file-list")
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .max_h(px(220.0))
+        .overflow_y_scroll();
+
+    for (idx, file) in summary.files.iter().enumerate() {
+        let is_selected = selected_file == Some(file.path.as_str());
+        let hover_bg = tokens.tile_hover;
+        let row_bg = if is_selected {
+            tokens.active
+        } else {
+            tokens.surface
+        };
+        let status_color = match file.status.as_str() {
+            "A" | "?" => tokens.diff_add_fg,
+            "D" => tokens.diff_del_fg,
+            _ => tokens.accent,
+        };
+        let select_cb = actions.select_review_file.clone();
+        let revert_cb = actions.revert_review_file.clone();
+        let open_cb = actions.open_editor.clone();
+        let path_select = file.path.clone();
+        let path_revert = file.path.clone();
+        let path_open = file.path.clone();
+
+        file_list = file_list.child(
+            div()
+                .id(SharedString::from(format!("review-file-{idx}")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(ITEM_RADIUS))
+                .bg(row_bg)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &select_cb {
+                        cb(path_select.clone(), window, cx);
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            Label::new(SharedString::from(file.status.clone()))
+                                .id(SharedString::from(format!("review-st-{idx}")))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(status_color),
+                        )
+                        .child(
+                            div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                                Label::new(SharedString::from(file.path.clone()))
+                                    .id(SharedString::from(format!("review-path-{idx}")))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(TEXT_MONO_PX))
+                                    .text_color(tokens.text_primary),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .children((file.insertions > 0 || file.deletions > 0).then(|| {
+                            Label::new(SharedString::from(format!(
+                                "+{} -{}",
+                                file.insertions, file.deletions
+                            )))
+                            .id(SharedString::from(format!("review-stat-{idx}")))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted)
+                        }))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("review-open-{idx}")))
+                                .flex()
+                                .items_center()
+                                .p(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cb) = &open_cb {
+                                        cb(path_open.clone(), None, window, cx);
+                                    }
+                                })
+                                .child(Icons::external_link(11.0, tokens.text_muted)),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("review-revert-{idx}")))
+                                .flex()
+                                .items_center()
+                                .p(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cb) = &revert_cb {
+                                        cb(path_revert.clone(), window, cx);
+                                    }
+                                })
+                                .child(Icons::undo(11.0, tokens.status_error)),
+                        ),
+                ),
+        );
+    }
+
+    let diff_pane = selected_file.map(|path| {
+        let mut box_el = div()
+            .id("review-diff-pane")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .rounded(px(CARD_RADIUS))
+            .bg(tokens.surface_deep)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .border_b_1()
+                    .border_color(tokens.border_subtle)
+                    .child(
+                        Label::new(SharedString::from(path.to_string()))
+                            .id("review-diff-title")
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_secondary),
+                    ),
+            );
+        if let Some(err) = file_error {
+            box_el = box_el.child(
+                div().p(px(10.0)).child(
+                    Label::new(SharedString::from(err.to_string()))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.status_error),
+                ),
+            );
+        } else if let Some(diff_text) = file_diff {
+            let parsed = crate::state::parse_unified_diff(diff_text);
+            let mut lines_col = div()
+                .id("review-diff-lines")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .py(px(4.0));
+            for (i, line) in parsed.iter().take(400).enumerate() {
+                let fg = crate::views::approval::diff_line_fg(line.kind, tokens);
+                let bg = crate::views::approval::diff_line_bg(line.kind, tokens);
+                let mut row = div()
+                    .id(SharedString::from(format!("review-dl-{i}")))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(1.0));
+                if let Some(fill) = bg {
+                    row = row.bg(fill);
+                }
+                lines_col = lines_col.child(
+                    row.child(
+                        Label::new(SharedString::from(line.text.clone()))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(fg),
+                    ),
+                );
+            }
+            box_el = box_el.child(lines_col);
+        } else {
+            box_el = box_el.child(
+                div().p(px(10.0)).child(
+                    Label::new(i18n::t(locale, TextKey::PreviewLoading))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_muted),
+                ),
+            );
+        }
+        box_el
+    });
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .size_full()
+        .child(header)
+        .child(file_list)
+        .children(diff_pane)
+        .into_any_element()
+}
+
 fn render_files_tab(
     locale: Locale,
     touched_files: &[TouchedFile],
+    workspace_tree_files: &[String],
     preview_path: Option<String>,
     preview: Option<&PreviewState>,
     actions: &Rc<WorktreePanelActions>,
@@ -527,7 +885,7 @@ fn render_files_tab(
     if let Some(path) = preview_path {
         return render_preview_pane(locale, path, preview, actions, tokens).into_any_element();
     }
-    if touched_files.is_empty() {
+    if touched_files.is_empty() && workspace_tree_files.is_empty() {
         return div()
             .p(px(14.0))
             .rounded(px(CARD_RADIUS))
@@ -549,6 +907,17 @@ fn render_files_tab(
         .gap(px(4.0))
         .size_full()
         .overflow_y_scroll();
+
+    if !touched_files.is_empty() {
+        list = list.child(
+            Label::new(i18n::t(locale, TextKey::SessionFilesSection))
+                .id("drawer-session-files-heading")
+                .px(px(4.0))
+                .pb(px(2.0))
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(tokens.text_muted),
+        );
+    }
 
     for (idx, file) in touched_files.iter().enumerate() {
         let preview_path = file.path.clone();
@@ -631,6 +1000,99 @@ fn render_files_tab(
                         ),
                 ),
         );
+    }
+
+    if !workspace_tree_files.is_empty() {
+        let refresh_cb = actions.clone();
+        list = list.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .pt(px(if touched_files.is_empty() { 0.0 } else { 10.0 }))
+                .px(px(4.0))
+                .pb(px(2.0))
+                .child(
+                    Label::new(SharedString::from(format!(
+                        "{} ({})",
+                        i18n::t(locale, TextKey::WorkspaceFilesSection),
+                        workspace_tree_files.len()
+                    )))
+                    .id("drawer-workspace-tree-heading")
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted),
+                )
+                .child(
+                    Button::new("drawer-tree-refresh")
+                        .icon(Icons::refresh(11.0, tokens.text_muted))
+                        .xsmall()
+                        .ghost()
+                        .tooltip(i18n::t(locale, TextKey::RefreshTip))
+                        .on_click(move |_, window, cx| call(&refresh_cb.refresh_tree, window, cx)),
+                ),
+        );
+        for (idx, rel) in workspace_tree_files.iter().take(250).enumerate() {
+            let preview_cb = actions.preview_file.clone();
+            let open_cb = actions.open_editor.clone();
+            let path_preview = rel.clone();
+            let path_open = rel.clone();
+            let hover_bg = tokens.tile_hover;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("ws-tree-file-{idx}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &preview_cb {
+                            cb(path_preview.clone(), window, cx);
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(Icons::file(12.0, tokens.text_muted))
+                            .child(
+                                div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                                    Label::new(SharedString::from(rel.clone()))
+                                        .id(SharedString::from(format!("ws-tree-path-{idx}")))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .text_size(px(TEXT_MONO_PX))
+                                        .text_color(tokens.text_secondary),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("ws-tree-open-{idx}")))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(cb) = &open_cb {
+                                    cb(path_open.clone(), None, window, cx);
+                                }
+                            })
+                            .child(Icons::external_link(11.0, tokens.text_muted)),
+                    ),
+            );
+        }
     }
 
     list.into_any_element()

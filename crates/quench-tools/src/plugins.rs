@@ -802,6 +802,101 @@ impl Tool for SkillTool {
     }
 }
 
+/// Name of the workspace-local plugin directory created when saving skills from the UI.
+pub const LOCAL_SKILLS_PLUGIN: &str = "workspace-skills";
+
+/// Saves a Markdown skill into `<workspace>/.quench/plugins/workspace-skills/skills/<slug>.md`
+/// and registers it inside `plugin.json` using [`WorkspaceRoot::resolve_for_write`].
+pub fn save_workspace_skill(
+    workspace: &WorkspaceRoot,
+    name: &str,
+    description: &str,
+    body: &str,
+) -> Result<PluginSkill, ToolError> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "skill name must not be empty".to_string(),
+        ));
+    }
+    let slug: String = trimmed_name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let slug = if slug.is_empty() {
+        "custom-skill".to_string()
+    } else {
+        slug
+    };
+
+    let rel_skill = format!("skills/{slug}.md");
+    let skill_rel_ws = format!(".quench/{PLUGINS_SUBDIR}/{LOCAL_SKILLS_PLUGIN}/{rel_skill}");
+    let manifest_rel_ws =
+        format!(".quench/{PLUGINS_SUBDIR}/{LOCAL_SKILLS_PLUGIN}/{PLUGIN_MANIFEST}");
+
+    let skill_path = workspace.resolve_for_write(&skill_rel_ws)?;
+    let manifest_path = workspace.resolve_for_write(&manifest_rel_ws)?;
+    if let Some(parent) = skill_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| ToolError::io(parent, err))?;
+    }
+
+    let desc_line = description.trim().replace('\n', " ");
+    let content = format!(
+        "---\nname: {trimmed_name}\ndescription: {desc_line}\n---\n\n{}\n",
+        body.trim()
+    );
+    std::fs::write(&skill_path, content.as_bytes())
+        .map_err(|err| ToolError::io(&skill_path, err))?;
+
+    let mut manifest = if manifest_path.exists() {
+        std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PluginManifest>(&raw).ok())
+            .unwrap_or(PluginManifest {
+                schema_version: PLUGIN_SCHEMA_VERSION,
+                name: LOCAL_SKILLS_PLUGIN.to_string(),
+                description: "Workspace skills managed from Quench".to_string(),
+                version: "0.1.0".to_string(),
+                skills: Vec::new(),
+                modes: Vec::new(),
+                mcp_servers: Vec::new(),
+            })
+    } else {
+        PluginManifest {
+            schema_version: PLUGIN_SCHEMA_VERSION,
+            name: LOCAL_SKILLS_PLUGIN.to_string(),
+            description: "Workspace skills managed from Quench".to_string(),
+            version: "0.1.0".to_string(),
+            skills: Vec::new(),
+            modes: Vec::new(),
+            mcp_servers: Vec::new(),
+        }
+    };
+    if !manifest.skills.iter().any(|item| item == &rel_skill) {
+        manifest.skills.push(rel_skill);
+    }
+    let json = serde_json::to_string_pretty(&manifest)
+        .map_err(|err| ToolError::InvalidInput(format!("failed to serialize manifest: {err}")))?;
+    std::fs::write(&manifest_path, json.as_bytes())
+        .map_err(|err| ToolError::io(&manifest_path, err))?;
+
+    Ok(PluginSkill {
+        id: format!("{LOCAL_SKILLS_PLUGIN}/{slug}"),
+        name: trimmed_name.to_string(),
+        description: desc_line,
+        plugin: LOCAL_SKILLS_PLUGIN.to_string(),
+        path: skill_path,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1316,5 +1411,24 @@ mod tests {
         assert_eq!(servers[0].1.name, "own");
         assert_eq!(servers[1].1.name, "shared");
         assert_eq!(servers[1].1.command, "alpha-cmd");
+    }
+
+    #[test]
+    fn save_workspace_skill_writes_manifest_and_reloads_via_plugin_set() {
+        let (_dir, root) = workspace_with(&[]);
+        let saved = save_workspace_skill(
+            &root,
+            "Code Review",
+            "Check edge cases and error handling",
+            "Always verify tests before finishing.",
+        )
+        .expect("save skill");
+        assert_eq!(saved.id, "workspace-skills/code-review");
+        let reloaded = PluginSet::load(Some(&root));
+        let found = reloaded.skill(&saved.id).expect("skill reloaded");
+        assert_eq!(found.name, "Code Review");
+        assert_eq!(found.description, "Check edge cases and error handling");
+        let body = read_skill_document(&found.path, Some(&root)).expect("read body");
+        assert!(body.contains("Always verify tests before finishing."));
     }
 }

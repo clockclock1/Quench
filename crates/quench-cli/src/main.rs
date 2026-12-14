@@ -218,6 +218,7 @@ async fn main() -> Result<()> {
                         print!("{delta}");
                         flush_stdout();
                     }
+                    AgentEvent::ReasoningDelta { .. } => {}
                     AgentEvent::ToolCallRequested { tool_name, arguments, .. } => {
                         println!("\n{DIM}tool{RESET} {BOLD}{tool_name}{RESET} {DIM}{arguments}{RESET}");
                         flush_stdout();

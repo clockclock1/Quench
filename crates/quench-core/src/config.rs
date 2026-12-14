@@ -67,6 +67,66 @@ pub enum PermissionMode {
     Auto,
 }
 
+/// Reasoning effort requested from thinking-capable models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThinkingLevel {
+    /// Do not request explicit extended reasoning.
+    #[default]
+    Off,
+    /// Lightweight reasoning budget.
+    Low,
+    /// Balanced reasoning budget.
+    Medium,
+    /// Deep reasoning budget for complex tasks.
+    High,
+}
+
+impl ThinkingLevel {
+    /// Every supported thinking level, in display order.
+    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+
+    /// Stable lowercase identifier used in settings and UI.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Parses a persisted identifier, falling back to [`Self::Off`].
+    pub fn from_id(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "low" => Self::Low,
+            "medium" | "med" => Self::Medium,
+            "high" | "xhigh" => Self::High,
+            _ => Self::Off,
+        }
+    }
+
+    /// OpenAI-compatible `reasoning_effort` value, or `None` when disabled.
+    pub const fn openai_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+        }
+    }
+
+    /// Anthropic Messages `thinking.budget_tokens` value, or `None` when disabled.
+    pub const fn anthropic_budget_tokens(self) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::Low => Some(2_048),
+            Self::Medium => Some(8_192),
+            Self::High => Some(16_384),
+        }
+    }
+}
+
 /// Default cap on nested `task` (sub-agent) depth; the main agent is depth 0.
 pub const DEFAULT_MAX_SUBAGENT_DEPTH: usize = 2;
 
@@ -168,6 +228,8 @@ pub struct AgentConfig {
     pub agent_mode: AgentMode,
     /// Tool approval policy (`ask`, `accept-edits`, or `auto`).
     pub permission_mode: PermissionMode,
+    /// Requested reasoning effort for thinking-capable models.
+    pub thinking_level: ThinkingLevel,
     /// Whether `AGENTS.md` / `CLAUDE.md` / `QUENCH.md` are appended to the system prompt.
     pub project_instructions: bool,
     /// Whether declarative plugins (`~/.quench/plugins`, `.quench/plugins`) contribute their
@@ -203,6 +265,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("agent_mode", &self.agent_mode)
             .field("custom_mode", &self.custom_mode)
             .field("permission_mode", &self.permission_mode)
+            .field("thinking_level", &self.thinking_level)
             .field("project_instructions", &self.project_instructions)
             .field("plugins", &self.plugins)
             .field("computer_use", &self.computer_use)
@@ -231,6 +294,7 @@ impl AgentConfig {
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             agent_mode: AgentMode::default(),
             permission_mode: PermissionMode::default(),
+            thinking_level: ThinkingLevel::default(),
             project_instructions: true,
             plugins: true,
             custom_mode: None,
@@ -245,6 +309,12 @@ impl AgentConfig {
     /// Builder helper: attaches extra `(name, value)` request headers.
     pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
         self.headers = headers;
+        self
+    }
+
+    /// Builder helper: sets the requested reasoning effort level.
+    pub fn with_thinking_level(mut self, level: ThinkingLevel) -> Self {
+        self.thinking_level = level;
         self
     }
 

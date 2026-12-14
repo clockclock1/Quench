@@ -88,6 +88,13 @@ pub enum AgentEvent {
         /// Incremental text.
         delta: String,
     },
+    /// A chunk of model reasoning / thinking arrived.
+    ReasoningDelta {
+        /// Turn the reasoning belongs to.
+        turn_id: TurnId,
+        /// Incremental reasoning text.
+        delta: String,
+    },
     /// The assistant requested a tool call.
     ToolCallRequested {
         /// Turn the call belongs to.

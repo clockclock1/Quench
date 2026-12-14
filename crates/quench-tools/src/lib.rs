@@ -15,10 +15,12 @@ pub mod tool;
 pub mod worktree;
 
 pub use worktree::{
-    MergeStrategy, REGISTRY_FILE, REGISTRY_SCHEMA_VERSION, REGISTRY_SUBDIR, WorktreeDiffSummary,
-    WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
-    WorktreeRecordStatus, WorktreeRegistry, list_registered, load_registry, prune_missing,
-    record_status, register_worktree, registry_path, save_registry, unregister_worktree,
+    MAX_WORKSPACE_DIFF_BYTES, MergeStrategy, REGISTRY_FILE, REGISTRY_SCHEMA_VERSION,
+    REGISTRY_SUBDIR, WorktreeDiffSummary, WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions,
+    WorktreeMergeResult, WorktreeRecord, WorktreeRecordStatus, WorktreeRegistry, list_registered,
+    load_registry, prune_missing, record_status, register_worktree, registry_path,
+    revert_workspace_file, save_registry, unregister_worktree, workspace_file_diff,
+    workspace_git_status,
 };
 
 pub use builtin::{
@@ -42,11 +44,12 @@ pub use mcp::{
 };
 
 pub use plugins::{
-    MAX_MCP_SERVERS_PER_PLUGIN, MAX_MODES_PER_PLUGIN, MAX_PLUGIN_MODE_BYTES, MAX_PLUGINS,
-    MAX_SKILL_BYTES, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILLS_PER_PLUGIN,
-    PLUGIN_MANIFEST, PLUGIN_SCHEMA_VERSION, PLUGINS_SUBDIR, Plugin, PluginManifest, PluginMode,
-    PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME, SKILLS_HEADER, SkillTool,
-    default_plugins_dir, load_plugin, load_plugins_in, read_skill_document,
+    LOCAL_SKILLS_PLUGIN, MAX_MCP_SERVERS_PER_PLUGIN, MAX_MODES_PER_PLUGIN, MAX_PLUGIN_MODE_BYTES,
+    MAX_PLUGINS, MAX_SKILL_BYTES, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS,
+    MAX_SKILLS_PER_PLUGIN, PLUGIN_MANIFEST, PLUGIN_SCHEMA_VERSION, PLUGINS_SUBDIR, Plugin,
+    PluginManifest, PluginMode, PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME,
+    SKILLS_HEADER, SkillTool, default_plugins_dir, load_plugin, load_plugins_in,
+    read_skill_document, save_workspace_skill,
 };
 
 pub use registry::ToolRegistry;

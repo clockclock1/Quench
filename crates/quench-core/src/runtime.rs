@@ -306,7 +306,8 @@ impl TurnRunner {
             {
                 first.content = self.system_prompt.clone();
             }
-            let request = LlmRequest::new(self.config.model.clone(), messages, self.tools.specs());
+            let request = LlmRequest::new(self.config.model.clone(), messages, self.tools.specs())
+                .with_thinking_level(self.config.thinking_level);
             let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
             let provider = self.llm.clone();
             let llm_cancel = self.cancel.clone();
@@ -329,7 +330,16 @@ impl TurnRunner {
                             text.push_str(&delta);
                             emit(&self.events, AgentEvent::TextDelta { turn_id: self.turn_id, delta });
                         }
-                        Some(LlmStreamEvent::ReasoningDelta(delta)) => reasoning.push_str(&delta),
+                        Some(LlmStreamEvent::ReasoningDelta(delta)) => {
+                            reasoning.push_str(&delta);
+                            emit(
+                                &self.events,
+                                AgentEvent::ReasoningDelta {
+                                    turn_id: self.turn_id,
+                                    delta,
+                                },
+                            );
+                        }
                         Some(LlmStreamEvent::ToolCall(call)) => tool_calls.push(call),
                         Some(LlmStreamEvent::Usage { prompt_tokens, completion_tokens }) => {
                             let len = self.conversation.lock().await.len();

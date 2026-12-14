@@ -22,7 +22,7 @@ use gpui_kit::{
     App, Context, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
 };
-use quench_core::{AgentMode, AppSettings, PermissionMode};
+use quench_core::{AgentMode, AppSettings, PermissionMode, ThinkingLevel};
 
 use crate::i18n::{Locale, TextKey, t};
 use crate::icons::Icons;
@@ -162,6 +162,7 @@ type SlashHandler = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
 type StringHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type AgentModeHandler = Rc<dyn Fn(AgentMode, &mut Window, &mut App)>;
 type PermissionModeHandler = Rc<dyn Fn(PermissionMode, &mut Window, &mut App)>;
+type ThinkingLevelHandler = Rc<dyn Fn(ThinkingLevel, &mut Window, &mut App)>;
 type QueueHandler = Rc<dyn Fn(u64, &mut Window, &mut App)>;
 
 /// Actions emitted by the floating composer capsule.
@@ -179,6 +180,8 @@ pub struct ComposerActions {
     pub remove_attachment: Option<StringHandler>,
     /// Clears all staged vision images (`None` when none are staged).
     pub clear_images: Option<Handler>,
+    /// Opens the staged image preview lightbox.
+    pub preview_image: Option<Handler>,
     /// Opens / closes Agent Mode popover.
     pub toggle_mode_menu: Option<Handler>,
     /// Selects an Agent Mode (`Agent`, `Plan`, `Goal`).
@@ -187,6 +190,10 @@ pub struct ComposerActions {
     pub toggle_permission_menu: Option<Handler>,
     /// Selects a Permission Policy (`Ask`, `AcceptEdits`, `Auto`).
     pub select_permission_mode: Option<PermissionModeHandler>,
+    /// Opens / closes Thinking Level popover.
+    pub toggle_thinking_menu: Option<Handler>,
+    /// Selects a Thinking Level (`Off`, `Low`, `Medium`, `High`).
+    pub select_thinking_level: Option<ThinkingLevelHandler>,
     /// Workspace capsule click (opens directory picker).
     pub switch_workspace: Option<Handler>,
     /// Context `%` inline pill click (toggles Context Inspector).
@@ -195,6 +202,8 @@ pub struct ComposerActions {
     pub toggle_model_menu: Option<Handler>,
     /// Quick-selects a saved provider profile from the popover.
     pub activate_profile: Option<ProfileHandler>,
+    /// Quick-switches the active profile's model id from its fetched catalog.
+    pub select_model_id: Option<StringHandler>,
     /// Opens Settings -> Providers from the popover.
     pub open_settings: Option<Handler>,
     /// Runs a slash command chosen from the `/` autocomplete popup.
@@ -227,8 +236,10 @@ pub struct ComposerProps<'a> {
     pub settings: &'a AppSettings,
     pub agent_mode: AgentMode,
     pub permission_mode: PermissionMode,
+    pub thinking_level: ThinkingLevel,
     pub mode_menu_open: bool,
     pub permission_menu_open: bool,
+    pub thinking_menu_open: bool,
     pub model_menu_open: bool,
     /// Approximate decoded size of the staged images, shown in the chip tooltip.
     pub image_bytes: usize,
@@ -271,6 +282,15 @@ fn permission_icon(perm: PermissionMode, color: Hsla) -> gpui_kit::component::Ic
         PermissionMode::Ask => Icons::shield(13.0, color),
         PermissionMode::AcceptEdits => Icons::shield_check(13.0, color),
         PermissionMode::Auto => Icons::zap(13.0, color),
+    }
+}
+
+fn thinking_level_label(locale: Locale, level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off => t(locale, TextKey::ThinkingOff),
+        ThinkingLevel::Low => t(locale, TextKey::ThinkingLow),
+        ThinkingLevel::Medium => t(locale, TextKey::ThinkingMedium),
+        ThinkingLevel::High => t(locale, TextKey::ThinkingHigh),
     }
 }
 
@@ -328,8 +348,10 @@ fn render_capsule(
         settings,
         agent_mode,
         permission_mode,
+        thinking_level,
         mode_menu_open,
         permission_menu_open,
+        thinking_menu_open,
         model_menu_open,
         attachments,
         image_count,
@@ -349,7 +371,8 @@ fn render_capsule(
     let actions = Rc::new(actions);
     let has_payload = !draft_text.trim().is_empty() || !attachments.is_empty() || image_count > 0;
     let textarea_h = dynamic_textarea_height(draft_text);
-    let any_picker_open = model_menu_open || mode_menu_open || permission_menu_open;
+    let any_picker_open =
+        model_menu_open || mode_menu_open || permission_menu_open || thinking_menu_open;
     let slash_matches: Vec<SlashCommand> = if !busy && !any_picker_open && !completion_dismissed {
         matching_slash_commands_for_locale(locale, draft_text)
     } else {
@@ -766,6 +789,77 @@ fn render_capsule(
                     .children(selected.then(|| Icons::check(13.0, tokens.accent))),
             );
         }
+        if let Some(active_profile) = settings.active_profile()
+            && !active_profile.available_models.is_empty()
+        {
+            menu = menu
+                .child(
+                    div()
+                        .h(px(1.0))
+                        .w_full()
+                        .my(px(4.0))
+                        .bg(tokens.border_subtle),
+                )
+                .child(
+                    div().px(px(8.0)).py(px(2.0)).child(
+                        Label::new(t(locale, TextKey::ProviderModelsLabel))
+                            .id("quick-models-heading")
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                    ),
+                );
+            let mut list = div()
+                .id("quick-models-scroll")
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .max_h(px(180.0))
+                .overflow_y_scroll();
+            for (idx, candidate) in active_profile.available_models.iter().enumerate() {
+                let is_active = candidate == &active_profile.model;
+                let hover_bg = tokens.hover;
+                let row_bg = if is_active {
+                    tokens.active
+                } else {
+                    tokens.surface
+                };
+                let actions_ref = actions.clone();
+                let picked = candidate.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("quick-model-id-{idx}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(row_bg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &actions_ref.select_model_id {
+                                cb(picked.clone(), window, cx);
+                            }
+                        })
+                        .child(
+                            div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                                Label::new(SharedString::from(candidate.clone()))
+                                    .id(SharedString::from(format!("quick-model-text-{idx}")))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_primary),
+                            ),
+                        )
+                        .children(is_active.then(|| Icons::check(12.0, tokens.accent))),
+                );
+            }
+            menu = menu.child(list);
+        }
         div().flex().flex_row().justify_start().w_full().child(menu)
     });
 
@@ -895,6 +989,88 @@ fn render_capsule(
         div().flex().flex_row().justify_start().w_full().child(menu)
     });
 
+    let thinking_popover = thinking_menu_open.then(|| {
+        let levels = [
+            (ThinkingLevel::Off, TextKey::ThinkingOff),
+            (ThinkingLevel::Low, TextKey::ThinkingLow),
+            (ThinkingLevel::Medium, TextKey::ThinkingMedium),
+            (ThinkingLevel::High, TextKey::ThinkingHigh),
+        ];
+        let mut menu = div()
+            .id("composer-thinking-popover")
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .w(px(196.0))
+            .p(px(6.0))
+            .rounded(px(CARD_RADIUS))
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .shadow(tokens.shadow_popover())
+            .child(
+                div().px(px(8.0)).py(px(3.0)).child(
+                    Label::new(t(locale, TextKey::ThinkingLabel))
+                        .id("thinking-popover-title")
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted),
+                ),
+            );
+        for (idx, (level, key)) in levels.into_iter().enumerate() {
+            let selected = thinking_level == level;
+            let hover_bg = tokens.hover;
+            let row_bg = if selected {
+                tokens.active
+            } else {
+                tokens.surface
+            };
+            let actions_ref = actions.clone();
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!("thinking-opt-{idx}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(row_bg)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &actions_ref.select_thinking_level {
+                            cb(level, window, cx);
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(Icons::sparkles(
+                                12.0,
+                                if selected && level != ThinkingLevel::Off {
+                                    tokens.accent
+                                } else {
+                                    tokens.text_secondary
+                                },
+                            ))
+                            .child(
+                                Label::new(t(locale, key))
+                                    .id(SharedString::from(format!("thinking-name-{idx}")))
+                                    .text_size(px(TEXT_SMALL_PX))
+                                    .text_color(tokens.text_primary),
+                            ),
+                    )
+                    .children(selected.then(|| Icons::check(13.0, tokens.accent))),
+            );
+        }
+        div().flex().flex_row().justify_start().w_full().child(menu)
+    });
+
     let model_popover = model_menu_open.then(|| {
         let mut menu = div()
             .id("composer-model-popover")
@@ -958,6 +1134,77 @@ fn render_capsule(
                     )
                     .children(selected.then(|| Icons::check(13.0, tokens.accent))),
             );
+        }
+        if let Some(active_profile) = settings.active_profile()
+            && !active_profile.available_models.is_empty()
+        {
+            menu = menu
+                .child(
+                    div()
+                        .h(px(1.0))
+                        .w_full()
+                        .my(px(4.0))
+                        .bg(tokens.border_subtle),
+                )
+                .child(
+                    div().px(px(8.0)).py(px(2.0)).child(
+                        Label::new(t(locale, TextKey::ProviderModelsLabel))
+                            .id("quick-models-heading")
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                    ),
+                );
+            let mut list = div()
+                .id("quick-models-scroll")
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .max_h(px(180.0))
+                .overflow_y_scroll();
+            for (idx, candidate) in active_profile.available_models.iter().enumerate() {
+                let is_active = candidate == &active_profile.model;
+                let hover_bg = tokens.hover;
+                let row_bg = if is_active {
+                    tokens.active
+                } else {
+                    tokens.surface
+                };
+                let actions_ref = actions.clone();
+                let picked = candidate.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("quick-model-id-{idx}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(row_bg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &actions_ref.select_model_id {
+                                cb(picked.clone(), window, cx);
+                            }
+                        })
+                        .child(
+                            div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                                Label::new(SharedString::from(candidate.clone()))
+                                    .id(SharedString::from(format!("quick-model-text-{idx}")))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_primary),
+                            ),
+                        )
+                        .children(is_active.then(|| Icons::check(12.0, tokens.accent))),
+                );
+            }
+            menu = menu.child(list);
         }
 
         if settings.profiles.is_empty() {
@@ -1108,39 +1355,52 @@ fn render_capsule(
     // Images travel to the model inline, so they never show up in the file strip; a count is the
     // only affordance that tells the user the next message carries vision input.
     let image_chip = (image_count > 0).then(|| {
-        let actions_ref = actions.clone();
-        Button::new("composer-image-chip")
-            .small()
-            .ghost()
-            .h(px(24.0))
-            .tooltip(SharedString::from(format!(
-                "{} · {}",
-                t(locale, TextKey::AttachImageTip),
-                crate::attachments::image_size_label(image_bytes)
-            )))
-            .px(px(7.0))
-            .rounded(px(PILL_RADIUS))
-            .on_click(move |_, window, cx| {
-                if let Some(cb) = &actions_ref.clear_images {
-                    cb(window, cx);
-                }
-            })
+        let preview_ref = actions.clone();
+        let clear_ref = actions.clone();
+        div()
+            .id("composer-image-chip-row")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(Icons::paperclip(11.0, tokens.accent))
+                Button::new("composer-image-preview")
+                    .small()
+                    .ghost()
+                    .h(px(24.0))
+                    .tooltip(SharedString::from(format!(
+                        "{} · {}",
+                        t(locale, TextKey::ImagePreviewTitle),
+                        crate::attachments::image_size_label(image_bytes)
+                    )))
+                    .px(px(7.0))
+                    .rounded(px(PILL_RADIUS))
+                    .on_click(move |_, window, cx| call(&preview_ref.preview_image, window, cx))
                     .child(
-                        Label::new(SharedString::from(format!(
-                            "{image_count} {}",
-                            t(locale, TextKey::AttachImageCount)
-                        )))
-                        .id("composer-image-count")
-                        .text_size(px(TEXT_MICRO_PX))
-                        .text_color(tokens.accent),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(Icons::paperclip(11.0, tokens.accent))
+                            .child(
+                                Label::new(SharedString::from(format!(
+                                    "{image_count} {}",
+                                    t(locale, TextKey::AttachImageCount)
+                                )))
+                                .id("composer-image-count")
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.accent),
+                            ),
                     ),
+            )
+            .child(
+                Button::new("composer-image-clear")
+                    .icon(Icons::close(11.0, tokens.text_muted))
+                    .xsmall()
+                    .ghost()
+                    .tooltip(t(locale, TextKey::AttachImageTip))
+                    .on_click(move |_, window, cx| call(&clear_ref.clear_images, window, cx)),
             )
     });
 
@@ -1197,258 +1457,298 @@ fn render_capsule(
 
     let dropped = actions.drop_paths.clone();
     let tint = tokens.accent;
-    let capsule =
-        div()
-            .id("composer-drop-zone")
-            .drag_over::<gpui_kit::ExternalPaths>(move |s, _, _, _| {
-                s.border_color(tint).bg(tint.opacity(0.12))
-            })
-            .on_drop(move |paths: &gpui_kit::ExternalPaths, _, cx| {
-                if let Some(cb) = &dropped {
-                    cb(paths.paths().to_vec(), cx);
-                    cx.stop_propagation();
-                }
-            })
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .w_full()
-            .pt(px(12.0))
-            .px(px(14.0))
-            .pb(px(10.0))
-            .rounded(px(COMPOSER_RADIUS))
-            .bg(tokens.surface)
-            .border_1()
-            .border_color(capsule_border)
-            .shadow(tokens.shadow_composer(focused))
-            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation()
-            })
-            .children(attachment_strip)
-            .children(image_chip)
-            .child(
-                div().w_full().child(
-                    Textarea::new(&textarea)
-                        .h(px(textarea_h))
-                        .appearance(false)
-                        .bordered(false),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .w_full()
-                    .h(px(COMPOSER_TOOLBAR_HEIGHT))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .child({
-                                let actions_ref = actions.clone();
-                                Button::new("composer-attach-files")
-                                    .tab_stop(true)
-                                    .small()
-                                    .ghost()
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(ITEM_RADIUS))
-                                    .icon(Icons::plus(13.0, tokens.text_secondary))
-                                    .tooltip(t(locale, TextKey::AttachFilesTip))
-                                    .on_click(move |_, window, cx| {
-                                        call(&actions_ref.attach_files, window, cx)
-                                    })
-                            })
-                            .child({
-                                let actions_ref = actions.clone();
-                                Button::new("composer-mode-picker")
-                                    .tab_stop(true)
-                                    .small()
-                                    .ghost()
-                                    .h(px(26.0))
-                                    .px(px(7.0))
-                                    .rounded(px(ITEM_RADIUS))
-                                    .tooltip(t(locale, TextKey::ModeLabel))
-                                    .on_click(move |_, window, cx| {
-                                        call(&actions_ref.toggle_mode_menu, window, cx)
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(mode_icon(agent_mode, mode_color))
-                                            .children((tokens.column_width >= 480.).then(|| {
-                                                Label::new(agent_mode_label(locale, agent_mode))
-                                                    .id("composer-mode-chip-label")
-                                                    .whitespace_nowrap()
-                                                    .text_size(px(TEXT_SMALL_PX))
-                                                    .text_color(tokens.text_secondary)
-                                            }))
-                                            .children((tokens.column_width >= 520.).then(|| {
-                                                Icons::chevron_down(11.0, tokens.text_muted)
-                                            })),
-                                    )
-                            })
-                            .child({
-                                let actions_ref = actions.clone();
-                                Button::new("composer-permission-picker")
-                                    .small()
-                                    .ghost()
-                                    .h(px(26.0))
-                                    .px(px(7.0))
-                                    .rounded(px(ITEM_RADIUS))
-                                    .tooltip(t(locale, TextKey::PermissionLabel))
-                                    .on_click(move |_, window, cx| {
-                                        call(&actions_ref.toggle_permission_menu, window, cx)
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(permission_icon(effective_perm, perm_color))
-                                            .children((tokens.column_width >= 480.).then(|| {
-                                                Label::new(permission_mode_label(
-                                                    locale,
-                                                    effective_perm,
-                                                ))
-                                                .id("composer-perm-chip-label")
+    let capsule = div()
+        .id("composer-drop-zone")
+        .drag_over::<gpui_kit::ExternalPaths>(move |s, _, _, _| {
+            s.border_color(tint).bg(tint.opacity(0.12))
+        })
+        .on_drop(move |paths: &gpui_kit::ExternalPaths, _, cx| {
+            if let Some(cb) = &dropped {
+                cb(paths.paths().to_vec(), cx);
+                cx.stop_propagation();
+            }
+        })
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .w_full()
+        .pt(px(12.0))
+        .px(px(14.0))
+        .pb(px(10.0))
+        .rounded(px(COMPOSER_RADIUS))
+        .bg(tokens.surface)
+        .border_1()
+        .border_color(capsule_border)
+        .shadow(tokens.shadow_composer(focused))
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
+        })
+        .children(attachment_strip)
+        .children(image_chip)
+        .child(
+            div().w_full().child(
+                Textarea::new(&textarea)
+                    .h(px(textarea_h))
+                    .appearance(false)
+                    .bordered(false),
+            ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .w_full()
+                .h(px(COMPOSER_TOOLBAR_HEIGHT))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .child({
+                            let actions_ref = actions.clone();
+                            Button::new("composer-attach-files")
+                                .tab_stop(true)
+                                .small()
+                                .ghost()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(ITEM_RADIUS))
+                                .icon(Icons::plus(13.0, tokens.text_secondary))
+                                .tooltip(t(locale, TextKey::AttachFilesTip))
+                                .on_click(move |_, window, cx| {
+                                    call(&actions_ref.attach_files, window, cx)
+                                })
+                        })
+                        .child({
+                            let actions_ref = actions.clone();
+                            Button::new("composer-mode-picker")
+                                .tab_stop(true)
+                                .small()
+                                .ghost()
+                                .h(px(26.0))
+                                .px(px(7.0))
+                                .rounded(px(ITEM_RADIUS))
+                                .tooltip(t(locale, TextKey::ModeLabel))
+                                .on_click(move |_, window, cx| {
+                                    call(&actions_ref.toggle_mode_menu, window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(mode_icon(agent_mode, mode_color))
+                                        .children((tokens.column_width >= 480.).then(|| {
+                                            Label::new(agent_mode_label(locale, agent_mode))
+                                                .id("composer-mode-chip-label")
                                                 .whitespace_nowrap()
                                                 .text_size(px(TEXT_SMALL_PX))
                                                 .text_color(tokens.text_secondary)
-                                            }))
-                                            .children((tokens.column_width >= 520.).then(|| {
+                                        }))
+                                        .children(
+                                            (tokens.column_width >= 520.).then(|| {
                                                 Icons::chevron_down(11.0, tokens.text_muted)
-                                            })),
-                                    )
-                            })
-                            .child({
-                                let actions_ref = actions.clone();
-                                Button::new("composer-switch-workspace")
-                                    .small()
-                                    .ghost()
-                                    .h(px(26.0))
-                                    .px(px(7.0))
-                                    .rounded(px(ITEM_RADIUS))
-                                    .tooltip(SharedString::from(format!(
-                                        "{} ({workspace_full_path})",
-                                        t(locale, TextKey::SwitchWorkspaceTip)
-                                    )))
-                                    .on_click(move |_, window, cx| {
-                                        call(&actions_ref.switch_workspace, window, cx)
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(Icons::folder(13.0, tokens.text_secondary))
-                                            // At compact widths the label is dropped entirely rather
-                                            // than clipped: `Button` is `flex_shrink_0` and the
-                                            // surrounding group clips, so a `max_w` label would be cut
-                                            // mid-glyph instead of ellipsized. The tooltip and the
-                                            // sidebar still name the workspace.
-                                            .children((!compact_toolbar).then(|| {
-                                                div().max_w(px(140.0)).overflow_hidden().child(
+                                            }),
+                                        ),
+                                )
+                        })
+                        .child({
+                            let actions_ref = actions.clone();
+                            Button::new("composer-permission-picker")
+                                .small()
+                                .ghost()
+                                .h(px(26.0))
+                                .px(px(7.0))
+                                .rounded(px(ITEM_RADIUS))
+                                .tooltip(t(locale, TextKey::PermissionLabel))
+                                .on_click(move |_, window, cx| {
+                                    call(&actions_ref.toggle_permission_menu, window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(permission_icon(effective_perm, perm_color))
+                                        .children((tokens.column_width >= 480.).then(|| {
+                                            Label::new(permission_mode_label(
+                                                locale,
+                                                effective_perm,
+                                            ))
+                                            .id("composer-perm-chip-label")
+                                            .whitespace_nowrap()
+                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_color(tokens.text_secondary)
+                                        }))
+                                        .children(
+                                            (tokens.column_width >= 520.).then(|| {
+                                                Icons::chevron_down(11.0, tokens.text_muted)
+                                            }),
+                                        ),
+                                )
+                        })
+                        .child({
+                            let actions_ref = actions.clone();
+                            let thinking_color = if thinking_level == ThinkingLevel::Off {
+                                tokens.text_secondary
+                            } else {
+                                tokens.accent
+                            };
+                            Button::new("composer-thinking-picker")
+                                .small()
+                                .ghost()
+                                .h(px(26.0))
+                                .px(px(7.0))
+                                .rounded(px(ITEM_RADIUS))
+                                .tooltip(SharedString::from(format!(
+                                    "{}: {}",
+                                    t(locale, TextKey::ThinkingLabel),
+                                    thinking_level_label(locale, thinking_level)
+                                )))
+                                .on_click(move |_, window, cx| {
+                                    call(&actions_ref.toggle_thinking_menu, window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(Icons::sparkles(12.0, thinking_color))
+                                        .children((tokens.column_width >= 580.).then(|| {
+                                            Label::new(thinking_level_label(locale, thinking_level))
+                                                .id("composer-thinking-chip-label")
+                                                .whitespace_nowrap()
+                                                .text_size(px(TEXT_SMALL_PX))
+                                                .text_color(thinking_color)
+                                        })),
+                                )
+                        })
+                        .child({
+                            let actions_ref = actions.clone();
+                            Button::new("composer-switch-workspace")
+                                .small()
+                                .ghost()
+                                .h(px(26.0))
+                                .px(px(7.0))
+                                .rounded(px(ITEM_RADIUS))
+                                .tooltip(SharedString::from(format!(
+                                    "{} ({workspace_full_path})",
+                                    t(locale, TextKey::SwitchWorkspaceTip)
+                                )))
+                                .on_click(move |_, window, cx| {
+                                    call(&actions_ref.switch_workspace, window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(Icons::folder(13.0, tokens.text_secondary))
+                                        // At compact widths the label is dropped entirely rather
+                                        // than clipped: `Button` is `flex_shrink_0` and the
+                                        // surrounding group clips, so a `max_w` label would be cut
+                                        // mid-glyph instead of ellipsized. The tooltip and the
+                                        // sidebar still name the workspace.
+                                        .children((!compact_toolbar).then(|| {
+                                            div().max_w(px(140.0)).overflow_hidden().child(
+                                                Label::new(SharedString::from(
+                                                    workspace_name.to_string(),
+                                                ))
+                                                .id("composer-workspace-label")
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .text_size(px(TEXT_MONO_PX))
+                                                .text_color(tokens.text_secondary),
+                                            )
+                                        })),
+                                )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .children(context_chip)
+                        .child({
+                            let actions_ref = actions.clone();
+                            Button::new("composer-model-picker")
+                                .small()
+                                .ghost()
+                                .h(px(26.0))
+                                .px(px(7.0))
+                                .rounded(px(ITEM_RADIUS))
+                                .tooltip(t(locale, TextKey::SelectModelTip))
+                                .on_click(move |_, window, cx| {
+                                    call(&actions_ref.toggle_model_menu, window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .max_w(px(if tokens.column_width < 440. {
+                                                    46.
+                                                } else if compact_toolbar {
+                                                    88.0
+                                                } else {
+                                                    210.0
+                                                }))
+                                                .overflow_hidden()
+                                                .child(
                                                     Label::new(SharedString::from(
-                                                        workspace_name.to_string(),
+                                                        if compact_toolbar {
+                                                            compact_model_name(model_name)
+                                                                .to_string()
+                                                        } else {
+                                                            model_name.to_string()
+                                                        },
                                                     ))
-                                                    .id("composer-workspace-label")
+                                                    .id("composer-model-label")
                                                     .whitespace_nowrap()
                                                     .overflow_hidden()
                                                     .text_ellipsis()
                                                     .text_size(px(TEXT_MONO_PX))
                                                     .text_color(tokens.text_secondary),
-                                                )
-                                            })),
-                                    )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .children(context_chip)
-                            .child({
-                                let actions_ref = actions.clone();
-                                Button::new("composer-model-picker")
-                                    .small()
-                                    .ghost()
-                                    .h(px(26.0))
-                                    .px(px(7.0))
-                                    .rounded(px(ITEM_RADIUS))
-                                    .tooltip(t(locale, TextKey::SelectModelTip))
-                                    .on_click(move |_, window, cx| {
-                                        call(&actions_ref.toggle_model_menu, window, cx)
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .max_w(px(if tokens.column_width < 440. {
-                                                        46.
-                                                    } else if compact_toolbar {
-                                                        88.0
-                                                    } else {
-                                                        210.0
-                                                    }))
-                                                    .overflow_hidden()
-                                                    .child(
-                                                        Label::new(SharedString::from(
-                                                            if compact_toolbar {
-                                                                compact_model_name(model_name)
-                                                                    .to_string()
-                                                            } else {
-                                                                model_name.to_string()
-                                                            },
-                                                        ))
-                                                        .id("composer-model-label")
-                                                        .whitespace_nowrap()
-                                                        .overflow_hidden()
-                                                        .text_ellipsis()
-                                                        .text_size(px(TEXT_MONO_PX))
-                                                        .text_color(tokens.text_secondary),
-                                                    ),
-                                            )
-                                            .child(Icons::chevron_down(11.0, tokens.text_muted)),
-                                    )
-                            })
-                            .child(
-                                div()
-                                    .id("send-interaction")
-                                    .flex_none()
-                                    .active(|s| s.opacity(0.75))
-                                    .child(right_actions)
-                                    .with_animation(
-                                        (
-                                            "composer-submit",
-                                            (busy as usize) * 2 + has_payload as usize,
-                                        ),
-                                        crate::motion::enter(crate::motion::FAST_MS),
-                                        |el, p| el.opacity(crate::motion::lerp(0.65, 1., p)),
+                                                ),
+                                        )
+                                        .child(Icons::chevron_down(11.0, tokens.text_muted)),
+                                )
+                        })
+                        .child(
+                            div()
+                                .id("send-interaction")
+                                .flex_none()
+                                .active(|s| s.opacity(0.75))
+                                .child(right_actions)
+                                .with_animation(
+                                    (
+                                        "composer-submit",
+                                        (busy as usize) * 2 + has_payload as usize,
                                     ),
-                            ),
-                    ),
-            );
+                                    crate::motion::enter(crate::motion::FAST_MS),
+                                    |el, p| el.opacity(crate::motion::lerp(0.65, 1., p)),
+                                ),
+                        ),
+                ),
+        );
 
     let bottom_pad = if centered_welcome {
         px(0.0)
@@ -1465,6 +1765,7 @@ fn render_capsule(
         .or(mention_popover)
         .or(mode_popover)
         .or(permission_popover)
+        .or(thinking_popover)
         .or(model_popover);
 
     div()

@@ -40,6 +40,8 @@ pub struct LlmRequest {
     pub messages: Vec<Message>,
     /// Tools advertised to the model.
     pub tools: Vec<ToolSpec>,
+    /// Requested reasoning effort for thinking-capable models.
+    pub thinking_level: crate::config::ThinkingLevel,
 }
 
 impl LlmRequest {
@@ -49,7 +51,14 @@ impl LlmRequest {
             model: model.into(),
             messages,
             tools,
+            thinking_level: crate::config::ThinkingLevel::Off,
         }
+    }
+
+    /// Builder helper: sets the requested reasoning effort.
+    pub fn with_thinking_level(mut self, level: crate::config::ThinkingLevel) -> Self {
+        self.thinking_level = level;
+        self
     }
 }
 

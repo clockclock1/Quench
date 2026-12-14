@@ -14,14 +14,14 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use quench_core::session::DEFAULT_SESSION_TITLE;
-use quench_core::settings::{SettingsStore, test_provider_connection};
+use quench_core::settings::{SettingsStore, fetch_provider_models, test_provider_connection};
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, CoreError, FileSessionStore,
     FileSettingsStore, McpServerConfig, McpToolSet, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode,
-    PluginSet, ProviderProfile, SessionId, SessionMeta, SessionPersistence, SessionRecord,
-    SessionStore, UserCommand, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo,
-    WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, mask_api_key, rebuild_conversation,
-    worktree,
+    PluginSet, PluginSource, ProviderProfile, SessionId, SessionMeta, SessionPersistence,
+    SessionRecord, SessionStore, ThinkingLevel, UserCommand, WorkspacePreview, WorkspaceRoot,
+    WorktreeDiffSummary, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
+    mask_api_key, read_skill_document, rebuild_conversation, save_workspace_skill, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -35,6 +35,25 @@ pub const RUNTIME_THREAD_NAME: &str = "quench-tokio-runtime";
 
 /// How long we wait for one session runtime to wind down before abandoning its task.
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Discovered skill metadata surfaced to the Skills settings tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillSummary {
+    /// Model-facing skill id (`<plugin>/<slug>`).
+    pub id: String,
+    /// Human-readable name.
+    pub name: String,
+    /// One-line description shown in the catalog.
+    pub description: String,
+    /// Owning plugin name.
+    pub plugin: String,
+    /// Whether this came from user (`~/.quench/plugins`) or workspace (`.quench/plugins`).
+    pub source: PluginSource,
+    /// Absolute path on disk.
+    pub path: PathBuf,
+    /// Short preview of the Markdown body.
+    pub preview: String,
+}
 
 /// Operation performed on a completed turn. All three preserve the source transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +167,58 @@ pub enum BridgeCommand {
     TestConnection {
         /// Profile to probe.
         profile: ProviderProfile,
+    },
+    /// Fetch live model identifiers from `GET <api_base>/models`.
+    FetchProviderModels {
+        /// Profile to query.
+        profile: ProviderProfile,
+    },
+    /// Hot-switch the reasoning effort level for the active session and persist it.
+    SetThinkingLevel {
+        /// Session to update.
+        session_id: SessionId,
+        /// Desired reasoning effort.
+        level: ThinkingLevel,
+    },
+    /// Load uncommitted Git changes for any repository (normal or worktree).
+    LoadWorkspaceGitStatus {
+        /// Workspace root to inspect.
+        workspace: PathBuf,
+    },
+    /// Load the unified diff for one changed file in `workspace`.
+    LoadWorkspaceFileDiff {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Repository-relative file path.
+        path: String,
+    },
+    /// Discard uncommitted changes to one sandboxed file in `workspace`.
+    RevertWorkspaceFile {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Repository-relative file path.
+        path: String,
+    },
+    /// Walk the workspace directory tree for the right-drawer Files browser.
+    ListWorkspaceTree {
+        /// Workspace root.
+        workspace: PathBuf,
+    },
+    /// Discover user and workspace skills for Settings -> Skills.
+    LoadSkills {
+        /// Active workspace root.
+        workspace: PathBuf,
+    },
+    /// Save a new workspace skill Markdown file and reload the catalog.
+    SaveWorkspaceSkill {
+        /// Active workspace root.
+        workspace: PathBuf,
+        /// Display name of the skill.
+        name: String,
+        /// One-line description.
+        description: String,
+        /// Markdown instruction body.
+        body: String,
     },
     MergeWorktree {
         /// Session whose worktree is merged.
@@ -383,6 +454,72 @@ pub enum BridgeEvent {
         message: String,
         /// Round-trip latency in milliseconds; `0` on failure.
         latency_ms: u64,
+    },
+    /// Result of [`BridgeCommand::FetchProviderModels`].
+    ProviderModelsFetched {
+        /// Profile that was queried.
+        profile_id: String,
+        /// Sorted model identifiers returned by the endpoint.
+        models: Vec<String>,
+        /// Redacted error message on failure.
+        error: Option<String>,
+    },
+    /// Uncommitted Git changes for the active workspace (works in ordinary repos and worktrees).
+    WorkspaceGitStatusLoaded {
+        /// Workspace that was inspected.
+        workspace: PathBuf,
+        /// Diff summary, or `None` when not a Git repository.
+        summary: Option<WorktreeDiffSummary>,
+    },
+    /// Unified diff of one file inside `workspace`.
+    WorkspaceFileDiffLoaded {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Repository-relative path.
+        path: String,
+        /// Unified diff text.
+        diff: String,
+        /// Error message when loading failed.
+        error: Option<String>,
+    },
+    /// Outcome of reverting one file in `workspace`.
+    WorkspaceFileReverted {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Reverted relative path.
+        path: String,
+        /// Error message on failure.
+        error: Option<String>,
+    },
+    /// Workspace file tree for the right drawer's Files tab.
+    WorkspaceTreeLoaded {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Sorted relative paths respecting `.gitignore`.
+        files: Vec<String>,
+    },
+    /// Discovered skills for Settings -> Skills.
+    SkillsLoaded {
+        /// Workspace that was scanned.
+        workspace: PathBuf,
+        /// Discovered skills across user and workspace plugins.
+        skills: Vec<SkillSummary>,
+    },
+    /// Outcome of saving a workspace skill.
+    SkillSaved {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Saved skill id on success.
+        skill_id: Option<String>,
+        /// Error message on failure.
+        error: Option<String>,
+    },
+    /// Live MCP connection status after connecting or updating servers.
+    McpStatusUpdated {
+        /// Total connected MCP tools across all healthy servers.
+        connected_tools: usize,
+        /// Servers that failed to connect, as `(server_name, error)`.
+        failures: Vec<(String, String)>,
     },
     /// A worktree was merged back into its base branch.
     WorktreeMerged {
@@ -776,6 +913,32 @@ fn plugin_mcp_configs(workspace: &Path) -> Vec<McpServerConfig> {
         .collect()
 }
 
+fn discover_skill_summaries(workspace: &Path) -> Vec<SkillSummary> {
+    let root = WorkspaceRoot::new(workspace).ok();
+    let set = PluginSet::load(root.as_ref());
+    let mut out = Vec::new();
+    for plugin in set.plugins() {
+        for skill in &plugin.skills {
+            let preview = read_skill_document(&skill.path, root.as_ref())
+                .unwrap_or_default()
+                .chars()
+                .take(220)
+                .collect::<String>();
+            out.push(SkillSummary {
+                id: skill.id.clone(),
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                plugin: skill.plugin.clone(),
+                source: plugin.source,
+                path: skill.path.clone(),
+                preview,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
 impl Worker {
     fn emit(&self, event: BridgeEvent) {
         if self.events.send(event).is_err() {
@@ -1006,6 +1169,109 @@ impl Worker {
             }
             BridgeCommand::SaveSettings { settings } => self.save_settings(settings).await,
             BridgeCommand::TestConnection { profile } => self.test_connection(profile),
+            BridgeCommand::FetchProviderModels { profile } => self.fetch_provider_models(profile),
+            BridgeCommand::SetThinkingLevel { session_id, level } => {
+                self.set_thinking_level(session_id, level).await;
+            }
+            BridgeCommand::LoadWorkspaceGitStatus { workspace } => {
+                let dir = workspace.clone();
+                let summary = tokio::task::spawn_blocking(move || {
+                    if !worktree::is_git_repo(&dir) {
+                        return None;
+                    }
+                    worktree::workspace_git_status(&dir).ok()
+                })
+                .await
+                .unwrap_or(None);
+                self.emit(BridgeEvent::WorkspaceGitStatusLoaded { workspace, summary });
+            }
+            BridgeCommand::LoadWorkspaceFileDiff { workspace, path } => {
+                let dir = workspace.clone();
+                let rel = path.clone();
+                let outcome =
+                    tokio::task::spawn_blocking(move || worktree::workspace_file_diff(&dir, &rel))
+                        .await;
+                let (diff, error) = match outcome {
+                    Ok(Ok(diff)) => (diff, None),
+                    Ok(Err(err)) => (String::new(), Some(err.to_string())),
+                    Err(err) => (String::new(), Some(err.to_string())),
+                };
+                self.emit(BridgeEvent::WorkspaceFileDiffLoaded {
+                    workspace,
+                    path,
+                    diff,
+                    error,
+                });
+            }
+            BridgeCommand::RevertWorkspaceFile { workspace, path } => {
+                let dir = workspace.clone();
+                let rel = path.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    worktree::revert_workspace_file(&dir, &rel)
+                })
+                .await;
+                let error = match outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(err)) => Some(err.to_string()),
+                    Err(err) => Some(err.to_string()),
+                };
+                self.emit(BridgeEvent::WorkspaceFileReverted {
+                    workspace: workspace.clone(),
+                    path,
+                    error,
+                });
+                let dir2 = workspace.clone();
+                let summary =
+                    tokio::task::spawn_blocking(move || worktree::workspace_git_status(&dir2).ok())
+                        .await
+                        .unwrap_or(None);
+                self.emit(BridgeEvent::WorkspaceGitStatusLoaded { workspace, summary });
+            }
+            BridgeCommand::ListWorkspaceTree { workspace } => {
+                let dir = workspace.clone();
+                let files = tokio::task::spawn_blocking(move || {
+                    quench_core::list_workspace_files(&dir, "", 400)
+                })
+                .await
+                .unwrap_or_default();
+                self.emit(BridgeEvent::WorkspaceTreeLoaded { workspace, files });
+            }
+            BridgeCommand::LoadSkills { workspace } => {
+                let dir = workspace.clone();
+                let skills = tokio::task::spawn_blocking(move || discover_skill_summaries(&dir))
+                    .await
+                    .unwrap_or_default();
+                self.emit(BridgeEvent::SkillsLoaded { workspace, skills });
+            }
+            BridgeCommand::SaveWorkspaceSkill {
+                workspace,
+                name,
+                description,
+                body,
+            } => {
+                let dir = workspace.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let root = WorkspaceRoot::new(&dir)?;
+                    let saved = save_workspace_skill(&root, &name, &description, &body)?;
+                    Ok::<_, CoreError>(saved.id)
+                })
+                .await;
+                let (skill_id, error) = match outcome {
+                    Ok(Ok(id)) => (Some(id), None),
+                    Ok(Err(err)) => (None, Some(err.to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                self.emit(BridgeEvent::SkillSaved {
+                    workspace: workspace.clone(),
+                    skill_id,
+                    error,
+                });
+                let dir2 = workspace.clone();
+                let skills = tokio::task::spawn_blocking(move || discover_skill_summaries(&dir2))
+                    .await
+                    .unwrap_or_default();
+                self.emit(BridgeEvent::SkillsLoaded { workspace, skills });
+            }
             BridgeCommand::MergeWorktree {
                 session_id,
                 options,
@@ -1702,12 +1968,21 @@ impl Worker {
         self.connected_mcp = merged.clone();
         if merged.is_empty() {
             self.mcp = McpToolSet::default();
+            self.emit(BridgeEvent::McpStatusUpdated {
+                connected_tools: 0,
+                failures: Vec::new(),
+            });
             return;
         }
         let (set, failures) = McpToolSet::connect(&merged).await;
         if !set.is_empty() {
             tracing::debug!(tools = set.len(), "MCP tools available to sessions");
         }
+        let connected_tools = set.len();
+        let reported_failures: Vec<(String, String)> = failures
+            .iter()
+            .map(|(server, error)| (server.clone(), error.to_string()))
+            .collect();
         for (server, error) in failures {
             self.report(
                 None,
@@ -1715,6 +1990,10 @@ impl Worker {
             );
         }
         self.mcp = set;
+        self.emit(BridgeEvent::McpStatusUpdated {
+            connected_tools,
+            failures: reported_failures,
+        });
     }
 
     /// Settings-declared servers first, then every plugin server whose name is still free.
@@ -1799,6 +2078,53 @@ impl Worker {
                 self.emit(BridgeEvent::SettingsSaved { settings });
             }
             Err(error) => self.report(None, error.to_string()),
+        }
+    }
+
+    /// Fetches available model IDs from `GET <api_base>/models` without blocking the worker loop.
+    fn fetch_provider_models(&self, profile: ProviderProfile) {
+        let events = self.events.clone();
+        let profile_id = profile.id.clone();
+        let api_key = profile.api_key.clone();
+        tokio::spawn(async move {
+            let outcome = fetch_provider_models(&profile, CancellationToken::new()).await;
+            let event = match outcome {
+                Ok(models) => BridgeEvent::ProviderModelsFetched {
+                    profile_id,
+                    models,
+                    error: None,
+                },
+                Err(error) => BridgeEvent::ProviderModelsFetched {
+                    profile_id,
+                    models: Vec::new(),
+                    error: Some(redact_api_key(&error.to_string(), &api_key)),
+                },
+            };
+            if events.send(event).is_err() {
+                tracing::debug!("bridge event stream is closed");
+            }
+        });
+    }
+
+    /// Hot-switches the reasoning effort level for `session_id` and persists it in settings.
+    async fn set_thinking_level(&mut self, session_id: SessionId, level: ThinkingLevel) {
+        self.base.thinking_level = level;
+        let store = self.settings_store.clone();
+        let _ = settings_call(store, move |store| {
+            let mut settings = store.load_settings()?.unwrap_or_default();
+            settings.thinking_level = level;
+            store.save_settings(&settings)
+        })
+        .await;
+        if let Some(workspace) = self
+            .sessions
+            .get(&session_id)
+            .map(|running| running.workspace.clone())
+        {
+            let mut config = self.base.clone();
+            config.workspace = workspace;
+            self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
+                .await;
         }
     }
 
@@ -2227,6 +2553,7 @@ mod tests {
                 supports_vision: true,
                 supports_tools: true,
                 supports_reasoning: false,
+                available_models: Vec::new(),
             }],
             ..AppSettings::default()
         }
@@ -2904,6 +3231,7 @@ mod tests {
                 supports_vision: true,
                 supports_tools: true,
                 supports_reasoning: false,
+                available_models: Vec::new(),
             }],
             editor_command: Some("hx {path}:{line}".to_string()),
             ..AppSettings::default()

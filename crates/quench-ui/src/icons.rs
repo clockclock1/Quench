@@ -259,4 +259,24 @@ impl Icons {
     pub fn folder_open(size: f32, color: Hsla) -> Icon {
         Self::build(IconName::FolderOpen, size, color)
     }
+
+    /// Skills / book icon.
+    pub fn book_open(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::BookOpen, size, color)
+    }
+
+    /// Execute / run play icon.
+    pub fn play(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Play, size, color)
+    }
+
+    /// Revert / undo icon.
+    pub fn undo(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Undo2, size, color)
+    }
+
+    /// Completed circle-check icon.
+    pub fn circle_check(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::CircleCheck, size, color)
+    }
 }

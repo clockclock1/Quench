@@ -8,21 +8,21 @@
 //! The only side effect an intent method has is returning the [`UserCommand`] the caller must hand
 //! to [`crate::bridge::TokioAgentBridge::send`]; nothing here talks to the kernel or the disk.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use quench_core::session::DEFAULT_SESSION_TITLE;
 
 use quench_core::{
-    AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest,
+    AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest, AskQuestion,
     DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, MergeStrategy, PermissionMode,
-    SessionId, SessionMeta, SessionRecord, TurnId, UserCommand, WorktreeDiffSummary,
-    WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
+    SessionId, SessionMeta, SessionRecord, ThinkingLevel, TurnId, UserCommand, WorktreeDiffSummary,
+    WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, parse_ask_questions,
 };
 use serde_json::Value;
 
-use crate::bridge::{BridgeCommand, BridgeEvent};
+use crate::bridge::{BridgeCommand, BridgeEvent, SkillSummary};
 use crate::i18n::{LanguageSetting, Locale, TextKey, t};
 use crate::theme::FontScale;
 
@@ -179,8 +179,16 @@ pub enum TimelineItem {
         turn_id: TurnId,
         /// Accumulated Markdown text.
         text: String,
-        /// Whether text deltas may still be appended.
+        /// Accumulated model reasoning / thinking text, when emitted by the provider.
+        reasoning: String,
+        /// Whether the collapsible thinking block is currently expanded.
+        reasoning_expanded: bool,
+        /// Whether text or reasoning deltas may still be appended.
         streaming: bool,
+        /// Wall-clock duration of the turn once finished, in milliseconds.
+        elapsed_ms: Option<u128>,
+        /// Per-turn `(prompt_tokens, completion_tokens)` snapshot once finished.
+        turn_tokens: Option<(u32, u32)>,
     },
     /// One tool invocation, rendered as a collapsible card.
     ToolCallCard {
@@ -535,7 +543,22 @@ pub struct AppState {
     /// Replaced wholesale on every [`quench_core::AgentEvent::TodosUpdated`]: the tool
     /// never patches, so the newest list is always the truth.
     pub todos: Vec<quench_core::TodoItem>,
+    /// Start instant of the currently active turn, used to populate per-turn elapsed time.
+    turn_started_at: Option<Instant>,
+    /// Latest `(prompt, completion)` token counts seen during the active turn.
+    turn_latest_usage: Option<(u32, u32)>,
     next_id: ItemId,
+}
+
+/// An unanswered `ask` tool form surfaced at the end of the latest idle turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveAskForm {
+    /// Call id of the `ask` tool invocation.
+    pub call_id: String,
+    /// Optional header title for the form.
+    pub header: String,
+    /// Parsed structured questions with selectable options.
+    pub questions: Vec<AskQuestion>,
 }
 
 impl AppState {
@@ -560,8 +583,82 @@ impl AppState {
             locale: LanguageSetting::Auto.resolve(),
             session_approvals: 0,
             todos: Vec::new(),
+            turn_started_at: None,
+            turn_latest_usage: None,
             next_id: 1,
         }
+    }
+
+    /// Toggles the collapsible thinking block on assistant message `id`.
+    pub fn toggle_reasoning(&mut self, item_id: ItemId) -> bool {
+        for item in &mut self.items {
+            if let TimelineItem::AssistantMessage {
+                id,
+                reasoning_expanded,
+                ..
+            } = item
+                && *id == item_id
+            {
+                *reasoning_expanded = !*reasoning_expanded;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the unanswered `ask` form if the latest turn ended with an `ask` tool call.
+    pub fn active_ask_form(&self) -> Option<ActiveAskForm> {
+        if self.is_busy() {
+            return None;
+        }
+        for item in self.items.iter().rev() {
+            match item {
+                TimelineItem::UserMessage { .. } => return None,
+                TimelineItem::ToolCallCard {
+                    call_id,
+                    tool_name,
+                    arguments_pretty,
+                    status,
+                    ..
+                } if tool_name == "ask" && *status == ToolCardStatus::Succeeded => {
+                    let parsed_value: Value = serde_json::from_str(arguments_pretty).ok()?;
+                    let questions = parse_ask_questions(&parsed_value).ok()?;
+                    let header = parsed_value
+                        .get("header")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Question")
+                        .to_string();
+                    return Some(ActiveAskForm {
+                        call_id: call_id.clone(),
+                        header,
+                        questions,
+                    });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Returns the latest assistant plan text when in Plan mode and ready to execute.
+    pub fn plan_ready_for_execution(&self, mode: AgentMode) -> Option<String> {
+        if mode != AgentMode::Plan || self.is_busy() || self.pending_approval.is_some() {
+            return None;
+        }
+        for item in self.items.iter().rev() {
+            match item {
+                TimelineItem::UserMessage { .. } => return None,
+                TimelineItem::AssistantMessage {
+                    text,
+                    streaming: false,
+                    ..
+                } if !text.trim().is_empty() => return Some(text.clone()),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Rebuilds a session from its persisted metadata and transcript.
@@ -587,9 +684,24 @@ impl AppState {
                     });
                 }
                 SessionRecord::AssistantMessage {
-                    turn_id, content, ..
+                    turn_id,
+                    content,
+                    reasoning_content,
+                    ..
                 } => {
+                    let reasoning = reasoning_content.clone().unwrap_or_default();
                     if content.trim().is_empty() {
+                        if !reasoning.trim().is_empty()
+                            && let Some(TimelineItem::AssistantMessage {
+                                turn_id: prev_turn,
+                                reasoning: prev_reasoning,
+                                ..
+                            }) = state.items.last_mut()
+                            && *prev_turn == *turn_id
+                            && prev_reasoning.is_empty()
+                        {
+                            *prev_reasoning = reasoning;
+                        }
                         continue;
                     }
                     let id = state.alloc_id();
@@ -597,7 +709,11 @@ impl AppState {
                         id,
                         turn_id: *turn_id,
                         text: content.clone(),
+                        reasoning,
+                        reasoning_expanded: false,
                         streaming: false,
+                        elapsed_ms: None,
+                        turn_tokens: None,
                     });
                 }
                 SessionRecord::ToolCallRequested {
@@ -815,12 +931,48 @@ impl AppState {
                 self.agent_state = state;
                 if thinking {
                     self.has_error = false;
+                    if self.turn_started_at.is_none() {
+                        self.turn_started_at = Some(Instant::now());
+                        self.turn_latest_usage = None;
+                    }
                 }
                 let cleared_retry = self.retry_status.take().is_some();
                 if changed || thinking || cleared_retry {
                     ReduceEffect::REPAINT
                 } else {
                     ReduceEffect::NONE
+                }
+            }
+            AgentEvent::ReasoningDelta { turn_id, delta } => {
+                self.retry_status = None;
+                let can_append = matches!(
+                    self.items.last(),
+                    Some(TimelineItem::AssistantMessage { turn_id: id, streaming: true, .. })
+                        if *id == turn_id
+                );
+                if can_append {
+                    if let Some(TimelineItem::AssistantMessage { reasoning, .. }) =
+                        self.items.last_mut()
+                    {
+                        reasoning.push_str(&delta);
+                    }
+                    ReduceEffect {
+                        repaint: true,
+                        appended: false,
+                        updated_last: true,
+                    }
+                } else {
+                    let id = self.alloc_id();
+                    self.push_item(TimelineItem::AssistantMessage {
+                        id,
+                        turn_id,
+                        text: String::new(),
+                        reasoning: delta,
+                        reasoning_expanded: true,
+                        streaming: true,
+                        elapsed_ms: None,
+                        turn_tokens: None,
+                    })
                 }
             }
             AgentEvent::TextDelta { turn_id, delta } => {
@@ -832,8 +984,16 @@ impl AppState {
                         if *id == turn_id
                 );
                 if can_append {
-                    if let Some(TimelineItem::AssistantMessage { text, .. }) = self.items.last_mut()
+                    if let Some(TimelineItem::AssistantMessage {
+                        text,
+                        reasoning,
+                        reasoning_expanded,
+                        ..
+                    }) = self.items.last_mut()
                     {
+                        if text.is_empty() && !reasoning.is_empty() {
+                            *reasoning_expanded = false;
+                        }
                         text.push_str(&delta);
                     }
                     ReduceEffect {
@@ -847,7 +1007,11 @@ impl AppState {
                         id,
                         turn_id,
                         text: delta,
+                        reasoning: String::new(),
+                        reasoning_expanded: false,
                         streaming: true,
+                        elapsed_ms: None,
+                        turn_tokens: None,
                     })
                 }
             }
@@ -970,6 +1134,7 @@ impl AppState {
                 self.prompt_tokens += u64::from(prompt_tokens);
                 self.completion_tokens += u64::from(completion_tokens);
                 self.last_prompt_tokens = Some(prompt_tokens);
+                self.turn_latest_usage = Some((prompt_tokens, completion_tokens));
                 self.estimated_context_chars = 0;
                 ReduceEffect::REPAINT
             }
@@ -978,6 +1143,8 @@ impl AppState {
                 final_text,
             } => {
                 self.retry_status = None;
+                let elapsed = self.turn_started_at.take().map(|s| s.elapsed().as_millis());
+                let usage_snap = self.turn_latest_usage.take();
                 let mut effect = ReduceEffect::NONE;
                 let has_streaming = matches!(
                     self.items.last(),
@@ -986,7 +1153,12 @@ impl AppState {
                 );
                 if has_streaming
                     && let Some(TimelineItem::AssistantMessage {
-                        text, streaming, ..
+                        text,
+                        streaming,
+                        reasoning_expanded,
+                        elapsed_ms,
+                        turn_tokens,
+                        ..
                     }) = self.items.last_mut()
                 {
                     // Backfill when the stream produced nothing but the kernel has final text.
@@ -994,6 +1166,9 @@ impl AppState {
                         text.clone_from(&final_text);
                     }
                     *streaming = false;
+                    *reasoning_expanded = false;
+                    *elapsed_ms = elapsed;
+                    *turn_tokens = usage_snap;
                     effect = ReduceEffect {
                         repaint: true,
                         appended: false,
@@ -1579,7 +1754,11 @@ pub enum SettingsTab {
     /// Provider profiles, API keys, presets and connection probing.
     #[default]
     Providers,
-    /// Theme selection (Warm Dark / Warm Light).
+    /// Visual MCP server manager (stdio / HTTP servers + raw JSON fallback).
+    Mcp,
+    /// Discovered user & workspace Skills catalog + inline creator.
+    Skills,
+    /// Theme selection (PI Dark / PI Light / Warm Dark / Warm Light) and language.
     Appearance,
     /// External editor command configuration.
     Editor,
@@ -1594,6 +1773,8 @@ impl SettingsTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Providers => "Providers",
+            Self::Mcp => "MCP",
+            Self::Skills => "Skills",
             Self::Appearance => "Appearance",
             Self::Editor => "Editor",
             Self::Shortcuts => "Shortcuts",
@@ -1602,13 +1783,15 @@ impl SettingsTab {
     }
 }
 
-/// Active tab inside the collapsible 360px right Worktree & Files drawer.
+/// Active tab inside the collapsible right Work Panel drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkDrawerTab {
-    /// Git worktree diff stats, strategy selector and merge controls.
+    /// Uncommitted Git changes & inline unified diff + revert (works in any Git repo).
     #[default]
+    Review,
+    /// Git worktree diff stats, strategy selector and merge controls.
     Worktree,
-    /// Files read, edited or created during the active session.
+    /// Workspace file tree & files read/edited during the active session.
     Files,
     /// Embedded WebView2 browser panel (Windows only; elsewhere the system browser opens).
     Browser,
@@ -1618,6 +1801,7 @@ impl WorkDrawerTab {
     /// Segmented tab label inside the right drawer.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Review => "Review",
             Self::Worktree => "Worktree",
             Self::Files => "Files",
             Self::Browser => "Browser",
@@ -2213,6 +2397,42 @@ pub struct WorkbenchState {
     pub permission_selected: usize,
     pub model_selected: usize,
     pub search_selected: usize,
+    /// Active reasoning effort level (`Off` / `Low` / `Medium` / `High`).
+    pub thinking_level: ThinkingLevel,
+    /// Whether the composer's Thinking level popover is open.
+    pub thinking_menu_open: bool,
+    /// Whether assistant thinking blocks are shown in the timeline.
+    pub show_thinking: bool,
+    /// Selected option labels per question index for the active `AskToolCard`.
+    pub ask_selections: BTreeMap<usize, Vec<String>>,
+    /// `call_id` of the `ask` form `ask_selections` currently belongs to.
+    pub ask_form_call_id: Option<String>,
+    /// Whether a `FetchProviderModels` call is currently in flight.
+    pub fetching_models: bool,
+    /// Last error returned by `FetchProviderModels`, if any.
+    pub fetched_models_error: Option<String>,
+    /// Uncommitted Git status for the active workspace (works in normal repos & worktrees).
+    pub workspace_git_status: Option<WorktreeDiffSummary>,
+    /// File currently selected for inline diff preview in the Review tab.
+    pub review_selected_file: Option<String>,
+    /// Inline unified diff text of `review_selected_file`.
+    pub review_file_diff: Option<String>,
+    /// Error loading diff for `review_selected_file`.
+    pub review_file_error: Option<String>,
+    /// Sorted workspace relative file paths for the Files tab directory tree.
+    pub workspace_tree_files: Vec<String>,
+    /// Total connected MCP tools across healthy servers.
+    pub mcp_connected_tools: usize,
+    /// MCP server connection failures as `(server_name, error)`.
+    pub mcp_failures: Vec<(String, String)>,
+    /// Whether the raw JSON editor disclosure in Settings -> MCP is expanded.
+    pub mcp_raw_json_open: bool,
+    /// Discovered user & workspace skills for Settings -> Skills.
+    pub discovered_skills: Vec<SkillSummary>,
+    /// Feedback `(ok, message)` after creating/saving a skill.
+    pub skill_save_feedback: Option<(bool, String)>,
+    /// Data URL of an image currently zoomed in the full-screen lightbox, if any.
+    pub lightbox_image: Option<String>,
 }
 
 impl WorkbenchState {
@@ -2303,7 +2523,126 @@ impl WorkbenchState {
             permission_selected: 0,
             model_selected: 0,
             search_selected: 0,
+            thinking_level: ThinkingLevel::default(),
+            thinking_menu_open: false,
+            show_thinking: true,
+            ask_selections: BTreeMap::new(),
+            ask_form_call_id: None,
+            fetching_models: false,
+            fetched_models_error: None,
+            workspace_git_status: None,
+            review_selected_file: None,
+            review_file_diff: None,
+            review_file_error: None,
+            workspace_tree_files: Vec::new(),
+            mcp_connected_tools: 0,
+            mcp_failures: Vec::new(),
+            mcp_raw_json_open: false,
+            discovered_skills: Vec::new(),
+            skill_save_feedback: None,
+            lightbox_image: None,
         }
+    }
+
+    /// Toggles the composer's Thinking effort popover (`Off` / `Low` / `Medium` / `High`).
+    pub fn toggle_thinking_menu(&mut self) {
+        let next = !self.thinking_menu_open;
+        self.close_all_composer_popovers();
+        self.thinking_menu_open = next;
+    }
+
+    /// Selects a new reasoning effort level and emits [`BridgeCommand::SetThinkingLevel`].
+    pub fn set_thinking_level(&mut self, level: ThinkingLevel) -> Option<BridgeCommand> {
+        self.thinking_level = level;
+        self.settings.thinking_level = level;
+        self.thinking_menu_open = false;
+        let session_id = self.active_session_id.clone()?;
+        Some(BridgeCommand::SetThinkingLevel { session_id, level })
+    }
+
+    /// Toggles one option inside an interactive `ask` card.
+    pub fn toggle_ask_option(
+        &mut self,
+        call_id: &str,
+        question_index: usize,
+        option: String,
+        multi_select: bool,
+    ) {
+        if self.ask_form_call_id.as_deref() != Some(call_id) {
+            self.ask_selections.clear();
+            self.ask_form_call_id = Some(call_id.to_string());
+        }
+        let entry = self.ask_selections.entry(question_index).or_default();
+        if multi_select {
+            if let Some(pos) = entry.iter().position(|existing| existing == &option) {
+                entry.remove(pos);
+            } else {
+                entry.push(option);
+            }
+        } else if entry.len() == 1 && entry[0] == option {
+            entry.clear();
+        } else {
+            entry.clear();
+            entry.push(option);
+        }
+    }
+
+    /// Formats the user's current option selections on `form` into a clear answer prompt.
+    pub fn format_ask_answer(&self, form: &ActiveAskForm) -> Option<String> {
+        if self.ask_form_call_id.as_deref() != Some(form.call_id.as_str()) {
+            return None;
+        }
+        let mut lines = Vec::new();
+        for (idx, q) in form.questions.iter().enumerate() {
+            if let Some(picked) = self.ask_selections.get(&idx)
+                && !picked.is_empty()
+            {
+                if form.questions.len() == 1 {
+                    lines.push(picked.join(", "));
+                } else {
+                    lines.push(format!(
+                        "{}. {}: {}",
+                        idx + 1,
+                        q.question,
+                        picked.join(", ")
+                    ));
+                }
+            }
+        }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
+    /// Clears staged `ask` selections after submitting an answer or switching sessions.
+    pub fn clear_ask_selections(&mut self) {
+        self.ask_selections.clear();
+        self.ask_form_call_id = None;
+    }
+
+    /// Toggles whether a discovered skill id is enabled in `settings.disabled_skills`.
+    pub fn toggle_skill_enabled(&mut self, skill_id: &str) {
+        if let Some(pos) = self
+            .settings
+            .disabled_skills
+            .iter()
+            .position(|id| id == skill_id)
+        {
+            self.settings.disabled_skills.remove(pos);
+        } else {
+            self.settings.disabled_skills.push(skill_id.to_string());
+        }
+    }
+
+    /// Returns `true` when `skill_id` is currently enabled.
+    pub fn is_skill_enabled(&self, skill_id: &str) -> bool {
+        !self
+            .settings
+            .disabled_skills
+            .iter()
+            .any(|id| id == skill_id)
     }
 
     /// Updates the resizable sidebar width clamped within `[SIDEBAR_WIDTH_MIN, 440.0]`.
@@ -2437,10 +2776,11 @@ impl WorkbenchState {
         }
     }
 
-    /// Closes every composer-anchored popover (mode, permission, model, context inspector).
+    /// Closes every composer-anchored popover (mode, permission, thinking, model, context inspector).
     pub fn close_all_composer_popovers(&mut self) {
         self.mode_menu_open = false;
         self.permission_menu_open = false;
+        self.thinking_menu_open = false;
         self.model_menu_open = false;
         self.context_inspector_open = false;
     }
@@ -3522,6 +3862,8 @@ impl WorkbenchState {
         self.font_scale = FontScale::from_setting(self.settings.font_scale.as_deref());
         self.agent_mode = self.settings.agent_mode;
         self.permission_mode = self.settings.permission_mode;
+        self.thinking_level = self.settings.thinking_level;
+        self.show_thinking = self.settings.show_thinking.unwrap_or(true);
     }
 
     /// Applies the active profile's model and context budget to every hydrated session.
@@ -3824,6 +4166,102 @@ impl WorkbenchState {
             }
             BridgeEvent::AttachmentsReady { .. } | BridgeEvent::TurnForked { .. } => {
                 WorkbenchEffect::NONE
+            }
+            BridgeEvent::ProviderModelsFetched {
+                profile_id,
+                models,
+                error,
+            } => {
+                self.fetching_models = false;
+                self.fetched_models_error = error;
+                if !models.is_empty()
+                    && let Some(profile) = self
+                        .settings
+                        .profiles
+                        .iter_mut()
+                        .find(|p| p.id == profile_id)
+                {
+                    profile.available_models = models;
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::WorkspaceGitStatusLoaded { workspace, summary } => {
+                if workspace == self.active_workspace_path() {
+                    self.workspace_git_status = summary;
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
+            BridgeEvent::WorkspaceFileDiffLoaded {
+                workspace,
+                path,
+                diff,
+                error,
+            } => {
+                if workspace == self.active_workspace_path()
+                    && self.review_selected_file.as_deref() == Some(path.as_str())
+                {
+                    self.review_file_diff = if error.is_none() { Some(diff) } else { None };
+                    self.review_file_error = error;
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
+            BridgeEvent::WorkspaceFileReverted {
+                workspace,
+                path,
+                error,
+            } => {
+                if workspace == self.active_workspace_path() {
+                    if error.is_none()
+                        && self.review_selected_file.as_deref() == Some(path.as_str())
+                    {
+                        self.review_selected_file = None;
+                        self.review_file_diff = None;
+                        self.review_file_error = None;
+                    } else if let Some(msg) = error {
+                        self.review_file_error = Some(msg);
+                    }
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
+            BridgeEvent::WorkspaceTreeLoaded { workspace, files } => {
+                if workspace == self.active_workspace_path() {
+                    self.workspace_tree_files = files;
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
+            BridgeEvent::SkillsLoaded { workspace, skills } => {
+                if workspace == self.active_workspace_path() {
+                    self.discovered_skills = skills;
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
+            BridgeEvent::SkillSaved {
+                skill_id, error, ..
+            } => {
+                self.skill_save_feedback = match (skill_id, error) {
+                    (Some(id), None) => Some((true, id)),
+                    (_, Some(msg)) => Some((false, msg)),
+                    _ => None,
+                };
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::McpStatusUpdated {
+                connected_tools,
+                failures,
+            } => {
+                self.mcp_connected_tools = connected_tools;
+                self.mcp_failures = failures;
+                WorkbenchEffect::REPAINT
             }
             BridgeEvent::SearchResults {
                 workspace,
@@ -5391,6 +5829,7 @@ mod workbench_tests {
             supports_vision: true,
             supports_tools: true,
             supports_reasoning: false,
+            available_models: Vec::new(),
         }
     }
 
@@ -5809,7 +6248,11 @@ mod workbench_tests {
                 id: 4,
                 turn_id: 1,
                 text: "Done".into(),
+                reasoning: String::new(),
+                reasoning_expanded: false,
                 streaming: false,
+                elapsed_ms: None,
+                turn_tokens: None,
             },
         ];
         let blocks = group_timeline_blocks(&items);
@@ -6456,5 +6899,149 @@ mod plan_panel_tests {
         workbench.close_plans();
         assert!(!workbench.plans_open);
         assert!(workbench.open_plan.is_none());
+    }
+
+    #[test]
+    fn thinking_stream_auto_collapses_on_answer_and_toggles() {
+        let mut state = AppState::new("C:/work/quench", "deepseek-r1");
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+        state.apply_event(AgentEvent::ReasoningDelta {
+            turn_id: 1,
+            delta: "step 1 ".into(),
+        });
+        state.apply_event(AgentEvent::ReasoningDelta {
+            turn_id: 1,
+            delta: "step 2".into(),
+        });
+        let msg_id = match state.items.last() {
+            Some(TimelineItem::AssistantMessage {
+                id,
+                reasoning,
+                reasoning_expanded,
+                ..
+            }) => {
+                assert_eq!(reasoning, "step 1 step 2");
+                assert!(*reasoning_expanded, "expanded while actively thinking");
+                *id
+            }
+            other => panic!("expected assistant message, got {other:?}"),
+        };
+        state.apply_event(AgentEvent::TextDelta {
+            turn_id: 1,
+            delta: "final answer".into(),
+        });
+        state.apply_event(AgentEvent::UsageUpdated {
+            turn_id: 1,
+            prompt_tokens: 200,
+            completion_tokens: 50,
+        });
+        state.apply_event(AgentEvent::TurnCompleted {
+            turn_id: 1,
+            final_text: "final answer".into(),
+        });
+        match state.items.last() {
+            Some(TimelineItem::AssistantMessage {
+                reasoning_expanded,
+                elapsed_ms,
+                turn_tokens,
+                ..
+            }) => {
+                assert!(!*reasoning_expanded, "auto-collapsed once answer arrived");
+                assert!(elapsed_ms.is_some());
+                assert_eq!(*turn_tokens, Some((200, 50)));
+            }
+            other => panic!("expected assistant message, got {other:?}"),
+        }
+        assert!(state.toggle_reasoning(msg_id));
+        assert!(matches!(
+            state.items.last(),
+            Some(TimelineItem::AssistantMessage {
+                reasoning_expanded: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn active_ask_form_supports_single_and_multi_select_answers() {
+        let mut state = AppState::new("C:/work/quench", "deepseek-chat");
+        state.submit_user_message("help");
+        state.apply_event(AgentEvent::ToolCallRequested {
+            turn_id: 1,
+            call_id: "ask-1".into(),
+            tool_name: "ask".into(),
+            arguments: serde_json::json!({
+                "header": "Database",
+                "questions": [
+                    { "question": "Engine?", "options": ["SQLite", "Postgres"], "multi_select": false },
+                    { "question": "Features?", "options": ["FTS", "JSON"], "multi_select": true }
+                ]
+            }),
+        });
+        state.apply_event(AgentEvent::ToolCallFinished {
+            turn_id: 1,
+            call_id: "ask-1".into(),
+            tool_name: "ask".into(),
+            output: "waiting".into(),
+            is_error: false,
+        });
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Idle,
+        });
+
+        let form = state.active_ask_form().expect("ask form");
+        assert_eq!(form.header, "Database");
+        assert_eq!(form.questions.len(), 2);
+
+        let mut wb = WorkbenchState::new("C:/work/quench", "deepseek-chat");
+        wb.toggle_ask_option("ask-1", 0, "SQLite".into(), false);
+        wb.toggle_ask_option("ask-1", 0, "Postgres".into(), false);
+        wb.toggle_ask_option("ask-1", 1, "FTS".into(), true);
+        wb.toggle_ask_option("ask-1", 1, "JSON".into(), true);
+        let answer = wb.format_ask_answer(&form).expect("formatted");
+        assert!(answer.contains("Postgres"));
+        assert!(!answer.contains("SQLite"));
+        assert!(answer.contains("FTS, JSON"));
+    }
+
+    #[test]
+    fn plan_ready_and_models_fetched_and_skills_toggle() {
+        let mut state = AppState::new("C:/work/quench", "deepseek-chat");
+        state.submit_user_message("design plan");
+        state.apply_event(AgentEvent::TextDelta {
+            turn_id: 1,
+            delta: "Step 1: edit".into(),
+        });
+        state.apply_event(AgentEvent::TurnCompleted {
+            turn_id: 1,
+            final_text: "Step 1: edit".into(),
+        });
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Idle,
+        });
+        assert!(state.plan_ready_for_execution(AgentMode::Plan).is_some());
+        assert!(state.plan_ready_for_execution(AgentMode::Agent).is_none());
+
+        let mut wb = WorkbenchState::new("C:/work/quench", "deepseek-chat");
+        let mut p = AppSettings::preset_templates().remove(0);
+        p.id = "p1".into();
+        wb.settings.profiles.push(p);
+        wb.apply_bridge_event(BridgeEvent::ProviderModelsFetched {
+            profile_id: "p1".into(),
+            models: vec!["gpt-4o".into(), "o3-mini".into()],
+            error: None,
+        });
+        assert_eq!(
+            wb.settings.profiles[0].available_models,
+            vec!["gpt-4o".to_string(), "o3-mini".to_string()]
+        );
+
+        assert!(wb.is_skill_enabled("ws/review"));
+        wb.toggle_skill_enabled("ws/review");
+        assert!(!wb.is_skill_enabled("ws/review"));
+        wb.toggle_skill_enabled("ws/review");
+        assert!(wb.is_skill_enabled("ws/review"));
     }
 }

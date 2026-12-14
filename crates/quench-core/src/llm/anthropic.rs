@@ -523,12 +523,23 @@ impl From<&crate::config::AgentConfig> for AnthropicProvider {
 /// The whole transcript is folded into a top-level `system` string plus a `messages` array
 /// whose entries alternate between `user` and `assistant`.
 pub fn build_request_body(request: &LlmRequest, max_tokens: u32) -> Value {
+    let thinking_budget = request.thinking_level.anthropic_budget_tokens();
+    let effective_max_tokens = match thinking_budget {
+        Some(budget) => max_tokens.max(budget.saturating_add(4_096)),
+        None => max_tokens,
+    };
     let mut body = json!({
         "model": request.model,
-        "max_tokens": max_tokens,
+        "max_tokens": effective_max_tokens,
         "stream": true,
         "messages": convert_messages(&request.messages),
     });
+    if let Some(budget) = thinking_budget {
+        body["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": budget,
+        });
+    }
     let system = system_prompt(&request.messages);
     if !system.is_empty() {
         body["system"] = Value::String(system);

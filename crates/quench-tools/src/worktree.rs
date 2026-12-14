@@ -987,6 +987,173 @@ pub fn list_registered(repo_root: &Path) -> Vec<WorktreeRecord> {
     records
 }
 
+/// Maximum bytes returned by [`workspace_file_diff`] to keep UI rendering snappy.
+pub const MAX_WORKSPACE_DIFF_BYTES: usize = 64 * 1024;
+
+/// Summarises uncommitted changes (staged, unstaged, and untracked) in any Git workspace.
+///
+/// Unlike [`worktree_diff_summary`], this works in ordinary non-worktree repositories as well,
+/// comparing the working tree against `HEAD` (or returning untracked/staged files if no commits
+/// exist yet).
+pub fn workspace_git_status(workspace: &Path) -> Result<WorktreeDiffSummary, ToolError> {
+    if !workspace.exists() {
+        return Err(ToolError::io(
+            workspace,
+            std::io::Error::new(std::io::ErrorKind::NotFound, "workspace does not exist"),
+        ));
+    }
+    let branch = current_branch(workspace).unwrap_or_else(|_| "HEAD".to_string());
+    let has_head = run_git(workspace, ["rev-parse", "--verify", "HEAD"])
+        .map(|o| o.success)
+        .unwrap_or(false);
+
+    let (name_status, numstat) = if has_head {
+        (
+            run_git_checked(workspace, ["diff", "--name-status", "HEAD"])?,
+            run_git_checked(workspace, ["diff", "--numstat", "HEAD"])?,
+        )
+    } else {
+        (
+            run_git_checked(workspace, ["diff", "--cached", "--name-status"])?,
+            run_git_checked(workspace, ["diff", "--cached", "--numstat"])?,
+        )
+    };
+    let status = run_git_checked(workspace, ["status", "--porcelain"])?;
+
+    let stats = parse_numstat(&numstat);
+    let mut entries: BTreeMap<String, WorktreeFileStat> = BTreeMap::new();
+    for (path, st) in parse_name_status(&name_status) {
+        let (insertions, deletions) = stats.get(&path).copied().unwrap_or((0, 0));
+        entries.insert(
+            path.clone(),
+            WorktreeFileStat {
+                path,
+                status: st,
+                insertions,
+                deletions,
+            },
+        );
+    }
+    for (path, (insertions, deletions)) in &stats {
+        entries
+            .entry(path.clone())
+            .or_insert_with(|| WorktreeFileStat {
+                path: path.clone(),
+                status: "M".to_string(),
+                insertions: *insertions,
+                deletions: *deletions,
+            });
+    }
+    for path in parse_untracked(&status) {
+        entries.entry(path.clone()).or_insert(WorktreeFileStat {
+            path,
+            status: "?".to_string(),
+            insertions: 0,
+            deletions: 0,
+        });
+    }
+
+    let files: Vec<WorktreeFileStat> = entries.into_values().collect();
+    let total_insertions = files.iter().map(|file| file.insertions).sum();
+    let total_deletions = files.iter().map(|file| file.deletions).sum();
+    Ok(WorktreeDiffSummary {
+        base_branch: branch,
+        files,
+        total_insertions,
+        total_deletions,
+    })
+}
+
+/// Validates a repository-relative path against `workspace` through [`crate::sandbox::WorkspaceRoot`].
+fn validate_git_relative_path(workspace: &Path, relative_path: &str) -> Result<String, ToolError> {
+    let trimmed = relative_path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(ToolError::InvalidInput(format!(
+            "invalid relative path `{relative_path}`"
+        )));
+    }
+    let root = crate::sandbox::WorkspaceRoot::new(workspace)?;
+    let _ = root.resolve_for_write(trimmed)?;
+    Ok(trimmed.replace('\\', "/"))
+}
+
+/// Returns the unified diff of one workspace file against `HEAD` (or a synthetic addition diff
+/// for untracked files), truncated safely to [`MAX_WORKSPACE_DIFF_BYTES`].
+pub fn workspace_file_diff(workspace: &Path, relative_path: &str) -> Result<String, ToolError> {
+    let rel = validate_git_relative_path(workspace, relative_path)?;
+    let has_head = run_git(workspace, ["rev-parse", "--verify", "HEAD"])
+        .map(|o| o.success)
+        .unwrap_or(false);
+    let diff = if has_head {
+        run_git_checked(workspace, ["diff", "HEAD", "--", &rel])?
+    } else {
+        run_git_checked(workspace, ["diff", "--cached", "--", &rel])?
+    };
+
+    let raw = if !diff.trim().is_empty() {
+        diff
+    } else {
+        // Untracked or freshly created file: synthesise a unified diff from disk contents.
+        let root = crate::sandbox::WorkspaceRoot::new(workspace)?;
+        if let Ok(resolved) = root.resolve_existing(&rel) {
+            if let Ok(bytes) = std::fs::read(&resolved) {
+                let text = String::from_utf8_lossy(&bytes);
+                let lines: Vec<&str> = text.lines().collect();
+                let mut out = format!(
+                    "--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{} @@\n",
+                    lines.len()
+                );
+                for line in lines {
+                    out.push('+');
+                    out.push_str(line);
+                    out.push('\n');
+                    if out.len() >= MAX_WORKSPACE_DIFF_BYTES {
+                        break;
+                    }
+                }
+                out
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    };
+
+    if raw.len() <= MAX_WORKSPACE_DIFF_BYTES {
+        return Ok(raw);
+    }
+    let mut end = MAX_WORKSPACE_DIFF_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = raw[..end].to_string();
+    truncated.push_str("\n... (diff truncated)\n");
+    Ok(truncated)
+}
+
+/// Discards uncommitted modifications to one sandboxed file in `workspace`.
+///
+/// Tracked files are restored to `HEAD` via `git checkout HEAD -- <path>`; untracked files
+/// inside the workspace sandbox are removed.
+pub fn revert_workspace_file(workspace: &Path, relative_path: &str) -> Result<(), ToolError> {
+    let rel = validate_git_relative_path(workspace, relative_path)?;
+    let tracked = run_git(workspace, ["ls-files", "--error-unmatch", "--", &rel])
+        .map(|o| o.success)
+        .unwrap_or(false);
+    if tracked {
+        let _ = run_git_checked(workspace, ["checkout", "HEAD", "--", &rel])?;
+        Ok(())
+    } else {
+        let root = crate::sandbox::WorkspaceRoot::new(workspace)?;
+        let resolved = root.resolve_existing(&rel)?;
+        if resolved.is_file() {
+            std::fs::remove_file(&resolved).map_err(|err| ToolError::io(&resolved, err))?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1738,5 +1905,38 @@ mod tests {
                 .is_some_and(|status| status.contains("README.md")),
             "real changes are still reported: {dirty:?}"
         );
+    }
+
+    #[test]
+    fn workspace_git_status_diff_and_revert_work_in_ordinary_repo() {
+        let repo = init_repo();
+        std::fs::write(repo.path().join("README.md"), "# changed\nsecond\n").expect("edit");
+        std::fs::write(repo.path().join("notes.txt"), "brand new\n").expect("new file");
+
+        let status = workspace_git_status(repo.path()).expect("status");
+        assert!(status.files.iter().any(|f| f.path == "README.md"));
+        assert!(
+            status
+                .files
+                .iter()
+                .any(|f| f.path == "notes.txt" && f.status == "?")
+        );
+
+        let diff = workspace_file_diff(repo.path(), "README.md").expect("diff");
+        assert!(diff.contains("+# changed"));
+
+        let new_diff = workspace_file_diff(repo.path(), "notes.txt").expect("untracked diff");
+        assert!(new_diff.contains("+brand new"));
+
+        assert!(
+            workspace_file_diff(repo.path(), "../outside.txt").is_err(),
+            "escape path must be refused"
+        );
+
+        revert_workspace_file(repo.path(), "README.md").expect("revert tracked");
+        revert_workspace_file(repo.path(), "notes.txt").expect("revert untracked");
+        assert!(!repo.path().join("notes.txt").exists());
+        let after = workspace_git_status(repo.path()).expect("clean status");
+        assert!(after.files.is_empty(), "after revert: {:?}", after.files);
     }
 }

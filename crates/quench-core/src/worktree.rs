@@ -157,3 +157,24 @@ pub fn merge_worktree_to_base(
 pub fn manual_merge_command(base_branch: &str, branch: &str, strategy: MergeStrategy) -> String {
     quench_tools::worktree::manual_merge_command(base_branch, branch, strategy)
 }
+
+/// Summarises uncommitted changes in any Git workspace (ordinary repo or worktree).
+pub fn workspace_git_status(workspace: &Path) -> Result<WorktreeDiffSummary, CoreError> {
+    Ok(quench_tools::worktree::workspace_git_status(workspace)?)
+}
+
+/// Returns the unified diff of one workspace file against `HEAD` (or synthetic diff for untracked).
+pub fn workspace_file_diff(workspace: &Path, relative_path: &str) -> Result<String, CoreError> {
+    Ok(quench_tools::worktree::workspace_file_diff(
+        workspace,
+        relative_path,
+    )?)
+}
+
+/// Discards uncommitted modifications to one sandboxed file in `workspace`.
+pub fn revert_workspace_file(workspace: &Path, relative_path: &str) -> Result<(), CoreError> {
+    Ok(quench_tools::worktree::revert_workspace_file(
+        workspace,
+        relative_path,
+    )?)
+}

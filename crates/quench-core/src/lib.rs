@@ -37,7 +37,7 @@ pub use config::{
     DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_STEPS, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT,
     ENV_API_BASE, ENV_API_KEY, ENV_MODEL, PermissionMode,
 };
-pub use config::{DEFAULT_MAX_SUBAGENT_DEPTH, ProviderKind, ToolPermission};
+pub use config::{DEFAULT_MAX_SUBAGENT_DEPTH, ProviderKind, ThinkingLevel, ToolPermission};
 pub use conversation::{Conversation, Message, Role, ToolCall};
 pub use error::{CoreError, LlmError};
 pub use event::{
@@ -79,18 +79,19 @@ pub use plans::{
     sanitize_segment, save_plan,
 };
 pub use quench_tools::{
-    DiffPreview, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS, McpServerConfig,
-    OutputStream, Plugin, PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME, SkillTool,
-    TodoItem, TodoStatus, ToolRegistry, WorkspacePreview, WorkspaceRoot, builtin_registry,
-    builtin_tool_names, computer_tools, default_plugins_dir, render_todo_list,
+    AskQuestion, DiffPreview, LOCAL_SKILLS_PLUGIN, MAX_SKILL_CATALOG_BYTES,
+    MAX_SKILL_DESCRIPTION_CHARS, McpServerConfig, OutputStream, Plugin, PluginSet, PluginSkill,
+    PluginSource, SKILL_TOOL_NAME, SkillTool, TodoItem, TodoStatus, ToolRegistry, WorkspacePreview,
+    WorkspaceRoot, builtin_registry, builtin_tool_names, computer_tools, default_plugins_dir,
+    parse_ask_questions, read_skill_document, render_todo_list, save_workspace_skill,
 };
 pub use runtime::{AgentHandle, AgentRuntime, SessionPersistence};
 pub use session::{
     FileSessionStore, SessionId, SessionMeta, SessionRecord, SessionStore, rebuild_conversation,
 };
 pub use settings::{
-    AppSettings, ConnectionTestResult, FileSettingsStore, ProviderProfile, SettingsStore,
-    mask_api_key, test_provider_connection,
+    AppSettings, ConnectionTestResult, FileSettingsStore, MAX_FETCHED_MODELS, ProviderProfile,
+    SettingsStore, fetch_provider_models, mask_api_key, parse_model_list, test_provider_connection,
 };
 pub use subagent::{
     DEFAULT_SUBAGENT_STEPS, DEFAULT_SUBAGENT_TIMEOUT, MAX_SUBAGENT_REPORT_CHARS,
@@ -102,7 +103,8 @@ pub use worktree::{
     MergeStrategy, REGISTRY_FILE, REGISTRY_SCHEMA_VERSION, REGISTRY_SUBDIR, WorktreeDiffSummary,
     WorktreeFileStat, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
     WorktreeRecordStatus, WorktreeRegistry, list_registered, load_registry, record_status,
-    register_worktree, registry_path, unregister_worktree,
+    register_worktree, registry_path, revert_workspace_file, unregister_worktree,
+    workspace_file_diff, workspace_git_status,
 };
 /// Lists workspace-relative paths inside `workspace`, respecting `.gitignore` and skipping `.git`.
 ///
