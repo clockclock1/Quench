@@ -2144,7 +2144,7 @@ fn render_subagents_tab(
                 .gap(px(10.0))
                 .child(field(
                     "subagent_new_name",
-                    t(locale, TextKey::SkillNameLabel),
+                    t(locale, TextKey::DisplayName),
                     &inputs.subagent_name,
                     tokens,
                 ))
@@ -2566,7 +2566,7 @@ fn render_modes_tab(
                 .gap(px(10.0))
                 .child(field(
                     "mode_new_name",
-                    t(locale, TextKey::SkillNameLabel),
+                    t(locale, TextKey::DisplayName),
                     &inputs.mode_name,
                     tokens,
                 ))
@@ -2945,7 +2945,7 @@ fn render_automation_tab(
                 .gap(px(10.0))
                 .child(field(
                     "sched_new_name",
-                    t(locale, TextKey::SkillNameLabel),
+                    t(locale, TextKey::DisplayName),
                     &inputs.sched_name,
                     tokens,
                 ))
@@ -3163,7 +3163,7 @@ fn render_automation_tab(
                 .gap(px(10.0))
                 .child(field(
                     "remote_new_name",
-                    t(locale, TextKey::SkillNameLabel),
+                    t(locale, TextKey::DisplayName),
                     &inputs.remote_name,
                     tokens,
                 ))
