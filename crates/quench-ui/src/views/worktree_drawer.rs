@@ -20,7 +20,10 @@ use gpui_kit::{
     AnyElement, App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
-use quench_core::{MergeStrategy, SessionId, SessionMeta, WorkspacePreview, WorktreeDiffSummary};
+use quench_core::{
+    MergeStrategy, SessionId, SessionMeta, TurnId, TurnSnapshot, WorkspacePreview,
+    WorktreeDiffSummary,
+};
 
 use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
@@ -169,6 +172,27 @@ type PreviewHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type BrowserHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type TurnFilterHandler = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
 type WorkerHandler = Rc<dyn Fn(SessionId, &mut Window, &mut App)>;
+type BoolHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+type SnapshotSelectHandler = Rc<dyn Fn(TurnId, String, &mut Window, &mut App)>;
+type SnapshotRollbackHandler = Rc<dyn Fn(TurnId, Option<String>, &mut Window, &mut App)>;
+
+/// Extra state handed to the drawer for Turn Snapshots (A7) and File Manager CRUD (B5).
+pub struct DrawerExtras<'a> {
+    /// Message-owned per-turn file snapshots for the active session.
+    pub turn_snapshots: &'a [TurnSnapshot],
+    /// When `true`, Review tab displays Turn Snapshots instead of Git working tree.
+    pub review_show_snapshots: bool,
+    /// Currently selected `(turn_id, rel_path)` in Turn Snapshots view.
+    pub selected_snapshot_file: Option<(TurnId, &'a str)>,
+    /// Optional 1-based line highlighted in the Files preview pane.
+    pub preview_highlight_line: Option<usize>,
+    /// File currently armed for 2-click deletion in the Files tab.
+    pub pending_delete_file: Option<&'a str>,
+    /// Latest file-manager create/delete/reveal feedback `(ok, message)`.
+    pub file_manager_status: Option<(bool, &'a str)>,
+    /// Input state for creating a new file or folder inside the Files tab.
+    pub new_entry_input: Entity<InputState>,
+}
 
 /// Actions emitted by the right Worktree & Files inspector drawer.
 #[derive(Clone, Default)]
@@ -190,10 +214,24 @@ pub struct WorktreePanelActions {
     pub select_review_file: Option<PreviewHandler>,
     /// Revert uncommitted changes to one changed file.
     pub revert_review_file: Option<PreviewHandler>,
+    /// Switch Review tab between Git working tree (`false`) and Turn Snapshots (`true`).
+    pub set_review_snapshots_mode: Option<BoolHandler>,
+    /// Select one `(turn_id, rel_path)` inside Turn Snapshots to view its unified diff.
+    pub select_snapshot_file: Option<SnapshotSelectHandler>,
+    /// Roll back an entire turn (`None`) or one file (`Some(path)`) to its pre-turn snapshot.
+    pub rollback_snapshot: Option<SnapshotRollbackHandler>,
     /// Refresh the workspace file tree.
     pub refresh_tree: Option<Handler>,
     /// Toggle a collapsed folder row inside the workspace file tree.
     pub toggle_tree_dir: Option<PreviewHandler>,
+    /// Create a new file (`false`) or folder (`true`) from the Files tab input.
+    pub create_workspace_entry: Option<BoolHandler>,
+    /// Arm or confirm deletion of a workspace file/folder.
+    pub delete_workspace_entry: Option<PreviewHandler>,
+    /// Reveal a workspace file in the OS file manager.
+    pub reveal_in_explorer: Option<PreviewHandler>,
+    /// Insert `@path` reference directly into the composer.
+    pub insert_file_mention: Option<PreviewHandler>,
     /// Filter Git Review files to one 1-based user turn, or `None` for all changes.
     pub select_review_turn: Option<TurnFilterHandler>,
     /// Inspect one worker/subagent session's persisted transcript.
@@ -241,6 +279,7 @@ pub fn render(
     preview: Option<PreviewState>,
     commit_message: Entity<InputState>,
     browser_address: Entity<InputState>,
+    extras: DrawerExtras<'_>,
     actions: WorktreePanelActions,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -359,6 +398,7 @@ pub fn render(
             review_file_error,
             review_turn_files,
             review_turn_filter,
+            &extras,
             &actions,
             tokens,
         )
@@ -376,6 +416,7 @@ pub fn render(
             collapsed_tree_dirs,
             preview_path,
             preview.as_ref(),
+            &extras,
             &actions,
             tokens,
         )
@@ -605,9 +646,60 @@ fn render_review_tab(
     file_error: Option<&str>,
     turn_files: &[(usize, Vec<String>)],
     turn_filter: Option<usize>,
+    extras: &DrawerExtras<'_>,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let git_cb = actions.set_review_snapshots_mode.clone();
+    let snap_cb = actions.set_review_snapshots_mode.clone();
+    let snap_count = extras.turn_snapshots.len();
+    let mode_switch = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            Button::new("review-mode-git")
+                .label("Git")
+                .xsmall()
+                .ghost()
+                .bg(if !extras.review_show_snapshots {
+                    tokens.active
+                } else {
+                    tokens.surface_deep
+                })
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &git_cb {
+                        cb(false, window, cx);
+                    }
+                }),
+        )
+        .child(
+            Button::new("review-mode-snapshots")
+                .label(SharedString::from(if snap_count > 0 {
+                    format!("Snapshots ({snap_count})")
+                } else {
+                    "Snapshots".to_string()
+                }))
+                .xsmall()
+                .ghost()
+                .bg(if extras.review_show_snapshots {
+                    tokens.active
+                } else {
+                    tokens.surface_deep
+                })
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &snap_cb {
+                        cb(true, window, cx);
+                    }
+                }),
+        );
+
+    if extras.review_show_snapshots {
+        return render_snapshots_review(locale, mode_switch, file_error, extras, actions, tokens)
+            .into_any_element();
+    }
+
     let refresh_ref = actions.clone();
     let header = div()
         .flex()
@@ -621,7 +713,7 @@ fn render_review_tab(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .child(Icons::branch(12.0, tokens.text_secondary))
+                .child(mode_switch)
                 .child(
                     Label::new(SharedString::from(
                         summary
@@ -985,6 +1077,258 @@ fn render_review_tab(
         .into_any_element()
 }
 
+fn render_snapshots_review(
+    _locale: Locale,
+    mode_switch: impl IntoElement,
+    file_error: Option<&str>,
+    extras: &DrawerExtras<'_>,
+    actions: &Rc<WorktreePanelActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let mut root = div().flex().flex_col().gap(px(10.0)).size_full().child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(mode_switch)
+            .child(
+                Label::new(SharedString::from(format!(
+                    "{} turn(s)",
+                    extras.turn_snapshots.len()
+                )))
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(tokens.text_muted),
+            ),
+    );
+
+    if let Some(err) = file_error {
+        root = root.child(
+            Label::new(SharedString::from(err.to_string()))
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.status_error),
+        );
+    }
+
+    if extras.turn_snapshots.is_empty() {
+        return root.child(
+            div()
+                .p(px(14.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface)
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .child(
+                    Label::new(
+                        "No per-turn snapshots recorded yet. File edits and writes in this session will appear here with 1-click rollback (works even outside Git).",
+                    )
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.text_muted),
+                ),
+        );
+    }
+
+    let mut turns_list = div()
+        .id("snapshot-turns-list")
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .max_h(px(280.0))
+        .overflow_y_scroll();
+
+    let mut selected_diff: Option<(String, String)> = None;
+
+    for snap in extras.turn_snapshots.iter().rev() {
+        let tid = snap.turn_id;
+        let rb_turn_cb = actions.rollback_snapshot.clone();
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .p(px(8.0))
+            .rounded(px(CARD_RADIUS))
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Label::new(SharedString::from(format!(
+                            "Turn #{tid} · {} file(s) · +{} -{}",
+                            snap.files.len(),
+                            snap.total_insertions(),
+                            snap.total_deletions()
+                        )))
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_primary),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("snap-rb-turn-{tid}")))
+                            .label("Rollback turn")
+                            .xsmall()
+                            .ghost()
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &rb_turn_cb {
+                                    cb(tid, None, window, cx);
+                                }
+                            }),
+                    ),
+            );
+
+        for (fidx, file) in snap.files.iter().enumerate() {
+            let is_sel = extras.selected_snapshot_file == Some((tid, file.path.as_str()));
+            if is_sel {
+                selected_diff = Some((file.path.clone(), file.unified_diff.clone()));
+            }
+            let sel_cb = actions.select_snapshot_file.clone();
+            let rb_file_cb = actions.rollback_snapshot.clone();
+            let path_sel = file.path.clone();
+            let path_rb = file.path.clone();
+            let hover_bg = tokens.tile_hover;
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("snap-file-{tid}-{fidx}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .h(px(26.0))
+                    .px(px(6.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(if is_sel {
+                        tokens.active
+                    } else {
+                        tokens.surface_deep
+                    })
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &sel_cb {
+                            cb(tid, path_sel.clone(), window, cx);
+                        }
+                    })
+                    .child(
+                        div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                            Label::new(SharedString::from(if file.rolled_back {
+                                format!("{} (restored)", file.path)
+                            } else {
+                                file.path.clone()
+                            }))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(TEXT_MONO_PX))
+                            .text_color(if file.rolled_back {
+                                tokens.text_muted
+                            } else {
+                                tokens.text_primary
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                Label::new(SharedString::from(format!(
+                                    "+{} -{}",
+                                    file.insertions, file.deletions
+                                )))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("snap-rb-{tid}-{fidx}")))
+                                    .label("Undo")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cb) = &rb_file_cb {
+                                            cb(tid, Some(path_rb.clone()), window, cx);
+                                        }
+                                    }),
+                            ),
+                    ),
+            );
+        }
+        turns_list = turns_list.child(card);
+    }
+
+    root = root.child(turns_list);
+
+    if let Some((path, unified)) = selected_diff {
+        let mut lines_col = div()
+            .id("snap-diff-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll();
+        for line in crate::state::parse_unified_diff(&unified)
+            .into_iter()
+            .take(500)
+        {
+            let (bg, fg) = match line.kind {
+                crate::state::DiffLineKind::Added => (Some(tokens.diff_add_bg), tokens.diff_add_fg),
+                crate::state::DiffLineKind::Removed => {
+                    (Some(tokens.diff_del_bg), tokens.diff_del_fg)
+                }
+                crate::state::DiffLineKind::Hunk => (None, tokens.accent),
+                crate::state::DiffLineKind::Header => (None, tokens.text_muted),
+                crate::state::DiffLineKind::Context => (None, tokens.text_secondary),
+            };
+            let mut row = div().w_full().px(px(8.0)).py(px(1.0));
+            if let Some(fill) = bg {
+                row = row.bg(fill);
+            }
+            lines_col = lines_col.child(
+                row.child(
+                    Label::new(SharedString::from(line.text))
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(fg),
+                ),
+            );
+        }
+        root = root.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface_deep)
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .border_b_1()
+                        .border_color(tokens.border_subtle)
+                        .child(
+                            Label::new(SharedString::from(path))
+                                .text_size(px(TEXT_MONO_PX))
+                                .text_color(tokens.text_primary),
+                        ),
+                )
+                .child(lines_col),
+        );
+    }
+
+    root
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_files_tab(
     locale: Locale,
@@ -993,23 +1337,90 @@ fn render_files_tab(
     collapsed_tree_dirs: &HashSet<String>,
     preview_path: Option<String>,
     preview: Option<&PreviewState>,
+    extras: &DrawerExtras<'_>,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     if let Some(path) = preview_path {
-        return render_preview_pane(locale, path, preview, actions, tokens).into_any_element();
+        return render_preview_pane(
+            locale,
+            path,
+            preview,
+            extras.preview_highlight_line,
+            actions,
+            tokens,
+        )
+        .into_any_element();
     }
+
+    let create_file_cb = actions.create_workspace_entry.clone();
+    let create_dir_cb = actions.create_workspace_entry.clone();
+    let create_bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .pb(px(4.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(Input::new(&extras.new_entry_input).small()),
+        )
+        .child(
+            Button::new("ws-fm-new-file")
+                .label("+File")
+                .xsmall()
+                .ghost()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &create_file_cb {
+                        cb(false, window, cx);
+                    }
+                }),
+        )
+        .child(
+            Button::new("ws-fm-new-dir")
+                .label("+Dir")
+                .xsmall()
+                .ghost()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &create_dir_cb {
+                        cb(true, window, cx);
+                    }
+                }),
+        );
+
+    let status_banner = extras.file_manager_status.map(|(ok, msg)| {
+        Label::new(SharedString::from(msg.to_string()))
+            .px(px(4.0))
+            .pb(px(2.0))
+            .text_size(px(TEXT_MICRO_PX))
+            .text_color(if ok {
+                tokens.status_ok
+            } else {
+                tokens.status_error
+            })
+    });
+
     if touched_files.is_empty() && workspace_tree_files.is_empty() {
         return div()
-            .p(px(14.0))
-            .rounded(px(CARD_RADIUS))
-            .bg(tokens.surface)
-            .border_1()
-            .border_color(tokens.border)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(create_bar)
+            .children(status_banner)
             .child(
-                Label::new(i18n::t(locale, TextKey::NoFilesTouchedYet))
-                    .text_size(px(TEXT_SMALL_PX))
-                    .text_color(tokens.text_muted),
+                div()
+                    .p(px(14.0))
+                    .rounded(px(CARD_RADIUS))
+                    .bg(tokens.surface)
+                    .border_1()
+                    .border_color(tokens.border)
+                    .child(
+                        Label::new(i18n::t(locale, TextKey::NoFilesTouchedYet))
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_muted),
+                    ),
             )
             .into_any_element();
     }
@@ -1020,7 +1431,9 @@ fn render_files_tab(
         .flex_col()
         .gap(px(4.0))
         .size_full()
-        .overflow_y_scroll();
+        .overflow_y_scroll()
+        .child(create_bar)
+        .children(status_banner);
 
     if !touched_files.is_empty() {
         list = list.child(
@@ -1191,8 +1604,15 @@ fn render_files_tab(
             }
             let preview_cb = actions.preview_file.clone();
             let open_cb = actions.open_editor.clone();
+            let mention_cb = actions.insert_file_mention.clone();
+            let reveal_cb = actions.reveal_in_explorer.clone();
+            let delete_cb = actions.delete_workspace_entry.clone();
+            let is_armed_delete = extras.pending_delete_file == Some(row.path.as_str());
             let path_preview = row.path.clone();
             let path_open = row.path.clone();
+            let path_mention = row.path.clone();
+            let path_reveal = row.path.clone();
+            let path_delete = row.path.clone();
             list = list.child(
                 div()
                     .id(SharedString::from(format!("ws-tree-file-{idx}")))
@@ -1200,10 +1620,10 @@ fn render_files_tab(
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .h(px(26.0))
                     .pl(px(20.0 + indent))
-                    .pr(px(8.0))
+                    .pr(px(6.0))
                     .rounded(px(ITEM_RADIUS))
                     .hover(move |s| s.bg(hover_bg))
                     .cursor_pointer()
@@ -1235,17 +1655,77 @@ fn render_files_tab(
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("ws-tree-open-{idx}")))
+                            .flex_none()
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                if let Some(cb) = &open_cb {
-                                    cb(path_open.clone(), None, window, cx);
-                                }
-                            })
-                            .child(Icons::external_link(11.0, tokens.text_muted)),
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("ws-tree-mention-{idx}")))
+                                    .px(px(3.0))
+                                    .cursor_pointer()
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cb) = &mention_cb {
+                                            cb(path_mention.clone(), window, cx);
+                                        }
+                                    })
+                                    .child(
+                                        Label::new("@")
+                                            .text_size(px(TEXT_MICRO_PX))
+                                            .text_color(tokens.text_muted),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("ws-tree-reveal-{idx}")))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cb) = &reveal_cb {
+                                            cb(path_reveal.clone(), window, cx);
+                                        }
+                                    })
+                                    .child(Icons::folder(11.0, tokens.text_muted)),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("ws-tree-del-{idx}")))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cb) = &delete_cb {
+                                            cb(path_delete.clone(), window, cx);
+                                        }
+                                    })
+                                    .child(if is_armed_delete {
+                                        Label::new("Del?")
+                                            .text_size(px(TEXT_MICRO_PX))
+                                            .text_color(tokens.status_error)
+                                            .into_any_element()
+                                    } else {
+                                        Icons::trash(11.0, tokens.text_muted).into_any_element()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("ws-tree-open-{idx}")))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cb) = &open_cb {
+                                            cb(path_open.clone(), None, window, cx);
+                                        }
+                                    })
+                                    .child(Icons::external_link(11.0, tokens.text_muted)),
+                            ),
                     ),
             );
         }
@@ -1276,6 +1756,7 @@ fn render_preview_pane(
     locale: Locale,
     path: String,
     preview: Option<&PreviewState>,
+    highlight_line: Option<usize>,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -1348,24 +1829,46 @@ fn render_preview_pane(
                         .text_color(tokens.text_muted),
                 );
             }
-            column
-                .child(
-                    div()
-                        .id("drawer-preview-body")
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .w_full()
-                        .overflow_y_scroll()
-                        .child(
-                            Label::new(SharedString::from(clamp_preview_text(
-                                content,
-                                PREVIEW_MAX_CHARS,
-                            )))
+            let clamped = clamp_preview_text(content, PREVIEW_MAX_CHARS);
+            let mut code_lines = div()
+                .id("drawer-preview-body")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_y_scroll();
+            for (idx, line) in clamped.lines().take(600).enumerate() {
+                let line_no = idx + 1;
+                let is_hi = highlight_line == Some(line_no);
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .w_full()
+                    .px(px(4.0))
+                    .py(px(0.5));
+                if is_hi {
+                    row = row.bg(tokens.active);
+                }
+                code_lines = code_lines.child(
+                    row.child(
+                        Label::new(SharedString::from(format!("{line_no:>4}")))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(if is_hi {
+                                tokens.accent
+                            } else {
+                                tokens.text_muted
+                            }),
+                    )
+                    .child(
+                        Label::new(SharedString::from(line.to_string()))
                             .text_size(px(TEXT_MONO_PX))
                             .text_color(tokens.text_primary),
-                        ),
-                )
-                .into_any_element()
+                    ),
+                );
+            }
+            column.child(code_lines).into_any_element()
         }
         Some(PreviewState::Ready(WorkspacePreview::Image { mime, bytes, .. })) => {
             let decoded = crate::views::gpui_image_from_mime_bytes(mime, bytes.clone());

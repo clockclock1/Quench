@@ -287,6 +287,17 @@ async fn main() -> Result<()> {
                         println!("{DIM}todos updated ({done}/{} done){RESET}", items.len());
                         flush_stdout();
                     }
+                    AgentEvent::TurnSnapshotUpdated {
+                        files_changed,
+                        insertions,
+                        deletions,
+                        ..
+                    } => {
+                        println!(
+                            "{DIM}snapshot updated ({files_changed} files, +{insertions} -{deletions}){RESET}"
+                        );
+                        flush_stdout();
+                    }
                     AgentEvent::StateChanged { state } => {
                         if state == AgentState::Idle && mode != Mode::Idle {
                             mode = Mode::Idle;

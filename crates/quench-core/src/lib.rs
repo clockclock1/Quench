@@ -22,10 +22,13 @@ pub mod runtime;
 pub mod scheduler;
 pub mod session;
 pub mod settings;
+pub mod snapshots;
 pub mod subagent;
+pub mod tool_budget;
 pub mod updates;
 pub mod vault;
 pub mod webui;
+pub mod workspace_fs;
 pub mod worktree;
 
 pub use browser::{
@@ -45,6 +48,7 @@ pub use config::{
 };
 pub use config::{
     DEFAULT_MAX_SUBAGENT_DEPTH, NetworkProxyConfig, ProviderKind, ThinkingLevel, ToolPermission,
+    TurnPermissionCeiling,
 };
 pub use conversation::{Conversation, Message, Role, ToolCall};
 pub use error::{CoreError, LlmError};
@@ -95,10 +99,10 @@ pub use quench_tools::{
     AskQuestion, BackgroundTaskInfo, BackgroundTaskManager, DiffPreview, LOCAL_SKILLS_PLUGIN,
     MAX_BG_LOG_BYTES, MAX_CONCURRENT_BG_TASKS, MAX_SKILL_CATALOG_BYTES,
     MAX_SKILL_DESCRIPTION_CHARS, McpServerConfig, OutputStream, Plugin, PluginSet, PluginSkill,
-    PluginSource, SKILL_TOOL_NAME, SkillTool, TodoItem, TodoStatus, ToolRegistry, WorkspacePreview,
-    WorkspaceRoot, builtin_registry, builtin_tool_names, computer_tools, default_plugins_dir,
-    delete_workspace_skill, parse_ask_questions, read_skill_document, render_todo_list,
-    save_workspace_skill,
+    PluginSource, SKILL_TOOL_NAME, SkillTool, TodoItem, TodoStatus, ToolRegistry, WebSearchBackend,
+    WorkspacePreview, WorkspaceRoot, builtin_registry, builtin_tool_names, computer_tools,
+    default_plugins_dir, delete_workspace_skill, parse_ask_questions, read_skill_document,
+    render_todo_list, save_workspace_skill,
 };
 pub use remote::{RemoteHost, RemoteProbeResult, probe_remote_host};
 pub use runtime::{AgentHandle, AgentRuntime, SessionPersistence};
@@ -112,11 +116,19 @@ pub use settings::{
     ProviderProfile, SettingsStore, fetch_provider_models, mask_api_key, parse_model_list,
     test_provider_connection,
 };
+pub use snapshots::{
+    FileSnapshotState, FileTurnSnapshot, MAX_SNAPSHOT_TEXT_BYTES, RollbackOutcome, SnapshotStore,
+    TurnSnapshot, build_snapshot_diff, capture_file_state,
+};
 pub use subagent::{
     DEFAULT_SUBAGENT_STEPS, DEFAULT_SUBAGENT_TIMEOUT, MAX_SUBAGENT_REPORT_CHARS,
     MAX_SUBAGENT_STEPS, MAX_SUBAGENT_TASK_CHARS, MAX_SUBAGENT_TIMEOUT, SubagentProgress,
     SubagentReport, SubagentTool, TASK_TOOL_NAME, clamp_report, clamp_steps, clamp_timeout_seconds,
     run_subagent, subagent_job_title,
+};
+pub use tool_budget::{
+    ACTIVATE_TOOLS_NAME, ALWAYS_ACTIVE_TOOLS, DEFAULT_MAX_DIRECT_TOOLS, LazyToolSelector,
+    ToolBudgetPolicy,
 };
 pub use updates::{DEFAULT_RELEASE_REPO, ReleaseInfo, check_latest_release, is_newer_version};
 pub use vault::{

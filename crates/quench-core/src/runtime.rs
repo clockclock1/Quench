@@ -42,12 +42,24 @@ pub struct SessionPersistence {
     pub session_id: SessionId,
     /// Durable store the records are appended to.
     pub store: Arc<dyn SessionStore>,
+    /// Optional per-turn file snapshot store for message-owned diffs & rollback.
+    pub snapshots: Option<crate::snapshots::SnapshotStore>,
 }
 
 impl SessionPersistence {
-    /// Wires a session id to a store.
+    /// Wires a session id to a store (with default snapshot store when available).
     pub fn new(session_id: SessionId, store: Arc<dyn SessionStore>) -> Self {
-        Self { session_id, store }
+        Self {
+            session_id,
+            store,
+            snapshots: crate::snapshots::SnapshotStore::default_location().ok(),
+        }
+    }
+
+    /// Overrides the snapshot store directory (primarily for isolated tests).
+    pub fn with_snapshots(mut self, snapshots: crate::snapshots::SnapshotStore) -> Self {
+        self.snapshots = Some(snapshots);
+        self
     }
 }
 
@@ -273,7 +285,9 @@ impl TurnRunner {
     }
     async fn drive(&mut self) -> TurnOutcome {
         let workspace = match WorkspaceRoot::new(&self.config.workspace) {
-            Ok(workspace) => workspace,
+            Ok(workspace) => {
+                workspace.with_external_roots(self.config.external_path_grants.clone())
+            }
             Err(error) => {
                 return TurnOutcome::Failed(format!(
                     "workspace `{}` is unusable: {error}",
@@ -281,6 +295,9 @@ impl TurnRunner {
                 ));
             }
         };
+        let all_tool_specs = self.tools.specs();
+        let mut lazy_tools =
+            crate::tool_budget::LazyToolSelector::new(self.config.tool_budget.clone());
         // Compact before the first request of the turn, so a single oversized prompt never reaches
         // the provider with a stale budget.
         self.maybe_auto_compact().await;
@@ -306,7 +323,8 @@ impl TurnRunner {
             {
                 first.content = self.system_prompt.clone();
             }
-            let request = LlmRequest::new(self.config.model.clone(), messages, self.tools.specs())
+            let active_specs = lazy_tools.active_specs(&all_tool_specs);
+            let request = LlmRequest::new(self.config.model.clone(), messages, active_specs)
                 .with_thinking_level(self.config.thinking_level);
             let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
             let provider = self.llm.clone();
@@ -447,7 +465,18 @@ impl TurnRunner {
                         arguments: call.arguments_value(),
                     },
                 );
-                let outcome = self.invoke_tool(&call, &workspace).await;
+                let outcome = if call.name == crate::tool_budget::ACTIVATE_TOOLS_NAME {
+                    let reply =
+                        lazy_tools.handle_activate_call(&call.arguments_value(), &all_tool_specs);
+                    ToolOutcome::Output(ToolOutput {
+                        content: reply,
+                        is_error: false,
+                        metadata: None,
+                    })
+                } else {
+                    lazy_tools.mark_active(&call.name);
+                    self.invoke_tool(&call, &workspace).await
+                };
                 match outcome {
                     ToolOutcome::Cancelled => return TurnOutcome::Cancelled,
                     ToolOutcome::Output(output) => {
@@ -635,9 +664,20 @@ impl TurnRunner {
         let approval = match &preparation {
             ToolPreparation::Ready => None,
             ToolPreparation::NeedsExecutionApproval { summary, .. } => {
-                if self.config.is_read_only() {
+                if self.config.is_read_only()
+                    || matches!(
+                        self.config.turn_permission_ceiling,
+                        crate::config::TurnPermissionCeiling::ReadOnly
+                            | crate::config::TurnPermissionCeiling::AllowEdits
+                    )
+                {
+                    let msg = if self.config.is_read_only() {
+                        "Plan mode is active (read-only): do not modify files or run commands. Inspect with `read_file`/`grep_search` and present a concrete plan."
+                    } else {
+                        "Turn permission ceiling forbids shell/execution tools in this turn."
+                    };
                     return ToolOutcome::Output(ToolOutput {
-                        content: "Plan mode is active (read-only): do not modify files or run commands. Inspect with `read_file`/`grep_search` and present a concrete plan.".to_string(),
+                        content: msg.to_string(),
                         is_error: true,
                         metadata: None,
                     });
@@ -661,9 +701,19 @@ impl TurnRunner {
                 }
             }
             ToolPreparation::NeedsDiffApproval { preview, .. } => {
-                if self.config.is_read_only() {
+                if self.config.is_read_only()
+                    || matches!(
+                        self.config.turn_permission_ceiling,
+                        crate::config::TurnPermissionCeiling::ReadOnly
+                    )
+                {
+                    let msg = if self.config.is_read_only() {
+                        "Plan mode is active (read-only): do not modify files or run commands. Inspect with `read_file`/`grep_search` and present a concrete plan."
+                    } else {
+                        "Turn permission ceiling is `read-only`: file modifications are forbidden in this turn."
+                    };
                     return ToolOutcome::Output(ToolOutput {
-                        content: "Plan mode is active (read-only): do not modify files or run commands. Inspect with `read_file`/`grep_search` and present a concrete plan.".to_string(),
+                        content: msg.to_string(),
                         is_error: true,
                         metadata: None,
                     });
@@ -735,6 +785,17 @@ impl TurnRunner {
             }
         }
 
+        // Capture pre-mutation snapshot for file-writing tools so users can inspect or
+        // roll back any turn even in non-Git workspaces.
+        let snapshot_target = match &preparation {
+            ToolPreparation::NeedsDiffApproval { preview, .. } => {
+                let before =
+                    crate::snapshots::capture_file_state(workspace, &preview.display_path).ok();
+                before.map(|state| (preview.display_path.clone(), state))
+            }
+            _ => None,
+        };
+
         emit(
             &self.events,
             AgentEvent::StateChanged {
@@ -747,7 +808,33 @@ impl TurnRunner {
             result = tool.execute(input, preparation, &ctx) => result,
         };
         match executed {
-            Ok(output) => ToolOutcome::Output(output),
+            Ok(output) => {
+                if !output.is_error
+                    && let Some((rel_path, before)) = snapshot_target
+                    && let Some(persistence) = &self.persistence
+                    && let Some(store) = &persistence.snapshots
+                    && let Ok(after) = crate::snapshots::capture_file_state(workspace, &rel_path)
+                    && let Ok(turn_snap) = store.record_mutation(
+                        &persistence.session_id,
+                        self.turn_id,
+                        timestamp_ms(),
+                        &rel_path,
+                        before,
+                        after,
+                    )
+                {
+                    emit(
+                        &self.events,
+                        AgentEvent::TurnSnapshotUpdated {
+                            turn_id: self.turn_id,
+                            files_changed: turn_snap.files.len(),
+                            insertions: turn_snap.total_insertions(),
+                            deletions: turn_snap.total_deletions(),
+                        },
+                    );
+                }
+                ToolOutcome::Output(output)
+            }
             Err(ToolError::Cancelled) => ToolOutcome::Cancelled,
             Err(error) => ToolOutcome::Output(error_output(&error)),
         }
@@ -870,6 +957,17 @@ impl AgentRuntime {
             .and_then(|p| p.store.load_records(&p.session_id).ok())
             .and_then(|records| records.iter().filter_map(SessionRecord::turn_id).max())
             .unwrap_or(0);
+        let mut tools = tools;
+        if tools.get("web_search").is_some()
+            && !matches!(
+                config.web_search_backend,
+                quench_tools::WebSearchBackend::DuckDuckGo
+            )
+        {
+            tools.register(Arc::new(quench_tools::WebSearchTool::with_backend(
+                config.web_search_backend.clone(),
+            )));
+        }
         Self {
             config,
             tools: Arc::new(tools),
@@ -1142,6 +1240,24 @@ impl AgentRuntime {
                     })
                     .unwrap_or(0);
                 tracing::debug!(cleared, "cleared session-wide tool approvals");
+            }
+            UserCommand::SetToolPermission {
+                tool_name,
+                permission,
+            } => {
+                if permission == crate::config::ToolPermission::Ask {
+                    self.config.tool_permissions.remove(&tool_name);
+                } else {
+                    self.config.tool_permissions.insert(tool_name, permission);
+                }
+            }
+            UserCommand::SetTurnPermissionCeiling { ceiling } => {
+                self.config.turn_permission_ceiling = ceiling;
+            }
+            UserCommand::GrantExternalPath { path } => {
+                if !self.config.external_path_grants.contains(&path) {
+                    self.config.external_path_grants.push(path);
+                }
             }
             UserCommand::UpdateConfig { config } => self.apply_config(config).await,
             UserCommand::Shutdown => self.cancel_active(),

@@ -370,6 +370,8 @@ pub struct QuenchApp {
     commit_message_input: Entity<InputState>,
     /// Address bar of the embedded browser panel.
     browser_address_input: Entity<InputState>,
+    /// Inline path input inside the Files tab for creating a new file or folder.
+    file_create_input: Entity<InputState>,
     /// Focus target for the root view (receives `Esc` and shortcuts).
     focus_handle: FocusHandle,
     /// Kept alive so the composer keeps forwarding `Enter` presses.
@@ -488,6 +490,8 @@ impl QuenchApp {
             cx.new(|cx| InputState::new(window, cx).placeholder(t(locale, TextKey::CommitMessage)));
         let browser_address_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t(locale, TextKey::BrowserTabHint)));
+        let file_create_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("path/to/new_file.rs"));
         let focus_handle = cx.focus_handle();
         let composer_subscription =
             crate::views::composer::subscribe(&textarea, window, cx, |this, intent, cx| {
@@ -568,6 +572,7 @@ impl QuenchApp {
             settings_inputs,
             commit_message_input,
             browser_address_input,
+            file_create_input,
             focus_handle,
             _composer_subscription: composer_subscription,
             _search_subscription: search_subscription,
@@ -892,6 +897,13 @@ impl QuenchApp {
         // A successful file-writing tool changes the worktree diff, but the kernel emits no "diff
         // changed" event. Without re-querying here the drawer keeps showing the summary it fetched
         // when it was opened and the user has to press refresh by hand.
+        let snapshot_updated_session = match &event {
+            BridgeEvent::Agent {
+                session_id,
+                event: AgentEvent::TurnSnapshotUpdated { .. },
+            } => Some(session_id.clone()),
+            _ => None,
+        };
         let wrote_files = matches!(
             &event,
             BridgeEvent::Agent {
@@ -940,9 +952,21 @@ impl QuenchApp {
         // parks in `pending_plan_prompt` until then.
         if let Some(opened_id) = opened.as_ref()
             && Some(opened_id) == self.workbench.active_session_id.as_ref()
-            && let Some(prompt) = self.pending_plan_prompt.take()
         {
-            self.submit_or_queue(prompt, cx);
+            self.dispatch(
+                BridgeCommand::LoadTurnSnapshots {
+                    session_id: opened_id.clone(),
+                },
+                cx,
+            );
+            if let Some(prompt) = self.pending_plan_prompt.take() {
+                self.submit_or_queue(prompt, cx);
+            }
+        }
+        if let Some(sid) = snapshot_updated_session
+            && self.workbench.active_session_id.as_ref() == Some(&sid)
+        {
+            self.dispatch(BridgeCommand::LoadTurnSnapshots { session_id: sid }, cx);
         }
         if settings_loaded {
             self.pending_settings_sync = true;
@@ -4426,6 +4450,130 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| app.revert_review_file(path, cx));
                 }
             })),
+            set_review_snapshots_mode: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |show_snaps: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.review_show_snapshots = show_snaps;
+                        if show_snaps
+                            && let Some(session_id) = app.workbench.active_session_id.clone()
+                        {
+                            app.dispatch(BridgeCommand::LoadTurnSnapshots { session_id }, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            })),
+            select_snapshot_file: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |turn_id: quench_core::TurnId,
+                      path: String,
+                      _window: &mut Window,
+                      cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.selected_snapshot_file = Some((turn_id, path));
+                        cx.notify();
+                    });
+                }
+            })),
+            rollback_snapshot: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |turn_id: quench_core::TurnId,
+                      file_path: Option<String>,
+                      _window: &mut Window,
+                      cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if let Some(session_id) = app.workbench.active_session_id.clone() {
+                            let workspace = app.workbench.active_workspace_path();
+                            app.dispatch(
+                                BridgeCommand::RollbackTurnSnapshot {
+                                    session_id,
+                                    workspace,
+                                    turn_id,
+                                    file_path,
+                                },
+                                cx,
+                            );
+                        }
+                    });
+                }
+            })),
+            create_workspace_entry: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |is_dir: bool, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let rel_path = app.file_create_input.read(cx).value().trim().to_string();
+                        if rel_path.is_empty() {
+                            return;
+                        }
+                        let workspace = app.workbench.active_workspace_path();
+                        app.dispatch(
+                            BridgeCommand::CreateWorkspaceEntry {
+                                workspace,
+                                rel_path,
+                                is_dir,
+                            },
+                            cx,
+                        );
+                        app.file_create_input
+                            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                    });
+                }
+            })),
+            delete_workspace_entry: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |rel_path: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.workbench.pending_delete_file.as_deref() == Some(rel_path.as_str()) {
+                            app.workbench.pending_delete_file = None;
+                            let workspace = app.workbench.active_workspace_path();
+                            app.dispatch(
+                                BridgeCommand::DeleteWorkspaceEntry {
+                                    workspace,
+                                    rel_path,
+                                },
+                                cx,
+                            );
+                        } else {
+                            app.workbench.pending_delete_file = Some(rel_path);
+                        }
+                        cx.notify();
+                    });
+                }
+            })),
+            reveal_in_explorer: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |rel_path: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let workspace = app.workbench.active_workspace_path();
+                        app.dispatch(
+                            BridgeCommand::RevealInExplorer {
+                                workspace,
+                                rel_path,
+                            },
+                            cx,
+                        );
+                    });
+                }
+            })),
+            insert_file_mention: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |rel_path: String, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let cur = app.textarea.read(cx).value().to_string();
+                        let next = if cur.trim().is_empty() {
+                            format!("@{rel_path} ")
+                        } else if cur.ends_with(' ') || cur.ends_with('\n') {
+                            format!("{cur}@{rel_path} ")
+                        } else {
+                            format!("{cur} @{rel_path} ")
+                        };
+                        app.textarea
+                            .update(cx, |state, cx| state.set_value(next, window, cx));
+                        cx.notify();
+                    });
+                }
+            })),
             refresh_tree: Some(callback(weak.clone(), |app, _window, cx| {
                 app.refresh_workspace_tree(cx);
                 cx.notify();
@@ -4778,6 +4926,23 @@ impl QuenchApp {
                 self.workbench.preview.clone(),
                 self.commit_message_input.clone(),
                 self.browser_address_input.clone(),
+                crate::views::worktree_drawer::DrawerExtras {
+                    turn_snapshots: &self.workbench.turn_snapshots,
+                    review_show_snapshots: self.workbench.review_show_snapshots,
+                    selected_snapshot_file: self
+                        .workbench
+                        .selected_snapshot_file
+                        .as_ref()
+                        .map(|(t, p)| (*t, p.as_str())),
+                    preview_highlight_line: self.workbench.preview_highlight_line,
+                    pending_delete_file: self.workbench.pending_delete_file.as_deref(),
+                    file_manager_status: self
+                        .workbench
+                        .file_manager_status
+                        .as_ref()
+                        .map(|(ok, m)| (*ok, m.as_str())),
+                    new_entry_input: self.file_create_input.clone(),
+                },
                 self.worktree_actions(weak),
                 tokens,
             )

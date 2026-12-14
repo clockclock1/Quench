@@ -18,9 +18,9 @@ use quench_core::{
     AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest, AskQuestion,
     BackgroundTaskInfo, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, MergeStrategy,
     ModeDefinition, PermissionMode, ReleaseInfo, RemoteProbeResult, ScheduledTask, SessionId,
-    SessionMeta, SessionRecord, SessionSearchHit, StorageStats, ThinkingLevel, TurnId, UserCommand,
-    WebUiStatus, WorktreeDiffSummary, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
-    parse_ask_questions,
+    SessionMeta, SessionRecord, SessionSearchHit, StorageStats, ThinkingLevel, TurnId,
+    TurnSnapshot, UserCommand, WebUiStatus, WorktreeDiffSummary, WorktreeMergeOptions,
+    WorktreeMergeResult, WorktreeRecord, parse_ask_questions,
 };
 use serde_json::Value;
 
@@ -546,6 +546,8 @@ pub struct AppState {
     /// Replaced wholesale on every [`quench_core::AgentEvent::TodosUpdated`]: the tool
     /// never patches, so the newest list is always the truth.
     pub todos: Vec<quench_core::TodoItem>,
+    /// Latest per-turn snapshot summary `(turn_id, files_changed, insertions, deletions)`.
+    pub latest_snapshot_summary: Option<(TurnId, usize, usize, usize)>,
     /// Start instant of the currently active turn, used to populate per-turn elapsed time.
     turn_started_at: Option<Instant>,
     /// Latest `(prompt, completion)` token counts seen during the active turn.
@@ -586,6 +588,7 @@ impl AppState {
             locale: LanguageSetting::Auto.resolve(),
             session_approvals: 0,
             todos: Vec::new(),
+            latest_snapshot_summary: None,
             turn_started_at: None,
             turn_latest_usage: None,
             next_id: 1,
@@ -1277,6 +1280,16 @@ impl AppState {
                 // The tool always submits the complete list, so replace rather than merge.
                 self.todos = items;
                 ReduceEffect::NONE
+            }
+            AgentEvent::TurnSnapshotUpdated {
+                turn_id,
+                files_changed,
+                insertions,
+                deletions,
+            } => {
+                self.latest_snapshot_summary =
+                    Some((turn_id, files_changed, insertions, deletions));
+                ReduceEffect::REPAINT
             }
         }
     }
@@ -2600,6 +2613,18 @@ pub struct WorkbenchState {
     pub review_file_diff: Option<String>,
     /// Error loading diff for `review_selected_file`.
     pub review_file_error: Option<String>,
+    /// Message-owned per-turn snapshots for the active session (works in non-Git workspaces too).
+    pub turn_snapshots: Vec<TurnSnapshot>,
+    /// When `true`, the Review tab shows per-turn snapshots & rollback instead of Git working tree.
+    pub review_show_snapshots: bool,
+    /// Selected `(turn_id, rel_path)` inside the Turn Snapshots review pane.
+    pub selected_snapshot_file: Option<(TurnId, String)>,
+    /// Optional 1-based line highlighted in the Files preview pane when jumping to a file line.
+    pub preview_highlight_line: Option<usize>,
+    /// Workspace-relative file path armed for 2-click deletion in the Files tab.
+    pub pending_delete_file: Option<String>,
+    /// Latest file-manager create/rename/delete/reveal feedback `(ok, message)`.
+    pub file_manager_status: Option<(bool, String)>,
     /// Sorted workspace relative file paths for the Files tab directory tree.
     pub workspace_tree_files: Vec<String>,
     /// Total connected MCP tools across healthy servers.
@@ -2767,6 +2792,12 @@ impl WorkbenchState {
             review_selected_file: None,
             review_file_diff: None,
             review_file_error: None,
+            turn_snapshots: Vec::new(),
+            review_show_snapshots: false,
+            selected_snapshot_file: None,
+            preview_highlight_line: None,
+            pending_delete_file: None,
+            file_manager_status: None,
             workspace_tree_files: Vec::new(),
             mcp_connected_tools: 0,
             mcp_failures: Vec::new(),
@@ -4631,6 +4662,54 @@ impl WorkbenchState {
                 self.latest_release = release;
                 self.update_check_error = error;
                 WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::TurnSnapshotsLoaded {
+                session_id,
+                snapshots,
+            } => {
+                if self.active_session_id.as_ref() == Some(&session_id) {
+                    self.turn_snapshots = snapshots;
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
+            BridgeEvent::TurnSnapshotRolledBack {
+                session_id,
+                outcome,
+                error,
+            } => {
+                if self.active_session_id.as_ref() == Some(&session_id) {
+                    if let Some(err) = error {
+                        self.review_file_error = Some(err);
+                    } else if let Some(out) = outcome {
+                        self.review_file_error = None;
+                        let count = out.restored_files.len() + out.deleted_files.len();
+                        self.file_manager_status = Some((
+                            true,
+                            format!(
+                                "Rolled back turn #{} ({count} file(s) restored)",
+                                out.turn_id
+                            ),
+                        ));
+                    }
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
+            BridgeEvent::WorkspaceFileMutated {
+                workspace,
+                ok,
+                message,
+            } => {
+                if workspace == self.active_workspace_path() {
+                    self.file_manager_status = Some((ok, message));
+                    self.pending_delete_file = None;
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
             }
             BridgeEvent::McpStatusUpdated {
                 connected_tools,

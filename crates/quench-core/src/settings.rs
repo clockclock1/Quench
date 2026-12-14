@@ -254,6 +254,18 @@ pub struct AppSettings {
     /// Whether native OS desktop notifications fire on background approvals / turn completions.
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
+    /// Configured web search provider backend (`duckduckgo` / `searxng` / `tavily` / `brave`).
+    #[serde(default)]
+    pub web_search_backend: quench_tools::WebSearchBackend,
+    /// Lazy per-turn tool activation budget policy.
+    #[serde(default)]
+    pub tool_budget: crate::tool_budget::ToolBudgetPolicy,
+    /// Explicitly approved directories outside the workspace root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_path_grants: Vec<PathBuf>,
+    /// Global turn-level permission ceiling (`full`, `allow-edits`, `read-only`).
+    #[serde(default)]
+    pub turn_permission_ceiling: crate::config::TurnPermissionCeiling,
 }
 
 impl fmt::Debug for AppSettings {
@@ -283,6 +295,9 @@ impl fmt::Debug for AppSettings {
             .field("remote_hosts", &self.remote_hosts)
             .field("webui_port", &self.webui_port)
             .field("desktop_notifications", &self.desktop_notifications)
+            .field("tool_budget", &self.tool_budget)
+            .field("external_path_grants", &self.external_path_grants)
+            .field("turn_permission_ceiling", &self.turn_permission_ceiling)
             .finish()
     }
 }
@@ -308,6 +323,10 @@ impl AppSettings {
             .with_disabled_skills(self.disabled_skills.clone())
             .with_disabled_plugins(self.disabled_plugins.clone())
             .with_proxy(self.proxy.clone())
+            .with_external_path_grants(self.external_path_grants.clone())
+            .with_tool_budget(self.tool_budget.clone())
+            .with_turn_permission_ceiling(self.turn_permission_ceiling)
+            .with_web_search_backend(self.web_search_backend.clone())
     }
 
     /// Returns the active profile when [`Self::active_profile_id`] resolves to one.
@@ -914,6 +933,10 @@ mod tests {
             }],
             webui_port: Some(17890),
             desktop_notifications: true,
+            web_search_backend: quench_tools::WebSearchBackend::DuckDuckGo,
+            tool_budget: crate::tool_budget::ToolBudgetPolicy::default(),
+            external_path_grants: Vec::new(),
+            turn_permission_ceiling: crate::config::TurnPermissionCeiling::Full,
         };
         store.save_settings(&settings).expect("save");
         assert!(store.path().exists());

@@ -11,6 +11,7 @@ mod read_file;
 mod run_command;
 mod todo;
 mod web_fetch;
+mod web_search;
 mod write_file;
 
 use std::sync::Arc;
@@ -35,6 +36,12 @@ pub use web_fetch::{
     WEB_FETCH_TIMEOUT, WebFetchTool, clamp_text, is_textual_content_type, normalize_whitespace,
     validate_url,
 };
+pub use web_search::{
+    WEB_SEARCH_DEFAULT_RESULTS, WEB_SEARCH_MAX_QUERY_CHARS, WEB_SEARCH_MAX_RESULTS,
+    WEB_SEARCH_TIMEOUT, WebSearchBackend, WebSearchHit, WebSearchTool, build_effective_query,
+    decode_duckduckgo_redirect, format_search_hits, parse_brave_json, parse_duckduckgo_html,
+    parse_searxng_json, parse_tavily_json,
+};
 pub use write_file::WriteFileTool;
 
 use crate::error::ToolError;
@@ -52,6 +59,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(RunCommandTool),
         Arc::new(TodoTool),
         Arc::new(WebFetchTool),
+        Arc::new(WebSearchTool::new()),
     ]
 }
 

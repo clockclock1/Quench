@@ -207,6 +207,17 @@ pub enum AgentEvent {
         /// Ordered checklist items.
         items: Vec<crate::TodoItem>,
     },
+    /// A per-turn file snapshot was recorded or updated after a file mutation.
+    TurnSnapshotUpdated {
+        /// Turn that owns the snapshot.
+        turn_id: TurnId,
+        /// Distinct files mutated in this turn so far.
+        files_changed: usize,
+        /// Total added lines across the turn snapshot.
+        insertions: usize,
+        /// Total removed lines across the turn snapshot.
+        deletions: usize,
+    },
 }
 
 /// Commands the front-end sends into the runtime.
@@ -241,6 +252,23 @@ pub enum UserCommand {
     },
     /// Forget every "allow for this session" approval granted so far.
     ClearSessionApprovals,
+    /// Set or update one tool's permission policy (`allow` / `ask` / `deny`) live.
+    SetToolPermission {
+        /// Exact tool name.
+        tool_name: String,
+        /// New policy.
+        permission: crate::config::ToolPermission,
+    },
+    /// Raise or lower the hard per-turn permission ceiling (`read-only` / `allow-edits` / `full`).
+    SetTurnPermissionCeiling {
+        /// New ceiling.
+        ceiling: crate::config::TurnPermissionCeiling,
+    },
+    /// Explicitly approve an additional directory outside the workspace root for this runtime.
+    GrantExternalPath {
+        /// Directory path outside the workspace root.
+        path: std::path::PathBuf,
+    },
     /// Stop the runtime loop.
     Shutdown,
 }

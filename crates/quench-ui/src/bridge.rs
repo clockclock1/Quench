@@ -20,15 +20,16 @@ use quench_core::{
     BackgroundTaskManager, CoreError, DEFAULT_RELEASE_REPO, FileSessionStore, FileSettingsStore,
     GeneratedImage, McpServerConfig, McpToolSet, ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR,
     PermissionMode, PluginSet, PluginSource, ProjectInstructions, ProviderProfile, ReleaseInfo,
-    RemoteHost, RemoteProbeResult, ScheduledStore, ScheduledTask, SessionId, SessionMeta,
-    SessionPersistence, SessionRecord, SessionSearchHit, SessionStore, StorageStats, ThinkingLevel,
-    UserCommand, WebUiChatSubmission, WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot,
-    WorktreeDiffSummary, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
-    build_generative_preview_html, check_latest_release, delete_workspace_mode,
-    delete_workspace_skill, generate_image, import_external_tool_configs, load_modes, mask_api_key,
-    now_epoch_ms, probe_remote_host, read_project_memory, read_skill_document,
-    rebuild_conversation, save_project_memory, save_workspace_mode, save_workspace_skill,
-    sync_pull_file, sync_push_file, transcribe_audio_bytes, worktree,
+    RemoteHost, RemoteProbeResult, RollbackOutcome, ScheduledStore, ScheduledTask, SessionId,
+    SessionMeta, SessionPersistence, SessionRecord, SessionSearchHit, SessionStore, SnapshotStore,
+    StorageStats, ThinkingLevel, TurnId, TurnSnapshot, UserCommand, WebUiChatSubmission,
+    WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo,
+    WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, build_generative_preview_html,
+    check_latest_release, delete_workspace_mode, delete_workspace_skill, generate_image,
+    import_external_tool_configs, load_modes, mask_api_key, now_epoch_ms, probe_remote_host,
+    read_project_memory, read_skill_document, rebuild_conversation, save_project_memory,
+    save_workspace_mode, save_workspace_skill, sync_pull_file, sync_push_file,
+    transcribe_audio_bytes, workspace_fs, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -400,6 +401,54 @@ pub enum BridgeCommand {
         title: String,
         /// Notification body.
         body: String,
+    },
+    /// Load message-owned per-turn file snapshots for `session_id`.
+    LoadTurnSnapshots {
+        /// Session id whose snapshots are loaded.
+        session_id: SessionId,
+    },
+    /// Roll back one file (`file_path = Some`) or an entire turn (`file_path = None`) to its snapshot.
+    RollbackTurnSnapshot {
+        /// Session owning the snapshot.
+        session_id: SessionId,
+        /// Workspace root the rollback applies to.
+        workspace: PathBuf,
+        /// Turn id to roll back.
+        turn_id: TurnId,
+        /// Optional workspace-relative file path; `None` rolls back every file in the turn.
+        file_path: Option<String>,
+    },
+    /// Create a new empty file or folder inside `workspace` (sandboxed).
+    CreateWorkspaceEntry {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Relative path to create.
+        rel_path: String,
+        /// `true` to create a directory, `false` to create an empty file.
+        is_dir: bool,
+    },
+    /// Rename or move an existing file or directory inside `workspace` (sandboxed).
+    RenameWorkspaceEntry {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Existing relative path.
+        from: String,
+        /// New relative path.
+        to: String,
+    },
+    /// Delete a file or folder inside `workspace` (sandboxed; refuses root & `.git`).
+    DeleteWorkspaceEntry {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Relative path to remove.
+        rel_path: String,
+    },
+    /// Reveal a workspace file or directory in the OS file manager.
+    RevealInExplorer {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Relative path to reveal.
+        rel_path: String,
     },
     MergeWorktree {
         /// Session whose worktree is merged.
@@ -811,6 +860,31 @@ pub enum BridgeEvent {
     GenerativePreviewReady {
         /// `http://127.0.0.1:<port>/preview/<id>` URL.
         url: String,
+    },
+    /// Message-owned per-turn snapshots loaded for `session_id`.
+    TurnSnapshotsLoaded {
+        /// Session id.
+        session_id: SessionId,
+        /// Ordered list of turn snapshots.
+        snapshots: Vec<TurnSnapshot>,
+    },
+    /// Result of rolling back a turn snapshot (or one file within it).
+    TurnSnapshotRolledBack {
+        /// Session id.
+        session_id: SessionId,
+        /// Rollback summary on success.
+        outcome: Option<RollbackOutcome>,
+        /// Error message on failure.
+        error: Option<String>,
+    },
+    /// Result of a workspace file-manager mutation (create / rename / delete / reveal).
+    WorkspaceFileMutated {
+        /// Affected workspace.
+        workspace: PathBuf,
+        /// `true` on success.
+        ok: bool,
+        /// Human-readable status or error message.
+        message: String,
     },
     /// Result of checking GitHub Releases for updates.
     UpdateCheckFinished {
@@ -2175,6 +2249,197 @@ impl Worker {
                 tokio::spawn(async move {
                     crate::notify::send_desktop_notification(&title, &body).await;
                 });
+            }
+            BridgeCommand::LoadTurnSnapshots { session_id } => {
+                let sid = session_id.clone();
+                let snapshots = tokio::task::spawn_blocking(move || {
+                    SnapshotStore::default_location()
+                        .and_then(|store| store.load(&sid))
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
+                self.emit(BridgeEvent::TurnSnapshotsLoaded {
+                    session_id,
+                    snapshots,
+                });
+            }
+            BridgeCommand::RollbackTurnSnapshot {
+                session_id,
+                workspace,
+                turn_id,
+                file_path,
+            } => {
+                let sid = session_id.clone();
+                let ws = workspace.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let store = SnapshotStore::default_location()?;
+                    let root = WorkspaceRoot::new(&ws)?;
+                    let outcome = match file_path {
+                        Some(path) => store.rollback_file(&root, &sid, turn_id, &path)?,
+                        None => store.rollback_turn(&root, &sid, turn_id)?,
+                    };
+                    let refreshed = store.load(&sid).unwrap_or_default();
+                    Ok::<_, CoreError>((outcome, refreshed))
+                })
+                .await;
+                match result {
+                    Ok(Ok((outcome, snapshots))) => {
+                        self.emit(BridgeEvent::TurnSnapshotsLoaded {
+                            session_id: session_id.clone(),
+                            snapshots,
+                        });
+                        self.emit(BridgeEvent::TurnSnapshotRolledBack {
+                            session_id,
+                            outcome: Some(outcome),
+                            error: None,
+                        });
+                        // Refresh working-tree status & file list so all tabs stay consistent.
+                        let dir = workspace.clone();
+                        let summary = tokio::task::spawn_blocking(move || {
+                            worktree::workspace_git_status(&dir).ok()
+                        })
+                        .await
+                        .unwrap_or(None);
+                        self.emit(BridgeEvent::WorkspaceGitStatusLoaded {
+                            workspace: workspace.clone(),
+                            summary,
+                        });
+                        let dir2 = workspace.clone();
+                        let files = tokio::task::spawn_blocking(move || {
+                            quench_core::list_workspace_files(&dir2, "", 400)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        self.emit(BridgeEvent::WorkspaceTreeLoaded { workspace, files });
+                    }
+                    Ok(Err(err)) => {
+                        self.emit(BridgeEvent::TurnSnapshotRolledBack {
+                            session_id,
+                            outcome: None,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                    Err(err) => {
+                        self.emit(BridgeEvent::TurnSnapshotRolledBack {
+                            session_id,
+                            outcome: None,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                }
+            }
+            BridgeCommand::CreateWorkspaceEntry {
+                workspace,
+                rel_path,
+                is_dir,
+            } => {
+                let dir = workspace.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    workspace_fs::create_entry(&dir, &rel_path, is_dir)
+                })
+                .await;
+                let (ok, message) = match res {
+                    Ok(Ok(path)) => (
+                        true,
+                        format!(
+                            "Created {} `{path}`",
+                            if is_dir { "folder" } else { "file" }
+                        ),
+                    ),
+                    Ok(Err(err)) => (false, err.to_string()),
+                    Err(err) => (false, err.to_string()),
+                };
+                self.emit(BridgeEvent::WorkspaceFileMutated {
+                    workspace: workspace.clone(),
+                    ok,
+                    message,
+                });
+                if ok {
+                    let dir2 = workspace.clone();
+                    let files = tokio::task::spawn_blocking(move || {
+                        quench_core::list_workspace_files(&dir2, "", 400)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    self.emit(BridgeEvent::WorkspaceTreeLoaded { workspace, files });
+                }
+            }
+            BridgeCommand::RenameWorkspaceEntry {
+                workspace,
+                from,
+                to,
+            } => {
+                let dir = workspace.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    workspace_fs::rename_entry(&dir, &from, &to)
+                })
+                .await;
+                let (ok, message) = match res {
+                    Ok(Ok(path)) => (true, format!("Renamed to `{path}`")),
+                    Ok(Err(err)) => (false, err.to_string()),
+                    Err(err) => (false, err.to_string()),
+                };
+                self.emit(BridgeEvent::WorkspaceFileMutated {
+                    workspace: workspace.clone(),
+                    ok,
+                    message,
+                });
+                if ok {
+                    let dir2 = workspace.clone();
+                    let files = tokio::task::spawn_blocking(move || {
+                        quench_core::list_workspace_files(&dir2, "", 400)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    self.emit(BridgeEvent::WorkspaceTreeLoaded { workspace, files });
+                }
+            }
+            BridgeCommand::DeleteWorkspaceEntry {
+                workspace,
+                rel_path,
+            } => {
+                let dir = workspace.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    workspace_fs::delete_entry(&dir, &rel_path)
+                })
+                .await;
+                let (ok, message) = match res {
+                    Ok(Ok(path)) => (true, format!("Deleted `{path}`")),
+                    Ok(Err(err)) => (false, err.to_string()),
+                    Err(err) => (false, err.to_string()),
+                };
+                self.emit(BridgeEvent::WorkspaceFileMutated {
+                    workspace: workspace.clone(),
+                    ok,
+                    message,
+                });
+                if ok {
+                    let dir2 = workspace.clone();
+                    let files = tokio::task::spawn_blocking(move || {
+                        quench_core::list_workspace_files(&dir2, "", 400)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    self.emit(BridgeEvent::WorkspaceTreeLoaded { workspace, files });
+                }
+            }
+            BridgeCommand::RevealInExplorer {
+                workspace,
+                rel_path,
+            } => {
+                let dir = workspace.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    workspace_fs::reveal_in_file_manager(&dir, &rel_path)
+                })
+                .await;
+                if let Ok(Err(err)) = res {
+                    self.emit(BridgeEvent::WorkspaceFileMutated {
+                        workspace,
+                        ok: false,
+                        message: err.to_string(),
+                    });
+                }
             }
             BridgeCommand::MergeWorktree {
                 session_id,

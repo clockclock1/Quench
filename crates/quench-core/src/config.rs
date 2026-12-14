@@ -203,6 +203,40 @@ impl ToolPermission {
     }
 }
 
+/// Hard upper bound enforced on a single turn regardless of [`PermissionMode`] or
+/// per-tool `Allow` overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TurnPermissionCeiling {
+    /// Only read-only tools are permitted (no file edits, no shell commands).
+    ReadOnly,
+    /// Read-only and file edit/write tools are permitted; shell execution is forbidden.
+    AllowEdits,
+    /// Full capability ceiling (normal [`PermissionMode`] and per-tool rules apply).
+    #[default]
+    Full,
+}
+
+impl TurnPermissionCeiling {
+    /// Stable lowercase identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::AllowEdits => "allow-edits",
+            Self::Full => "full",
+        }
+    }
+
+    /// Parses a persisted identifier, defaulting to [`Self::Full`].
+    pub fn from_id(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "read-only" | "readonly" => Self::ReadOnly,
+            "allow-edits" | "edits" => Self::AllowEdits,
+            _ => Self::Full,
+        }
+    }
+}
+
 /// HTTP/HTTPS/SOCKS5 network proxy settings applied to LLM API requests.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NetworkProxyConfig {
@@ -269,6 +303,14 @@ pub struct AgentConfig {
     pub disabled_plugins: Vec<String>,
     /// Optional HTTP/HTTPS/SOCKS5 network proxy for outbound LLM API calls.
     pub proxy: NetworkProxyConfig,
+    /// Explicitly user-approved directories outside `workspace` that tools may access.
+    pub external_path_grants: Vec<PathBuf>,
+    /// Lazy per-turn tool activation budget policy.
+    pub tool_budget: crate::tool_budget::ToolBudgetPolicy,
+    /// Hard upper permission ceiling enforced on turns in this runtime.
+    pub turn_permission_ceiling: TurnPermissionCeiling,
+    /// Backend used by the built-in `web_search` tool.
+    pub web_search_backend: quench_tools::WebSearchBackend,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -299,6 +341,9 @@ impl std::fmt::Debug for AgentConfig {
             .field("disabled_skills", &self.disabled_skills)
             .field("disabled_plugins", &self.disabled_plugins)
             .field("proxy_enabled", &self.proxy.enabled)
+            .field("external_path_grants", &self.external_path_grants)
+            .field("tool_budget", &self.tool_budget)
+            .field("turn_permission_ceiling", &self.turn_permission_ceiling)
             .finish()
     }
 }
@@ -329,7 +374,35 @@ impl AgentConfig {
             disabled_skills: Vec::new(),
             disabled_plugins: Vec::new(),
             proxy: NetworkProxyConfig::default(),
+            external_path_grants: Vec::new(),
+            tool_budget: crate::tool_budget::ToolBudgetPolicy::default(),
+            turn_permission_ceiling: TurnPermissionCeiling::Full,
+            web_search_backend: quench_tools::WebSearchBackend::default(),
         }
+    }
+
+    /// Builder helper: attaches explicitly user-approved external filesystem roots.
+    pub fn with_external_path_grants(mut self, grants: Vec<PathBuf>) -> Self {
+        self.external_path_grants = grants;
+        self
+    }
+
+    /// Builder helper: configures lazy per-turn tool activation budget.
+    pub fn with_tool_budget(mut self, budget: crate::tool_budget::ToolBudgetPolicy) -> Self {
+        self.tool_budget = budget;
+        self
+    }
+
+    /// Builder helper: sets the turn-level hard permission ceiling.
+    pub fn with_turn_permission_ceiling(mut self, ceiling: TurnPermissionCeiling) -> Self {
+        self.turn_permission_ceiling = ceiling;
+        self
+    }
+
+    /// Builder helper: configures the `web_search` backend.
+    pub fn with_web_search_backend(mut self, backend: quench_tools::WebSearchBackend) -> Self {
+        self.web_search_backend = backend;
+        self
     }
 
     /// Builder helper: marks plugin names as disabled.

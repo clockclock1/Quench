@@ -30,9 +30,13 @@ pub use background::{
 pub use builtin::{
     AskQuestion, AskTool, GlobTool, MAX_ASK_LABEL_CHARS, MAX_ASK_OPTIONS, MAX_ASK_QUESTIONS,
     MAX_TODO_ITEMS, TodoItem, TodoStatus, TodoTool, WEB_FETCH_DEFAULT_CHARS, WEB_FETCH_MAX_BYTES,
-    WEB_FETCH_MAX_CHARS, WEB_FETCH_MAX_REDIRECTS, WEB_FETCH_TIMEOUT, WebFetchTool, ask_summary,
-    builtin_tools, clamp_text, is_textual_content_type, normalize_whitespace, parse_ask_questions,
-    parse_todo_items, render_todo_list, validate_url,
+    WEB_FETCH_MAX_CHARS, WEB_FETCH_MAX_REDIRECTS, WEB_FETCH_TIMEOUT, WEB_SEARCH_DEFAULT_RESULTS,
+    WEB_SEARCH_MAX_QUERY_CHARS, WEB_SEARCH_MAX_RESULTS, WEB_SEARCH_TIMEOUT, WebFetchTool,
+    WebSearchBackend, WebSearchHit, WebSearchTool, ask_summary, build_effective_query,
+    builtin_tools, clamp_text, decode_duckduckgo_redirect, format_search_hits,
+    is_textual_content_type, normalize_whitespace, parse_ask_questions, parse_brave_json,
+    parse_duckduckgo_html, parse_searxng_json, parse_tavily_json, parse_todo_items,
+    render_todo_list, validate_url,
 };
 pub use computer::{
     CLICK_TOOL_NAME, ClickTool, KeyChord, MAX_CLICKS, MAX_TYPE_TEXT_CHARS, PRESS_KEY_TOOL_NAME,
@@ -63,7 +67,8 @@ pub use render::{
 };
 pub use sandbox::{
     WORKSPACE_PREVIEW_MAX_BYTES, WORKSPACE_PREVIEW_MAX_IMAGE_BYTES, WorkspacePreview,
-    WorkspaceRoot, list_workspace_files, preview_image_mime, read_workspace_preview,
+    WorkspaceRoot, create_workspace_entry, delete_workspace_entry, list_workspace_files,
+    preview_image_mime, read_workspace_preview, rename_workspace_entry,
 };
 pub use tool::{
     CommandOutputChunk, DiffPreview, OutputStream, StagedWrite, Tool, ToolContext, ToolOutput,

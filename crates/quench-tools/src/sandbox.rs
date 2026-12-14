@@ -10,9 +10,14 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::ToolError;
 
 /// A canonicalised workspace directory that tool inputs are confined to.
+///
+/// By default every path must resolve inside `root`. Additional explicitly
+/// user-approved directories may be attached via [`Self::with_external_roots`]
+/// or [`Self::grant_external_root`] to support permission-gated external paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRoot {
     root: PathBuf,
+    allowed_external_roots: Vec<PathBuf>,
 }
 
 impl WorkspaceRoot {
@@ -26,7 +31,35 @@ impl WorkspaceRoot {
                 canonical.display()
             )));
         }
-        Ok(Self { root: canonical })
+        Ok(Self {
+            root: canonical,
+            allowed_external_roots: Vec::new(),
+        })
+    }
+
+    /// Attaches explicitly user-approved external directories that tools may
+    /// access in addition to the primary workspace root. Invalid or non-directory
+    /// entries are ignored defensively.
+    pub fn with_external_roots(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        for path in roots {
+            let _ = self.grant_external_root(&path);
+        }
+        self
+    }
+
+    /// Grants access to one additional canonicalised external directory or file root.
+    pub fn grant_external_root(&mut self, path: impl AsRef<Path>) -> Result<PathBuf, ToolError> {
+        let raw = path.as_ref();
+        let canonical = dunce::canonicalize(raw).map_err(|e| ToolError::io(raw, e))?;
+        if !self.allowed_external_roots.contains(&canonical) && canonical != self.root {
+            self.allowed_external_roots.push(canonical.clone());
+        }
+        Ok(canonical)
+    }
+
+    /// Explicitly approved external roots currently attached to this sandbox.
+    pub fn external_roots(&self) -> &[PathBuf] {
+        &self.allowed_external_roots
     }
 
     /// The canonical workspace root.
@@ -133,7 +166,12 @@ impl WorkspaceRoot {
     }
 
     fn ensure_inside(&self, requested: &Path, canonical: &Path) -> Result<(), ToolError> {
-        if canonical.starts_with(&self.root) {
+        if canonical.starts_with(&self.root)
+            || self
+                .allowed_external_roots
+                .iter()
+                .any(|ext| canonical.starts_with(ext))
+        {
             Ok(())
         } else {
             Err(ToolError::PathEscape {
@@ -330,6 +368,89 @@ fn clamp_preview_text(text: String) -> String {
     text[..end].to_string()
 }
 
+/// Creates a new empty file or directory inside `workspace` after sandbox validation.
+///
+/// Returns the normalised workspace-relative path of the created entry.
+pub fn create_workspace_entry(
+    workspace: &WorkspaceRoot,
+    relative: &str,
+    is_dir: bool,
+) -> Result<String, ToolError> {
+    let trimmed = relative.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "path must not be empty".to_string(),
+        ));
+    }
+    let target = workspace.resolve_for_write(Path::new(trimmed))?;
+    if target.exists() {
+        return Err(ToolError::InvalidInput(format!(
+            "`{}` already exists",
+            workspace.display_path(&target)
+        )));
+    }
+    if is_dir {
+        std::fs::create_dir_all(&target).map_err(|e| ToolError::io(&target, e))?;
+    } else {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| ToolError::io(parent, e))?;
+        }
+        std::fs::write(&target, b"").map_err(|e| ToolError::io(&target, e))?;
+    }
+    Ok(workspace.display_path(&target))
+}
+
+/// Renames or moves an existing file or directory inside `workspace` after sandbox validation.
+pub fn rename_workspace_entry(
+    workspace: &WorkspaceRoot,
+    from: &str,
+    to: &str,
+) -> Result<String, ToolError> {
+    let src = workspace.resolve_existing(Path::new(from.trim()))?;
+    if src == workspace.root() {
+        return Err(ToolError::InvalidInput(
+            "cannot rename the workspace root".to_string(),
+        ));
+    }
+    let dst = workspace.resolve_for_write(Path::new(to.trim()))?;
+    if dst.exists() {
+        return Err(ToolError::InvalidInput(format!(
+            "destination `{}` already exists",
+            workspace.display_path(&dst)
+        )));
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| ToolError::io(parent, e))?;
+    }
+    std::fs::rename(&src, &dst).map_err(|e| ToolError::io(&dst, e))?;
+    Ok(workspace.display_path(&dst))
+}
+
+/// Deletes an existing file or directory inside `workspace` (refusing the workspace root and `.git`).
+pub fn delete_workspace_entry(
+    workspace: &WorkspaceRoot,
+    relative: &str,
+) -> Result<String, ToolError> {
+    let target = workspace.resolve_existing(Path::new(relative.trim()))?;
+    if target == workspace.root() {
+        return Err(ToolError::InvalidInput(
+            "refusing to delete the workspace root".to_string(),
+        ));
+    }
+    let display = workspace.display_path(&target);
+    if display == ".git" || display.starts_with(".git/") {
+        return Err(ToolError::InvalidInput(
+            "refusing to delete inside `.git`".to_string(),
+        ));
+    }
+    if target.is_dir() {
+        std::fs::remove_dir_all(&target).map_err(|e| ToolError::io(&target, e))?;
+    } else {
+        std::fs::remove_file(&target).map_err(|e| ToolError::io(&target, e))?;
+    }
+    Ok(display)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +562,56 @@ mod tests {
         let clamped = clamp_preview_text(unit);
         assert!(clamped.len() <= WORKSPACE_PREVIEW_MAX_BYTES);
         assert!(clamped.ends_with('字'));
+    }
+
+    #[test]
+    fn external_path_grant_allows_only_explicitly_approved_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let ext_ok = dir.path().join("shared_docs");
+        let ext_no = dir.path().join("private");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ext_ok).unwrap();
+        std::fs::create_dir_all(&ext_no).unwrap();
+        std::fs::write(ext_ok.join("spec.md"), "ok").unwrap();
+        std::fs::write(ext_no.join("secret.txt"), "no").unwrap();
+
+        let root = WorkspaceRoot::new(&ws)
+            .unwrap()
+            .with_external_roots([ext_ok.clone()]);
+        assert!(root.resolve_existing(ext_ok.join("spec.md")).is_ok());
+        assert!(matches!(
+            root.resolve_existing(ext_no.join("secret.txt")),
+            Err(ToolError::PathEscape { .. })
+        ));
+    }
+
+    #[test]
+    fn workspace_file_manager_crud_respects_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot::new(dir.path()).unwrap();
+
+        let created = create_workspace_entry(&root, "notes/todo.md", false).unwrap();
+        assert_eq!(created, "notes/todo.md");
+        assert!(dir.path().join("notes/todo.md").is_file());
+
+        let created_dir = create_workspace_entry(&root, "assets/icons", true).unwrap();
+        assert_eq!(created_dir, "assets/icons");
+        assert!(dir.path().join("assets/icons").is_dir());
+
+        let renamed = rename_workspace_entry(&root, "notes/todo.md", "notes/done.md").unwrap();
+        assert_eq!(renamed, "notes/done.md");
+        assert!(!dir.path().join("notes/todo.md").exists());
+        assert!(dir.path().join("notes/done.md").is_file());
+
+        let deleted = delete_workspace_entry(&root, "notes/done.md").unwrap();
+        assert_eq!(deleted, "notes/done.md");
+        assert!(!dir.path().join("notes/done.md").exists());
+
+        assert!(matches!(
+            create_workspace_entry(&root, "../escape.txt", false),
+            Err(ToolError::PathEscape { .. })
+        ));
+        assert!(delete_workspace_entry(&root, ".").is_err());
     }
 }
