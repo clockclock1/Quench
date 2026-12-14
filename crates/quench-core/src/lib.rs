@@ -29,6 +29,7 @@ pub mod subagent;
 pub mod tool_budget;
 pub mod updates;
 pub mod vault;
+pub mod voice;
 pub mod webui;
 pub mod workspace_fs;
 pub mod worktree;
@@ -84,7 +85,11 @@ pub use llm::{
 pub use mcp::{
     McpToolSet, parse_server_configs, register_mcp_tools, registry_with_mcp, render_server_configs,
 };
-pub use media::{GeneratedImage, generate_image, transcribe_audio_bytes};
+pub use media::{
+    DEFAULT_IMAGE_GEN_MODEL, DEFAULT_IMAGE_GEN_SIZE, GenerateImageTool, GeneratedImage,
+    ImageGenConfig, generate_image, generate_image_with_config, transcribe_audio_bytes,
+    transcribe_audio_with_config,
+};
 pub use models::{
     CATALOG, DEFAULT_CAPABILITIES, ModelCapabilities, ModelPricing, PRICING_CATALOG,
     context_window_or, estimate_cost_usd, format_cost_usd, lookup, pricing, resolve,
@@ -153,6 +158,10 @@ pub use updates::{DEFAULT_RELEASE_REPO, ReleaseInfo, check_latest_release, is_ne
 pub use vault::{
     CredentialVault, VAULT_FORMAT_VERSION, VAULT_SECRET_PREFIX, decrypt_payload, encrypt_payload,
     export_encrypted_settings, import_encrypted_settings, sync_pull_file, sync_push_file,
+};
+pub use voice::{
+    DEFAULT_STT_MODEL, LiveVoiceRecorder, LocalVoiceModel, VOICE_MODELS_SUBDIR, VoiceConfig,
+    encode_pcm16_wav, list_local_voice_models, pcm16_rms_level, transcribe_with_local_whisper,
 };
 pub use webui::{
     PairedDevice, WEBUI_MAX_ATTACHMENT_BYTES, WEBUI_MAX_ATTACHMENTS, WebUiAction, WebUiAttachment,

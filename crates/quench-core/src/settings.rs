@@ -266,6 +266,12 @@ pub struct AppSettings {
     /// Global turn-level permission ceiling (`full`, `allow-edits`, `read-only`).
     #[serde(default)]
     pub turn_permission_ceiling: crate::config::TurnPermissionCeiling,
+    /// Dedicated image generation settings (model, size, quality, optional profile).
+    #[serde(default)]
+    pub image_gen: crate::media::ImageGenConfig,
+    /// Speech-to-text & live-voice settings (remote STT model or local whisper.cpp).
+    #[serde(default)]
+    pub voice: crate::voice::VoiceConfig,
 }
 
 impl fmt::Debug for AppSettings {
@@ -298,6 +304,8 @@ impl fmt::Debug for AppSettings {
             .field("tool_budget", &self.tool_budget)
             .field("external_path_grants", &self.external_path_grants)
             .field("turn_permission_ceiling", &self.turn_permission_ceiling)
+            .field("image_gen", &self.image_gen)
+            .field("voice", &self.voice)
             .finish()
     }
 }
@@ -937,6 +945,8 @@ mod tests {
             tool_budget: crate::tool_budget::ToolBudgetPolicy::default(),
             external_path_grants: Vec::new(),
             turn_permission_ceiling: crate::config::TurnPermissionCeiling::Full,
+            image_gen: crate::media::ImageGenConfig::default(),
+            voice: crate::voice::VoiceConfig::default(),
         };
         store.save_settings(&settings).expect("save");
         assert!(store.path().exists());

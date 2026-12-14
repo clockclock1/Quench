@@ -25,7 +25,7 @@ use quench_core::{
     StorageStats, ThinkingLevel, TurnId, TurnSnapshot, UserCommand, WebUiChatSubmission,
     WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo,
     WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, build_generative_preview_html,
-    check_latest_release, delete_workspace_mode, delete_workspace_skill, generate_image,
+    check_latest_release, delete_workspace_mode, delete_workspace_skill,
     import_external_tool_configs, load_modes, mask_api_key, now_epoch_ms, probe_remote_host,
     read_project_memory, read_skill_document, rebuild_conversation, save_project_memory,
     save_workspace_mode, save_workspace_skill, sync_pull_file, sync_push_file,
@@ -518,6 +518,10 @@ pub enum BridgeCommand {
         /// Discard uncommitted changes instead of reporting a dirty worktree.
         force: bool,
     },
+    /// Start capturing live microphone audio for voice input.
+    StartVoiceRecording,
+    /// Stop live microphone capture and transcribe the captured audio.
+    StopVoiceRecording,
     /// Open a file in the user's editor; never blocks the UI.
     OpenInEditor {
         /// File to open.
@@ -847,6 +851,13 @@ pub enum BridgeEvent {
         /// Saved image metadata & data URL on success.
         image: Option<GeneratedImage>,
         /// Error message on failure.
+        error: Option<String>,
+    },
+    /// Live microphone recording state changed.
+    VoiceRecordingState {
+        /// `true` while microphone capture is active.
+        recording: bool,
+        /// Optional error if starting/stopping capture failed.
         error: Option<String>,
     },
     /// Outcome of Whisper audio transcription.
@@ -1214,6 +1225,7 @@ fn run_background_thread(
             webui_chat_tx,
             preview_server: None,
             preview_seq: 0,
+            voice_recorder: None,
         };
         let mut sched_interval = tokio::time::interval(Duration::from_secs(30));
         sched_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1306,6 +1318,8 @@ struct Worker {
     preview_server: Option<WebUiServer>,
     /// Monotonic counter for preview route ids.
     preview_seq: u64,
+    /// Active live microphone recorder when voice capture is running.
+    voice_recorder: Option<quench_core::LiveVoiceRecorder>,
 }
 
 /// Loads the MCP servers contributed by the plugins visible to `workspace`.
@@ -1585,6 +1599,103 @@ impl Worker {
             BridgeCommand::ProbeWorkspaceGit { workspace } => self.probe_git(workspace).await,
             BridgeCommand::QueryWorktreeDiff { session_id } => {
                 self.query_worktree_diff(session_id).await;
+            }
+            BridgeCommand::StartVoiceRecording => match quench_core::LiveVoiceRecorder::start() {
+                Ok(recorder) => {
+                    self.voice_recorder = Some(recorder);
+                    self.emit(BridgeEvent::VoiceRecordingState {
+                        recording: true,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    self.emit(BridgeEvent::VoiceRecordingState {
+                        recording: false,
+                        error: Some(err.to_string()),
+                    });
+                }
+            },
+            BridgeCommand::StopVoiceRecording => {
+                let Some(recorder) = self.voice_recorder.take() else {
+                    self.emit(BridgeEvent::VoiceRecordingState {
+                        recording: false,
+                        error: None,
+                    });
+                    return ControlFlow::Continue;
+                };
+                self.emit(BridgeEvent::VoiceRecordingState {
+                    recording: false,
+                    error: None,
+                });
+                let settings = settings_call(self.settings_store.clone(), |store| {
+                    Ok(store.load_settings()?.unwrap_or_default())
+                })
+                .await
+                .unwrap_or_default();
+                let profile =
+                    settings
+                        .active_profile()
+                        .cloned()
+                        .unwrap_or_else(|| ProviderProfile {
+                            id: "active".into(),
+                            name: "Active".into(),
+                            kind: self.base.provider_kind,
+                            api_base: self.base.api_base.clone(),
+                            model: self.base.model.clone(),
+                            api_key: self.base.api_key.clone(),
+                            max_steps: self.base.max_steps,
+                            context_window_tokens: self.base.context_window_tokens,
+                            auto_compact_ratio: self.base.auto_compact_ratio,
+                            headers: self.base.headers.iter().cloned().collect(),
+                            supports_vision: true,
+                            supports_tools: true,
+                            supports_reasoning: false,
+                            available_models: Vec::new(),
+                        });
+                let proxy = settings.proxy.clone();
+                let voice_cfg = settings.voice.clone();
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let wav = tokio::task::spawn_blocking(move || recorder.stop_and_read()).await;
+                    match wav {
+                        Ok(Ok(bytes)) => {
+                            match quench_core::transcribe_audio_with_config(
+                                &profile,
+                                Some(&proxy),
+                                bytes,
+                                "voice.wav",
+                                &voice_cfg,
+                            )
+                            .await
+                            {
+                                Ok(text) => {
+                                    let _ = events.send(BridgeEvent::AudioTranscribed {
+                                        text: Some(text),
+                                        error: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = events.send(BridgeEvent::AudioTranscribed {
+                                        text: None,
+                                        error: Some(err.to_string()),
+                                    });
+                                }
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            let _ = events.send(BridgeEvent::AudioTranscribed {
+                                text: None,
+                                error: Some(err.to_string()),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = events.send(BridgeEvent::AudioTranscribed {
+                                text: None,
+                                error: Some(err.to_string()),
+                            });
+                        }
+                    }
+                });
             }
             BridgeCommand::OpenInEditor { path, line } => self.open_in_editor(path, line).await,
             BridgeCommand::BrowserNavigate { address, parent } => {
@@ -2082,32 +2193,46 @@ impl Worker {
                 })
                 .await
                 .unwrap_or_default();
-                let profile =
-                    settings
-                        .active_profile()
-                        .cloned()
-                        .unwrap_or_else(|| ProviderProfile {
-                            id: "active".into(),
-                            name: "Active".into(),
-                            kind: self.base.provider_kind,
-                            api_base: self.base.api_base.clone(),
-                            model: self.base.model.clone(),
-                            api_key: self.base.api_key.clone(),
-                            max_steps: self.base.max_steps,
-                            context_window_tokens: self.base.context_window_tokens,
-                            auto_compact_ratio: self.base.auto_compact_ratio,
-                            headers: self.base.headers.iter().cloned().collect(),
-                            supports_vision: true,
-                            supports_tools: true,
-                            supports_reasoning: false,
-                            available_models: Vec::new(),
-                        });
+                let profile = settings
+                    .image_gen
+                    .profile_id
+                    .as_deref()
+                    .and_then(|pid| settings.profiles.iter().find(|p| p.id == pid))
+                    .or_else(|| settings.active_profile())
+                    .cloned()
+                    .unwrap_or_else(|| ProviderProfile {
+                        id: "active".into(),
+                        name: "Active".into(),
+                        kind: self.base.provider_kind,
+                        api_base: self.base.api_base.clone(),
+                        model: self.base.model.clone(),
+                        api_key: self.base.api_key.clone(),
+                        max_steps: self.base.max_steps,
+                        context_window_tokens: self.base.context_window_tokens,
+                        auto_compact_ratio: self.base.auto_compact_ratio,
+                        headers: self.base.headers.iter().cloned().collect(),
+                        supports_vision: true,
+                        supports_tools: true,
+                        supports_reasoning: false,
+                        available_models: Vec::new(),
+                    });
                 let proxy = settings.proxy.clone();
+                let mut img_cfg = settings.image_gen.clone();
+                if !size.trim().is_empty() {
+                    img_cfg.size = size;
+                }
                 let events = self.events.clone();
                 tokio::spawn(async move {
                     let outcome = match WorkspaceRoot::new(&workspace) {
                         Ok(root) => {
-                            generate_image(&profile, Some(&proxy), &root, &prompt, &size).await
+                            quench_core::generate_image_with_config(
+                                &profile,
+                                Some(&proxy),
+                                &root,
+                                &prompt,
+                                &img_cfg,
+                            )
+                            .await
                         }
                         Err(err) => Err(CoreError::Config(err.to_string())),
                     };
@@ -3050,11 +3175,25 @@ impl Worker {
         }
         // If any configured RemoteHost exists, register its remote SSH workspace tools
         // (kept deferred by `LazyToolSelector` until the model explicitly activates them).
-        if let Ok(Some(settings)) = self.settings_store.load_settings()
-            && let Some(primary_host) = settings.remote_hosts.first()
-        {
-            for tool in quench_core::remote_workspace_tools(primary_host.clone()) {
-                tools.register(tool);
+        if let Ok(Some(settings)) = self.settings_store.load_settings() {
+            if let Some(primary_host) = settings.remote_hosts.first() {
+                for tool in quench_core::remote_workspace_tools(primary_host.clone()) {
+                    tools.register(tool);
+                }
+            }
+            if let Some(img_profile) = settings
+                .image_gen
+                .profile_id
+                .as_deref()
+                .and_then(|pid| settings.profiles.iter().find(|p| p.id == pid))
+                .or_else(|| settings.active_profile())
+                .cloned()
+            {
+                tools.register(std::sync::Arc::new(quench_core::GenerateImageTool::new(
+                    img_profile,
+                    Some(settings.proxy.clone()),
+                    settings.image_gen.clone(),
+                )));
             }
         }
         let handle = AgentRuntime::spawn_handle_with_session_and_tools(

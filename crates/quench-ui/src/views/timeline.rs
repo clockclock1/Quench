@@ -960,7 +960,10 @@ fn render_item(
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| SharedString::from("code"));
                 let lang_lower = lang.trim().to_ascii_lowercase();
-                let is_previewable = matches!(lang_lower.as_str(), "mermaid" | "html" | "svg");
+                let is_previewable = matches!(
+                    lang_lower.as_str(),
+                    "mermaid" | "html" | "svg" | "latex" | "math"
+                );
                 let snippet = code_block.code().to_string();
                 let preview_src = snippet.clone();
                 let preview_cb = on_preview_code.clone();

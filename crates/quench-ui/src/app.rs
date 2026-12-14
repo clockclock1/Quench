@@ -953,6 +953,7 @@ impl QuenchApp {
         if let Some(opened_id) = opened.as_ref()
             && Some(opened_id) == self.workbench.active_session_id.as_ref()
         {
+            self.workbench.restore_session_drawer_tab(opened_id);
             self.dispatch(
                 BridgeCommand::LoadTurnSnapshots {
                     session_id: opened_id.clone(),
@@ -1814,6 +1815,13 @@ impl QuenchApp {
                 cx.notify();
             }
             "/voice" => self.pick_audio_to_transcribe(cx),
+            "/mic" => {
+                if self.workbench.voice_recording {
+                    self.dispatch(BridgeCommand::StopVoiceRecording, cx);
+                } else {
+                    self.dispatch(BridgeCommand::StartVoiceRecording, cx);
+                }
+            }
             "/import" => self.import_transcript(window, cx),
             "/revoke" => match self.workbench.revoke_session_approvals() {
                 Some(command) => {

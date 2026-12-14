@@ -2625,6 +2625,16 @@ pub struct WorkbenchState {
     pub pending_delete_file: Option<String>,
     /// Latest file-manager create/rename/delete/reveal feedback `(ok, message)`.
     pub file_manager_status: Option<(bool, String)>,
+    /// Whether live microphone voice recording is currently active.
+    pub voice_recording: bool,
+    /// Latest live-voice error message, if any.
+    pub voice_error: Option<String>,
+    /// User-customized ordering of right-hand Work Panel tabs.
+    pub drawer_tab_order: Vec<WorkDrawerTab>,
+    /// Per-session remembered right-hand Work Panel tab so switching sessions restores context.
+    pub session_drawer_tabs: HashMap<SessionId, WorkDrawerTab>,
+    /// Whether the quick radial action menu overlay is open.
+    pub radial_menu_open: bool,
     /// Sorted workspace relative file paths for the Files tab directory tree.
     pub workspace_tree_files: Vec<String>,
     /// Total connected MCP tools across healthy servers.
@@ -2798,6 +2808,17 @@ impl WorkbenchState {
             preview_highlight_line: None,
             pending_delete_file: None,
             file_manager_status: None,
+            voice_recording: false,
+            voice_error: None,
+            drawer_tab_order: vec![
+                WorkDrawerTab::Review,
+                WorkDrawerTab::Files,
+                WorkDrawerTab::Worktree,
+                WorkDrawerTab::Subagents,
+                WorkDrawerTab::Browser,
+            ],
+            session_drawer_tabs: HashMap::new(),
+            radial_menu_open: false,
             workspace_tree_files: Vec::new(),
             mcp_connected_tools: 0,
             mcp_failures: Vec::new(),
@@ -3768,7 +3789,31 @@ impl WorkbenchState {
     /// Selects a tab inside the right drawer.
     pub fn set_drawer_tab(&mut self, tab: WorkDrawerTab) {
         self.drawer_tab = tab;
+        if let Some(sid) = self.active_session_id.clone() {
+            self.session_drawer_tabs.insert(sid, tab);
+        }
         self.sync_worktree_panel_flag();
+    }
+
+    /// Reorders `tab` inside [`Self::drawer_tab_order`] by `delta` (`-1` left, `+1` right).
+    pub fn move_drawer_tab(&mut self, tab: WorkDrawerTab, delta: isize) -> bool {
+        let Some(pos) = self.drawer_tab_order.iter().position(|t| *t == tab) else {
+            return false;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || target >= self.drawer_tab_order.len() as isize {
+            return false;
+        }
+        self.drawer_tab_order.swap(pos, target as usize);
+        true
+    }
+
+    /// Restores the remembered right-drawer tab for `session_id` when available.
+    pub fn restore_session_drawer_tab(&mut self, session_id: &SessionId) {
+        if let Some(&tab) = self.session_drawer_tabs.get(session_id) {
+            self.drawer_tab = tab;
+            self.sync_worktree_panel_flag();
+        }
     }
 
     /// Opens the read-only preview for one workspace-relative file and asks the bridge for its body.
@@ -4652,6 +4697,11 @@ impl WorkbenchState {
             }
             BridgeEvent::RemoteHostProbed { result } => {
                 self.remote_probes.insert(result.host_id.clone(), result);
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::VoiceRecordingState { recording, error } => {
+                self.voice_recording = recording;
+                self.voice_error = error;
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::ImageGenerated { .. }
