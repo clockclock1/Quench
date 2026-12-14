@@ -3048,6 +3048,15 @@ impl Worker {
         for tool in quench_core::browser_automation_tools() {
             tools.register(tool);
         }
+        // If any configured RemoteHost exists, register its remote SSH workspace tools
+        // (kept deferred by `LazyToolSelector` until the model explicitly activates them).
+        if let Ok(Some(settings)) = self.settings_store.load_settings()
+            && let Some(primary_host) = settings.remote_hosts.first()
+        {
+            for tool in quench_core::remote_workspace_tools(primary_host.clone()) {
+                tools.register(tool);
+            }
+        }
         let handle = AgentRuntime::spawn_handle_with_session_and_tools(
             config,
             tools,
@@ -3446,18 +3455,59 @@ impl Worker {
             .session_id
             .and_then(|s| SessionId::new(s).ok())
             .or_else(|| self.sessions.keys().next().cloned());
-        if let Some(session_id) = target_id {
-            if !self.sessions.contains_key(&session_id) {
-                self.open_session(session_id.clone()).await;
+
+        match sub.action {
+            Some(quench_core::WebUiAction::Stop { .. }) => {
+                if let Some(session_id) = target_id {
+                    self.send_agent_command(session_id, UserCommand::CancelCurrentTurn)
+                        .await;
+                }
             }
-            self.send_agent_command(
-                session_id,
-                UserCommand::SendMessage {
-                    content: sub.prompt,
-                    images: Vec::new(),
-                },
-            )
-            .await;
+            Some(quench_core::WebUiAction::Approve {
+                call_id,
+                allow,
+                reason,
+                ..
+            }) => {
+                if let Some(session_id) = target_id {
+                    let decision = if allow {
+                        quench_core::ApprovalDecision::Approve
+                    } else {
+                        quench_core::ApprovalDecision::Reject { reason }
+                    };
+                    self.send_agent_command(
+                        session_id,
+                        UserCommand::RespondApproval { call_id, decision },
+                    )
+                    .await;
+                }
+            }
+            Some(quench_core::WebUiAction::SwitchModel { model }) => {
+                self.base.model = model;
+                if let Some(session_id) = target_id
+                    && let Some(session) = self.sessions.get(&session_id)
+                {
+                    let mut config = self.base.clone();
+                    config.workspace = session.workspace.clone();
+                    self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
+                        .await;
+                }
+            }
+            _ => {
+                if let Some(session_id) = target_id {
+                    if !self.sessions.contains_key(&session_id) {
+                        self.open_session(session_id.clone()).await;
+                    }
+                    self.send_agent_command(
+                        session_id,
+                        UserCommand::SendMessage {
+                            content: sub.prompt,
+                            images: sub.images,
+                        },
+                    )
+                    .await;
+                }
+            }
         }
     }
 

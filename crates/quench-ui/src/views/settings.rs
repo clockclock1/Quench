@@ -3021,29 +3021,45 @@ fn render_automation_tab(
         webui_card = webui_card.child(
             div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
+                .flex_col()
+                .gap(px(4.0))
                 .p(px(8.0))
                 .rounded(px(ITEM_RADIUS))
                 .bg(tokens.surface_deep)
                 .child(
-                    Label::new(SharedString::from(status.url.clone()))
-                        .id("webui-pairing-url")
-                        .text_size(px(TEXT_MICRO_PX))
-                        .text_color(tokens.status_ok),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            Label::new(SharedString::from(status.url.clone()))
+                                .id("webui-pairing-url")
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.status_ok),
+                        )
+                        .child(
+                            Button::new("webui-copy-url")
+                                .label(t(locale, TextKey::CopyPairingUrl))
+                                .xsmall()
+                                .outline()
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &copy_url_actions.copy_webui_url {
+                                        cb(url_copy.clone(), window, cx);
+                                    }
+                                }),
+                        ),
                 )
                 .child(
-                    Button::new("webui-copy-url")
-                        .label(t(locale, TextKey::CopyPairingUrl))
-                        .xsmall()
-                        .outline()
-                        .on_click(move |_, window, cx| {
-                            if let Some(cb) = &copy_url_actions.copy_webui_url {
-                                cb(url_copy.clone(), window, cx);
-                            }
-                        }),
+                    Label::new(SharedString::from(format!(
+                        "6-digit pairing code: {} · Paired devices: {}",
+                        status.pairing_code,
+                        status.paired_devices.len()
+                    )))
+                    .id("webui-pairing-code")
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_secondary),
                 ),
         );
     }

@@ -116,9 +116,16 @@ pub use quench_tools::{
     default_plugins_dir, delete_workspace_skill, parse_ask_questions, read_skill_document,
     render_todo_list, save_workspace_skill,
 };
-pub use remote::{RemoteHost, RemoteProbeResult, probe_remote_host};
+pub use remote::{
+    REMOTE_CMD_TIMEOUT, REMOTE_READ_MAX_BYTES, RemoteCommandOutput, RemoteDirEntry, RemoteHost,
+    RemoteProbeResult, list_remote_dir, parse_ls_entries, probe_remote_host, read_remote_file,
+    remote_workspace_tools, resolve_remote_rel_path, run_remote_command, ssh_shell_quote,
+    write_remote_file,
+};
 pub use runtime::{AgentHandle, AgentRuntime, SessionPersistence};
-pub use scheduler::{ScheduledStore, ScheduledTask, now_epoch_ms};
+pub use scheduler::{
+    CronSchedule, ScheduledRunRecord, ScheduledStore, ScheduledTask, now_epoch_ms,
+};
 pub use session::{
     FileSessionStore, SessionId, SessionMeta, SessionRecord, SessionSearchHit, SessionStore,
     StorageStats, rebuild_conversation,
@@ -148,7 +155,9 @@ pub use vault::{
     export_encrypted_settings, import_encrypted_settings, sync_pull_file, sync_push_file,
 };
 pub use webui::{
+    PairedDevice, WEBUI_MAX_ATTACHMENT_BYTES, WEBUI_MAX_ATTACHMENTS, WebUiAction, WebUiAttachment,
     WebUiChatSubmission, WebUiServer, WebUiStatus, build_generative_preview_html, detect_lan_ip,
+    render_pairing_badge_svg,
 };
 pub use worktree::{
     MergeStrategy, REGISTRY_FILE, REGISTRY_SCHEMA_VERSION, REGISTRY_SUBDIR, WorktreeDiffSummary,

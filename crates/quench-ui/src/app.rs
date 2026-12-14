@@ -2299,16 +2299,18 @@ impl QuenchApp {
         if name.is_empty() || prompt.is_empty() {
             return;
         }
-        let interval_minutes = self
+        let schedule_raw = self
             .settings_inputs
             .sched_interval
             .read(cx)
             .value()
             .trim()
-            .parse::<u64>()
-            .ok()
-            .unwrap_or(60)
-            .max(1);
+            .to_string();
+        let (interval_minutes, cron) = if quench_core::CronSchedule::parse(&schedule_raw).is_ok() {
+            (60, Some(schedule_raw))
+        } else {
+            (schedule_raw.parse::<u64>().ok().unwrap_or(60).max(1), None)
+        };
         let id = format!("sched-{}", quench_core::now_epoch_ms());
         let task = quench_core::ScheduledTask {
             id,
@@ -2316,6 +2318,10 @@ impl QuenchApp {
             workspace: self.workbench.active_workspace_path(),
             prompt,
             interval_minutes,
+            cron,
+            model_override: None,
+            agent_mode: None,
+            permission_mode: None,
             enabled: true,
             last_run_ms: Some(quench_core::now_epoch_ms()),
             last_status: None,
