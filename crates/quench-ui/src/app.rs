@@ -372,6 +372,10 @@ pub struct QuenchApp {
     browser_address_input: Entity<InputState>,
     /// Inline path input inside the Files tab for creating a new file or folder.
     file_create_input: Entity<InputState>,
+    /// Native persistent system tray icon attached to the main window (removed cleanly on drop).
+    _tray_icon: Option<crate::tray::PersistentTrayIcon>,
+    /// Cached native window handle for taskbar attention flash.
+    native_hwnd: Option<isize>,
     /// Focus target for the root view (receives `Esc` and shortcuts).
     focus_handle: FocusHandle,
     /// Kept alive so the composer keeps forwarding `Enter` presses.
@@ -492,6 +496,9 @@ impl QuenchApp {
             .new(|cx| InputState::new(window, cx).placeholder(t(locale, TextKey::BrowserTabHint)));
         let file_create_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("path/to/new_file.rs"));
+        let native_hwnd = window_parent_hwnd(window);
+        let tray_icon = native_hwnd
+            .map(|hwnd| crate::tray::PersistentTrayIcon::attach(hwnd, "Quench — Coding Agent"));
         let focus_handle = cx.focus_handle();
         let composer_subscription =
             crate::views::composer::subscribe(&textarea, window, cx, |this, intent, cx| {
@@ -573,6 +580,8 @@ impl QuenchApp {
             commit_message_input,
             browser_address_input,
             file_create_input,
+            _tray_icon: tray_icon,
+            native_hwnd,
             focus_handle,
             _composer_subscription: composer_subscription,
             _search_subscription: search_subscription,
@@ -939,7 +948,19 @@ impl QuenchApp {
                 .active_state()
                 .is_some_and(|state| state.is_busy())
         {
+            crate::tray::set_keep_awake(false);
+            if let Some(hwnd) = self.native_hwnd {
+                crate::tray::flash_taskbar_unread(hwnd);
+            }
             self.run_next_queued(cx);
+        } else if !was_busy
+            && self
+                .workbench
+                .active_state()
+                .is_some_and(|state| state.is_busy())
+            && self.workbench.settings.keep_awake
+        {
+            crate::tray::set_keep_awake(true);
         }
         if loaded {
             self.open_initial_session(cx);

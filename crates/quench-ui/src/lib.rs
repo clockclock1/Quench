@@ -23,6 +23,7 @@ pub mod notify;
 pub mod shortcuts;
 pub mod state;
 pub mod theme;
+pub mod tray;
 pub mod views;
 
 pub use app::{

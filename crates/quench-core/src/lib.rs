@@ -180,7 +180,11 @@ pub use tool_budget::{
     ACTIVATE_TOOLS_NAME, ALWAYS_ACTIVE_TOOLS, DEFAULT_MAX_DIRECT_TOOLS, LazyToolSelector,
     ToolBudgetPolicy,
 };
-pub use updates::{DEFAULT_RELEASE_REPO, ReleaseInfo, check_latest_release, is_newer_version};
+pub use updates::{
+    DEFAULT_RELEASE_REPO, DownloadedUpdate, MAX_UPDATE_ASSET_BYTES, ReleaseAsset, ReleaseInfo,
+    check_latest_release, download_and_verify_release, is_newer_version, launch_downloaded_update,
+    pick_platform_asset,
+};
 pub use vault::{
     CredentialVault, VAULT_FORMAT_VERSION, VAULT_SECRET_PREFIX, decrypt_payload, encrypt_payload,
     export_encrypted_settings, import_encrypted_settings, sync_pull_file, sync_push_file,
