@@ -599,6 +599,40 @@ pub fn rebuild_conversation(
     conversation
 }
 
+fn copy_session_records<S: SessionStore + ?Sized>(
+    store: &S,
+    id: &SessionId,
+    title: &str,
+    records: &[SessionRecord],
+) -> Result<SessionMeta, CoreError> {
+    let source = store
+        .load_meta(id)?
+        .ok_or_else(|| CoreError::Session(format!("unknown session `{id}`")))?;
+    let trimmed = title.trim();
+    let mut forked = SessionMeta::new(
+        SessionId::generate(),
+        if trimmed.is_empty() {
+            source.title.clone()
+        } else {
+            trimmed.to_string()
+        },
+        source.workspace.clone(),
+        source.model.clone(),
+    );
+    forked.primary_workspace = source.primary_workspace.clone();
+    forked.worktree_branch = source.worktree_branch.clone();
+    forked.worktree_path = source.worktree_path.clone();
+    forked.worktree_base_branch = source.worktree_base_branch.clone();
+    store.save_meta(&forked)?;
+    for record in records {
+        if let Err(error) = store.append_record(&forked.id, record) {
+            let _ = store.delete_session(&forked.id);
+            return Err(error);
+        }
+    }
+    Ok(forked)
+}
+
 /// Durable storage for session metadata and transcripts.
 pub trait SessionStore: Send + Sync {
     /// Lists sessions, most recently updated first.
@@ -671,29 +705,34 @@ pub trait SessionStore: Send + Sync {
     /// verbatim, so `turn_id` ordering stays continuous and the kernel derives the
     /// next turn from the copied maximum.
     fn fork_session(&self, id: &SessionId, title: &str) -> Result<SessionMeta, CoreError> {
-        let source = self
-            .load_meta(id)?
-            .ok_or_else(|| CoreError::Session(format!("unknown session `{id}`")))?;
-        let trimmed = title.trim();
-        let mut forked = SessionMeta::new(
-            SessionId::generate(),
-            if trimmed.is_empty() {
-                source.title.clone()
-            } else {
-                trimmed.to_string()
-            },
-            source.workspace.clone(),
-            source.model.clone(),
-        );
-        forked.primary_workspace = source.primary_workspace.clone();
-        forked.worktree_branch = source.worktree_branch.clone();
-        forked.worktree_path = source.worktree_path.clone();
-        forked.worktree_base_branch = source.worktree_base_branch.clone();
-        self.save_meta(&forked)?;
-        for record in self.load_records(id)? {
-            self.append_record(&forked.id, &record)?;
-        }
-        Ok(forked)
+        copy_session_records(self, id, title, &self.load_records(id)?)
+    }
+
+    /// Fork at a zero-based user-message boundary. With `include_turn`, copy through
+    /// the end of that turn. Otherwise return its prompt for editing or retrying.
+    /// Never truncate the original session or split tool calls from their results.
+    fn fork_at_turn(
+        &self,
+        id: &SessionId,
+        turn: usize,
+        include_turn: bool,
+        title: &str,
+    ) -> Result<(SessionMeta, SessionRecord), CoreError> {
+        let records = self.load_records(id)?;
+        let mut starts = records
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| matches!(r, SessionRecord::UserMessage { .. }).then_some(i));
+        let start = starts
+            .nth(turn)
+            .ok_or_else(|| CoreError::Session("turn not found".into()))?;
+        let end = if include_turn {
+            starts.next().unwrap_or(records.len())
+        } else {
+            start
+        };
+        let meta = copy_session_records(self, id, title, &records[..end])?;
+        Ok((meta, records[start].clone()))
     }
 
     /// Reads a foreign transcript into normalised Quench records.
@@ -1403,6 +1442,53 @@ mod tests {
     fn archiving_an_unknown_session_is_an_error() {
         let (_dir, store) = temp_store();
         assert!(store.set_archived(&SessionId::generate(), true).is_err());
+    }
+
+    #[test]
+    fn turn_forks_keep_the_source_and_the_full_selected_turn() {
+        let (_dir, store) = temp_store();
+        let source = seed_session(&store, "source", &[(3, "first")]);
+        let second = SessionRecord::UserMessage {
+            turn_id: 8,
+            timestamp_ms: 2,
+            content: "edit me".into(),
+            images: vec!["data:image/png;base64,AQ==".into()],
+        };
+        store.append_record(&source.id, &second).unwrap();
+        store
+            .append_record(
+                &source.id,
+                &SessionRecord::AssistantMessage {
+                    turn_id: 8,
+                    timestamp_ms: 3,
+                    content: "answer".into(),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                },
+            )
+            .unwrap();
+        store
+            .append_record(
+                &source.id,
+                &SessionRecord::UserMessage {
+                    turn_id: 10,
+                    timestamp_ms: 4,
+                    content: "later".into(),
+                    images: vec![],
+                },
+            )
+            .unwrap();
+        let all = store.load_records(&source.id).unwrap();
+        for (include, len) in [(false, 1), (true, 3)] {
+            let (meta, prompt) = store.fork_at_turn(&source.id, 1, include, "fork").unwrap();
+            assert_eq!(prompt, second);
+            assert_eq!(store.load_records(&meta.id).unwrap(), all[..len]);
+            assert_eq!(store.load_records(&source.id).unwrap(), all);
+        }
+        let (first, _) = store.fork_at_turn(&source.id, 0, false, "first").unwrap();
+        assert!(store.load_records(&first.id).unwrap().is_empty());
+        assert!(store.fork_at_turn(&source.id, 3, false, "bad").is_err());
+        assert_eq!(store.list_sessions().unwrap().len(), 4);
     }
 
     #[test]

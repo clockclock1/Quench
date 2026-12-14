@@ -304,6 +304,10 @@ pub const WARM_LIGHT_HEX: PaletteHex = PaletteHex {
 /// Resolved `Hsla` design tokens for a [`UiThemeMode`].
 #[derive(Debug, Clone)]
 pub struct ThemeTokens {
+    /// Shared width for prose and composer.
+    pub reading_width: f32,
+    /// Available space for the current composer.
+    pub column_width: f32,
     pub mode: UiThemeMode,
     pub hex: PaletteHex,
     pub canvas: Hsla,
@@ -357,6 +361,8 @@ impl ThemeTokens {
         Self {
             mode,
             hex,
+            reading_width: CONTENT_MAX_WIDTH,
+            column_width: CONTENT_MAX_WIDTH,
             canvas: rgb(hex.canvas).into(),
             sidebar: rgb(hex.sidebar).into(),
             surface: rgb(hex.surface).into(),

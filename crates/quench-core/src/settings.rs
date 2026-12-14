@@ -167,6 +167,15 @@ pub struct AppSettings {
     /// Preferred reading typography scale (`"compact"`, `"default"`, `"comfortable"`).
     #[serde(default)]
     pub font_scale: Option<String>,
+    /// Preferred conversation and input column width, in logical pixels.
+    #[serde(default)]
+    pub reading_width: Option<u16>,
+    /// Workspace headers collapsed in the session list.
+    #[serde(default)]
+    pub collapsed_projects: Vec<std::path::PathBuf>,
+    /// Explicit workspace ordering after a sidebar drag.
+    #[serde(default)]
+    pub project_order: Vec<std::path::PathBuf>,
     /// Default agent operating mode (`agent`, `plan`, `goal`).
     #[serde(default)]
     pub agent_mode: AgentMode,
@@ -671,6 +680,9 @@ mod tests {
             language: Some("zh-CN".to_string()),
             theme: Some("dark".to_string()),
             font_scale: Some("default".to_string()),
+            reading_width: Some(960),
+            collapsed_projects: vec!["work/a".into()],
+            project_order: vec!["work/b".into(), "work/a".into()],
             agent_mode: AgentMode::Plan,
             permission_mode: PermissionMode::AcceptEdits,
             mcp_servers: vec![McpServerConfig::new("docs", "npx", ["-y", "docs-server"])],

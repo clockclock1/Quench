@@ -11,6 +11,8 @@
 //! - Compaction checkpoints render as centered hairline dividers;
 //! - Smart sticky bottom preserves user scroll position and surfaces `↓ Scroll to bottom`.
 
+use crate::bridge::TurnAction;
+use gpui_kit::AnimationExt as _;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -33,10 +35,10 @@ use crate::state::{
     group_timeline_blocks, tail_lines, turn_modified_files,
 };
 use crate::theme::{
-    ASSISTANT_LINE_HEIGHT_REMS, CARD_RADIUS, CONTENT_MAX_WIDTH, CONTENT_PX, FontScale, ITEM_RADIUS,
-    MESSAGE_GAP, MONO_LINE_HEIGHT_REMS, PILL_RADIUS, STEP_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX,
-    TEXT_UI_PX, TOOL_CONSOLE_MAX_HEIGHT, TOOL_DRAWER_MAX_HEIGHT, TOOL_ROW_HEIGHT, TOOL_STACK_GAP,
-    ThemeTokens, USER_BUBBLE_RADIUS, text_view_style,
+    ASSISTANT_LINE_HEIGHT_REMS, CARD_RADIUS, CONTENT_PX, FontScale, ITEM_RADIUS, MESSAGE_GAP,
+    MONO_LINE_HEIGHT_REMS, PILL_RADIUS, STEP_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX,
+    TOOL_CONSOLE_MAX_HEIGHT, TOOL_DRAWER_MAX_HEIGHT, TOOL_ROW_HEIGHT, TOOL_STACK_GAP, ThemeTokens,
+    USER_BUBBLE_RADIUS, text_view_style,
 };
 use crate::views::status_color;
 
@@ -82,6 +84,12 @@ pub fn tool_status_glyph(status: ToolCardStatus) -> &'static str {
 
 fn tool_status_icon(status: ToolCardStatus, tokens: &ThemeTokens) -> impl IntoElement {
     let color = status_color(status, tokens);
+    if status == ToolCardStatus::Running {
+        return div()
+            .child(Icons::clock(14., color))
+            .with_animation("tool-pulse", crate::motion::pulse(), |el, p| el.opacity(p))
+            .into_any_element();
+    }
     match status {
         ToolCardStatus::PendingApproval => Icons::alert(14.0, color),
         ToolCardStatus::Running => Icons::clock(14.0, color),
@@ -89,6 +97,19 @@ fn tool_status_icon(status: ToolCardStatus, tokens: &ThemeTokens) -> impl IntoEl
         ToolCardStatus::Failed => Icons::close(14.0, color),
         ToolCardStatus::Rejected | ToolCardStatus::Cancelled => Icons::close(14.0, color),
     }
+    .into_any_element()
+}
+
+fn caret(open: bool, color: gpui_kit::Hsla) -> impl IntoElement {
+    Icons::chevron_right(12., color).with_animation(
+        if open { "arrow-open" } else { "arrow-close" },
+        crate::motion::enter(crate::motion::FAST_MS),
+        move |icon, p| {
+            icon.rotate(gpui_kit::radians(
+                std::f32::consts::FRAC_PI_2 * if open { p } else { 1. - p },
+            ))
+        },
+    )
 }
 
 /// Splits a tool invocation into `(Verb, target_summary)` for Claude Code style step rows.
@@ -222,6 +243,7 @@ pub fn card_header_text(
     parts.join(" · ")
 }
 
+type TurnFn = std::rc::Rc<dyn Fn(usize, TurnAction, &mut App)>;
 type ToggleFn = std::rc::Rc<dyn Fn(usize, &mut Window, &mut App)>;
 type ToggleGroupFn = std::rc::Rc<dyn Fn(ItemId, bool, bool, &mut Window, &mut App)>;
 type CopyFn = std::rc::Rc<dyn Fn(String, &mut App)>;
@@ -231,6 +253,8 @@ type CodeCopyFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 struct TimelineRenderCtx<'a> {
     locale: Locale,
     font_scale: FontScale,
+    turn_action: &'a TurnFn,
+    turn: Option<usize>,
     toggle: &'a ToggleFn,
     toggle_group: &'a ToggleGroupFn,
     copy: &'a CopyFn,
@@ -265,6 +289,8 @@ pub fn render(
     copied_code_key: Option<String>,
     expanded_groups: HashSet<ItemId>,
     collapsed_groups: HashSet<ItemId>,
+    busy: bool,
+    on_turn: impl Fn(usize, TurnAction, &mut App) + 'static,
     on_toggle: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_toggle_group: impl Fn(ItemId, bool, bool, &mut Window, &mut App) + 'static,
     on_copy: impl Fn(String, &mut App) + 'static,
@@ -275,6 +301,9 @@ pub fn render(
 ) -> impl IntoElement {
     let snapshot: Vec<TimelineItem> = items.to_vec();
     let blocks: Vec<TimelineBlock> = group_timeline_blocks(&snapshot);
+    let turn_action: TurnFn = std::rc::Rc::new(on_turn);
+    let turns = turn_positions(&snapshot, &blocks);
+    let nav = turn_rail(&turns, &snapshot, state.clone(), tokens);
     let toggle: ToggleFn = std::rc::Rc::new(on_toggle);
     let toggle_group: ToggleGroupFn = std::rc::Rc::new(on_toggle_group);
     let copy: CopyFn = std::rc::Rc::new(on_copy);
@@ -289,12 +318,18 @@ pub fn render(
         .flex_1()
         .size_full()
         .min_h(px(0.0))
+        .relative()
         .child(
-            MessageScroller::new("timeline", state, move |block_idx, _window, _cx| {
+            MessageScroller::new("timeline", state, move |block_idx, window, cx| {
                 let Some(block) = blocks.get(block_idx) else {
                     return div().into_any_element();
                 };
+                let turn = turns
+                    .partition_point(|(block, _)| *block <= block_idx)
+                    .checked_sub(1);
                 let ctx = TimelineRenderCtx {
+                    turn_action: &turn_action,
+                    turn: if busy { None } else { turn },
                     locale,
                     font_scale,
                     toggle: &toggle,
@@ -313,7 +348,7 @@ pub fn render(
                         let Some(item) = snapshot.get(*item_idx) else {
                             return div().into_any_element();
                         };
-                        render_item(item, *item_idx, &ctx)
+                        render_item(item, *item_idx, &ctx, window, cx)
                     }
                     TimelineBlock::ActivityGroup { indices, first_id } => {
                         render_activity_group(&snapshot, indices, *first_id, block_idx, &ctx)
@@ -326,7 +361,117 @@ pub fn render(
                 button.label(i18n::t(locale, TextKey::ScrollToBottom))
             }),
         )
+        .children(nav)
         .into_any_element()
+}
+
+fn turn_positions(items: &[TimelineItem], blocks: &[TimelineBlock]) -> Vec<(usize, usize)> {
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(block, b)| match b {
+            TimelineBlock::Single(i)
+                if matches!(items.get(*i), Some(TimelineItem::UserMessage { .. })) =>
+            {
+                Some((block, *i))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn turn_rail(
+    turns: &[(usize, usize)],
+    items: &[TimelineItem],
+    state: Entity<MessageScrollerState>,
+    tokens: &ThemeTokens,
+) -> Option<impl IntoElement + use<>> {
+    if turns.len() < 5 || tokens.column_width < 500. {
+        return None;
+    }
+    let mut rail = div()
+        .id("turn-rail")
+        .min_h(px(0.))
+        .w(px(23.))
+        .flex()
+        .flex_col()
+        .overflow_y_scroll();
+    for (ordinal, &(block, index)) in turns.iter().enumerate() {
+        let TimelineItem::UserMessage { text, .. } = &items[index] else {
+            continue;
+        };
+        let label = format!(
+            "{}  {}",
+            ordinal + 1,
+            text.chars().take(90).collect::<String>()
+        );
+        let scroller = state.clone();
+        let accent = tokens.accent;
+        rail = rail.child(
+            div()
+                .id(("turn-marker", block))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.))
+                .h(px(15.))
+                .cursor_pointer()
+                .group("turn-marker")
+                .tooltip(move |w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+                })
+                .on_click(move |_, _, cx| {
+                    scroller.update(cx, |s, cx| s.scroll_to_item(block, cx));
+                })
+                .child(
+                    div()
+                        .w(px(10.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(tokens.text_muted)
+                        .group_hover("turn-marker", move |s| s.w(px(19.)).h(px(3.)).bg(accent)),
+                ),
+        );
+    }
+    Some(
+        div()
+            .absolute()
+            .top(px(28.))
+            .bottom(px(28.))
+            .left_0()
+            .w(px(24.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(rail.max_h(px((turns.len() * 15) as f32))),
+    )
+}
+
+fn turn_button(
+    ctx: &TimelineRenderCtx<'_>,
+    index: usize,
+    action: TurnAction,
+) -> Option<impl IntoElement + use<>> {
+    let turn = ctx.turn?;
+    let cb = ctx.turn_action.clone();
+    let color = ctx.tokens.text_secondary;
+    let (icon, key) = match action {
+        TurnAction::Edit => (Icons::pencil(13., color), TextKey::EditTurn),
+        TurnAction::Regenerate => (Icons::rotate_cw(13., color), TextKey::RegenerateTip),
+        TurnAction::Branch => (Icons::branch(13., color), TextKey::ForkChatTip),
+    };
+    let label = i18n::t(ctx.locale, key);
+    Some(
+        Button::new(SharedString::from(format!("turn-{action:?}-{index}")))
+            .icon(icon)
+            .xsmall()
+            .ghost()
+            .tab_stop(true)
+            .accessibility_label(label)
+            .tooltip(label)
+            .on_click(move |_, _, cx| cb(turn, action, cx)),
+    )
 }
 
 /// Renders one or more consecutive tool calls as a tight PI-Desktop `ProcessActivityGroup`,
@@ -460,11 +605,7 @@ fn render_activity_group(
                             .text_size(px(TEXT_MICRO_PX))
                             .text_color(tokens.text_muted)
                     }))
-                    .child(if open {
-                        Icons::chevron_down(12.0, tokens.text_muted)
-                    } else {
-                        Icons::chevron_right(12.0, tokens.text_muted)
-                    }),
+                    .child(caret(open, tokens.text_muted)),
             );
 
         stack = stack.child(header);
@@ -485,7 +626,11 @@ fn render_activity_group(
                     body = body.child(render_tool_step(item, idx, ctx));
                 }
             }
-            stack = stack.child(body);
+            stack = stack.child(body.with_animation(
+                "activity-in",
+                crate::motion::surface_in(),
+                |el, p| el.opacity(p),
+            ));
         }
     }
 
@@ -578,15 +723,19 @@ fn render_item(
     item: &TimelineItem,
     index: usize,
     ctx: &TimelineRenderCtx<'_>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> gpui_kit::AnyElement {
-    render_item_inner(item, index, ctx).into_any_element()
-}
-
-fn render_item_inner(
-    item: &TimelineItem,
-    index: usize,
-    ctx: &TimelineRenderCtx<'_>,
-) -> gpui_kit::AnyElement {
+    let hover = window.use_keyed_state(("message-hover", index), cx, |_, _| false);
+    let hovered = *hover.read(cx);
+    let update_hover = move |entered: &bool, _: &mut Window, cx: &mut App| {
+        hover.update(cx, |value, cx| {
+            if *value != *entered {
+                *value = *entered;
+                cx.notify();
+            }
+        });
+    };
     let locale = ctx.locale;
     let body_px = ctx.font_scale.body_px();
     let toggle = ctx.toggle.clone();
@@ -628,14 +777,41 @@ fn render_item_inner(
                 .items_end()
                 .gap(px(4.0))
                 .w_full()
+                .id(("user-message", index))
+                .on_hover(update_hover)
                 .child(bubble)
                 .child(
-                    Button::new(SharedString::from(format!("copy-user-{index}")))
-                        .icon(Icons::copy(12.0, tokens.text_muted))
-                        .xsmall()
-                        .ghost()
-                        .tooltip(i18n::t(locale, TextKey::Copy))
-                        .on_click(move |_, _, cx| copy_action(value.clone(), cx)),
+                    div()
+                        .id(("user-tools", index))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .focusable()
+                        .tab_stop(false)
+                        .in_focus(|s| s.opacity(1.))
+                        .active(|s| s.opacity(0.78))
+                        .children(turn_button(ctx, index, TurnAction::Edit))
+                        .children(turn_button(ctx, index, TurnAction::Branch))
+                        .child(
+                            Button::new(SharedString::from(format!("copy-user-{index}")))
+                                .icon(Icons::copy(12.0, tokens.text_muted))
+                                .xsmall()
+                                .ghost()
+                                .tab_stop(true)
+                                .tooltip(i18n::t(locale, TextKey::Copy))
+                                .on_click(move |_, _, cx| copy_action(value.clone(), cx)),
+                        )
+                        .with_animation(
+                            ("user-actions", hovered as usize),
+                            crate::motion::enter(crate::motion::FAST_MS),
+                            move |el, p| {
+                                el.opacity(if hovered {
+                                    crate::motion::lerp(0.55, 1., p)
+                                } else {
+                                    0.55
+                                })
+                            },
+                        ),
                 );
 
             centered_row(
@@ -723,6 +899,8 @@ fn render_item_inner(
             }
 
             let mut body = div()
+                .id(("assistant-message", index))
+                .on_hover(update_hover)
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -748,13 +926,32 @@ fn render_item_inner(
                         .items_center()
                         .gap(px(2.0))
                         .pt(px(2.0))
+                        .id(("assistant-tools", index))
+                        .focusable()
+                        .tab_stop(false)
+                        .in_focus(|s| s.opacity(1.))
+                        .active(|s| s.opacity(0.78))
+                        .children(turn_button(ctx, index, TurnAction::Regenerate))
+                        .children(turn_button(ctx, index, TurnAction::Branch))
                         .child(
                             Button::new(SharedString::from(format!("copy-assistant-{index}")))
                                 .icon(Icons::copy(13.0, text_muted))
                                 .xsmall()
                                 .ghost()
+                                .tab_stop(true)
                                 .tooltip(i18n::t(locale, TextKey::Copy))
                                 .on_click(move |_, _, cx| copy_msg(value.clone(), cx)),
+                        )
+                        .with_animation(
+                            ("assistant-actions", hovered as usize),
+                            crate::motion::enter(crate::motion::FAST_MS),
+                            move |el, p| {
+                                el.opacity(if hovered {
+                                    crate::motion::lerp(0.55, 1., p)
+                                } else {
+                                    0.55
+                                })
+                            },
                         ),
                 );
             }
@@ -975,11 +1172,7 @@ fn render_tool_step(
                         .text_size(px(TEXT_MICRO_PX))
                         .text_color(tokens.text_muted)
                 }))
-                .child(if expanded {
-                    Icons::chevron_down(12.0, tokens.text_muted)
-                } else {
-                    Icons::chevron_right(12.0, tokens.text_muted)
-                }),
+                .child(caret(expanded, tokens.text_muted)),
         );
 
     let live_terminal = status == ToolCardStatus::Running
@@ -1138,7 +1331,11 @@ fn render_tool_step(
             );
         }
 
-        container = container.child(details);
+        container = container.child(details.with_animation(
+            "details-in",
+            crate::motion::surface_in(),
+            |el, p| el.opacity(p),
+        ));
     }
 
     container.into_any_element()
@@ -1166,7 +1363,7 @@ fn centered_row(
                 .flex()
                 .flex_col()
                 .w_full()
-                .max_w(px(CONTENT_MAX_WIDTH))
+                .max_w(px(tokens.reading_width))
                 .px(px(CONTENT_PX))
                 .child(content),
         )

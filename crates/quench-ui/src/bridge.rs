@@ -36,9 +36,33 @@ pub const RUNTIME_THREAD_NAME: &str = "quench-tokio-runtime";
 /// How long we wait for one session runtime to wind down before abandoning its task.
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Operation performed on a completed turn. All three preserve the source transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnAction {
+    /// Prepare a revised prompt in a new session.
+    Edit,
+    /// Replay the original prompt from the preceding history.
+    Regenerate,
+    /// Keep the selected turn and continue from it.
+    Branch,
+}
+
 /// Commands the GPUI layer sends to the background thread.
 #[derive(Debug, Clone)]
 pub enum BridgeCommand {
+    /// Create a separate transcript at the selected user turn.
+    ForkTurn {
+        session_id: SessionId,
+        turn: usize,
+        action: TurnAction,
+    },
+    /// Read explicitly selected files on a blocking worker, never on the render thread.
+    PrepareAttachments {
+        session_id: SessionId,
+        workspace: PathBuf,
+        paths: Vec<PathBuf>,
+        images_only: bool,
+    },
     /// List persisted sessions and probe the primary workspace git status.
     LoadSessions,
     /// Create a fresh session, optionally inside an isolated git worktree.
@@ -109,6 +133,12 @@ pub enum BridgeCommand {
     },
     /// Load persisted settings, seeding a default profile from the environment once.
     LoadSettings,
+    /// Persist visual preferences without touching runtime or provider configuration.
+    SaveLayout {
+        reading_width: Option<u16>,
+        collapsed_projects: Vec<PathBuf>,
+        project_order: Vec<PathBuf>,
+    },
     /// Persist settings and hot-switch every running session.
     SaveSettings {
         /// Settings chosen in the settings panel.
@@ -138,6 +168,12 @@ pub enum BridgeCommand {
         agent_mode: AgentMode,
         /// Desired permission policy.
         permission_mode: PermissionMode,
+    },
+    /// Look up palette paths outside the UI thread.
+    SearchFiles {
+        workspace: PathBuf,
+        query: String,
+        revision: u64,
     },
     /// List sandboxed workspace files matching `query` for `@` mention autocomplete.
     ListWorkspaceFiles {
@@ -232,6 +268,21 @@ pub enum BridgeCommand {
 /// Events the background thread sends to the GPUI layer.
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
+    /// The new transcript and runtime are ready for a branch or a revised prompt.
+    TurnForked {
+        source: SessionId,
+        session_id: SessionId,
+        action: TurnAction,
+        prompt: String,
+        images: Vec<String>,
+    },
+    /// Validated paths and image payloads from one picker or file drop.
+    AttachmentsReady {
+        session_id: SessionId,
+        files: Vec<String>,
+        images: Vec<String>,
+        rejected: bool,
+    },
     SessionsLoaded {
         /// Persisted sessions.
         sessions: Vec<SessionMeta>,
@@ -390,6 +441,12 @@ pub enum BridgeEvent {
     BrowserFailed {
         /// Human-readable reason.
         message: String,
+    },
+    /// Results belong to exactly one palette edit in one workspace.
+    SearchResults {
+        workspace: PathBuf,
+        revision: u64,
+        files: Vec<String>,
     },
     /// Result of [`BridgeCommand::ListWorkspaceFiles`].
     WorkspaceFilesListed {
@@ -821,6 +878,62 @@ impl Worker {
 
     async fn handle(&mut self, command: BridgeCommand) -> ControlFlow {
         match command {
+            BridgeCommand::PrepareAttachments {
+                session_id,
+                workspace,
+                paths,
+                images_only,
+            } => {
+                let events = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    let (files, images, rejected) =
+                        crate::attachments::prepare(&workspace, paths, images_only);
+                    let _ = events.send(BridgeEvent::AttachmentsReady {
+                        session_id,
+                        files,
+                        images,
+                        rejected,
+                    });
+                });
+            }
+            BridgeCommand::ForkTurn {
+                session_id,
+                turn,
+                action,
+            } => {
+                let id = session_id.clone();
+                let result = store_call(self.store.clone(), move |store| {
+                    let title = store
+                        .load_meta(&id)?
+                        .map(|meta| format!("{} · ↗ {}", meta.title, turn + 1))
+                        .unwrap_or_default();
+                    store.fork_at_turn(&id, turn, action == TurnAction::Branch, &title)
+                })
+                .await;
+                match result {
+                    Ok((
+                        meta,
+                        SessionRecord::UserMessage {
+                            content, images, ..
+                        },
+                    )) => {
+                        let fork = meta.id.clone();
+                        self.emit(BridgeEvent::SessionUpdated { meta });
+                        self.open_session(fork.clone()).await;
+                        if self.sessions.contains_key(&fork) {
+                            self.emit(BridgeEvent::TurnForked {
+                                source: session_id,
+                                session_id: fork,
+                                action,
+                                prompt: content,
+                                images,
+                            });
+                        }
+                    }
+                    Ok(_) => self.report(Some(session_id), "missing user prompt"),
+                    Err(err) => self.report(Some(session_id), err.to_string()),
+                }
+            }
             BridgeCommand::LoadSessions => self.load_sessions().await,
             BridgeCommand::CreateSession {
                 workspace,
@@ -874,6 +987,23 @@ impl Worker {
             } => self.browser_set_bounds(x, y, width, height),
             BridgeCommand::BrowserClose => self.browser_close(),
             BridgeCommand::LoadSettings => self.load_settings().await,
+            BridgeCommand::SaveLayout {
+                reading_width,
+                collapsed_projects,
+                project_order,
+            } => {
+                let result = settings_call(self.settings_store.clone(), move |store| {
+                    let mut settings = store.load_settings()?.unwrap_or_default();
+                    settings.reading_width = reading_width;
+                    settings.collapsed_projects = collapsed_projects;
+                    settings.project_order = project_order;
+                    store.save_settings(&settings)
+                })
+                .await;
+                if let Err(error) = result {
+                    self.report(None, error.to_string());
+                }
+            }
             BridgeCommand::SaveSettings { settings } => self.save_settings(settings).await,
             BridgeCommand::TestConnection { profile } => self.test_connection(profile),
             BridgeCommand::MergeWorktree {
@@ -897,6 +1027,26 @@ impl Worker {
                     self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
                         .await;
                 }
+            }
+            BridgeCommand::SearchFiles {
+                workspace,
+                query,
+                revision,
+            } => {
+                let events = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    let files = quench_core::find_file_paths(
+                        &workspace,
+                        &query,
+                        crate::state::FILE_HIT_LIMIT,
+                    )
+                    .unwrap_or_default();
+                    let _ = events.send(BridgeEvent::SearchResults {
+                        workspace,
+                        revision,
+                        files,
+                    });
+                });
             }
             BridgeCommand::ListWorkspaceFiles { workspace, query } => {
                 let ws = workspace.clone();
@@ -2116,6 +2266,169 @@ mod tests {
     }
 
     #[test]
+    fn turn_actions_open_independent_history_before_replaying_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+        let source = SessionId::new("s-original").unwrap();
+        store
+            .save_meta(&SessionMeta::new(
+                source.clone(),
+                "example",
+                &workspace,
+                "model",
+            ))
+            .unwrap();
+        for turn_id in 1..=3 {
+            store
+                .append_record(
+                    &source,
+                    &SessionRecord::UserMessage {
+                        turn_id,
+                        timestamp_ms: 1,
+                        content: format!("prompt {turn_id}"),
+                        images: vec![],
+                    },
+                )
+                .unwrap();
+            store
+                .append_record(
+                    &source,
+                    &SessionRecord::AssistantMessage {
+                        turn_id,
+                        timestamp_ms: 2,
+                        content: format!("answer {turn_id}"),
+                        reasoning_content: None,
+                        tool_calls: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        let before = store.load_records(&source).unwrap();
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(&workspace), store.clone()).unwrap();
+        for action in [TurnAction::Edit, TurnAction::Regenerate, TurnAction::Branch] {
+            bridge
+                .send(BridgeCommand::ForkTurn {
+                    session_id: source.clone(),
+                    turn: 1,
+                    action,
+                })
+                .unwrap();
+            let opened = wait_for(&mut events, |e| {
+                matches!(
+                    e,
+                    BridgeEvent::SessionOpened { .. }
+                        | BridgeEvent::TurnForked { .. }
+                        | BridgeEvent::Error { .. }
+                )
+            });
+            let BridgeEvent::SessionOpened { meta, records } = opened else {
+                panic!("expected opened session")
+            };
+            assert_ne!(meta.id, source);
+            let len = if action == TurnAction::Branch { 4 } else { 2 };
+            assert_eq!(records, before[..len]);
+            let fork = wait_for(&mut events, |e| matches!(e, BridgeEvent::TurnForked { .. }));
+            assert!(
+                matches!(fork,BridgeEvent::TurnForked{source:id, session_id,action:mode, prompt,..}
+                if id==source && session_id==meta.id && mode==action && prompt=="prompt 2")
+            );
+        }
+        assert_eq!(store.load_records(&source).unwrap(), before);
+        assert_eq!(store.list_sessions().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn palette_and_attachments_use_the_requested_workspace_on_the_bridge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let file = workspace.join("navigator.rs");
+        fs::write(&file, "fn main() {}").unwrap();
+        let store = Arc::new(FileSessionStore::open(tmp.path()).unwrap());
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(&workspace), store).unwrap();
+        for (revision, root) in [workspace.clone(), workspace.join("missing")]
+            .into_iter()
+            .enumerate()
+        {
+            bridge
+                .send(BridgeCommand::SearchFiles {
+                    workspace: root.clone(),
+                    query: "navigator".into(),
+                    revision: revision as u64,
+                })
+                .unwrap();
+            let event = wait_for(&mut events, |e| {
+                matches!(e, BridgeEvent::SearchResults { .. })
+            });
+            let BridgeEvent::SearchResults {
+                workspace: result,
+                files,
+                revision: returned,
+            } = event
+            else {
+                unreachable!()
+            };
+            assert_eq!(result, root);
+            assert_eq!(returned, revision as u64);
+            if revision == 0 {
+                assert_eq!(files, ["navigator.rs"])
+            } else {
+                assert!(files.is_empty())
+            }
+        }
+        let image = tmp.path().join("sample.gif");
+        fs::write(&image, b"GIF89a").unwrap();
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, "not part of this project").unwrap();
+        let oversized = workspace.join("oversized.jpg");
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len(crate::attachments::MAX_IMAGE_BYTES as u64 + 1)
+            .unwrap();
+        let session_id = SessionId::new("s-test").unwrap();
+        for images_only in [false, true] {
+            bridge
+                .send(BridgeCommand::PrepareAttachments {
+                    session_id: session_id.clone(),
+                    workspace: workspace.clone(),
+                    paths: vec![
+                        file.clone(),
+                        image.clone(),
+                        outside.clone(),
+                        oversized.clone(),
+                        workspace.clone(),
+                    ],
+                    images_only,
+                })
+                .unwrap();
+            let event = wait_for(&mut events, |e| {
+                matches!(e, BridgeEvent::AttachmentsReady { .. })
+            });
+            let BridgeEvent::AttachmentsReady {
+                session_id: target,
+                files,
+                images,
+                rejected,
+            } = event
+            else {
+                unreachable!()
+            };
+            assert_eq!(session_id, target);
+            if images_only {
+                assert!(files.is_empty())
+            } else {
+                assert_eq!(files, ["navigator.rs"])
+            }
+            assert_eq!(images, ["data:image/gif;base64,R0lGODlh"]);
+            assert!(rejected);
+        }
+    }
+
+    #[test]
     fn create_and_open_sessions_round_trip() {
         let session_dir = tempfile::tempdir().expect("session dir");
         let workspace = session_dir.path().join("workspace");
@@ -2619,6 +2932,23 @@ mod tests {
             Some("qwen2.5-coder:14b")
         );
 
+        bridge
+            .send(BridgeCommand::SaveLayout {
+                reading_width: Some(631),
+                collapsed_projects: vec![workspace.clone()],
+                project_order: vec![workspace.clone()],
+            })
+            .unwrap();
+        bridge.send(BridgeCommand::LoadSettings).unwrap();
+        wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::SettingsLoaded { .. })
+        });
+        let saved = settings_store.load_settings().unwrap().unwrap();
+        assert_eq!(saved.reading_width, Some(631));
+        assert_eq!(saved.collapsed_projects, std::slice::from_ref(&workspace));
+        assert_eq!(saved.project_order, [workspace]);
+        assert_eq!(saved.profiles, updated.profiles);
+        assert_eq!(saved.editor_command, updated.editor_command);
         bridge.send(BridgeCommand::Shutdown).expect("shutdown");
     }
 

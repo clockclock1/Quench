@@ -33,6 +33,15 @@ pub const MAX_COMMAND_OUTPUT_CHARS: usize = 64 * 1024;
 /// Suffix appended to a truncated command-output buffer.
 pub const TRUNCATED_MARKER: &str = "\n… [output truncated]";
 
+/// Stable palette identity across asynchronous file results and keyboard movement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PaletteTarget {
+    Command(CommandAction),
+    Setting(SettingsTab, TextKey),
+    Session(SessionId),
+    File(String),
+}
+
 /// Identifier of one timeline row.
 pub type ItemId = u64;
 
@@ -1800,6 +1809,8 @@ pub struct QueuedPrompt {
     pub id: u64,
     pub text: String,
     pub attachments: Vec<String>,
+    /// Inline image URLs retained with this prompt until dispatch or editing.
+    pub images: Vec<String>,
 }
 
 /// Extracts the active `@query` token at the trailing end of `draft`, if any.
@@ -2154,6 +2165,10 @@ pub struct WorkbenchState {
     /// Workspace files matching [`Self::search_query`], freshened by
     /// [`Self::refresh_file_hits`] on every keystroke.
     pub file_hits: Vec<String>,
+    /// Monotonic id for rejecting late background searches.
+    pub search_revision: u64,
+    /// Selected result, retained by identity when files arrive.
+    pub(crate) selection: Option<PaletteTarget>,
     /// Whether the `F1` keyboard-shortcut cheat sheet is open.
     pub shortcuts_open: bool,
     /// Whether the top-right Context Usage Inspector popover is open.
@@ -2262,6 +2277,8 @@ impl WorkbenchState {
             search_open: false,
             search_query: String::new(),
             file_hits: Vec::new(),
+            search_revision: 0,
+            selection: None,
             shortcuts_open: false,
             context_inspector_open: false,
             copied_code_key: None,
@@ -2561,9 +2578,18 @@ impl WorkbenchState {
 
     /// Appends a follow-up prompt to the active session's FIFO queue.
     pub fn enqueue_prompt(&mut self, text: String, attachments: Vec<String>) -> Option<u64> {
+        self.enqueue_with_images(text, attachments, Vec::new())
+    }
+
+    pub(crate) fn enqueue_with_images(
+        &mut self,
+        text: String,
+        attachments: Vec<String>,
+        images: Vec<String>,
+    ) -> Option<u64> {
         let session_id = self.active_session_id.clone()?;
         let trimmed = text.trim().to_string();
-        if trimmed.is_empty() && attachments.is_empty() {
+        if trimmed.is_empty() && attachments.is_empty() && images.is_empty() {
             return None;
         }
         let id = self.next_queue_id;
@@ -2575,6 +2601,7 @@ impl WorkbenchState {
                 id,
                 text: trimmed,
                 attachments,
+                images,
             });
         Some(id)
     }
@@ -2625,6 +2652,22 @@ impl WorkbenchState {
             return false;
         }
         queue.swap(pos, pos + 1);
+        true
+    }
+
+    /// Keep the item in the queue until the cancellation has actually completed.
+    pub(crate) fn prioritize_queued_prompt(&mut self, id: u64) -> bool {
+        let Some(queue) = self
+            .active_session_id
+            .as_ref()
+            .and_then(|session| self.queued_prompts.get_mut(session))
+        else {
+            return false;
+        };
+        let Some(index) = queue.iter().position(|item| item.id == id) else {
+            return false;
+        };
+        queue[..=index].rotate_right(1);
         true
     }
 
@@ -2879,7 +2922,40 @@ impl WorkbenchState {
         let (pinned, recents) = self.filtered_ordered_sessions();
         let mut groups = group_by_workspace(pinned, true);
         groups.extend(group_by_workspace(recents, false));
+        groups.sort_by_key(|g| {
+            (
+                !g.pinned,
+                self.settings
+                    .project_order
+                    .iter()
+                    .position(|p| p == g.workspace)
+                    .unwrap_or(usize::MAX),
+            )
+        });
         groups
+    }
+
+    /// Move a project to the target slot, retaining the order of hidden projects.
+    pub fn reorder_project(&mut self, source: &Path, target: &Path) -> bool {
+        if source == target {
+            return false;
+        }
+        let mut order = self.settings.project_order.clone();
+        for group in self.session_groups() {
+            if !group.pinned && !order.iter().any(|p| p == group.workspace) {
+                order.push(group.workspace.to_path_buf());
+            }
+        }
+        let (Some(from), Some(to)) = (
+            order.iter().position(|p| p == source),
+            order.iter().position(|p| p == target),
+        ) else {
+            return false;
+        };
+        let path = order.remove(from);
+        order.insert(to, path);
+        self.settings.project_order = order;
+        true
     }
 
     /// Number of archived sessions, shown as a hint in the sidebar.
@@ -3143,8 +3219,8 @@ impl WorkbenchState {
     /// Opens or closes the `Ctrl+K` Search & Command Palette modal.
     pub fn toggle_search(&mut self) {
         self.search_open = !self.search_open;
+        self.set_search_query(String::new());
         if self.search_open {
-            self.search_query.clear();
             self.close_all_composer_popovers();
             self.settings_open = false;
         }
@@ -3153,6 +3229,7 @@ impl WorkbenchState {
     /// Closes the Search & Command Palette modal.
     pub fn close_search(&mut self) {
         self.search_open = false;
+        self.set_search_query(String::new());
     }
 
     /// Opens the plan-artifact panel, closing the other overlays it competes with.
@@ -3240,24 +3317,20 @@ impl WorkbenchState {
     /// Updates the search palette filter query.
     pub fn set_search_query(&mut self, query: impl Into<String>) {
         self.search_query = query.into();
+        self.selection = None;
+        self.file_hits.clear();
+        self.search_revision = self.search_revision.wrapping_add(1);
     }
 
-    /// Recomputes [`Self::file_hits`] for the current query against `root`.
-    ///
-    /// The filesystem walk lives in `quench_core::filesearch`, which bounds both depth and the
-    /// number of visited entries, so a keystroke inside a huge repository cannot stall the shell.
-    /// A query shorter than [`FILE_HIT_MIN_QUERY_CHARS`] skips the walk entirely: one letter would
-    /// match nearly every file and the section would only push the real results off-screen. Errors
-    /// (a missing workspace, an unreadable root) clear the list rather than surfacing a notice, since
-    /// a transient walk failure must not interrupt typing.
-    pub fn refresh_file_hits(&mut self, root: &Path) {
-        let query = self.search_query.trim().to_string();
-        if query.chars().count() < FILE_HIT_MIN_QUERY_CHARS {
-            self.file_hits.clear();
-            return;
-        }
-        self.file_hits =
-            quench_core::find_file_paths(root, &query, FILE_HIT_LIMIT).unwrap_or_default();
+    /// Clear old results and prepare a bounded lookup for the bridge.
+    pub fn refresh_file_hits(&mut self, root: &Path) -> Option<BridgeCommand> {
+        self.file_hits.clear();
+        let query = self.search_query.trim();
+        (query.chars().count() >= FILE_HIT_MIN_QUERY_CHARS).then(|| BridgeCommand::SearchFiles {
+            workspace: root.to_owned(),
+            query: query.to_owned(),
+            revision: self.search_revision,
+        })
     }
 
     /// Filters sessions by case-insensitive title or workspace path substring.
@@ -3749,6 +3822,24 @@ impl WorkbenchState {
                 }
                 session_effect(active, effect)
             }
+            BridgeEvent::AttachmentsReady { .. } | BridgeEvent::TurnForked { .. } => {
+                WorkbenchEffect::NONE
+            }
+            BridgeEvent::SearchResults {
+                workspace,
+                revision,
+                files,
+            } => {
+                if self.search_open
+                    && revision == self.search_revision
+                    && workspace == self.active_workspace_path()
+                {
+                    self.file_hits = files;
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
             BridgeEvent::WorkspaceFilesListed {
                 workspace,
                 query,
@@ -3839,6 +3930,18 @@ impl WorkbenchState {
     /// Records the prompt locally and returns the command for the active session.
     pub fn submit_user_message(&mut self, text: &str) -> Option<BridgeCommand> {
         self.submit_user_message_with_images(text, Vec::new())
+    }
+
+    /// Consume only the files belonging to this draft, after the session accepts it.
+    pub(crate) fn submit_composer(
+        &mut self,
+        text: &str,
+        images: Vec<String>,
+    ) -> Option<BridgeCommand> {
+        let text = format_prompt_with_attachments(text, self.active_attachments());
+        let command = self.submit_user_message_with_images(&text, images)?;
+        self.clear_active_attachments();
+        Some(command)
     }
 
     /// Records a prompt with inline images and returns the command for the active session.
@@ -4035,7 +4138,11 @@ mod tests {
         // A single character would match nearly every file, so the stale list is cleared rather
         // than grown.
         workbench.set_search_query("a");
-        workbench.refresh_file_hits(Path::new("C:/definitely/missing"));
+        assert!(
+            workbench
+                .refresh_file_hits(Path::new("C:/definitely/missing"))
+                .is_none()
+        );
         assert!(workbench.file_hits.is_empty());
     }
 
@@ -4044,8 +4151,34 @@ mod tests {
         let mut workbench = WorkbenchState::new("C:/alpha", "m");
         workbench.set_search_query("lib");
         // A walk failure must not interrupt typing: it just yields no hits.
-        workbench.refresh_file_hits(Path::new("C:/definitely/missing"));
+        assert!(matches!(
+            workbench.refresh_file_hits(Path::new("C:/definitely/missing")),
+            Some(BridgeCommand::SearchFiles { .. })
+        ));
         assert!(workbench.file_hits.is_empty());
+    }
+
+    #[test]
+    fn project_order_survives_settings_round_trip_and_session_activity() {
+        let mut state = WorkbenchState::new("a", "m");
+        state.sessions = vec![
+            meta("one", "a", 3),
+            meta("two", "b", 2),
+            meta("three", "c", 1),
+        ];
+        assert!(state.reorder_project(Path::new("c"), Path::new("a")));
+        assert!(!state.reorder_project(Path::new("c"), Path::new("c")));
+        state.settings.collapsed_projects.push("b".into());
+        state.sessions[1].updated_at_ms = 4;
+        state.settings =
+            serde_json::from_value(serde_json::to_value(&state.settings).unwrap()).unwrap();
+        let paths: Vec<_> = state
+            .session_groups()
+            .into_iter()
+            .map(|g| g.workspace)
+            .collect();
+        assert_eq!(paths, vec![Path::new("c"), Path::new("a"), Path::new("b")]);
+        assert_eq!(state.settings.collapsed_projects[0], Path::new("b"));
     }
 
     #[test]
@@ -5892,6 +6025,39 @@ mod workbench_tests {
 
         let attachments_only = format_prompt_with_attachments("", workbench.active_attachments());
         assert!(attachments_only.starts_with("[Attached files]"));
+    }
+
+    #[test]
+    fn composer_sends_file_only_drafts_once_and_keeps_queued_images_with_their_turn() {
+        let mut state = WorkbenchState::new("project", "m");
+        let source = meta("sess-draft", "Draft");
+        state.apply_bridge_event(BridgeEvent::SessionCreated {
+            meta: source.clone(),
+        });
+        state.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: source.clone(),
+            records: vec![],
+        });
+        state.attach_files(["src/main.rs".into()]);
+        let command = state.submit_composer("", vec![]).unwrap();
+        assert!(
+            matches!(command,BridgeCommand::SendAgentCommand{ command:UserCommand::SendMessage{content,images}, .. }
+            if content=="[Attached files]\n- src/main.rs" && images.is_empty())
+        );
+        assert!(state.active_attachments().is_empty());
+        assert!(state.submit_composer("", vec![]).is_none());
+        state.enqueue_prompt("next".into(), vec![]).unwrap();
+        let images = vec!["data:image/png;base64,AA==".to_string()];
+        let id = state
+            .enqueue_with_images(String::new(), vec![], images.clone())
+            .unwrap();
+        assert!(state.prioritize_queued_prompt(id));
+        let first = state.pop_next_queued_prompt(&source.id).unwrap();
+        assert_eq!(first.images, images);
+        assert_eq!(
+            state.pop_next_queued_prompt(&source.id).unwrap().text,
+            "next"
+        );
     }
 
     #[test]

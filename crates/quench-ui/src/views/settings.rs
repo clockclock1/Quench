@@ -262,9 +262,54 @@ type ProviderKindHandler = Rc<dyn Fn(ProviderKind, &mut Window, &mut App)>;
 type ShortcutHandler = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
 type ShortcutRecordHandler = Rc<dyn Fn(&'static str, Option<String>, &mut Window, &mut App)>;
 
+/// Scroll target for a setting reached through the command palette.
+#[derive(Clone, Default)]
+pub(crate) struct SettingsFocus {
+    pub(crate) key: Option<TextKey>,
+    pub(crate) advanced: bool,
+    scroll: gpui_kit::ScrollHandle,
+    anchor: Option<gpui_kit::ScrollAnchor>,
+}
+impl SettingsFocus {
+    pub(crate) fn reveal(&mut self, key: TextKey, window: &mut Window, _cx: &mut App) {
+        self.key = Some(key);
+        self.advanced |= matches!(
+            key,
+            TextKey::MaxStepsLabel
+                | TextKey::ContextWindowLabel
+                | TextKey::AutoCompactPctLabel
+                | TextKey::ProviderHeadersLabel
+                | TextKey::McpServersLabel
+        );
+        let anchor = gpui_kit::ScrollAnchor::for_handle(self.scroll.clone());
+        self.anchor = Some(anchor.clone());
+        window.on_next_frame(move |window, cx| {
+            anchor.scroll_to(window, cx);
+            window.on_next_frame(|window, _| window.refresh());
+        });
+    }
+    fn mark(
+        &self,
+        card: gpui_kit::Div,
+        keys: &[TextKey],
+        tokens: &ThemeTokens,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let card = card.id(("setting-anchor", keys[0] as usize));
+        if self.key.is_some_and(|k| keys.contains(&k)) {
+            card.anchor_scroll(self.anchor.clone())
+                .border_1()
+                .border_color(tokens.accent)
+        } else {
+            card
+        }
+    }
+}
+
 /// Intents emitted by the Settings modal.
 #[derive(Clone, Default)]
 pub struct SettingsActions {
+    pub(crate) focus: SettingsFocus,
+    pub(crate) toggle_advanced: Option<Handler>,
     /// Closes the modal.
     pub close: Option<Handler>,
     /// Switches the active Settings tab (`Providers` / `Appearance` / `Editor`).
@@ -458,18 +503,19 @@ pub fn render(
         );
     }
 
-    let section_title = if onboarding {
+    let section_title = if onboarding && active_tab == SettingsTab::Providers {
         title
     } else {
         tab_label(locale, active_tab)
     };
 
+    let (connection_text, connection_color) = connection_line(locale, connection, tokens);
     let body = match active_tab {
         SettingsTab::Providers => render_providers_tab(
             locale,
             settings,
             editing_profile_id,
-            connection,
+            onboarding,
             context_window_tokens,
             auto_compact_ratio,
             inputs,
@@ -579,7 +625,7 @@ pub fn render(
                                         .px(px(18.0))
                                         .child(Icons::settings(15.0, tokens.text_muted))
                                         .child(
-                                            Label::new(title)
+                                            Label::new(t(locale, TextKey::Settings))
                                                 .id("settings-title")
                                                 .whitespace_nowrap()
                                                 .overflow_hidden()
@@ -659,7 +705,8 @@ pub fn render(
                                 )
                                 .child(
                                     div()
-                                        .id("settings-body-scroll")
+                                        .id(("settings-body-scroll", active_tab as usize))
+                                        .track_scroll(&actions.focus.scroll)
                                         .flex()
                                         .flex_col()
                                         .flex_1()
@@ -668,8 +715,89 @@ pub fn render(
                                         .overflow_y_scroll()
                                         .px(px(SETTINGS_CONTENT_PAD_LEFT))
                                         .pb(px(SETTINGS_CONTENT_PAD_BOTTOM))
-                                        .child(body),
-                                ),
+                                        .child(body)
+                                        .with_animation(
+                                            ("settings-tab-in", active_tab as usize),
+                                            crate::motion::surface_in(),
+                                            |el, p| el.opacity(p),
+                                        ),
+                                )
+                                .children((active_tab == SettingsTab::Providers).then(|| {
+                                    let can_delete =
+                                        settings.profiles.len() > 1 && editing_profile_id.is_some();
+                                    div()
+                                        .flex_none()
+                                        .w_full()
+                                        .py(px(10.))
+                                        .px(px(SETTINGS_CONTENT_PAD_LEFT))
+                                        .border_t_1()
+                                        .border_color(tokens.border_subtle)
+                                        .children((!connection_text.is_empty()).then(|| {
+                                            div()
+                                                .id("connection-status-scroll")
+                                                .max_h(px(52.))
+                                                .overflow_y_scroll()
+                                                .child(
+                                                    Label::new(SharedString::from(connection_text))
+                                                        .id("settings-connection-status")
+                                                        .text_size(px(TEXT_SMALL_PX))
+                                                        .text_color(connection_color),
+                                                )
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .justify_end()
+                                                .gap(px(8.0))
+                                                .pt(px(2.0))
+                                                .child({
+                                                    let actions = actions.clone();
+                                                    Button::new("settings-test")
+                                                        .label(t(locale, TextKey::TestConnection))
+                                                        .small()
+                                                        .outline()
+                                                        .on_click(move |_, window, cx| {
+                                                            call(&actions.test, window, cx)
+                                                        })
+                                                })
+                                                .children(can_delete.then(|| {
+                                                    let actions = actions.clone();
+                                                    Button::new("settings-delete")
+                                                        .label(t(locale, TextKey::Delete))
+                                                        .small()
+                                                        .ghost()
+                                                        .on_click(move |_, window, cx| {
+                                                            call(
+                                                                &actions.delete_profile,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        })
+                                                }))
+                                                .child({
+                                                    let actions = actions.clone();
+                                                    Button::new("settings-activate")
+                                                        .label(t(locale, TextKey::UseThisProfile))
+                                                        .small()
+                                                        .outline()
+                                                        .on_click(move |_, window, cx| {
+                                                            call(&actions.activate, window, cx)
+                                                        })
+                                                })
+                                                .child({
+                                                    let actions = actions.clone();
+                                                    Button::new("settings-save")
+                                                        .label(t(locale, TextKey::SaveAndApply))
+                                                        .small()
+                                                        .primary()
+                                                        .on_click(move |_, window, cx| {
+                                                            call(&actions.save, window, cx)
+                                                        })
+                                                }),
+                                        )
+                                })),
                         ),
                 ),
         )
@@ -680,14 +808,14 @@ fn render_providers_tab(
     locale: Locale,
     settings: &AppSettings,
     editing_profile_id: Option<&str>,
-    connection: &ConnectionTestState,
+    onboarding: bool,
     context_window_tokens: u32,
     auto_compact_ratio: f32,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let (connection_text, connection_color) = connection_line(locale, connection, tokens);
+    let expanded = !onboarding || actions.focus.advanced;
     let active_id = settings.active_profile_id.clone();
 
     let mut profile_chips = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
@@ -759,7 +887,6 @@ fn render_providers_tab(
     }
 
     let compact_percent = (auto_compact_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let can_delete = settings.profiles.len() > 1 && editing_profile_id.is_some();
 
     div()
         .flex()
@@ -767,7 +894,9 @@ fn render_providers_tab(
         .gap(px(14.0))
         .w_full()
         .child(
-            settings_card(tokens)
+            actions
+                .focus
+                .mark(settings_card(tokens), &[TextKey::SavedProfiles], tokens)
                 .child(
                     Label::new(t(locale, TextKey::SavedProfiles))
                         .id("settings-saved-profiles")
@@ -788,7 +917,19 @@ fn render_providers_tab(
                 ),
         )
         .child(
-            settings_card(tokens)
+            actions
+                .focus
+                .mark(
+                    settings_card(tokens),
+                    &[
+                        TextKey::DisplayName,
+                        TextKey::ModelLabel,
+                        TextKey::ApiBaseUrlLabel,
+                        TextKey::ApiKeyLabel,
+                        TextKey::TestConnection,
+                    ],
+                    tokens,
+                )
                 .child(
                     div()
                         .flex()
@@ -825,128 +966,111 @@ fn render_providers_tab(
                                 .text_color(tokens.text_secondary),
                         )
                         .child(
+                            div().flex().flex_row().items_center().gap(px(8.0)).child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(Input::new(&inputs.api_key).mask_toggle()),
+                            ),
+                        ),
+                ),
+        )
+        .children(onboarding.then(|| {
+            let actions = actions.clone();
+            Button::new("toggle-provider-advanced")
+                .ghost()
+                .small()
+                .icon(if expanded {
+                    Icons::chevron_down(12., tokens.text_muted)
+                } else {
+                    Icons::chevron_right(12., tokens.text_muted)
+                })
+                .label(t(locale, TextKey::SectionAdvanced))
+                .on_click(move |_, window, cx| call(&actions.toggle_advanced, window, cx))
+        }))
+        .children(expanded.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(14.))
+                .child(
+                    actions
+                        .focus
+                        .mark(
+                            settings_card(tokens),
+                            &[
+                                TextKey::MaxStepsLabel,
+                                TextKey::ContextWindowLabel,
+                                TextKey::AutoCompactPctLabel,
+                            ],
+                            tokens,
+                        )
+                        .child(
                             div()
                                 .flex()
                                 .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(Input::new(&inputs.api_key).mask_toggle()),
-                                )
-                                .child({
-                                    let actions = actions.clone();
-                                    Button::new("settings-test")
-                                        .label(t(locale, TextKey::TestConnection))
-                                        .small()
-                                        .outline()
-                                        .on_click(move |_, window, cx| {
-                                            call(&actions.test, window, cx)
-                                        })
-                                }),
+                                .gap(px(10.0))
+                                .child(field(
+                                    "max_steps",
+                                    t(locale, TextKey::MaxStepsLabel),
+                                    &inputs.max_steps,
+                                    tokens,
+                                ))
+                                .child(field(
+                                    "context_window",
+                                    t(locale, TextKey::ContextWindowLabel),
+                                    &inputs.context_window,
+                                    tokens,
+                                ))
+                                .child(field(
+                                    "compact_ratio",
+                                    t(locale, TextKey::AutoCompactPctLabel),
+                                    &inputs.compact_ratio,
+                                    tokens,
+                                )),
                         )
-                        .children((!connection_text.is_empty()).then(|| {
-                            Label::new(SharedString::from(connection_text))
-                                .id("settings-connection-status")
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(connection_color)
-                        })),
-                ),
-        )
-        .child(
-            settings_card(tokens)
+                        .child(
+                            Label::new(SharedString::from(fmt_active_budget(
+                                locale,
+                                compact_percent,
+                                context_window_tokens,
+                            )))
+                            .id("settings-active-budget")
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                        ),
+                )
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(10.0))
-                        .child(field(
-                            "max_steps",
-                            t(locale, TextKey::MaxStepsLabel),
-                            &inputs.max_steps,
+                    actions
+                        .focus
+                        .mark(
+                            settings_card(tokens),
+                            &[TextKey::ProviderHeadersLabel, TextKey::McpServersLabel],
+                            tokens,
+                        )
+                        .child(
+                            Label::new(t(locale, TextKey::SectionAdvanced))
+                                .id("settings-advanced-heading")
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_primary),
+                        )
+                        .child(textarea_field(
+                            "provider_headers",
+                            t(locale, TextKey::ProviderHeadersLabel),
+                            &inputs.headers,
+                            64.0,
                             tokens,
                         ))
-                        .child(field(
-                            "context_window",
-                            t(locale, TextKey::ContextWindowLabel),
-                            &inputs.context_window,
-                            tokens,
-                        ))
-                        .child(field(
-                            "compact_ratio",
-                            t(locale, TextKey::AutoCompactPctLabel),
-                            &inputs.compact_ratio,
+                        .child(textarea_field(
+                            "mcp_servers",
+                            t(locale, TextKey::McpServersLabel),
+                            &inputs.mcp_servers,
+                            110.0,
                             tokens,
                         )),
                 )
-                .child(
-                    Label::new(SharedString::from(fmt_active_budget(
-                        locale,
-                        compact_percent,
-                        context_window_tokens,
-                    )))
-                    .id("settings-active-budget")
-                    .text_size(px(TEXT_MICRO_PX))
-                    .text_color(tokens.text_muted),
-                ),
-        )
-        .child(
-            settings_card(tokens)
-                .child(
-                    Label::new(t(locale, TextKey::SectionAdvanced))
-                        .id("settings-advanced-heading")
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_primary),
-                )
-                .child(textarea_field(
-                    "provider_headers",
-                    t(locale, TextKey::ProviderHeadersLabel),
-                    &inputs.headers,
-                    64.0,
-                    tokens,
-                ))
-                .child(textarea_field(
-                    "mcp_servers",
-                    t(locale, TextKey::McpServersLabel),
-                    &inputs.mcp_servers,
-                    110.0,
-                    tokens,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .gap(px(8.0))
-                .pt(px(2.0))
-                .children(can_delete.then(|| {
-                    let actions = actions.clone();
-                    Button::new("settings-delete")
-                        .label(t(locale, TextKey::Delete))
-                        .small()
-                        .ghost()
-                        .on_click(move |_, window, cx| call(&actions.delete_profile, window, cx))
-                }))
-                .child({
-                    let actions = actions.clone();
-                    Button::new("settings-activate")
-                        .label(t(locale, TextKey::UseThisProfile))
-                        .small()
-                        .outline()
-                        .on_click(move |_, window, cx| call(&actions.activate, window, cx))
-                })
-                .child({
-                    let actions = actions.clone();
-                    Button::new("settings-save")
-                        .label(t(locale, TextKey::SaveAndApply))
-                        .small()
-                        .primary()
-                        .on_click(move |_, window, cx| call(&actions.save, window, cx))
-                }),
-        )
+        }))
 }
 
 fn render_appearance_tab(
@@ -1262,7 +1386,13 @@ fn render_appearance_tab(
         .w_full()
         .min_w(px(0.0))
         .child(
-            settings_card(tokens)
+            actions
+                .focus
+                .mark(
+                    settings_card(tokens),
+                    &[TextKey::ThemePaletteSection],
+                    tokens,
+                )
                 .child(
                     Label::new(t(locale, TextKey::ThemePaletteSection))
                         .id("settings-theme-heading")
@@ -1272,7 +1402,9 @@ fn render_appearance_tab(
                 .child(cards),
         )
         .child(
-            settings_card(tokens)
+            actions
+                .focus
+                .mark(settings_card(tokens), &[TextKey::LanguageSection], tokens)
                 .child(
                     Label::new(t(locale, TextKey::LanguageSection))
                         .id("settings-lang-heading")
@@ -1282,7 +1414,9 @@ fn render_appearance_tab(
                 .child(lang_chips),
         )
         .child(
-            settings_card(tokens)
+            actions
+                .focus
+                .mark(settings_card(tokens), &[TextKey::FontSizeSection], tokens)
                 .child(
                     Label::new(t(locale, TextKey::FontSizeSection))
                         .id("settings-font-heading")
@@ -1299,7 +1433,13 @@ fn render_editor_tab(
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    settings_card(tokens)
+    actions
+        .focus
+        .mark(
+            settings_card(tokens),
+            &[TextKey::EditorCommandLabel],
+            tokens,
+        )
         .child(field(
             "editor_command",
             t(locale, TextKey::EditorCommandLabel),
@@ -1444,7 +1584,9 @@ fn render_shortcuts_tab(
         }
     }
 
-    div()
+    actions
+        .focus
+        .mark(div(), &[TextKey::ShortcutsTitle], tokens)
         .flex()
         .flex_col()
         .gap(px(12.0))
@@ -1587,7 +1729,9 @@ fn render_tools_tab(
         .flex_col()
         .gap(px(12.0))
         .child(
-            div()
+            actions
+                .focus
+                .mark(div(), &[TextKey::ComputerUseLabel], tokens)
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1610,7 +1754,9 @@ fn render_tools_tab(
                 .text_color(tokens.text_muted),
         )
         .child(
-            div()
+            actions
+                .focus
+                .mark(div(), &[TextKey::ToolsPermissionsTitle], tokens)
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -1626,7 +1772,9 @@ fn render_tools_tab(
                 .child(permission_rows),
         )
         .child(
-            div()
+            actions
+                .focus
+                .mark(div(), &[TextKey::ToolsSubagentDepthTitle], tokens)
                 .flex()
                 .flex_row()
                 .items_center()

@@ -68,6 +68,72 @@ pub(crate) fn image_size_label(bytes: usize) -> String {
     }
 }
 
+/// Resolve all references inside the active workspace. Explicitly picked external
+/// images grant read access only to the selected file under its own parent.
+pub(crate) fn prepare(
+    workspace: &std::path::Path,
+    paths: Vec<std::path::PathBuf>,
+    images_only: bool,
+) -> (Vec<String>, Vec<String>, bool) {
+    use quench_core::WorkspaceRoot;
+    use std::io::Read as _;
+    let root = WorkspaceRoot::new(workspace).ok();
+    let mut files = Vec::new();
+    let mut images = Vec::new();
+    let mut rejected = false;
+    for path in paths {
+        let ext = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let image = IMAGE_EXTENSIONS.contains(&ext.as_str());
+        if images_only && !image {
+            rejected = true;
+            continue;
+        }
+        let resolved = if image && path.is_absolute() && !path.starts_with(workspace) {
+            path.parent()
+                .and_then(|parent| WorkspaceRoot::new(parent).ok())
+                .and_then(|root| root.resolve_existing(&path).ok())
+        } else {
+            root.as_ref()
+                .and_then(|root| root.resolve_existing(&path).ok())
+        };
+        let Some(resolved) = resolved.filter(|p| p.is_file()) else {
+            rejected = true;
+            continue;
+        };
+        if image {
+            if images.len() >= crate::app::MAX_PENDING_IMAGES {
+                rejected = true;
+                continue;
+            }
+            let mut bytes = Vec::new();
+            let url = std::fs::File::open(resolved)
+                .and_then(|file| {
+                    file.take(MAX_IMAGE_BYTES as u64 + 1)
+                        .read_to_end(&mut bytes)
+                })
+                .ok()
+                .and_then(|_| encode_image_data_url(mime_for_extension(&ext), &bytes));
+            if let Some(url) = url {
+                images.push(url)
+            } else {
+                rejected = true
+            }
+        } else {
+            files.push(
+                path.strip_prefix(workspace)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+        }
+    }
+    (files, images, rejected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

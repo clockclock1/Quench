@@ -6,310 +6,261 @@
 
 use std::rc::Rc;
 
+use crate::i18n::{self, Locale, TextKey, t};
+use crate::icons::Icons;
+use crate::state::{PaletteTarget as Target, SettingsTab, WorkbenchState};
+use crate::theme::{
+    CARD_RADIUS, ITEM_RADIUS, MODAL_RADIUS, TEXT_MICRO_PX, TEXT_UI_PX, ThemeTokens,
+};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::{AnimationExt as _, ScrollHandle};
 use gpui_kit::{
     App, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement as _, Styled, Window, div, px,
 };
-use quench_core::{SessionId, SessionMeta};
 
-use crate::i18n::{self, Locale, TextKey, t};
-use crate::icons::Icons;
-use crate::state::{CommandAction, CommandItem, WorkbenchState};
-use crate::theme::{
-    CARD_RADIUS, ITEM_RADIUS, MODAL_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
-};
-
-type VoidHandler = Rc<dyn Fn(&mut Window, &mut App)>;
-type SessionHandler = Rc<dyn Fn(SessionId, &mut Window, &mut App)>;
-type CommandHandler = Rc<dyn Fn(CommandAction, &mut Window, &mut App)>;
-type PathHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
-
-/// Actions emitted by the `Ctrl+K` Search & Command Palette modal.
-#[derive(Clone, Default)]
-pub struct SearchModalActions {
-    pub close: Option<VoidHandler>,
-    pub select_session: Option<SessionHandler>,
-    pub run_command: Option<CommandHandler>,
-    /// Opens the read-only drawer preview for a workspace-relative path.
-    pub preview_file: Option<PathHandler>,
+struct Row {
+    section: TextKey,
+    title: String,
+    detail: String,
+    target: Target,
+    enabled: bool,
 }
 
-/// Renders the centered 560px Search & Command Palette modal over a dark scrim.
-pub fn render(
+fn rows(state: &WorkbenchState) -> Vec<Row> {
+    let locale = state.locale;
+    let query = state.search_query.trim();
+    let mut rows: Vec<Row> =
+        WorkbenchState::filter_commands_for_locale(locale, query, state.worktree_available)
+            .into_iter()
+            .map(|cmd| Row {
+                section: CommandsSection,
+                title: cmd.label.into(),
+                detail: cmd.shortcut.into(),
+                target: Target::Command(cmd.action),
+                enabled: cmd.enabled,
+            })
+            .collect();
+    if !query.is_empty() {
+        let needle = query.to_lowercase();
+        for &(tab, section, keys) in SETTINGS {
+            for &key in keys {
+                let title = t(locale, key);
+                if title.to_lowercase().contains(&needle)
+                    || t(Locale::En, key).to_lowercase().contains(&needle)
+                {
+                    rows.push(Row {
+                        section: Settings,
+                        title: title.into(),
+                        detail: t(locale, section).into(),
+                        target: Target::Setting(tab, key),
+                        enabled: true,
+                    });
+                }
+            }
+        }
+    }
+    for path in &state.file_hits {
+        let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+        rows.push(Row {
+            section: FilesSection,
+            title: file.into(),
+            detail: dir.into(),
+            target: Target::File(path.clone()),
+            enabled: true,
+        });
+    }
+    for meta in state.filter_sessions(query).into_iter().take(6) {
+        let mut tags = Vec::new();
+        if let Some(branch) = &meta.worktree_branch {
+            tags.push(branch.as_str())
+        }
+        if meta.parent_session_id.is_some() {
+            tags.push(t(locale, WorkerBadge))
+        }
+        if meta.archived {
+            tags.push(t(locale, ArchivedBadge))
+        }
+        rows.push(Row {
+            section: ConversationsSection,
+            title: i18n::session_title(locale, &meta.title).to_string(),
+            detail: tags.join(" · "),
+            target: Target::Session(meta.id.clone()),
+            enabled: true,
+        });
+    }
+    rows
+}
+
+use TextKey::*;
+const SETTINGS: &[(SettingsTab, TextKey, &[TextKey])] = &[
+    (
+        SettingsTab::Providers,
+        TabProviders,
+        &[
+            SavedProfiles,
+            DisplayName,
+            ModelLabel,
+            ApiBaseUrlLabel,
+            ApiKeyLabel,
+            TestConnection,
+            MaxStepsLabel,
+            ContextWindowLabel,
+            AutoCompactPctLabel,
+            ProviderHeadersLabel,
+            McpServersLabel,
+        ],
+    ),
+    (
+        SettingsTab::Appearance,
+        TabAppearance,
+        &[ThemePaletteSection, LanguageSection, FontSizeSection],
+    ),
+    (
+        SettingsTab::Tools,
+        TabTools,
+        &[
+            ComputerUseLabel,
+            ToolsPermissionsTitle,
+            ToolsSubagentDepthTitle,
+        ],
+    ),
+    (SettingsTab::Editor, TabEditor, &[EditorCommandLabel]),
+    (SettingsTab::Shortcuts, TabShortcuts, &[ShortcutsTitle]),
+];
+
+fn selected(rows: &[Row], active: Option<&Target>) -> Option<usize> {
+    rows.iter()
+        .position(|r| r.enabled && Some(&r.target) == active)
+        .or_else(|| rows.iter().position(|r| r.enabled))
+}
+pub(crate) fn current(state: &WorkbenchState) -> Option<Target> {
+    let rows = rows(state);
+    selected(&rows, state.selection.as_ref()).map(|i| rows[i].target.clone())
+}
+pub(crate) fn step(state: &mut WorkbenchState, delta: isize, scroll: &ScrollHandle) {
+    let list = rows(state);
+    let Some(mut i) = selected(&list, state.selection.as_ref()) else {
+        return;
+    };
+    loop {
+        i = (i as isize + delta).rem_euclid(list.len() as isize) as usize;
+        if list[i].enabled {
+            break;
+        }
+    }
+    state.selection = Some(list[i].target.clone());
+    let headers = 1 + list[..=i]
+        .windows(2)
+        .filter(|pair| pair[0].section != pair[1].section)
+        .count();
+    scroll.scroll_to_item(i + headers);
+}
+
+type CloseHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+type Handler = Rc<dyn Fn(Target, &mut Window, &mut App)>;
+pub(crate) struct SearchModalActions {
+    pub close: Option<CloseHandler>,
+    pub activate: Handler,
+    pub highlight: Handler,
+}
+
+pub(crate) fn render(
     workbench: &WorkbenchState,
     search_input: Entity<InputState>,
+    scroll: &ScrollHandle,
     actions: SearchModalActions,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let actions = Rc::new(actions);
     let locale = workbench.locale;
-    let query = &workbench.search_query;
-    let sessions: Vec<SessionMeta> = workbench
-        .filter_sessions(query)
-        .into_iter()
-        .take(6)
-        .cloned()
-        .collect();
-    let commands: Vec<CommandItem> =
-        WorkbenchState::filter_commands_for_locale(locale, query, workbench.worktree_available);
-
+    let list = rows(workbench);
+    let active = selected(&list, workbench.selection.as_ref());
     let mut body = div()
         .id("search-modal-list")
         .flex()
         .flex_col()
         .gap(px(4.0))
         .max_h(px(360.0))
-        .overflow_y_scroll();
-
-    if !commands.is_empty() {
-        body = body.child(section_label(
-            "commands",
-            t(locale, TextKey::CommandsSection),
-            tokens,
-        ));
-        for cmd in commands {
-            let actions_ref = actions.clone();
-            let action = cmd.action;
-            let hover_bg = tokens.hover;
-            body = body.child(
-                div()
-                    .id(SharedString::from(format!("palette-cmd-{:?}", cmd.action)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .h(px(32.0))
-                    .px(px(10.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .cursor_pointer()
-                    .when_enabled(cmd.enabled, hover_bg)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(Icons::command(
-                                13.0,
-                                if cmd.enabled {
-                                    tokens.text_secondary
-                                } else {
-                                    tokens.text_muted
-                                },
-                            ))
-                            .child(
-                                Label::new(cmd.label)
-                                    .id(SharedString::from(format!(
-                                        "palette-cmd-label-{:?}",
-                                        cmd.action
-                                    )))
-                                    .text_size(px(TEXT_UI_PX))
-                                    .text_color(if cmd.enabled {
-                                        tokens.text_primary
-                                    } else {
-                                        tokens.text_muted
-                                    }),
-                            ),
-                    )
-                    .children((!cmd.shortcut.is_empty()).then(|| {
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(tokens.surface_deep)
-                            .border_1()
-                            .border_color(tokens.border)
-                            .child(
-                                Label::new(cmd.shortcut)
-                                    .id(SharedString::from(format!(
-                                        "palette-cmd-key-{:?}",
-                                        cmd.action
-                                    )))
-                                    .text_size(px(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted),
-                            )
-                    }))
-                    .on_click(move |_, window, cx| {
-                        if cmd.enabled
-                            && let Some(cb) = &actions_ref.run_command
-                        {
-                            cb(action, window, cx);
-                        }
-                    }),
-            );
-        }
-    }
-
-    if !workbench.file_hits.is_empty() {
-        body = body.child(section_label(
-            "files",
-            t(locale, TextKey::FilesSection),
-            tokens,
-        ));
-        for (idx, hit) in workbench.file_hits.iter().enumerate() {
-            let actions_ref = actions.clone();
-            let open_path = hit.clone();
-            let hover_bg = tokens.hover;
-            // Split the row so the basename stays readable and the directory fades behind it.
-            let (dir, name) = match hit.rfind('/') {
-                Some(at) => (&hit[..at], &hit[at + 1..]),
-                None => ("", hit.as_str()),
-            };
-            body = body.child(
-                div()
-                    .id(SharedString::from(format!("palette-file-{idx}")))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .h(px(32.0))
-                    .px(px(10.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .hover(move |s| s.bg(hover_bg))
-                    .cursor_pointer()
-                    .child(Icons::file(13.0, tokens.text_secondary))
-                    .child(
-                        div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                            Label::new(SharedString::from(name.to_string()))
-                                .id(SharedString::from(format!("palette-file-name-{idx}")))
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_size(px(TEXT_UI_PX))
-                                .text_color(tokens.text_primary),
-                        ),
-                    )
-                    .children((!dir.is_empty()).then(|| {
-                        Label::new(SharedString::from(dir.to_string()))
-                            .id(SharedString::from(format!("palette-file-dir-{idx}")))
-                            .whitespace_nowrap()
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.text_muted)
-                    }))
-                    .on_click(move |_, window, cx| {
-                        if let Some(cb) = &actions_ref.preview_file {
-                            cb(open_path.clone(), window, cx);
-                        }
-                    }),
-            );
-        }
-    }
-
-    if !sessions.is_empty() {
-        body = body.child(section_label(
-            "conversations",
-            t(locale, TextKey::ConversationsSection),
-            tokens,
-        ));
-        for meta in sessions {
-            let actions_ref = actions.clone();
-            let session_id = meta.id.clone();
-            let is_active = workbench.active_session_id.as_ref() == Some(&meta.id);
-            let hover_bg = tokens.hover;
-            let row_bg = if is_active {
-                tokens.active
-            } else {
-                tokens.surface
-            };
-            body = body.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "palette-session-{}",
-                        meta.id.as_str()
-                    )))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .h(px(34.0))
-                    .px(px(10.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(row_bg)
-                    .hover(move |s| s.bg(hover_bg))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(if meta.worktree_branch.is_some() {
-                                Icons::branch(13.0, tokens.text_secondary)
-                            } else {
-                                Icons::file(13.0, tokens.text_muted)
-                            })
-                            .child(
-                                div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                                    Label::new(SharedString::from(
-                                        i18n::session_title(locale, &meta.title).to_string(),
-                                    ))
-                                    .id(SharedString::from(format!(
-                                        "palette-session-title-{}",
-                                        meta.id.as_str()
-                                    )))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .text_size(px(TEXT_UI_PX))
-                                    .text_color(tokens.text_primary),
-                                ),
-                            ),
-                    )
-                    .children(meta.worktree_branch.as_deref().map(|branch| {
-                        Label::new(SharedString::from(branch.to_string()))
-                            .id(SharedString::from(format!(
-                                "palette-session-branch-{}",
-                                meta.id.as_str()
-                            )))
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.text_muted)
-                    }))
-                    .children(meta.parent_session_id.is_some().then(|| {
-                        Label::new(t(locale, TextKey::WorkerBadge))
-                            .id(SharedString::from(format!(
-                                "palette-session-worker-{}",
-                                meta.id.as_str()
-                            )))
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.accent)
-                    }))
-                    .children(meta.archived.then(|| {
-                        Label::new(t(locale, TextKey::ArchivedBadge))
-                            .id(SharedString::from(format!(
-                                "palette-session-archived-{}",
-                                meta.id.as_str()
-                            )))
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.status_idle)
-                    }))
-                    .on_click(move |_, window, cx| {
-                        if let Some(cb) = &actions_ref.select_session {
-                            cb(session_id.clone(), window, cx);
-                        }
-                    }),
-            );
-        }
-    }
-
-    if body_is_empty(locale, workbench, query) {
+        .overflow_y_scroll()
+        .track_scroll(scroll);
+    let mut last = None;
+    if list.is_empty() {
         body = body.child(
-            div().px(px(10.0)).py(px(18.0)).child(
-                Label::new(t(locale, TextKey::NoMatchingResults))
-                    .id("search-empty-label")
-                    .text_size(px(TEXT_SMALL_PX))
-                    .text_color(tokens.text_muted),
-            ),
+            div()
+                .p(px(12.))
+                .text_color(tokens.text_muted)
+                .child(t(locale, TextKey::NoMatchingResults)),
         );
     }
-
+    for (index, row) in list.into_iter().enumerate() {
+        if last != Some(row.section) {
+            body = body.child(section_label(index, t(locale, row.section), tokens));
+            last = Some(row.section);
+        }
+        let fg = if row.enabled {
+            tokens.text_primary
+        } else {
+            tokens.text_muted
+        };
+        let icon = match row.target {
+            Target::Command(_) => Icons::command(13., fg),
+            Target::Setting(..) => Icons::settings(13., fg),
+            Target::File(_) => Icons::file(13., fg),
+            Target::Session(_) => Icons::folder(13., fg),
+        };
+        let mut item = div()
+            .id(("search-result", index))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .h(px(32.))
+            .px(px(10.))
+            .rounded(px(ITEM_RADIUS))
+            .text_color(fg)
+            .text_size(px(TEXT_UI_PX))
+            .child(icon)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(row.title),
+            )
+            .child(
+                div()
+                    .max_w(px(210.))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted)
+                    .child(row.detail),
+            );
+        if active == Some(index) {
+            item = item.bg(tokens.tile_deep);
+        }
+        if row.enabled {
+            let activate = actions.activate.clone();
+            let highlight = actions.highlight.clone();
+            let hover = row.target.clone();
+            item = item
+                .cursor_pointer()
+                .on_mouse_move(move |_, window, cx| highlight(hover.clone(), window, cx))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    activate(row.target.clone(), window, cx)
+                });
+        } else {
+            item = item.opacity(0.5)
+        }
+        body = body.child(item);
+    }
     let close_scrim = actions.close.clone();
     let close_btn = actions.close.clone();
 
@@ -371,18 +322,14 @@ pub fn render(
                                 }),
                         ),
                 )
-                .child(body),
+                .child(body)
+                .with_animation("palette-in", crate::motion::surface_in(), |el, p| {
+                    el.opacity(p).mt(px(-8. * (1. - p)))
+                }),
         )
 }
 
-fn body_is_empty(locale: Locale, workbench: &WorkbenchState, query: &str) -> bool {
-    workbench.file_hits.is_empty()
-        && workbench.filter_sessions(query).is_empty()
-        && WorkbenchState::filter_commands_for_locale(locale, query, workbench.worktree_available)
-            .is_empty()
-}
-
-fn section_label(key: &'static str, title: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
+fn section_label(key: usize, title: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
     div().px(px(10.0)).pt(px(6.0)).pb(px(2.0)).child(
         Label::new(title)
             .id(SharedString::from(format!("search-sec-{key}")))
@@ -391,16 +338,46 @@ fn section_label(key: &'static str, title: &'static str, tokens: &ThemeTokens) -
     )
 }
 
-trait EnabledHoverExt: Sized {
-    fn when_enabled(self, enabled: bool, hover_bg: gpui_kit::Hsla) -> Self;
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{bridge::BridgeEvent, state::CommandAction};
 
-impl EnabledHoverExt for gpui_kit::Stateful<gpui_kit::Div> {
-    fn when_enabled(self, enabled: bool, hover_bg: gpui_kit::Hsla) -> Self {
-        if enabled {
-            self.hover(move |style| style.bg(hover_bg))
-        } else {
-            self.opacity(0.45)
-        }
+    #[test]
+    fn palette_selection_tracks_visible_localized_rows_and_rejects_late_files() {
+        let mut state = WorkbenchState::new("project", "model");
+        state.locale = Locale::ZhCn;
+        state.toggle_search();
+        state.set_search_query("设置");
+        assert_eq!(
+            current(&state),
+            Some(Target::Command(CommandAction::OpenSettings))
+        );
+        let old = state.search_revision;
+        state.set_search_query("MCP");
+        assert_eq!(
+            current(&state),
+            Some(Target::Setting(SettingsTab::Providers, McpServersLabel))
+        );
+        state.set_search_query("navigator");
+        let response = |revision, root: &str| BridgeEvent::SearchResults {
+            workspace: root.into(),
+            revision,
+            files: vec!["navigator.rs".into(), "navigator.md".into()],
+        };
+        state.apply_bridge_event(response(old, "project"));
+        state.apply_bridge_event(response(state.search_revision, "elsewhere"));
+        assert_eq!(current(&state), None);
+        state.apply_bridge_event(response(state.search_revision, "project"));
+        assert_eq!(current(&state), Some(Target::File("navigator.rs".into())));
+        let scroll = ScrollHandle::default();
+        step(&mut state, -1, &scroll);
+        assert_eq!(current(&state), Some(Target::File("navigator.md".into())));
+        step(&mut state, 1, &scroll);
+        assert_eq!(current(&state), Some(Target::File("navigator.rs".into())));
+        state.close_search();
+        state.toggle_search();
+        state.apply_bridge_event(response(old, "project"));
+        assert!(state.file_hits.is_empty());
     }
 }

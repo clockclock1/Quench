@@ -94,11 +94,130 @@ pub fn lerp(from: f32, to: f32, progress: f32) -> f32 {
     from + (to - from) * p
 }
 
+/// Repeating low-contrast pulse, fully opaque with reduced motion.
+pub(crate) fn pulse() -> Animation {
+    Animation::new(Duration::from_millis(1100))
+        .repeat_synced()
+        .with_easing(|p| 0.72 + 0.28 * (p * std::f32::consts::TAU).cos())
+}
+
+/// Allocated widths with a minimum usable chat column. Overlays do not consume
+/// space and are used only where even a single dock cannot fit.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Layout {
+    pub left: f32,
+    pub right: f32,
+    pub overlay: bool,
+    pub width: f32,
+}
+impl Layout {
+    pub fn fit(width: f32, left: f32, right: f32) -> Self {
+        let room = (width - 444.).max(0.);
+        let mut left = left.min(width);
+        let mut right = right.min(width);
+        if left > 0. && right > 0. && room < 540. {
+            left = 0.;
+        }
+        let overlay = (right > 0. && room < 300.) || (left > 0. && room < 240.);
+        if !overlay {
+            right = right.min((room - if left > 0. { 240. } else { 0. }).max(0.));
+            left = left.min((room - right).max(0.));
+        }
+        Self {
+            left,
+            right,
+            overlay,
+            width,
+        }
+    }
+    pub fn center(self) -> f32 {
+        if self.overlay {
+            self.width / 2.
+        } else {
+            (self.width + self.left - self.right) / 2.
+        }
+    }
+    pub fn column(self) -> f32 {
+        if self.overlay {
+            self.width
+        } else {
+            self.width - self.left - self.right
+        }
+    }
+}
+
+/// The panel stays mounted until its allocation reaches zero. Reversing a
+/// toggle starts at the current allocation, even before the last frame.
+#[derive(Default)]
+pub(crate) struct Dock {
+    pub width: f32,
+    target: f32,
+    from: f32,
+    start: Option<std::time::Instant>,
+}
+impl Dock {
+    pub fn sample(&mut self, target: f32, now: std::time::Instant, snap: bool) -> f32 {
+        if snap || (target != self.target && target > 0. && self.target > 0.) {
+            self.width = target;
+            self.start = None;
+        } else if self.target != target {
+            self.start = Some(now);
+            self.from = self.width;
+        }
+        self.target = target;
+        if let Some(start) = self.start {
+            let ms = if target > 0. { NORMAL_MS } else { FAST_MS };
+            let t = now.duration_since(start).as_secs_f32() * 1000. / ms as f32;
+            if t >= 1. {
+                self.width = target;
+                self.start = None;
+            } else {
+                self.width = lerp(
+                    self.from,
+                    target,
+                    if target > 0. {
+                        ease_out()(t)
+                    } else {
+                        ease_in()(t)
+                    },
+                );
+            }
+        }
+        self.width
+    }
+    pub fn moving(&self) -> bool {
+        self.start.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         FAST_MS, NORMAL_MS, SLOW_MS, SURFACE_ENTER_SCALE, ease_in, ease_out, fade, lerp, scoped_id,
     };
+
+    #[test]
+    fn docks_preserve_the_chat_column_and_reverse_without_a_jump() {
+        use std::time::{Duration, Instant};
+        for width in [640., 750., 850., 985., 1080., 1320.] {
+            let layout = super::Layout::fit(width, 274., 360.);
+            assert!(layout.column() >= 444.);
+            assert_eq!(layout.overlay, width < 744.);
+            assert_eq!(layout.left == 0., width < 984.);
+        }
+        let now = Instant::now();
+        let mut dock = super::Dock::default();
+        assert_eq!(dock.sample(274., now, false), 0.);
+        let half = now + Duration::from_millis(NORMAL_MS / 2);
+        let partial = dock.sample(274., half, false);
+        assert!(partial > 0. && partial < 274.);
+        assert_eq!(dock.sample(0., half, false), partial);
+        let end = half + Duration::from_millis(FAST_MS);
+        assert_eq!(dock.sample(0., end, false), 0.);
+        assert!(!dock.moving());
+        assert_eq!(dock.sample(274., end, true), 274.);
+        assert!(!dock.moving());
+    }
 
     #[test]
     fn motion_helpers_follow_the_reference_curves() {

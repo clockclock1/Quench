@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -30,13 +31,14 @@ use gpui_kit::{
     Action, App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle,
     Focusable as _, InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate,
     KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
-    Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
-    Unbind, WeakEntity, Window, WindowOptions, actions, div, px,
+    Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Unbind,
+    WeakEntity, Window, WindowOptions, actions, div, px,
 };
 
 use crate::bridge::{BridgeCommand, BridgeEvent, TokioAgentBridge};
 use crate::i18n::{self, LanguageSetting, TextKey, t};
 use crate::icons::Icons;
+use crate::state::PaletteTarget as Target;
 use crate::state::{
     CommandAction, ComposerCompletion, NoticeLevel, SettingsTab, UiThemeMode, WorkDrawerTab,
     WorkbenchEffect, WorkbenchState, apply_at_mention, extract_at_mention, group_timeline_blocks,
@@ -49,7 +51,7 @@ use crate::theme::{
 use crate::views::composer::{ComposerActions, ComposerIntent, ComposerProps};
 use crate::views::context_popover::ContextPopoverActions;
 use crate::views::plans_panel::PlansPanelActions;
-use crate::views::search_modal::SearchModalActions;
+use crate::views::search_modal::{self, SearchModalActions};
 use crate::views::settings::{SettingsActions, SettingsInputs};
 use crate::views::shortcuts_overlay::ShortcutsOverlayActions;
 use crate::views::sidebar::SidebarActions;
@@ -127,19 +129,6 @@ fn window_parent_hwnd(window: &Window) -> Option<isize> {
 /// Top edge of the embedded browser page inside the drawer, below the tab strip and address bar.
 const BROWSER_PANEL_TOP_PX: f32 = 116.0;
 
-/// Width actually available to the conversation column: the viewport minus the
-/// sidebar and the work drawer when they are open.
-fn composer_column_width(window: &Window, workbench: &WorkbenchState) -> Pixels {
-    let mut width = window.viewport_size().width;
-    if !workbench.sidebar_collapsed {
-        width -= px(workbench.sidebar_width);
-    }
-    if workbench.drawer_open {
-        width -= px(workbench.drawer_width);
-    }
-    width
-}
-
 /// `true` when a successful call of `tool_name` may have changed files inside the workspace, which
 /// invalidates the worktree diff the drawer is showing.
 fn tool_may_change_workspace_files(tool_name: &str) -> bool {
@@ -187,16 +176,6 @@ pub(crate) fn clipboard_image_mime(format: gpui_kit::ImageFormat) -> &'static st
     }
 }
 
-/// Whether a picked file should be attached to the model as an image.
-fn is_image_path(path: &std::path::Path) -> bool {
-    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
-        return false;
-    };
-    let extension = extension.to_ascii_lowercase();
-    crate::attachments::IMAGE_EXTENSIONS
-        .iter()
-        .any(|candidate| *candidate == extension)
-}
 /// A bridge call appended one row to the active timeline.
 const APPENDED: WorkbenchEffect = WorkbenchEffect {
     repaint: true,
@@ -348,6 +327,7 @@ fn callback(
 /// Which pane boundary is currently being drag-resized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResizePane {
+    Reading,
     Sidebar,
     Drawer,
 }
@@ -370,6 +350,12 @@ pub struct QuenchApp {
     rename_input: Entity<InputState>,
     /// `Ctrl+K` Search & Command Palette input.
     search_input: Entity<InputState>,
+    layout: crate::motion::Layout,
+    left_dock: crate::motion::Dock,
+    right_dock: crate::motion::Dock,
+    palette_scroll: gpui_kit::ScrollHandle,
+    lookup_task: Option<Task<()>>,
+    settings_focus: crate::views::settings::SettingsFocus,
     /// Sidebar session filter input.
     filter_input: Entity<InputState>,
     /// Provider-profile fields bound by the settings panel.
@@ -409,6 +395,12 @@ pub struct QuenchApp {
     pending_placeholder_sync: bool,
     /// Images the user attached to the composer with a paste, not sent yet.
     pending_images: Vec<String>,
+    image_drafts: std::collections::HashMap<SessionId, Vec<String>>,
+    draft_owner: Option<SessionId>,
+    sync_draft: bool,
+    session_epoch: u64,
+    switching: Option<SessionId>,
+    loading: bool,
     pending_worktree_msg_sync: bool,
     /// Plan body waiting for the freshly created session to open, so it can become its first
     /// user message (the `Execute` action of the plan panel).
@@ -514,29 +506,27 @@ impl QuenchApp {
                 InputEvent::Change => {
                     let query = state.read(cx).value().to_string();
                     this.workbench.set_search_query(query);
-                    // Search the active session's workspace, which is the root the drawer preview
-                    // resolves against. Walking the primary workspace instead would list files an
-                    // isolated worktree session cannot open.
+                    this.palette_scroll.set_offset(Default::default());
                     let root = this.workbench.active_workspace_path();
-                    this.workbench.refresh_file_hits(&root);
+                    this.lookup_task = this.workbench.refresh_file_hits(&root).map(|command| {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(120))
+                                .await;
+                            let _ = this.update(cx, |app, cx| {
+                                if app.workbench.search_open {
+                                    app.dispatch(command, cx);
+                                }
+                            });
+                        })
+                    });
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
-                    let query = this.workbench.search_query.clone();
-                    if let Some(cmd) =
-                        WorkbenchState::filter_commands(&query, this.workbench.worktree_available)
-                            .into_iter()
-                            .find(|c| c.enabled)
+                    if this.workbench.search_open
+                        && let Some(target) = search_modal::current(&this.workbench)
                     {
-                        this.run_command_action(cmd.action, window, cx);
-                    } else if let Some(id) = this
-                        .workbench
-                        .filter_sessions(&query)
-                        .first()
-                        .map(|m| m.id.clone())
-                    {
-                        this.workbench.close_search();
-                        this.select_session(id, cx);
+                        this.activate_result(target, window, cx);
                     }
                 }
                 InputEvent::Focus | InputEvent::Blur => {}
@@ -552,6 +542,12 @@ impl QuenchApp {
             reason_input,
             rename_input,
             search_input,
+            layout: Default::default(),
+            left_dock: Default::default(),
+            right_dock: Default::default(),
+            palette_scroll: Default::default(),
+            lookup_task: None,
+            settings_focus: Default::default(),
             filter_input,
             settings_inputs,
             commit_message_input,
@@ -572,6 +568,12 @@ impl QuenchApp {
             placeholder_hint: 0,
             pending_worktree_msg_sync: false,
             pending_images: Vec::new(),
+            image_drafts: Default::default(),
+            draft_owner: None,
+            sync_draft: false,
+            session_epoch: 0,
+            switching: None,
+            loading: false,
             pending_plan_prompt: None,
             dragging_pane: None,
         };
@@ -712,6 +714,73 @@ impl QuenchApp {
 
     /// Reduces one bridge event into the workbench and keeps the scroller in step.
     pub fn apply_bridge_event(&mut self, event: BridgeEvent, cx: &mut Context<Self>) {
+        match event {
+            BridgeEvent::AttachmentsReady {
+                session_id,
+                files,
+                images,
+                rejected,
+            } => {
+                if self.workbench.active_session_id.as_ref() != Some(&session_id) {
+                    return;
+                }
+                self.workbench.attach_files(files);
+                let rejected =
+                    rejected || self.pending_images.len() + images.len() > MAX_PENDING_IMAGES;
+                if !images.is_empty() && !self.active_profile_accepts_images() {
+                    self.notify_error(TextKey::AttachImageUnsupported, cx);
+                } else {
+                    self.pending_images.extend(
+                        images
+                            .into_iter()
+                            .take(MAX_PENDING_IMAGES.saturating_sub(self.pending_images.len())),
+                    );
+                }
+                if rejected {
+                    self.notify_error(TextKey::AttachmentRejected, cx);
+                }
+                cx.notify();
+                return;
+            }
+            BridgeEvent::TurnForked {
+                source,
+                session_id,
+                action,
+                prompt,
+                images,
+            } => {
+                use crate::bridge::TurnAction;
+                if self.workbench.active_session_id.as_ref() != Some(&source) {
+                    return;
+                }
+                // The bridge opened the new runtime before emitting TurnForked.
+                let _ = self.workbench.select_session(&session_id);
+                self.sync_draft_owner();
+                self.sync_scroller(WorkbenchEffect::RESET, cx);
+                if action != TurnAction::Branch {
+                    if !images.is_empty() && !self.active_profile_accepts_images() {
+                        self.workbench.save_draft_text(&session_id, prompt);
+                        self.notify_error(TextKey::AttachImageUnsupported, cx);
+                    } else {
+                        self.pending_images = images;
+                        if action == TurnAction::Regenerate {
+                            self.submit_or_queue(prompt, cx);
+                        } else {
+                            self.workbench.save_draft_text(&session_id, prompt);
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            BridgeEvent::Error { ref session_id, .. }
+                if self.switching.as_ref() == session_id.as_ref() =>
+            {
+                self.switching = None;
+                self.loading = false;
+            }
+            _ => {}
+        }
         let loaded = matches!(&event, BridgeEvent::SessionsLoaded { .. });
         let created = matches!(&event, BridgeEvent::SessionCreated { .. });
         // The id of the session this event opened, so a plan waiting to be executed is only handed
@@ -744,7 +813,12 @@ impl QuenchApp {
             .workbench
             .active_state()
             .is_some_and(|state| state.is_busy());
+        if opened.is_some() && opened == self.switching {
+            self.switching = None;
+            self.loading = false;
+        }
         let effect = self.workbench.apply_bridge_event(event);
+        self.sync_draft_owner();
         if was_busy
             && !self
                 .workbench
@@ -913,8 +987,19 @@ impl QuenchApp {
 
     fn submit_or_queue(&mut self, text: String, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
+        let unsupported = !self.pending_images.is_empty() && !self.active_profile_accepts_images();
+        if unsupported || self.workbench.active_state().is_none() {
+            if let Some(id) = self.workbench.active_session_id.clone() {
+                self.workbench.save_draft_text(&id, text);
+                self.sync_draft = true;
+            }
+            if unsupported {
+                self.notify_error(TextKey::AttachImageUnsupported, cx);
+            }
+            return;
+        }
         let images = std::mem::take(&mut self.pending_images);
-        if text.is_empty() && images.is_empty() {
+        if text.is_empty() && images.is_empty() && self.workbench.active_attachments().is_empty() {
             return;
         }
         // A new prompt dismisses any composer popover the user left open, so the conversation is
@@ -926,13 +1011,10 @@ impl QuenchApp {
             .active_state()
             .is_some_and(|state| state.is_busy());
         if busy {
-            // Queued prompts replay through the kernel exactly like typed ones, but the queue
-            // only stores text, so images stay attached to the composer for the next send.
-            self.pending_images = images;
             let attachments = self.workbench.active_attachments().to_vec();
             if self
                 .workbench
-                .enqueue_prompt(text.clone(), attachments)
+                .enqueue_with_images(text, attachments, images)
                 .is_some()
             {
                 self.workbench.clear_active_attachments();
@@ -940,10 +1022,7 @@ impl QuenchApp {
             cx.notify();
             return;
         }
-        if let Some(command) = self
-            .workbench
-            .submit_user_message_with_images(&text, images)
-        {
+        if let Some(command) = self.workbench.submit_composer(&text, images) {
             self.dispatch(command, cx);
             self.sync_scroller(APPENDED, cx);
         }
@@ -1015,51 +1094,44 @@ impl QuenchApp {
 
     /// Opens a file dialog and attaches every picked image.
     pub(crate) fn attach_image_from_dialog(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+        self.pick_attachments(true, cx);
+    }
+
+    fn stage_paths(&mut self, paths: Vec<PathBuf>, images_only: bool, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.workbench.active_session_id.clone() {
+            self.dispatch(
+                BridgeCommand::PrepareAttachments {
+                    session_id,
+                    workspace: self.workbench.active_workspace_path(),
+                    paths,
+                    images_only,
+                },
+                cx,
+            );
+        }
+    }
+
+    fn pick_attachments(&mut self, images_only: bool, cx: &mut Context<Self>) {
+        let label = if images_only {
+            TextKey::AttachImageTitle
+        } else {
+            TextKey::AttachFilesTip
+        };
+        let owner = self.workbench.active_session_id.clone();
+        let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(
-                crate::i18n::t(
-                    self.workbench.locale,
-                    crate::i18n::TextKey::AttachImageTitle,
-                )
-                .into(),
-            ),
+            prompt: Some(t(self.workbench.locale, label).into()),
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else {
-                return;
-            };
-            let mut urls = Vec::new();
-            for path in paths {
-                let extension = path
-                    .extension()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or("png")
-                    .to_string();
-                let read = tokio::task::spawn_blocking({
-                    let path = path.clone();
-                    move || std::fs::read(&path)
-                })
-                .await;
-                let Ok(Ok(bytes)) = read else {
-                    continue;
-                };
-                let mime = crate::attachments::mime_for_extension(&extension);
-                if let Some(url) = crate::attachments::encode_image_data_url(mime, &bytes) {
-                    urls.push(url);
-                }
+            if let Ok(Ok(Some(paths))) = picked.await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.workbench.active_session_id == owner {
+                        app.stage_paths(paths, images_only, cx)
+                    }
+                });
             }
-            if urls.is_empty() {
-                return;
-            }
-            let _ = this.update(cx, |app, cx| {
-                for url in urls {
-                    app.attach_image(url, cx);
-                }
-                cx.notify();
-            });
         })
         .detach();
     }
@@ -1117,69 +1189,8 @@ impl QuenchApp {
     }
 
     /// Opens the native file picker and stages the chosen files on the composer.
-    fn attach_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = t(self.workbench.locale, TextKey::AttachFilesTip);
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(SharedString::from(prompt)),
-        });
-
-        cx.spawn_in(window, async move |this, cx| {
-            let picked = match receiver.await {
-                Ok(Ok(Some(paths))) => paths,
-                Ok(Ok(None)) => Vec::new(),
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "file picker failed");
-                    Vec::new()
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "file picker was dropped");
-                    Vec::new()
-                }
-            };
-            if picked.is_empty() {
-                return;
-            }
-            let _ = this.update_in(cx, |app, _window, cx| {
-                let workspace = app.workbench.active_workspace_path();
-                let mut staged = Vec::new();
-                for path in picked {
-                    // An image is attached to the model rather than named as a text file: the
-                    // provider receives it inline, and naming it too would only burn context.
-                    if is_image_path(&path) {
-                        match std::fs::read(&path) {
-                            Ok(bytes) => {
-                                let mime = crate::attachments::mime_for_extension(
-                                    path.extension()
-                                        .and_then(|value| value.to_str())
-                                        .unwrap_or("png"),
-                                );
-                                match crate::attachments::encode_image_data_url(mime, &bytes) {
-                                    Some(url) => app.attach_image(url, cx),
-                                    None => app.notify_error(TextKey::AttachImageFailed, cx),
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(%error, "could not read image");
-                                app.notify_error(TextKey::AttachImageFailed, cx);
-                            }
-                        }
-                        continue;
-                    }
-                    staged.push(match path.strip_prefix(&workspace) {
-                        Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
-                        Err(_) => path.to_string_lossy().to_string(),
-                    });
-                }
-                if !staged.is_empty() {
-                    app.workbench.attach_files(staged);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    fn attach_files(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_attachments(false, cx);
     }
 
     /// Detaches one staged attachment chip from the composer.
@@ -1224,30 +1235,31 @@ impl QuenchApp {
 
     /// Cancels the running turn and immediately sends queued prompt `id`.
     fn send_queued_now(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(item) = self.workbench.take_queued_prompt_for_send(id) else {
+        if !self.workbench.prioritize_queued_prompt(id) {
             return;
-        };
+        }
         if let Some(command) = self.workbench.cancel_current_turn() {
             self.dispatch(command, cx);
-        }
-        let mut text = item.text;
-        if !item.attachments.is_empty() {
-            text = crate::state::format_prompt_with_attachments(&text, &item.attachments);
-        }
-        if text.trim().is_empty() {
-            return;
-        }
-        self.workbench.record_history(&text);
-        if let Some(command) = self.workbench.submit_user_message(&text) {
-            self.dispatch(command, cx);
-            self.sync_scroller(APPENDED, cx);
+        } else if self.workbench.active_state().is_some_and(|s| !s.is_busy()) {
+            self.run_next_queued(cx);
         }
         cx.notify();
     }
 
     /// Pops queued prompt `id` back into the composer, restoring its attachments.
     fn edit_queued(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .workbench
+            .active_queued_prompts()
+            .iter()
+            .find(|p| p.id == id)
+            .is_some_and(|p| p.images.len() + self.pending_images.len() > MAX_PENDING_IMAGES)
+        {
+            self.notify_error(TextKey::AttachmentRejected, cx);
+            return;
+        }
         if let Some(item) = self.workbench.take_queued_prompt_for_edit(id) {
+            self.pending_images.extend(item.images);
             let text = item.text;
             self.workbench.close_all_composer_popovers();
             self.textarea.update(cx, |state, cx| {
@@ -1265,17 +1277,24 @@ impl QuenchApp {
         let Some(session_id) = self.workbench.active_session_id.clone() else {
             return;
         };
+        if self
+            .workbench
+            .active_queued_prompts()
+            .first()
+            .is_some_and(|item| !item.images.is_empty())
+            && !self.active_profile_accepts_images()
+        {
+            self.notify_error(TextKey::AttachImageUnsupported, cx);
+            return;
+        }
         let Some(item) = self.workbench.pop_next_queued_prompt(&session_id) else {
             return;
         };
-        let mut text = item.text;
-        if !item.attachments.is_empty() {
-            text = crate::state::format_prompt_with_attachments(&text, &item.attachments);
-        }
-        if text.trim().is_empty() {
-            return;
-        }
-        if let Some(command) = self.workbench.submit_user_message(&text) {
+        let text = crate::state::format_prompt_with_attachments(&item.text, &item.attachments);
+        if let Some(command) = self
+            .workbench
+            .submit_user_message_with_images(&text, item.images)
+        {
             self.dispatch(command, cx);
             self.sync_scroller(APPENDED, cx);
         }
@@ -1285,6 +1304,12 @@ impl QuenchApp {
     /// The floating composer capsule callbacks.
     fn composer_actions(&self, weak: WeakEntity<Self>) -> ComposerActions {
         ComposerActions {
+            drop_paths: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |paths, cx| {
+                    let _ = weak.update(cx, |app, cx| app.stage_paths(paths, false, cx));
+                }
+            })),
             primary: Some(callback(weak.clone(), |app, window, cx| {
                 app.primary_action(window, cx)
             })),
@@ -1445,6 +1470,7 @@ impl QuenchApp {
 
     /// Toggles the `Ctrl+K` Search & Command Palette modal and focuses its input when opened.
     fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_scroll.set_offset(Default::default());
         self.workbench.toggle_search();
         if self.workbench.search_open {
             self.search_input.update(cx, |state, cx| {
@@ -1482,6 +1508,37 @@ impl QuenchApp {
             });
         })
         .detach();
+    }
+
+    fn activate_result(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.close_search();
+        match target {
+            Target::Command(action) => self.run_command_action(action, window, cx),
+            Target::File(path) => {
+                self.workbench.open_drawer(WorkDrawerTab::Files);
+                self.open_preview(&path, cx);
+            }
+            Target::Session(id) => self.select_session(id, cx),
+            Target::Setting(tab, key) => {
+                self.set_settings_tab(tab, cx);
+                self.toggle_settings(window, cx);
+                self.settings_focus.reveal(key, window, cx);
+                let revision = self.workbench.search_revision;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1800))
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.workbench.search_revision == revision {
+                            app.settings_focus.key = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
     }
 
     /// Runs a command chosen from the `Ctrl+K` Command Palette.
@@ -1653,6 +1710,23 @@ impl QuenchApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.workbench.search_open
+            && self
+                .search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            && !event.keystroke.modifiers.modified()
+        {
+            let delta = match event.keystroke.key.as_str() {
+                "up" => -1,
+                "down" => 1,
+                _ => return false,
+            };
+            search_modal::step(&mut self.workbench, delta, &self.palette_scroll);
+            cx.notify();
+            return true;
+        }
         if !self.textarea.read(cx).focus_handle(cx).is_focused(window) {
             return false;
         }
@@ -1951,6 +2025,7 @@ impl QuenchApp {
 
     /// Switches the active Settings modal section tab.
     fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.settings_focus = Default::default();
         self.workbench.set_settings_tab(tab);
         cx.notify();
     }
@@ -2022,13 +2097,84 @@ impl QuenchApp {
 
     /// Toggles the sidebar.
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.workbench.toggle_sidebar();
+        if self.layout.left == 0. && !self.workbench.sidebar_collapsed && self.workbench.drawer_open
+        {
+            self.workbench.close_drawer();
+        } else {
+            self.workbench.toggle_sidebar();
+            if !self.workbench.sidebar_collapsed && self.layout.width < 984. {
+                self.workbench.close_drawer();
+            }
+        }
         cx.notify();
+    }
+
+    fn persist_layout(&mut self, cx: &mut Context<Self>) {
+        let settings = &self.workbench.settings;
+        self.dispatch(
+            BridgeCommand::SaveLayout {
+                reading_width: settings.reading_width,
+                collapsed_projects: settings.collapsed_projects.clone(),
+                project_order: settings.project_order.clone(),
+            },
+            cx,
+        );
+    }
+
+    fn sync_draft_owner(&mut self) {
+        if self.draft_owner == self.workbench.active_session_id {
+            return;
+        }
+        if let Some(old) = self.draft_owner.take()
+            && !self.pending_images.is_empty()
+            && self.workbench.session_meta(&old).is_some()
+        {
+            self.image_drafts
+                .insert(old, std::mem::take(&mut self.pending_images));
+        }
+        self.draft_owner = self.workbench.active_session_id.clone();
+        self.pending_images = self
+            .draft_owner
+            .as_ref()
+            .and_then(|id| self.image_drafts.remove(id))
+            .unwrap_or_default();
+        self.workbench.clear_mentions();
+        self.workbench.close_all_composer_popovers();
+        self.workbench.close_session_menu();
+        self.workbench.close_search();
+        self.sync_draft = true;
+        self.session_epoch = self.session_epoch.wrapping_add(1);
+        self.loading = false;
+        self.switching = None;
     }
 
     /// Switches the visible session and resumes its runtime.
     fn select_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
         if let Some(command) = self.workbench.select_session(&session_id) {
+            self.sync_draft_owner();
+            if let Some(cached) = self.workbench.active_state() {
+                // A reopened transcript would discard live deltas or a pending approval.
+                let running = cached.is_busy();
+                self.sync_scroller(WorkbenchEffect::RESET, cx);
+                if !running {
+                    self.dispatch(command, cx);
+                }
+                cx.notify();
+                return;
+            }
+            self.switching = Some(session_id.clone());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.switching.as_ref() == Some(&session_id) {
+                        app.loading = true;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
             self.dispatch(command, cx);
         }
         self.sync_scroller(WorkbenchEffect::RESET, cx);
@@ -2231,8 +2377,8 @@ impl QuenchApp {
         let size = window.bounds().size;
         let width = f32::from(size.width);
         let height = f32::from(size.height);
-        let panel = self.workbench.drawer_width;
-        if width <= panel {
+        let panel = self.layout.right;
+        if panel < 1. || width < panel {
             return;
         }
         // Below the title bar and the drawer header (tab row + padding).
@@ -2255,6 +2401,8 @@ impl QuenchApp {
         let Some(state) = self.workbench.active_state_mut() else {
             return;
         };
+        self.scroller
+            .update(cx, |scroller, cx| scroller.remeasure(cx));
         match key {
             TimelineToggleKey::Tool(call_id) => {
                 if state.tool_card(&call_id).is_some() {
@@ -2444,6 +2592,7 @@ impl QuenchApp {
 
     /// Flips the settings overlay, reloading the fields whenever it opens.
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_focus = Default::default();
         self.workbench.toggle_settings();
         if self.workbench.settings_open {
             self.load_settings_fields(window, cx);
@@ -2772,6 +2921,28 @@ impl QuenchApp {
 
         let hover_weak = weak.clone();
         SidebarActions {
+            project: std::rc::Rc::new({
+                let weak = weak.clone();
+                move |target, source, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if let Some(source) = source {
+                            if !app.workbench.reorder_project(&source, &target) {
+                                return;
+                            }
+                        } else {
+                            let folded = &mut app.workbench.settings.collapsed_projects;
+                            if let Some(i) = folded.iter().position(|p| p == &target) {
+                                folded.remove(i);
+                            } else {
+                                folded.push(target);
+                            }
+                        }
+                        app.workbench.close_session_menu();
+                        app.persist_layout(cx);
+                        cx.notify();
+                    });
+                }
+            }),
             create_normal: plain(weak.clone(), |app, _window, cx| {
                 let workspace = app.workbench.active_base_workspace_path();
                 app.create_session(workspace, false, cx);
@@ -2860,6 +3031,11 @@ impl QuenchApp {
     /// The settings overlay callbacks.
     fn settings_actions(&self, weak: WeakEntity<Self>) -> SettingsActions {
         SettingsActions {
+            focus: self.settings_focus.clone(),
+            toggle_advanced: Some(callback(weak.clone(), |app, _, cx| {
+                app.settings_focus.advanced = !app.settings_focus.advanced;
+                cx.notify();
+            })),
             close: Some(callback(weak.clone(), |app, window, cx| {
                 app.toggle_settings(window, cx);
             })),
@@ -3071,39 +3247,29 @@ impl QuenchApp {
         if !self.workbench.search_open {
             return None;
         }
-        let close_h = weak.clone();
-        let select_h = weak.clone();
-        let cmd_h = weak.clone();
-        let preview_h = weak;
+        let close = callback(weak.clone(), |app, _, cx| {
+            app.workbench.close_search();
+            cx.notify();
+        });
+        let select = weak.clone();
         Some(
-            crate::views::search_modal::render(
+            search_modal::render(
                 &self.workbench,
                 self.search_input.clone(),
+                &self.palette_scroll,
                 SearchModalActions {
-                    close: Some(std::rc::Rc::new(move |_, cx| {
-                        let _ = close_h.update(cx, |app, cx| {
-                            app.workbench.close_search();
-                            cx.notify();
+                    close: Some(close),
+                    activate: std::rc::Rc::new(move |target, w, cx| {
+                        let _ = select.update(cx, |app, cx| app.activate_result(target, w, cx));
+                    }),
+                    highlight: std::rc::Rc::new(move |target, _, cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            if app.workbench.selection.as_ref() != Some(&target) {
+                                app.workbench.selection = Some(target);
+                                cx.notify();
+                            }
                         });
-                    })),
-                    select_session: Some(std::rc::Rc::new(move |id, _, cx| {
-                        let _ = select_h.update(cx, |app, cx| {
-                            app.workbench.close_search();
-                            app.select_session(id, cx);
-                        });
-                    })),
-                    run_command: Some(std::rc::Rc::new(move |action, window, cx| {
-                        let _ = cmd_h.update(cx, |app, cx| {
-                            app.run_command_action(action, window, cx);
-                        });
-                    })),
-                    preview_file: Some(std::rc::Rc::new(move |path, _, cx| {
-                        let _ = preview_h.update(cx, |app, cx| {
-                            app.workbench.close_search();
-                            app.workbench.open_drawer(WorkDrawerTab::Files);
-                            app.open_preview(&path, cx);
-                        });
-                    })),
+                    }),
                 },
                 tokens,
             )
@@ -3224,7 +3390,7 @@ impl QuenchApp {
         weak: WeakEntity<Self>,
         tokens: &ThemeTokens,
     ) -> Option<gpui_kit::AnyElement> {
-        if !self.workbench.drawer_open {
+        if self.right_dock.width <= 0. {
             return None;
         }
         let worktree_view = self.workbench.active_meta().and_then(|meta| {
@@ -3257,7 +3423,11 @@ impl QuenchApp {
         Some(
             crate::views::worktree_drawer::render(
                 self.workbench.locale,
-                self.workbench.drawer_width,
+                if self.layout.right > 0. {
+                    self.layout.right
+                } else {
+                    self.workbench.drawer_width
+                },
                 self.workbench.drawer_tab,
                 self.workbench.worktree_available,
                 worktree_view,
@@ -3284,6 +3454,20 @@ enum DrainOutcome {
 
 impl Render for QuenchApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.sync_draft {
+            self.sync_draft = false;
+            let text = self
+                .draft_owner
+                .as_ref()
+                .map(|id| self.workbench.draft_text_for(id).to_owned())
+                .unwrap_or_default();
+            self.textarea.update(cx, |input, cx| {
+                input.set_value(text, window, cx);
+                if !self.workbench.settings_open && !self.workbench.search_open {
+                    input.focus(window, cx);
+                }
+            });
+        }
         if self.pending_placeholder_sync {
             self.pending_placeholder_sync = false;
             self.sync_input_placeholders(window, cx);
@@ -3295,6 +3479,29 @@ impl Render for QuenchApp {
             }
         }
         self.sync_browser_visibility(cx);
+        let width = f32::from(window.viewport_size().width);
+        let layout = crate::motion::Layout::fit(
+            width,
+            if self.workbench.sidebar_collapsed {
+                0.
+            } else {
+                self.workbench.sidebar_width
+            },
+            if self.workbench.drawer_open {
+                self.workbench.drawer_width
+            } else {
+                0.
+            },
+        );
+        let instant =
+            cx.reduce_motion() || self.dragging_pane.is_some() || self.layout.width != width;
+        self.layout = layout;
+        let now = std::time::Instant::now();
+        let left = self.left_dock.sample(layout.left, now, instant);
+        let right = self.right_dock.sample(layout.right, now, instant);
+        if self.left_dock.moving() || self.right_dock.moving() {
+            window.request_animation_frame();
+        }
         self.sync_browser_bounds(window, cx);
         if self.pending_settings_sync && self.workbench.settings_open {
             self.pending_settings_sync = false;
@@ -3313,7 +3520,15 @@ impl Render for QuenchApp {
         }
 
         let gpui_theme = cx.theme().clone();
-        let tokens = ThemeTokens::for_mode(self.workbench.theme_mode);
+        let mut tokens = ThemeTokens::for_mode(self.workbench.theme_mode);
+        tokens.reading_width = self
+            .workbench
+            .settings
+            .reading_width
+            .map(f32::from)
+            .unwrap_or(crate::theme::CONTENT_MAX_WIDTH)
+            .clamp(480., 1400.);
+        tokens.column_width = layout.column();
         let weak = cx.weak_entity();
 
         let active_state = self.workbench.active_state();
@@ -3345,7 +3560,7 @@ impl Render for QuenchApp {
             .map(|state| state.items.clone())
             .unwrap_or_default();
         let pending = active_state.and_then(|state| state.pending_approval.clone());
-        let sidebar_visible = !self.workbench.sidebar_collapsed;
+        let sidebar_visible = left > 0.;
         let is_empty_welcome = items.is_empty() && pending.is_none();
 
         let locale = self.workbench.locale;
@@ -3376,8 +3591,8 @@ impl Render for QuenchApp {
                 locale,
                 &session_title,
                 !is_empty_welcome,
-                self.workbench.sidebar_collapsed,
-                self.workbench.sidebar_width,
+                !sidebar_visible,
+                left,
                 self.workbench.drawer_open,
                 branch.as_deref(),
                 worktree_diff_counts,
@@ -3442,8 +3657,7 @@ impl Render for QuenchApp {
                     context_ratio,
                     retrying: retry_text,
                     completion_dismissed: self.workbench.completion_dismissed,
-                    compact_toolbar: composer_column_width(window, &self.workbench)
-                        < px(COMPOSER_COMPACT_WIDTH),
+                    compact_toolbar: layout.column() < COMPOSER_COMPACT_WIDTH,
                 },
                 actions,
                 &tokens,
@@ -3459,7 +3673,11 @@ impl Render for QuenchApp {
                 self.filter_input.clone(),
                 actions,
                 &tokens,
-                self.workbench.sidebar_epoch,
+                if layout.left > 0. {
+                    layout.left
+                } else {
+                    self.workbench.sidebar_width
+                },
             )
         });
 
@@ -3571,6 +3789,7 @@ impl Render for QuenchApp {
                 .child(chips)
                 .into_any_element()
         } else {
+            let turn_h = weak.clone();
             let toggle_card_handle = weak.clone();
             let toggle_group_handle = weak.clone();
             let copy_code_handle = weak.clone();
@@ -3583,6 +3802,23 @@ impl Render for QuenchApp {
                 self.workbench.copied_code_key.clone(),
                 self.workbench.expanded_activity_groups.clone(),
                 self.workbench.collapsed_activity_groups.clone(),
+                busy,
+                move |turn, action, cx| {
+                    let _ = turn_h.update(cx, |app, cx| {
+                        if let Some(session_id) = app.workbench.active_session_id.clone()
+                            && app.workbench.active_state().is_some_and(|s| !s.is_busy())
+                        {
+                            app.dispatch(
+                                BridgeCommand::ForkTurn {
+                                    session_id,
+                                    turn,
+                                    action,
+                                },
+                                cx,
+                            );
+                        }
+                    });
+                },
                 move |index: usize, _window: &mut Window, cx: &mut App| {
                     let _ = toggle_card_handle.update(cx, |app, cx| {
                         let key = app
@@ -3609,7 +3845,11 @@ impl Render for QuenchApp {
                             .map(|s| group_timeline_blocks(&s.items).len())
                             .unwrap_or(0);
                         app.scroller.update(cx, |scroller, cx| {
-                            scroller.reset(wanted, cx);
+                            if scroller.item_count() == wanted {
+                                scroller.remeasure(cx);
+                            } else {
+                                scroller.reset(wanted, cx);
+                            }
                         });
                         cx.notify();
                     });
@@ -3676,7 +3916,12 @@ impl Render for QuenchApp {
                         .flex_1()
                         .min_h(px(0.0))
                         .w_full()
-                        .child(timeline),
+                        .child(timeline)
+                        .with_animation(
+                            crate::motion::scoped_id("chat-in", self.session_epoch),
+                            crate::motion::surface_in(),
+                            |el, p| el.opacity(p),
+                        ),
                 )
                 .children(approval)
                 .children(todo_strip)
@@ -3684,7 +3929,36 @@ impl Render for QuenchApp {
                 .into_any_element()
         };
 
-        let sidebar_resize_handle = sidebar_visible.then(|| {
+        let mut sidebar = sidebar.map(|rail| {
+            let shell = div()
+                .flex_none()
+                .w(px(left))
+                .h_full()
+                .overflow_hidden()
+                .bg(tokens.sidebar)
+                .child(rail);
+            if layout.overlay {
+                shell.absolute().left_0().top_0().occlude()
+            } else {
+                shell
+            }
+        });
+        let worktree_panel = worktree_panel.map(|panel| {
+            let shell = div()
+                .flex_none()
+                .w(px(right))
+                .h_full()
+                .overflow_hidden()
+                .bg(tokens.surface)
+                .opacity((right / layout.right.max(1.)).clamp(0., 1.))
+                .child(panel);
+            if layout.overlay {
+                shell.absolute().right_0().top_0().occlude()
+            } else {
+                shell
+            }
+        });
+        let sidebar_resize_handle = (sidebar_visible && !layout.overlay).then(|| {
             let drag_h = weak.clone();
             let hover_bar = tokens.accent.opacity(0.35);
             div()
@@ -3703,7 +3977,7 @@ impl Render for QuenchApp {
                 })
         });
 
-        let drawer_resize_handle = worktree_panel.is_some().then(|| {
+        let drawer_resize_handle = (worktree_panel.is_some() && !layout.overlay).then(|| {
             let drag_h = weak.clone();
             let hover_bar = tokens.accent.opacity(0.35);
             div()
@@ -3722,13 +3996,40 @@ impl Render for QuenchApp {
                 })
         });
 
+        let mut handles = Vec::new();
+        if layout.column() > 490. && !layout.overlay && !is_empty_welcome {
+            let reach = (layout.column().min(tokens.reading_width) * 0.5 - 6.).max(0.);
+            for (idx, x) in [layout.center() - reach, layout.center() + reach]
+                .into_iter()
+                .enumerate()
+            {
+                let drag = weak.clone();
+                let tint = tokens.accent.opacity(0.35);
+                handles.push(
+                    div()
+                        .id(("reading-width", idx))
+                        .absolute()
+                        .left(px(x - 3.))
+                        .top_0()
+                        .w(px(6.))
+                        .h_full()
+                        .cursor_col_resize()
+                        .hover(move |s| s.bg(tint))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = drag
+                                .update(cx, |app, _| app.dragging_pane = Some(ResizePane::Reading));
+                        }),
+                );
+            }
+        }
         let body_row = div()
+            .relative()
             .flex()
             .flex_row()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .children(sidebar)
+            .children(if layout.overlay { None } else { sidebar.take() })
             .children(sidebar_resize_handle)
             .child(
                 div()
@@ -3741,6 +4042,8 @@ impl Render for QuenchApp {
                     .child(main_area),
             )
             .children(drawer_resize_handle)
+            .children(handles)
+            .children(sidebar)
             .children(worktree_panel);
 
         let cancel_h = weak.clone();
@@ -3779,6 +4082,13 @@ impl Render for QuenchApp {
                     };
                     let x = f32::from(event.position.x);
                     match pane {
+                        ResizePane::Reading => {
+                            let desired = ((x - app.layout.center()).abs() * 2. + 12.)
+                                .clamp(480., app.layout.column().clamp(480., 1400.));
+                            app.workbench.settings.reading_width = Some(desired.round() as u16);
+                            app.scroller
+                                .update(cx, |scroller, cx| scroller.remeasure(cx));
+                        }
                         ResizePane::Sidebar => app.workbench.set_sidebar_width(x),
                         ResizePane::Drawer => {
                             let win_w = f32::from(window.viewport_size().width);
@@ -3789,8 +4099,10 @@ impl Render for QuenchApp {
                 });
             })
             .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _window, cx| {
-                let _ = up_h.update(cx, |app, _| {
-                    app.dragging_pane = None;
+                let _ = up_h.update(cx, |app, cx| {
+                    if matches!(app.dragging_pane.take(), Some(ResizePane::Reading)) {
+                        app.persist_layout(cx);
+                    }
                 });
             })
             .on_action(move |_: &CancelTurn, _window, cx| {
@@ -3835,6 +4147,19 @@ impl Render for QuenchApp {
             .text_color(tokens.text_primary)
             .child(top_bar)
             .child(body_row)
+            .children(self.loading.then(|| {
+                use gpui_kit::AnimationExt as _;
+                div()
+                    .absolute()
+                    .top(px(crate::theme::TOP_BAR_HEIGHT))
+                    .left(px(left))
+                    .right(px(right))
+                    .h(px(2.))
+                    .bg(tokens.accent)
+                    .with_animation("session-loading", crate::motion::pulse(), |el, p| {
+                        el.opacity(p)
+                    })
+            }))
             .children(context_popover)
             .children(plans_panel)
             .children(search_modal)
