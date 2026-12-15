@@ -17,9 +17,11 @@ use gpui_kit::{
     ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use quench_core::{
-    AppSettings, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_STEPS,
-    ModeDefinition, ModeSource, PluginSource, ProviderKind, ProviderProfile, ReleaseInfo,
-    RemoteProbeResult, ScheduledTask, StorageStats, ToolPermission, WebUiStatus,
+    AgentMode, AppSettings, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_MAX_STEPS, ModeDefinition, ModeSource, ModelTuningConfig, PluginSource, ProviderKind,
+    ProviderProfile, ProviderTlsConfig, ReleaseInfo, RemoteProbeResult, ScheduledTask,
+    StorageStats, ThinkingLevel, ToolPermission, TurnPermissionCeiling, WebSearchBackend,
+    WebUiStatus,
 };
 
 use crate::bridge::{PluginSummary, SkillSummary};
@@ -30,14 +32,16 @@ use crate::i18n::{
 };
 use crate::icons::Icons;
 use crate::shortcuts::{SHORTCUT_GROUPS, effective_keystroke, pretty_keystroke, shortcuts_in};
-use crate::state::{ConnectionTestState, SettingsTab, UiThemeMode};
+use crate::state::{
+    ConnectionTestState, SettingsGroup, SettingsTab, UiThemeMode, matching_settings_tabs,
+};
 use crate::theme::{
     CARD_RADIUS, FontScale, ITEM_RADIUS, PILL_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX,
-    ThemeTokens,
+    TOP_BAR_HEIGHT, ThemeTokens,
 };
 
-/// Width of the settings rail (clean 216px icon+label navigation column).
-pub const SETTINGS_NAV_WIDTH: f32 = 216.0;
+/// Width of the settings rail (clean 240px grouped studio navigation column).
+pub const SETTINGS_NAV_WIDTH: f32 = 240.0;
 /// Height of one settings rail row.
 pub const SETTINGS_ROW_HEIGHT: f32 = 34.0;
 /// Interior padding of the settings content column.
@@ -74,6 +78,8 @@ pub struct ExtendedSettingsView<'a> {
     pub latest_release: Option<&'a ReleaseInfo>,
     pub update_check_error: Option<&'a str>,
     pub checking_updates: bool,
+    pub settings_search: &'a str,
+    pub provider_editor_open: bool,
 }
 
 /// Input entities bound by the Settings modal.
@@ -158,6 +164,44 @@ pub struct SettingsInputs {
     pub remote_port: Entity<InputState>,
     /// Command id of the shortcut currently being recorded, if any.
     pub recording_shortcut: Option<String>,
+    /// Global settings search filter input.
+    pub settings_search: Entity<InputState>,
+    /// Per-provider max output tokens tuning field.
+    pub tuning_max_output: Entity<InputState>,
+    /// Per-provider temperature tuning field.
+    pub tuning_temperature: Entity<InputState>,
+    /// Per-provider custom CA certificate PEM path.
+    pub tls_ca_cert: Entity<InputState>,
+    /// Per-provider mTLS client PEM bundle path.
+    pub tls_client_pem: Entity<InputState>,
+    /// Per-provider mTLS PKCS#12 path.
+    pub tls_client_pfx: Entity<InputState>,
+    /// New vendor account vendor slug (`openai`, `anthropic`, ...).
+    pub vendor_name: Entity<InputState>,
+    /// New vendor account display label/email.
+    pub vendor_label: Entity<InputState>,
+    /// New vendor account OAuth/access token (masked).
+    pub vendor_token: Entity<InputState>,
+    /// Web search backend endpoint URL or API key.
+    pub web_search_arg: Entity<InputState>,
+    /// Max directly activated tools when tool budget is enabled.
+    pub tool_budget_max: Entity<InputState>,
+    /// Dedicated image generation model name.
+    pub image_gen_model: Entity<InputState>,
+    /// Dedicated image generation output size.
+    pub image_gen_size: Entity<InputState>,
+    /// Dedicated image generation quality preset.
+    pub image_gen_quality: Entity<InputState>,
+    /// Remote speech-to-text model name.
+    pub voice_stt_model: Entity<InputState>,
+    /// Voice language hint (`zh`, `en`, ...).
+    pub voice_language: Entity<InputState>,
+    /// Local whisper-cli binary path.
+    pub voice_local_bin: Entity<InputState>,
+    /// Local whisper gguf/bin model file path.
+    pub voice_local_model: Entity<InputState>,
+    /// External path grant directory input.
+    pub external_grant_path: Entity<InputState>,
 }
 
 impl SettingsInputs {
@@ -268,7 +312,191 @@ impl SettingsInputs {
             remote_user: cx.new(|cx| InputState::new(window, cx).placeholder("ubuntu")),
             remote_port: cx.new(|cx| InputState::new(window, cx).placeholder("22")),
             recording_shortcut: None,
+            settings_search: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Search settings...")),
+            tuning_max_output: cx.new(|cx| InputState::new(window, cx).placeholder("8192")),
+            tuning_temperature: cx.new(|cx| InputState::new(window, cx).placeholder("0.7")),
+            tls_ca_cert: cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/ca.pem")),
+            tls_client_pem: cx
+                .new(|cx| InputState::new(window, cx).placeholder("/path/to/client.pem")),
+            tls_client_pfx: cx
+                .new(|cx| InputState::new(window, cx).placeholder("/path/to/client.p12")),
+            vendor_name: cx.new(|cx| InputState::new(window, cx).placeholder("openai / anthropic")),
+            vendor_label: cx.new(|cx| InputState::new(window, cx).placeholder("Work account")),
+            vendor_token: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("Token")
+            }),
+            web_search_arg: cx
+                .new(|cx| InputState::new(window, cx).placeholder("https://... or API key")),
+            tool_budget_max: cx.new(|cx| InputState::new(window, cx).placeholder("18")),
+            image_gen_model: cx.new(|cx| InputState::new(window, cx).placeholder("gpt-image-1")),
+            image_gen_size: cx.new(|cx| InputState::new(window, cx).placeholder("1024x1024")),
+            image_gen_quality: cx
+                .new(|cx| InputState::new(window, cx).placeholder("standard / hd")),
+            voice_stt_model: cx.new(|cx| InputState::new(window, cx).placeholder("whisper-1")),
+            voice_language: cx.new(|cx| InputState::new(window, cx).placeholder("zh / en")),
+            voice_local_bin: cx.new(|cx| InputState::new(window, cx).placeholder("whisper-cli")),
+            voice_local_model: cx
+                .new(|cx| InputState::new(window, cx).placeholder("ggml-base.bin")),
+            external_grant_path: cx
+                .new(|cx| InputState::new(window, cx).placeholder("D:/shared-lib")),
         }
+    }
+
+    /// Populates the Studio inputs (TLS, tuning, AI capabilities) from `settings` and `profile_id`.
+    pub fn load_studio(
+        &self,
+        settings: &AppSettings,
+        profile_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let tuning = profile_id
+            .and_then(|id| settings.provider_tuning.get(id))
+            .cloned()
+            .unwrap_or_default();
+        set(
+            &self.tuning_max_output,
+            &tuning
+                .max_output_tokens
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.tuning_temperature,
+            &tuning
+                .temperature
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_default(),
+            window,
+            cx,
+        );
+        let tls = profile_id
+            .and_then(|id| settings.provider_tls.get(id))
+            .cloned()
+            .unwrap_or_default();
+        set(&self.tls_ca_cert, &tls.ca_cert_path, window, cx);
+        set(
+            &self.tls_client_pem,
+            &tls.client_identity_pem_path,
+            window,
+            cx,
+        );
+        set(&self.tls_client_pfx, &tls.client_pfx_path, window, cx);
+
+        let ws_arg = match &settings.web_search_backend {
+            WebSearchBackend::DuckDuckGo => String::new(),
+            WebSearchBackend::Searxng { base_url } => base_url.clone(),
+            WebSearchBackend::Tavily { api_key } | WebSearchBackend::Brave { api_key } => {
+                api_key.clone()
+            }
+        };
+        set(&self.web_search_arg, &ws_arg, window, cx);
+        set(
+            &self.tool_budget_max,
+            &settings.tool_budget.max_direct_tools.to_string(),
+            window,
+            cx,
+        );
+        set(&self.image_gen_model, &settings.image_gen.model, window, cx);
+        set(&self.image_gen_size, &settings.image_gen.size, window, cx);
+        set(
+            &self.image_gen_quality,
+            &settings.image_gen.quality,
+            window,
+            cx,
+        );
+        set(&self.voice_stt_model, &settings.voice.stt_model, window, cx);
+        set(&self.voice_language, &settings.voice.language, window, cx);
+        set(
+            &self.voice_local_bin,
+            &settings.voice.local_whisper_bin,
+            window,
+            cx,
+        );
+        set(
+            &self.voice_local_model,
+            &settings.voice.local_model_path,
+            window,
+            cx,
+        );
+    }
+
+    /// Reads per-provider TLS & tuning inputs into `settings` for `profile_id`.
+    pub fn apply_provider_studio(&self, settings: &mut AppSettings, profile_id: &str, cx: &App) {
+        let tuning = ModelTuningConfig {
+            max_output_tokens: read(&self.tuning_max_output, cx).trim().parse::<u32>().ok(),
+            temperature: read(&self.tuning_temperature, cx)
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .map(|v| v.clamp(0.0, 2.0)),
+            default_thinking: settings
+                .provider_tuning
+                .get(profile_id)
+                .and_then(|t| t.default_thinking),
+        };
+        if tuning.max_output_tokens.is_some()
+            || tuning.temperature.is_some()
+            || tuning.default_thinking.is_some()
+        {
+            settings
+                .provider_tuning
+                .insert(profile_id.to_string(), tuning);
+        } else {
+            settings.provider_tuning.remove(profile_id);
+        }
+
+        let tls = ProviderTlsConfig {
+            ca_cert_path: read(&self.tls_ca_cert, cx).trim().to_string(),
+            client_identity_pem_path: read(&self.tls_client_pem, cx).trim().to_string(),
+            client_pfx_path: read(&self.tls_client_pfx, cx).trim().to_string(),
+        };
+        if !tls.ca_cert_path.is_empty()
+            || !tls.client_identity_pem_path.is_empty()
+            || !tls.client_pfx_path.is_empty()
+        {
+            settings.provider_tls.insert(profile_id.to_string(), tls);
+        } else {
+            settings.provider_tls.remove(profile_id);
+        }
+    }
+
+    /// Reads AI & Capabilities tab inputs into `settings`.
+    pub fn apply_ai_studio(&self, settings: &mut AppSettings, cx: &App) {
+        let arg = read(&self.web_search_arg, cx).trim().to_string();
+        settings.web_search_backend = match &settings.web_search_backend {
+            WebSearchBackend::DuckDuckGo => WebSearchBackend::DuckDuckGo,
+            WebSearchBackend::Searxng { .. } => WebSearchBackend::Searxng { base_url: arg },
+            WebSearchBackend::Tavily { .. } => WebSearchBackend::Tavily { api_key: arg },
+            WebSearchBackend::Brave { .. } => WebSearchBackend::Brave { api_key: arg },
+        };
+        if let Ok(max_tools) = read(&self.tool_budget_max, cx).trim().parse::<usize>()
+            && max_tools >= 4
+        {
+            settings.tool_budget.max_direct_tools = max_tools;
+        }
+        let img_model = read(&self.image_gen_model, cx).trim().to_string();
+        if !img_model.is_empty() {
+            settings.image_gen.model = img_model;
+        }
+        let img_size = read(&self.image_gen_size, cx).trim().to_string();
+        if !img_size.is_empty() {
+            settings.image_gen.size = img_size;
+        }
+        settings.image_gen.quality = read(&self.image_gen_quality, cx).trim().to_string();
+
+        let stt = read(&self.voice_stt_model, cx).trim().to_string();
+        if !stt.is_empty() {
+            settings.voice.stt_model = stt;
+        }
+        settings.voice.language = read(&self.voice_language, cx).trim().to_string();
+        settings.voice.local_whisper_bin = read(&self.voice_local_bin, cx).trim().to_string();
+        settings.voice.local_model_path = read(&self.voice_local_model, cx).trim().to_string();
     }
 
     /// Fills every field from `profile` and global `editor_command`; the key field is (re-)masked.
@@ -401,6 +629,11 @@ type DepthHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 type ProviderKindHandler = Rc<dyn Fn(ProviderKind, &mut Window, &mut App)>;
 type ShortcutHandler = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
 type ShortcutRecordHandler = Rc<dyn Fn(&'static str, Option<String>, &mut Window, &mut App)>;
+type MoveProfileHandler = Rc<dyn Fn(String, isize, &mut Window, &mut App)>;
+type CapabilityHandler = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
+type AgentModeHandler = Rc<dyn Fn(AgentMode, &mut Window, &mut App)>;
+type ThinkingLevelHandler = Rc<dyn Fn(ThinkingLevel, &mut Window, &mut App)>;
+type CeilingHandler = Rc<dyn Fn(TurnPermissionCeiling, &mut Window, &mut App)>;
 
 /// Scroll target for a setting reached through the command palette.
 #[derive(Clone, Default)]
@@ -564,6 +797,44 @@ pub struct SettingsActions {
     pub record_shortcut: Option<ShortcutHandler>,
     /// Stores (or with `None` clears) the recorded keystroke of one shortcut command.
     pub set_shortcut: Option<ShortcutRecordHandler>,
+    /// Toggles the provider profile editor card in Providers Studio.
+    pub toggle_provider_editor: Option<Handler>,
+    /// Sets the given profile id as the active default profile immediately.
+    pub activate_profile_id: Option<ProfileHandler>,
+    /// Reorders a profile by `(profile_id, delta)`.
+    pub move_profile: Option<MoveProfileHandler>,
+    /// Deletes a profile by id directly from the service card.
+    pub delete_profile_by_id: Option<ProfileHandler>,
+    /// Toggles a capability flag (`vision` / `tools` / `reasoning`) on the edited profile.
+    pub toggle_profile_capability: Option<CapabilityHandler>,
+    /// Adds a new vendor account from the Vendor Accounts form.
+    pub add_vendor_account: Option<Handler>,
+    /// Removes a vendor account by id.
+    pub remove_vendor_account: Option<ProfileHandler>,
+    /// Sets the default AgentMode persisted in settings.
+    pub set_default_agent_mode: Option<AgentModeHandler>,
+    /// Sets the default ThinkingLevel persisted in settings.
+    pub set_default_thinking_level: Option<ThinkingLevelHandler>,
+    /// Switches the active WebSearchBackend variant (`duckduckgo` / `searxng` / `tavily` / `brave`).
+    pub select_web_search_backend: Option<ProfileHandler>,
+    /// Toggles dynamic tool budget policy.
+    pub toggle_tool_budget: Option<BoolHandler>,
+    /// Toggles local whisper-cli preference.
+    pub toggle_local_whisper: Option<BoolHandler>,
+    /// Saves AI & Capabilities form fields (web search arg, tool budget, image gen, voice).
+    pub save_ai_settings: Option<Handler>,
+    /// Toggles close-to-tray behavior.
+    pub set_close_to_tray: Option<BoolHandler>,
+    /// Toggles keep-awake while busy.
+    pub set_keep_awake: Option<BoolHandler>,
+    /// Sets global turn permission ceiling.
+    pub set_turn_ceiling: Option<CeilingHandler>,
+    /// Appends an external path grant from the Tools tab form.
+    pub add_external_grant: Option<Handler>,
+    /// Removes an external path grant by string path.
+    pub remove_external_grant: Option<ProfileHandler>,
+    /// Opens the session import flow from Settings → Import.
+    pub open_import_dialog: Option<Handler>,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -597,6 +868,8 @@ fn tab_icon(tab: SettingsTab, size: f32, color: Hsla) -> gpui_kit::component::Ic
         SettingsTab::Editor => Icons::square_terminal(size, color),
         SettingsTab::Shortcuts => Icons::command(size, color),
         SettingsTab::Tools => Icons::settings_2(size, color),
+        SettingsTab::Ai => Icons::zap(size, color),
+        SettingsTab::Import => Icons::download(size, color),
     }
 }
 
@@ -615,6 +888,17 @@ fn tab_label(locale: Locale, tab: SettingsTab) -> &'static str {
         SettingsTab::Editor => t(locale, TextKey::TabEditor),
         SettingsTab::Shortcuts => t(locale, TextKey::TabShortcuts),
         SettingsTab::Tools => t(locale, TextKey::TabTools),
+        SettingsTab::Ai => t(locale, TextKey::TabAi),
+        SettingsTab::Import => t(locale, TextKey::ImportSession),
+    }
+}
+
+fn group_label(locale: Locale, group: SettingsGroup) -> &'static str {
+    match group {
+        SettingsGroup::Preferences => t(locale, TextKey::SettingsGroupPreferences),
+        SettingsGroup::Agent => t(locale, TextKey::SettingsGroupAgent),
+        SettingsGroup::Workspace => t(locale, TextKey::SettingsGroupWorkspace),
+        SettingsGroup::System => t(locale, TextKey::SettingsGroupSystem),
     }
 }
 
@@ -682,81 +966,90 @@ pub fn render(
         t(locale, TextKey::Settings)
     };
 
-    let nav_tabs = [
-        SettingsTab::Providers,
-        SettingsTab::Mcp,
-        SettingsTab::Skills,
-        SettingsTab::Subagents,
-        SettingsTab::Projects,
-        SettingsTab::Plugins,
-        SettingsTab::Modes,
-        SettingsTab::Network,
-        SettingsTab::Automation,
-        SettingsTab::Appearance,
-        SettingsTab::Editor,
-        SettingsTab::Shortcuts,
-        SettingsTab::Tools,
-    ];
+    let matched_tabs = matching_settings_tabs(extended.settings_search, locale);
     let mut nav = div()
+        .id("settings-nav-scroll")
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(14.0))
         .w_full()
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_y_scroll()
         .px(px(10.0))
-        .pb(px(12.0));
-    for tab in nav_tabs {
-        let selected = tab == active_tab;
-        let actions_ref = actions.clone();
-        let tab_bg = if selected {
-            tokens.tile_deep
-        } else {
-            tokens.sidebar
-        };
-        let hover_bg = if selected {
-            tokens.tile_deep
-        } else {
-            tokens.tile_hover
-        };
-        let tab_fg = if selected {
-            tokens.text_primary
-        } else {
-            tokens.text_secondary
-        };
-        let icon_fg = if selected {
-            tokens.text_primary
-        } else {
-            tokens.text_muted
-        };
-        nav = nav.child(
-            div()
-                .id(SharedString::from(format!("settings-tab-{:?}", tab)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .w_full()
-                .h(px(SETTINGS_ROW_HEIGHT))
+        .pb(px(16.0));
+    for group in SettingsGroup::ALL {
+        let group_tabs: Vec<SettingsTab> = matched_tabs
+            .iter()
+            .copied()
+            .filter(|tab| tab.group() == group)
+            .collect();
+        if group_tabs.is_empty() {
+            continue;
+        }
+        let mut section = div().flex().flex_col().gap(px(2.0)).w_full().child(
+            Label::new(group_label(locale, group))
+                .id(SharedString::from(format!("settings-grp-{group:?}")))
                 .px(px(12.0))
-                .rounded(px(10.0))
-                .bg(tab_bg)
-                .hover(move |s| s.bg(hover_bg))
-                .cursor_pointer()
-                .on_click(move |_, window, cx| {
-                    if let Some(action) = &actions_ref.select_tab {
-                        action(tab, window, cx);
-                    }
-                })
-                .child(tab_icon(tab, 15.0, icon_fg))
-                .child(
-                    Label::new(tab_label(locale, tab))
-                        .id(SharedString::from(format!("settings-tab-lbl-{tab:?}")))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_size(px(TEXT_UI_PX))
-                        .text_color(tab_fg),
-                ),
+                .pb(px(4.0))
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(tokens.text_muted),
         );
+        for tab in group_tabs {
+            let selected = tab == active_tab;
+            let actions_ref = actions.clone();
+            let tab_bg = if selected {
+                tokens.tile_deep
+            } else {
+                tokens.sidebar
+            };
+            let hover_bg = if selected {
+                tokens.tile_deep
+            } else {
+                tokens.tile_hover
+            };
+            let tab_fg = if selected {
+                tokens.text_primary
+            } else {
+                tokens.text_secondary
+            };
+            let icon_fg = if selected {
+                tokens.text_primary
+            } else {
+                tokens.text_muted
+            };
+            section = section.child(
+                div()
+                    .id(SharedString::from(format!("settings-tab-{:?}", tab)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .w_full()
+                    .h(px(SETTINGS_ROW_HEIGHT))
+                    .px(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(tab_bg)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        if let Some(action) = &actions_ref.select_tab {
+                            action(tab, window, cx);
+                        }
+                    })
+                    .child(tab_icon(tab, 15.0, icon_fg))
+                    .child(
+                        Label::new(tab_label(locale, tab))
+                            .id(SharedString::from(format!("settings-tab-lbl-{tab:?}")))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(TEXT_UI_PX))
+                            .text_color(tab_fg),
+                    ),
+            );
+        }
+        nav = nav.child(section);
     }
 
     let section_title = if onboarding && active_tab == SettingsTab::Providers {
@@ -772,6 +1065,7 @@ pub fn render(
             settings,
             editing_profile_id,
             onboarding,
+            extended.provider_editor_open,
             fetching_models,
             fetched_models_error,
             context_window_tokens,
@@ -857,10 +1151,20 @@ pub fn render(
             language_setting,
             font_scale,
             show_thinking,
+            settings.close_to_tray,
+            settings.keep_awake,
             &actions,
             tokens,
         )
         .into_any_element(),
+        SettingsTab::Ai => {
+            crate::views::settings_studio::render_ai_tab(locale, settings, inputs, &actions, tokens)
+                .into_any_element()
+        }
+        SettingsTab::Import => {
+            crate::views::settings_studio::render_import_tab(locale, &actions, tokens)
+                .into_any_element()
+        }
         SettingsTab::Editor => {
             render_editor_tab(locale, inputs, &actions, tokens).into_any_element()
         }
@@ -875,266 +1179,241 @@ pub fn render(
             settings
                 .max_subagent_depth
                 .unwrap_or(quench_core::DEFAULT_MAX_SUBAGENT_DEPTH),
+            settings.turn_permission_ceiling,
+            &settings.external_path_grants,
             storage_stats,
             storage_cleanup_feedback,
             extended.latest_release,
             extended.update_check_error,
             extended.checking_updates,
+            inputs,
             &actions,
             tokens,
         )
         .into_any_element(),
     };
 
+    // Full-window Settings Studio (aligned with PI-Desktop): sits seamlessly beneath the 40px
+    // integrated window titlebar so minimize/maximize/close remain accessible and the settings
+    // workspace has full breathing room instead of a cramped 920×660 modal.
+    let back_actions = actions.clone();
+    let back_hover = tokens.tile_hover;
     div()
-        .id("settings-overlay")
+        .id("settings-studio")
         .absolute()
-        .inset_0()
+        .top(px(TOP_BAR_HEIGHT))
+        .left_0()
+        .right_0()
+        .bottom_0()
         .flex()
-        .items_center()
-        .justify_center()
-        .p(px(28.0))
-        .bg(tokens.scrim)
-        .on_click({
-            let actions = actions.clone();
-            move |_, window, cx| call(&actions.close, window, cx)
+        .flex_row()
+        .bg(tokens.canvas)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(|_, _, cx| {
+            cx.stop_propagation();
         })
         .child(
             div()
                 .flex()
-                .flex_1()
-                .size_full()
-                .justify_center()
-                .items_center()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .with_animation(
-                    "settings-surface-in",
-                    crate::motion::surface_in(),
-                    |el, delta| {
-                        el.opacity(crate::motion::fade(delta))
-                            .pt(px(crate::motion::slide_up(
-                                delta,
-                                crate::motion::SURFACE_ENTER_OFFSET,
-                            )))
-                    },
-                )
+                .flex_col()
+                .flex_none()
+                .w(px(SETTINGS_NAV_WIDTH))
+                .h_full()
+                .bg(tokens.sidebar)
+                .border_r_1()
+                .border_color(tokens.border_subtle)
                 .child(
                     div()
-                        .id("settings-modal")
                         .flex()
-                        .flex_row()
-                        .w_full()
-                        .max_w(px(SETTINGS_MAX_WIDTH))
-                        .h_full()
-                        .max_h(px(SETTINGS_MAX_HEIGHT))
-                        .overflow_hidden()
-                        .rounded(px(SETTINGS_RADIUS))
-                        .bg(tokens.canvas)
-                        .border_1()
-                        .border_color(tokens.border_subtle)
-                        .shadow(tokens.shadow_dialog())
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(|_, _, cx| {
-                            cx.stop_propagation();
-                        })
+                        .flex_col()
+                        .gap(px(10.0))
+                        .px(px(12.0))
+                        .pt(px(12.0))
+                        .pb(px(12.0))
                         .child(
                             div()
+                                .id("settings-back-to-app")
                                 .flex()
-                                .flex_col()
-                                .flex_none()
-                                .w(px(SETTINGS_NAV_WIDTH))
-                                .h_full()
-                                .bg(tokens.sidebar)
-                                .border_r_1()
-                                .border_color(tokens.border_subtle)
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .h(px(32.0))
+                                .px(px(8.0))
+                                .rounded(px(ITEM_RADIUS))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(back_hover))
+                                .on_click(move |_, window, cx| {
+                                    call(&back_actions.close, window, cx)
+                                })
+                                .child(Icons::chevron_left(14.0, tokens.text_secondary))
                                 .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .h(px(52.0))
-                                        .px(px(18.0))
-                                        .child(Icons::settings(15.0, tokens.text_muted))
-                                        .child(
-                                            Label::new(t(locale, TextKey::Settings))
-                                                .id("settings-title")
-                                                .whitespace_nowrap()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .text_size(px(TEXT_UI_PX))
-                                                .text_color(tokens.text_secondary),
-                                        ),
-                                )
-                                .child(div().flex_1().min_h(px(0.0)).child(nav)),
+                                    Label::new(t(locale, TextKey::BackToApp))
+                                        .id("settings-back-lbl")
+                                        .text_size(px(TEXT_UI_PX))
+                                        .text_color(tokens.text_secondary),
+                                ),
                         )
                         .child(
                             div()
                                 .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .h(px(34.0))
+                                .px(px(10.0))
+                                .rounded(px(PILL_RADIUS))
+                                .bg(tokens.tile)
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .child(Icons::search(13.0, tokens.text_muted))
+                                .child(
+                                    div().flex_1().min_w(px(0.0)).child(
+                                        Input::new(&inputs.settings_search)
+                                            .appearance(false)
+                                            .bordered(false),
+                                    ),
+                                ),
+                        ),
+                )
+                .child(nav),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .h_full()
+                .bg(tokens.canvas)
+                .child(
+                    div()
+                        .id(("settings-body-scroll", active_tab as usize))
+                        .track_scroll(&actions.focus.scroll)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .px(px(SETTINGS_CONTENT_PAD_LEFT))
+                        .pt(px(28.0))
+                        .pb(px(36.0))
+                        .child(
+                            div()
+                                .flex()
                                 .flex_col()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .min_h(px(0.0))
-                                .h_full()
-                                .bg(tokens.canvas)
+                                .gap(px(18.0))
+                                .w_full()
+                                .max_w(px(760.0))
                                 .child(
                                     div()
-                                        .flex_none()
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
                                         .gap(px(12.0))
-                                        .px(px(SETTINGS_CONTENT_PAD_LEFT))
-                                        .pt(px(20.0))
-                                        .pb(px(14.0))
                                         .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(12.0))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_none()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .w(px(34.0))
-                                                        .h(px(34.0))
-                                                        .rounded(px(10.0))
-                                                        .bg(tokens.tile_deep)
-                                                        .child(tab_icon(
-                                                            active_tab,
-                                                            16.0,
-                                                            tokens.text_primary,
-                                                        )),
-                                                )
-                                                .child(
-                                                    Label::new(section_title)
-                                                        .id("settings-section-title")
-                                                        .whitespace_nowrap()
-                                                        .overflow_hidden()
-                                                        .text_ellipsis()
-                                                        .text_size(px(SETTINGS_TITLE_PX))
-                                                        .text_color(tokens.text_primary),
-                                                ),
-                                        )
-                                        .child({
-                                            let actions = actions.clone();
-                                            Button::new("settings-close")
-                                                .icon(Icons::close(15.0, tokens.text_secondary))
-                                                .small()
-                                                .ghost()
-                                                .w(px(30.0))
-                                                .h(px(30.0))
-                                                .rounded(px(ITEM_RADIUS))
-                                                .tooltip(t(locale, TextKey::CloseTip))
-                                                .on_click(move |_, window, cx| {
-                                                    call(&actions.close, window, cx)
-                                                })
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .id(("settings-body-scroll", active_tab as usize))
-                                        .track_scroll(&actions.focus.scroll)
-                                        .flex()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .min_h(px(0.0))
-                                        .overflow_y_scroll()
-                                        .px(px(SETTINGS_CONTENT_PAD_LEFT))
-                                        .pb(px(SETTINGS_CONTENT_PAD_BOTTOM))
-                                        .child(body)
-                                        .with_animation(
-                                            ("settings-tab-in", active_tab as usize),
-                                            crate::motion::surface_in(),
-                                            |el, p| el.opacity(p),
+                                            Label::new(section_title)
+                                                .id("settings-section-title")
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .text_size(px(SETTINGS_TITLE_PX))
+                                                .text_color(tokens.text_primary),
                                         ),
                                 )
-                                .children((active_tab == SettingsTab::Providers).then(|| {
-                                    let can_delete =
-                                        settings.profiles.len() > 1 && editing_profile_id.is_some();
-                                    div()
-                                        .flex_none()
-                                        .w_full()
-                                        .py(px(10.))
-                                        .px(px(SETTINGS_CONTENT_PAD_LEFT))
-                                        .border_t_1()
-                                        .border_color(tokens.border_subtle)
-                                        .children((!connection_text.is_empty()).then(|| {
-                                            div()
-                                                .id("connection-status-scroll")
-                                                .max_h(px(52.))
-                                                .overflow_y_scroll()
-                                                .child(
-                                                    Label::new(SharedString::from(connection_text))
-                                                        .id("settings-connection-status")
-                                                        .text_size(px(TEXT_SMALL_PX))
-                                                        .text_color(connection_color),
-                                                )
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .justify_end()
-                                                .gap(px(8.0))
-                                                .pt(px(2.0))
-                                                .child({
-                                                    let actions = actions.clone();
-                                                    Button::new("settings-test")
-                                                        .label(t(locale, TextKey::TestConnection))
-                                                        .small()
-                                                        .outline()
-                                                        .on_click(move |_, window, cx| {
-                                                            call(&actions.test, window, cx)
-                                                        })
-                                                })
-                                                .children(can_delete.then(|| {
-                                                    let actions = actions.clone();
-                                                    Button::new("settings-delete")
-                                                        .label(t(locale, TextKey::Delete))
-                                                        .small()
-                                                        .ghost()
-                                                        .on_click(move |_, window, cx| {
-                                                            call(
-                                                                &actions.delete_profile,
-                                                                window,
-                                                                cx,
-                                                            )
-                                                        })
-                                                }))
-                                                .child({
-                                                    let actions = actions.clone();
-                                                    Button::new("settings-activate")
-                                                        .label(t(locale, TextKey::UseThisProfile))
-                                                        .small()
-                                                        .outline()
-                                                        .on_click(move |_, window, cx| {
-                                                            call(&actions.activate, window, cx)
-                                                        })
-                                                })
-                                                .child({
-                                                    let actions = actions.clone();
-                                                    Button::new("settings-save")
-                                                        .label(t(locale, TextKey::SaveAndApply))
-                                                        .small()
-                                                        .primary()
-                                                        .on_click(move |_, window, cx| {
-                                                            call(&actions.save, window, cx)
-                                                        })
-                                                }),
-                                        )
-                                })),
+                                .child(body),
+                        )
+                        .with_animation(
+                            ("settings-tab-in", active_tab as usize),
+                            crate::motion::surface_in(),
+                            |el, p| el.opacity(p),
                         ),
-                ),
+                )
+                .children((active_tab == SettingsTab::Providers).then(|| {
+                    let can_delete = settings.profiles.len() > 1 && editing_profile_id.is_some();
+                    div()
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .w_full()
+                        .py(px(12.0))
+                        .px(px(SETTINGS_CONTENT_PAD_LEFT))
+                        .border_t_1()
+                        .border_color(tokens.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .w_full()
+                                .max_w(px(760.0))
+                                .children((!connection_text.is_empty()).then(|| {
+                                    div()
+                                        .id("connection-status-scroll")
+                                        .max_h(px(52.))
+                                        .overflow_y_scroll()
+                                        .child(
+                                            Label::new(SharedString::from(connection_text))
+                                                .id("settings-connection-status")
+                                                .text_size(px(TEXT_SMALL_PX))
+                                                .text_color(connection_color),
+                                        )
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .child({
+                                            let actions = actions.clone();
+                                            Button::new("settings-test")
+                                                .label(t(locale, TextKey::TestConnection))
+                                                .small()
+                                                .outline()
+                                                .on_click(move |_, window, cx| {
+                                                    call(&actions.test, window, cx)
+                                                })
+                                        })
+                                        .children(can_delete.then(|| {
+                                            let actions = actions.clone();
+                                            Button::new("settings-delete")
+                                                .label(t(locale, TextKey::Delete))
+                                                .small()
+                                                .ghost()
+                                                .on_click(move |_, window, cx| {
+                                                    call(&actions.delete_profile, window, cx)
+                                                })
+                                        }))
+                                        .child({
+                                            let actions = actions.clone();
+                                            Button::new("settings-activate")
+                                                .label(t(locale, TextKey::UseThisProfile))
+                                                .small()
+                                                .outline()
+                                                .on_click(move |_, window, cx| {
+                                                    call(&actions.activate, window, cx)
+                                                })
+                                        })
+                                        .child({
+                                            let actions = actions.clone();
+                                            Button::new("settings-save")
+                                                .label(t(locale, TextKey::SaveAndApply))
+                                                .small()
+                                                .primary()
+                                                .on_click(move |_, window, cx| {
+                                                    call(&actions.save, window, cx)
+                                                })
+                                        }),
+                                ),
+                        )
+                })),
         )
 }
 
@@ -1144,6 +1423,7 @@ fn render_providers_tab(
     settings: &AppSettings,
     editing_profile_id: Option<&str>,
     onboarding: bool,
+    provider_editor_open: bool,
     fetching_models: bool,
     fetched_models_error: Option<&str>,
     context_window_tokens: u32,
@@ -1153,55 +1433,9 @@ fn render_providers_tab(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let expanded = !onboarding || actions.focus.advanced;
-    let active_id = settings.active_profile_id.clone();
-
-    let mut profile_chips = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
-    for profile in &settings.profiles {
-        let is_active = active_id.as_ref() == Some(&profile.id);
-        let is_selected = editing_profile_id == Some(profile.id.as_str());
-        let marker = if is_active { "●" } else { "○" };
-        let label = format!("{marker} {} · {}", profile.name, profile.model);
-        let profile_id = profile.id.clone();
-        let actions_ref = actions.clone();
-        let btn = Button::new(SharedString::from(format!(
-            "settings-profile-{}",
-            profile.id
-        )))
-        .label(SharedString::from(label))
-        .small()
-        .rounded(px(PILL_RADIUS));
-        let btn = if is_selected {
-            btn.secondary()
-        } else {
-            btn.ghost()
-        };
-        profile_chips = profile_chips.child(btn.on_click(move |_, window, cx| {
-            if let Some(action) = &actions_ref.select_profile {
-                action(profile_id.clone(), window, cx);
-            }
-        }));
-    }
-
-    let mut presets = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
-    for template in AppSettings::preset_templates() {
-        let actions_ref = actions.clone();
-        let tpl = template.clone();
-        presets = presets.child(
-            Button::new(SharedString::from(format!("preset-{}", template.id)))
-                .label(SharedString::from(format!("+ {}", template.name)))
-                .small()
-                .outline()
-                .rounded(px(PILL_RADIUS))
-                .on_click(move |_, window, cx| {
-                    if let Some(action) = &actions_ref.add_template {
-                        action(tpl.clone(), window, cx);
-                    }
-                }),
-        );
-    }
-
-    // Wire protocol of the profile on screen: OpenAI-compatible chat completions or Anthropic Messages.
-    let current_kind = editing_profile(settings, editing_profile_id)
+    let edited = editing_profile(settings, editing_profile_id);
+    let current_kind = edited
+        .as_ref()
         .map(|profile| profile.kind)
         .unwrap_or_default();
     let mut kind_chips = div().flex().flex_row().gap(px(6.0));
@@ -1224,6 +1458,7 @@ fn render_providers_tab(
     }
 
     let compact_percent = (auto_compact_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let show_editor = provider_editor_open || onboarding || settings.profiles.len() <= 1;
 
     div()
         .flex()
@@ -1231,29 +1466,16 @@ fn render_providers_tab(
         .gap(px(14.0))
         .w_full()
         .child(
-            actions
-                .focus
-                .mark(settings_card(tokens), &[TextKey::SavedProfiles], tokens)
-                .child(
-                    Label::new(t(locale, TextKey::SavedProfiles))
-                        .id("settings-saved-profiles")
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_secondary),
-                )
-                .child(profile_chips)
-                .child(presets)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .pt(px(4.0))
-                        .child(kind_chips),
-                ),
+            crate::views::settings_studio::render_providers_studio_header_and_cards(
+                locale,
+                settings,
+                editing_profile_id,
+                show_editor,
+                actions,
+                tokens,
+            ),
         )
-        .child(
+        .children(show_editor.then(|| {
             actions
                 .focus
                 .mark(
@@ -1266,6 +1488,21 @@ fn render_providers_tab(
                         TextKey::TestConnection,
                     ],
                     tokens,
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            Label::new(t(locale, TextKey::EditServiceTitle))
+                                .id("studio-edit-service-heading")
+                                .text_size(px(TEXT_UI_PX))
+                                .text_color(tokens.text_primary),
+                        )
+                        .child(kind_chips),
                 )
                 .child(
                     div()
@@ -1408,7 +1645,17 @@ fn render_providers_tab(
                                     .child(Input::new(&inputs.api_key).mask_toggle()),
                             ),
                         ),
-                ),
+                )
+        }))
+        .child(
+            crate::views::settings_studio::render_provider_advanced_and_accounts(
+                locale,
+                settings,
+                edited.as_ref(),
+                inputs,
+                actions,
+                tokens,
+            ),
         )
         .children(onboarding.then(|| {
             let actions = actions.clone();
@@ -2964,7 +3211,7 @@ fn render_automation_tab(
                 .gap(px(10.0))
                 .child(field(
                     "sched_new_prompt",
-                    t(locale, TextKey::SkillBodyLabel),
+                    t(locale, TextKey::TaskPromptLabel),
                     &inputs.sched_prompt,
                     tokens,
                 ))
@@ -3229,12 +3476,15 @@ fn render_automation_tab(
         .child(remote_card)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_appearance_tab(
     locale: Locale,
     theme_mode: UiThemeMode,
     language_setting: LanguageSetting,
     font_scale: FontScale,
     show_thinking: bool,
+    close_to_tray: bool,
+    keep_awake: bool,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -3629,6 +3879,15 @@ fn render_appearance_tab(
                     ),
             )
         })
+        .child(
+            crate::views::settings_studio::render_desktop_behavior_cards(
+                locale,
+                close_to_tray,
+                keep_awake,
+                actions,
+                tokens,
+            ),
+        )
 }
 
 fn render_editor_tab(
@@ -3816,11 +4075,14 @@ fn render_tools_tab(
     desktop_notifications: bool,
     tool_permissions: &std::collections::BTreeMap<String, ToolPermission>,
     subagent_depth: usize,
+    turn_ceiling: TurnPermissionCeiling,
+    external_grants: &[std::path::PathBuf],
     storage_stats: Option<&StorageStats>,
     storage_cleanup_feedback: Option<&str>,
     latest_release: Option<&ReleaseInfo>,
     update_check_error: Option<&str>,
     checking_updates: bool,
+    inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -4000,6 +4262,16 @@ fn render_tools_tab(
                         .text_color(tokens.text_primary),
                 )
                 .child(depth_chips),
+        )
+        .child(
+            crate::views::settings_studio::render_safety_ceiling_and_grants(
+                locale,
+                turn_ceiling,
+                external_grants,
+                inputs,
+                actions,
+                tokens,
+            ),
         )
         .child({
             let clear_actions = actions.clone();
@@ -4233,7 +4505,7 @@ fn render_tools_tab(
 }
 
 /// One pill-shaped choice in the Tools tab, mirroring the computer-use chips.
-fn tool_choice_chip(
+pub(crate) fn tool_choice_chip(
     id: SharedString,
     label: SharedString,
     selected: bool,
@@ -4277,7 +4549,7 @@ fn tool_choice_chip(
         )
 }
 
-fn settings_card(tokens: &ThemeTokens) -> gpui_kit::Div {
+pub(crate) fn settings_card(tokens: &ThemeTokens) -> gpui_kit::Div {
     div()
         .flex()
         .flex_col()
@@ -4325,7 +4597,7 @@ fn textarea_field(
         )
 }
 
-fn field(
+pub(crate) fn field(
     key: &'static str,
     label: &'static str,
     input: &Entity<InputState>,

@@ -95,6 +95,11 @@ impl Icons {
         Self::build(IconName::ChevronRight, size, color)
     }
 
+    /// Back / left chevron icon.
+    pub fn chevron_left(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::ChevronLeft, size, color)
+    }
+
     /// Open-in-editor jump icon.
     pub fn external_link(size: f32, color: Hsla) -> Icon {
         Self::build(IconName::ExternalLink, size, color)

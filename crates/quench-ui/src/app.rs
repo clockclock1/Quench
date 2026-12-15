@@ -386,6 +386,8 @@ pub struct QuenchApp {
     _filter_subscription: Subscription,
     /// Kept alive so `Enter` in the browser address bar navigates.
     _browser_subscription: Subscription,
+    /// Kept alive so the Settings Studio search bar filters tabs live.
+    _settings_search_subscription: Subscription,
     /// Last visibility pushed to the WebView2 host, so the per-frame sync only dispatches on change.
     browser_host_visible: Option<bool>,
     /// Kept alive so the composer autocomplete panel owns arrow/Tab/Enter/Esc keys.
@@ -559,6 +561,17 @@ impl QuenchApp {
                 InputEvent::Focus | InputEvent::Blur => {}
             },
         );
+        let settings_search_subscription = cx.subscribe_in(
+            &settings_inputs.settings_search,
+            window,
+            |this: &mut Self, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = state.read(cx).value().to_string();
+                    this.workbench.set_settings_search(query);
+                    cx.notify();
+                }
+            },
+        );
 
         let mut app = Self {
             workbench,
@@ -588,6 +601,7 @@ impl QuenchApp {
             _filter_subscription: filter_subscription,
             _key_interceptor: key_interceptor,
             _browser_subscription: browser_subscription,
+            _settings_search_subscription: settings_search_subscription,
             pump: None,
             rendered_items: 0,
             startup_error,
@@ -3616,6 +3630,11 @@ impl QuenchApp {
         self.workbench.toggle_settings();
         if self.workbench.settings_open {
             self.load_settings_fields(window, cx);
+        } else {
+            self.workbench.set_settings_search(String::new());
+            self.settings_inputs
+                .settings_search
+                .update(cx, |state, cx| state.set_value("", window, cx));
         }
         cx.notify();
     }
@@ -3678,6 +3697,8 @@ impl QuenchApp {
                 cx,
             );
         });
+        self.settings_inputs
+            .load_studio(&self.workbench.settings, Some(&profile.id), window, cx);
         cx.notify();
     }
 
@@ -3739,6 +3760,8 @@ impl QuenchApp {
         if activate || settings.active_profile_id.is_none() {
             settings.active_profile_id = Some(profile.id.clone());
         }
+        self.settings_inputs
+            .apply_provider_studio(&mut settings, &profile.id, cx);
         self.workbench.settings = settings.clone();
         self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
     }
@@ -4395,6 +4418,7 @@ impl QuenchApp {
                 move |profile_id: String, window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
                         app.workbench.editing_profile_id = Some(profile_id);
+                        app.workbench.provider_editor_open = true;
                         app.workbench.connection_test = crate::state::ConnectionTestState::Idle;
                         app.load_settings_fields(window, cx);
                         cx.notify();
@@ -4430,6 +4454,283 @@ impl QuenchApp {
                         }
                     });
                 }
+            })),
+            toggle_provider_editor: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.toggle_provider_editor();
+                cx.notify();
+            })),
+            activate_profile_id: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |profile_id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.workbench.set_active_profile(&profile_id) {
+                            let settings = app.workbench.settings.clone();
+                            app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                            cx.notify();
+                        }
+                    });
+                }
+            })),
+            move_profile: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |profile_id: String, delta: isize, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.workbench.move_profile_order(&profile_id, delta) {
+                            let settings = app.workbench.settings.clone();
+                            app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                            cx.notify();
+                        }
+                    });
+                }
+            })),
+            delete_profile_by_id: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |profile_id: String, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.editing_profile_id = Some(profile_id);
+                        app.delete_profile(window, cx);
+                    });
+                }
+            })),
+            toggle_profile_capability: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |cap: String, enabled: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let (mut profile, editor) = app.composed_profile(cx);
+                        match cap.as_str() {
+                            "vision" => profile.supports_vision = enabled,
+                            "tools" => profile.supports_tools = enabled,
+                            "reasoning" => profile.supports_reasoning = enabled,
+                            _ => {}
+                        }
+                        app.persist_profile(profile, editor, false, cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            add_vendor_account: Some(callback(weak.clone(), |app, window, cx| {
+                let vendor = app
+                    .settings_inputs
+                    .vendor_name
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let label = app
+                    .settings_inputs
+                    .vendor_label
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let token = app
+                    .settings_inputs
+                    .vendor_token
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                if vendor.is_empty() || token.is_empty() {
+                    return;
+                }
+                let id = format!(
+                    "{}-{}",
+                    vendor.to_ascii_lowercase().replace(' ', "-"),
+                    app.workbench.settings.vendor_accounts.len() + 1
+                );
+                app.workbench
+                    .upsert_vendor_account(quench_core::VendorAccount {
+                        id,
+                        vendor,
+                        label: if label.is_empty() {
+                            "Default".to_string()
+                        } else {
+                            label
+                        },
+                        access_token: token,
+                        refresh_token: String::new(),
+                        expires_at_ms: None,
+                    });
+                let settings = app.workbench.settings.clone();
+                app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                app.settings_inputs
+                    .vendor_name
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                app.settings_inputs
+                    .vendor_label
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                app.settings_inputs
+                    .vendor_token
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                cx.notify();
+            })),
+            remove_vendor_account: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |account_id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.workbench.remove_vendor_account(&account_id) {
+                            let settings = app.workbench.settings.clone();
+                            app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                            cx.notify();
+                        }
+                    });
+                }
+            })),
+            set_default_agent_mode: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |mode: AgentMode, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.set_default_agent_mode(mode);
+                        let settings = app.workbench.settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            set_default_thinking_level: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |level: ThinkingLevel, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.set_default_thinking_level(level);
+                        let settings = app.workbench.settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            select_web_search_backend: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |kind: String, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let arg = app
+                            .settings_inputs
+                            .web_search_arg
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        let backend = match kind.as_str() {
+                            "searxng" => quench_core::WebSearchBackend::Searxng { base_url: arg },
+                            "tavily" => quench_core::WebSearchBackend::Tavily { api_key: arg },
+                            "brave" => quench_core::WebSearchBackend::Brave { api_key: arg },
+                            _ => quench_core::WebSearchBackend::DuckDuckGo,
+                        };
+                        app.workbench.set_web_search_backend(backend);
+                        let settings = app.workbench.settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        app.load_settings_fields(window, cx);
+                    });
+                }
+            })),
+            toggle_tool_budget: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |enabled: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let mut policy = app.workbench.settings.tool_budget.clone();
+                        policy.enabled = enabled;
+                        app.workbench.set_tool_budget(policy);
+                        let settings = app.workbench.settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            toggle_local_whisper: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |enabled: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let mut voice = app.workbench.settings.voice.clone();
+                        voice.use_local_whisper = enabled;
+                        app.workbench.set_voice(voice);
+                        let settings = app.workbench.settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            save_ai_settings: Some(callback(weak.clone(), |app, window, cx| {
+                let mut settings = app.workbench.settings.clone();
+                app.settings_inputs.apply_ai_studio(&mut settings, cx);
+                app.workbench.settings = settings.clone();
+                app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                app.load_settings_fields(window, cx);
+            })),
+            set_close_to_tray: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |enabled: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.set_close_to_tray(enabled);
+                        let settings = app.workbench.settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            set_keep_awake: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |enabled: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.set_keep_awake(enabled);
+                        let settings = app.workbench.settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            set_turn_ceiling: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |ceiling: quench_core::TurnPermissionCeiling,
+                      _window: &mut Window,
+                      cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.set_turn_permission_ceiling(ceiling);
+                        let settings = app.workbench.settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            add_external_grant: Some(callback(weak.clone(), |app, window, cx| {
+                let raw = app
+                    .settings_inputs
+                    .external_grant_path
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                if raw.is_empty() {
+                    return;
+                }
+                if app
+                    .workbench
+                    .add_external_path_grant(std::path::PathBuf::from(raw))
+                {
+                    let settings = app.workbench.settings.clone();
+                    app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                    app.settings_inputs
+                        .external_grant_path
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    cx.notify();
+                }
+            })),
+            remove_external_grant: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |raw: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app
+                            .workbench
+                            .remove_external_path_grant(std::path::Path::new(&raw))
+                        {
+                            let settings = app.workbench.settings.clone();
+                            app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                            cx.notify();
+                        }
+                    });
+                }
+            })),
+            open_import_dialog: Some(callback(weak.clone(), |app, window, cx| {
+                app.toggle_settings(window, cx);
+                app.import_transcript(window, cx);
             })),
         }
     }
@@ -4875,6 +5176,8 @@ impl QuenchApp {
                     latest_release: self.workbench.latest_release.as_ref(),
                     update_check_error: self.workbench.update_check_error.as_deref(),
                     checking_updates: self.workbench.checking_updates,
+                    settings_search: &self.workbench.settings_search,
+                    provider_editor_open: self.workbench.provider_editor_open,
                 },
                 self.workbench.active_context_window_tokens,
                 self.workbench.active_auto_compact_ratio,

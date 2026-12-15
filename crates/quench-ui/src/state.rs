@@ -16,11 +16,13 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 
 use quench_core::{
     AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest, AskQuestion,
-    BackgroundTaskInfo, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, MergeStrategy,
-    ModeDefinition, PermissionMode, ReleaseInfo, RemoteProbeResult, ScheduledTask, SessionId,
-    SessionMeta, SessionRecord, SessionSearchHit, StorageStats, ThinkingLevel, TurnId,
-    TurnSnapshot, UserCommand, WebUiStatus, WorktreeDiffSummary, WorktreeMergeOptions,
-    WorktreeMergeResult, WorktreeRecord, parse_ask_questions,
+    BackgroundTaskInfo, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, ImageGenConfig,
+    MergeStrategy, ModeDefinition, ModelTuningConfig, PermissionMode, ProviderTlsConfig,
+    ReleaseInfo, RemoteProbeResult, ScheduledTask, SessionId, SessionMeta, SessionRecord,
+    SessionSearchHit, StorageStats, ThinkingLevel, ToolBudgetPolicy, TurnId, TurnPermissionCeiling,
+    TurnSnapshot, UserCommand, VendorAccount, VoiceConfig, WebSearchBackend, WebUiStatus,
+    WorktreeDiffSummary, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
+    parse_ask_questions,
 };
 use serde_json::Value;
 
@@ -2034,12 +2036,75 @@ pub enum SettingsTab {
     Automation,
     /// Theme selection (PI Dark / PI Light / Warm Dark / Warm Light) and language.
     Appearance,
+    /// Default agent/reasoning behaviour, web search, tool budget, image generation and voice.
+    Ai,
     /// External editor command configuration.
     Editor,
     /// Keyboard shortcuts reference.
     Shortcuts,
     /// Screen-control tools (screenshot / click / type_text / press_key) opt-in.
     Tools,
+    /// Import a transcript file as a new session.
+    Import,
+}
+
+/// Navigation group in the full-window Settings Studio sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsGroup {
+    /// Everyday preferences: appearance, AI defaults, keyboard shortcuts.
+    Preferences,
+    /// Agent capability configuration: providers, modes, skills, MCP, subagents, plugins.
+    Agent,
+    /// Workspace-scoped settings: projects & memory, session import.
+    Workspace,
+    /// System-level settings: network, automation, tools/safety, editor.
+    System,
+}
+
+impl SettingsGroup {
+    /// Every group in sidebar order.
+    pub const ALL: [Self; 4] = [
+        Self::Preferences,
+        Self::Agent,
+        Self::Workspace,
+        Self::System,
+    ];
+
+    /// Localized group heading.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preferences => "Preferences",
+            Self::Agent => "Agent",
+            Self::Workspace => "Workspace",
+            Self::System => "System",
+        }
+    }
+
+    /// Tabs belonging to this group, in sidebar order.
+    pub fn tabs(self) -> &'static [SettingsTab] {
+        match self {
+            Self::Preferences => &[
+                SettingsTab::Appearance,
+                SettingsTab::Ai,
+                SettingsTab::Shortcuts,
+            ],
+            Self::Agent => &[
+                SettingsTab::Providers,
+                SettingsTab::Modes,
+                SettingsTab::Skills,
+                SettingsTab::Mcp,
+                SettingsTab::Subagents,
+                SettingsTab::Plugins,
+            ],
+            Self::Workspace => &[SettingsTab::Projects, SettingsTab::Import],
+            Self::System => &[
+                SettingsTab::Network,
+                SettingsTab::Automation,
+                SettingsTab::Tools,
+                SettingsTab::Editor,
+            ],
+        }
+    }
 }
 
 impl SettingsTab {
@@ -2056,11 +2121,186 @@ impl SettingsTab {
             Self::Network => "Network",
             Self::Automation => "Automation",
             Self::Appearance => "Appearance",
+            Self::Ai => "AI",
             Self::Editor => "Editor",
             Self::Shortcuts => "Shortcuts",
             Self::Tools => "Tools",
+            Self::Import => "Import",
         }
     }
+
+    /// Sidebar group this tab belongs to.
+    pub fn group(self) -> SettingsGroup {
+        match self {
+            Self::Appearance | Self::Ai | Self::Shortcuts => SettingsGroup::Preferences,
+            Self::Providers
+            | Self::Modes
+            | Self::Skills
+            | Self::Mcp
+            | Self::Subagents
+            | Self::Plugins => SettingsGroup::Agent,
+            Self::Projects | Self::Import => SettingsGroup::Workspace,
+            Self::Network | Self::Automation | Self::Tools | Self::Editor => SettingsGroup::System,
+        }
+    }
+
+    /// Every tab in sidebar order (group by group).
+    pub const ALL: [Self; 15] = [
+        Self::Appearance,
+        Self::Ai,
+        Self::Shortcuts,
+        Self::Providers,
+        Self::Modes,
+        Self::Skills,
+        Self::Mcp,
+        Self::Subagents,
+        Self::Plugins,
+        Self::Projects,
+        Self::Import,
+        Self::Network,
+        Self::Automation,
+        Self::Tools,
+        Self::Editor,
+    ];
+
+    /// Extra search aliases (English + Chinese) matched by [`matching_settings_tabs`].
+    pub fn search_keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::Appearance => &[
+                "theme",
+                "appearance",
+                "language",
+                "font",
+                "tray",
+                "托盘",
+                "主题",
+                "外观",
+                "语言",
+                "字号",
+                "关闭",
+                "常亮",
+            ],
+            Self::Ai => &[
+                "ai",
+                "agent",
+                "reasoning",
+                "thinking",
+                "web search",
+                "search",
+                "tavily",
+                "brave",
+                "searxng",
+                "duckduckgo",
+                "tool budget",
+                "image",
+                "voice",
+                "whisper",
+                "语音",
+                "搜索",
+                "联网",
+                "生图",
+                "图像",
+                "推理",
+                "工具预算",
+                "模式",
+            ],
+            Self::Shortcuts => &["shortcut", "keyboard", "hotkey", "快捷键", "键盘"],
+            Self::Providers => &[
+                "provider", "model", "api key", "llm", "tls", "vendor", "厂商", "账户", "密钥",
+                "接口", "模型", "服务",
+            ],
+            Self::Modes => &[
+                "mode",
+                "custom mode",
+                "prompt",
+                "模式",
+                "自定义模式",
+                "指令",
+            ],
+            Self::Skills => &["skill", "skill", "技能"],
+            Self::Mcp => &["mcp", "server", "stdio", "服务"],
+            Self::Subagents => &["subagent", "agent", "worker", "子代理"],
+            Self::Plugins => &["plugin", "extension", "插件", "扩展"],
+            Self::Projects => &["project", "memory", "agents.md", "项目", "记忆"],
+            Self::Import => &["import", "transcript", "session", "导入", "会话"],
+            Self::Network => &[
+                "network", "proxy", "sync", "s3", "webdav", "网络", "代理", "同步",
+            ],
+            Self::Automation => &[
+                "cron", "schedule", "remote", "ssh", "webui", "定时", "远程", "任务",
+            ],
+            Self::Tools => &[
+                "tool",
+                "permission",
+                "safety",
+                "grant",
+                "path",
+                "computer use",
+                "工具",
+                "权限",
+                "安全",
+                "路径",
+                "授权",
+            ],
+            Self::Editor => &["editor", "vim", "nvim", "vscode", "编辑器"],
+        }
+    }
+
+    /// Returns the tabs matching `query` in sidebar order.
+    ///
+    /// An empty/whitespace query returns every tab. Otherwise each whitespace-separated
+    /// term must match a tab's canonical label, its localized label, or its search aliases
+    /// (case-insensitive).
+    pub fn matching_tabs(query: &str, locale: Locale) -> Vec<Self> {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|term| term.to_lowercase())
+            .collect();
+        if terms.is_empty() {
+            return Self::ALL.to_vec();
+        }
+        Self::ALL
+            .into_iter()
+            .filter(|tab| {
+                let label = tab.label().to_lowercase();
+                let localized = t(locale, tab.text_key()).to_lowercase();
+                terms.iter().all(|term| {
+                    label.contains(term)
+                        || localized.contains(term)
+                        || tab
+                            .search_keywords()
+                            .iter()
+                            .any(|keyword| keyword.to_lowercase().contains(term))
+                })
+            })
+            .collect()
+    }
+
+    /// Localized navigation label key.
+    pub fn text_key(self) -> TextKey {
+        match self {
+            Self::Providers => TextKey::TabProviders,
+            Self::Mcp => TextKey::McpTab,
+            Self::Skills => TextKey::SkillsTab,
+            Self::Subagents => TextKey::SubagentsTab,
+            Self::Projects => TextKey::ProjectsTab,
+            Self::Plugins => TextKey::PluginsTab,
+            Self::Modes => TextKey::ModesTab,
+            Self::Network => TextKey::NetworkSyncTab,
+            Self::Automation => TextKey::AutomationRemoteTab,
+            Self::Appearance => TextKey::TabAppearance,
+            Self::Ai => TextKey::TabAi,
+            Self::Editor => TextKey::TabEditor,
+            Self::Shortcuts => TextKey::TabShortcuts,
+            Self::Tools => TextKey::TabTools,
+            Self::Import => TextKey::ImportSession,
+        }
+    }
+}
+
+/// Pure Rust search over settings tabs (see [`SettingsTab::matching_tabs`]).
+pub fn matching_settings_tabs(query: &str, locale: Locale) -> Vec<SettingsTab> {
+    SettingsTab::matching_tabs(query, locale)
 }
 
 /// Active tab inside the collapsible right Work Panel drawer.
@@ -2780,6 +3020,10 @@ pub struct WorkbenchState {
     pub permission_menu_open: bool,
     /// Active tab inside the Settings modal.
     pub settings_tab: SettingsTab,
+    /// Live query in the Settings Studio sidebar search field.
+    pub settings_search: String,
+    /// Whether the Provider editor's advanced/tuning form is expanded.
+    pub provider_editor_open: bool,
     /// Whether the inline composer profile quick-switcher popover is open.
     pub model_menu_open: bool,
     /// Whether the `Ctrl+K` Search & Command Palette modal is open.
@@ -3005,6 +3249,8 @@ impl WorkbenchState {
             agent_mode: AgentMode::default(),
             permission_mode: PermissionMode::default(),
             mode_menu_open: false,
+            settings_search: String::new(),
+            provider_editor_open: false,
             permission_menu_open: false,
             settings_tab: SettingsTab::default(),
             model_menu_open: false,
@@ -3953,13 +4199,151 @@ impl WorkbenchState {
             .unwrap_or_else(|| path.display().to_string())
     }
 
-    /// Flips the settings panel.
+    /// Flips the settings studio, clearing transient search/editor state on close.
     pub fn toggle_settings(&mut self) {
         self.settings_open = !self.settings_open;
         if self.settings_open {
             self.close_all_composer_popovers();
             self.search_open = false;
+        } else {
+            self.settings_search.clear();
+            self.provider_editor_open = false;
         }
+    }
+
+    /// Closes the settings studio back to the conversation without dropping session state.
+    pub fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.settings_search.clear();
+        self.provider_editor_open = false;
+    }
+
+    /// Replaces the Settings Studio search query.
+    pub fn set_settings_search(&mut self, query: String) {
+        self.settings_search = query;
+    }
+
+    /// Toggles the provider advanced/editor form.
+    pub fn toggle_provider_editor(&mut self) {
+        self.provider_editor_open = !self.provider_editor_open;
+    }
+
+    /// Sets whether closing the main window hides to the system tray.
+    pub fn set_close_to_tray(&mut self, enabled: bool) {
+        self.settings.close_to_tray = enabled;
+    }
+
+    /// Sets whether the machine is kept awake while a session is active.
+    pub fn set_keep_awake(&mut self, enabled: bool) {
+        self.settings.keep_awake = enabled;
+    }
+
+    /// Sets the default agent mode persisted in settings.
+    pub fn set_default_agent_mode(&mut self, mode: AgentMode) {
+        self.settings.agent_mode = mode;
+    }
+
+    /// Sets the default reasoning/thinking level persisted in settings.
+    pub fn set_default_thinking_level(&mut self, level: ThinkingLevel) {
+        self.settings.thinking_level = level;
+    }
+
+    /// Sets the per-turn permission ceiling persisted in settings.
+    pub fn set_turn_permission_ceiling(&mut self, ceiling: TurnPermissionCeiling) {
+        self.settings.turn_permission_ceiling = ceiling;
+    }
+
+    /// Appends an external path grant if absent; returns whether it was added.
+    pub fn add_external_path_grant(&mut self, path: PathBuf) -> bool {
+        if path.as_os_str().is_empty() || self.settings.external_path_grants.contains(&path) {
+            return false;
+        }
+        self.settings.external_path_grants.push(path);
+        true
+    }
+
+    /// Removes an external path grant; returns whether it existed.
+    pub fn remove_external_path_grant(&mut self, path: &Path) -> bool {
+        let before = self.settings.external_path_grants.len();
+        self.settings.external_path_grants.retain(|p| p != path);
+        self.settings.external_path_grants.len() != before
+    }
+
+    /// Replaces the web search backend persisted in settings.
+    pub fn set_web_search_backend(&mut self, backend: WebSearchBackend) {
+        self.settings.web_search_backend = backend;
+    }
+
+    /// Replaces the dynamic tool budget policy persisted in settings.
+    pub fn set_tool_budget(&mut self, policy: ToolBudgetPolicy) {
+        self.settings.tool_budget = policy;
+    }
+
+    /// Replaces the image generation config persisted in settings.
+    pub fn set_image_gen(&mut self, config: ImageGenConfig) {
+        self.settings.image_gen = config;
+    }
+
+    /// Replaces the voice/whisper config persisted in settings.
+    pub fn set_voice(&mut self, config: VoiceConfig) {
+        self.settings.voice = config;
+    }
+
+    /// Inserts or replaces a vendor account keyed by id; returns true when inserted.
+    pub fn upsert_vendor_account(&mut self, account: VendorAccount) -> bool {
+        if let Some(existing) = self
+            .settings
+            .vendor_accounts
+            .iter_mut()
+            .find(|entry| entry.id == account.id)
+        {
+            *existing = account;
+            return false;
+        }
+        self.settings.vendor_accounts.push(account);
+        true
+    }
+
+    /// Removes a vendor account by id; returns whether it existed.
+    pub fn remove_vendor_account(&mut self, account_id: &str) -> bool {
+        let before = self.settings.vendor_accounts.len();
+        self.settings
+            .vendor_accounts
+            .retain(|entry| entry.id != account_id);
+        self.settings.vendor_accounts.len() != before
+    }
+
+    /// Replaces the TLS config for one provider profile.
+    pub fn set_provider_tls(&mut self, profile_id: &str, tls: ProviderTlsConfig) {
+        self.settings
+            .provider_tls
+            .insert(profile_id.to_string(), tls);
+    }
+
+    /// Replaces the tuning config for one provider profile.
+    pub fn set_provider_tuning(&mut self, profile_id: &str, tuning: ModelTuningConfig) {
+        self.settings
+            .provider_tuning
+            .insert(profile_id.to_string(), tuning);
+    }
+
+    /// Moves a profile in the ordered provider list; returns whether the order changed.
+    pub fn move_profile_order(&mut self, profile_id: &str, delta: isize) -> bool {
+        self.settings.move_profile(profile_id, delta)
+    }
+
+    /// Marks the profile with `profile_id` as the active default.
+    pub fn set_active_profile(&mut self, profile_id: &str) -> bool {
+        let exists = self
+            .settings
+            .profiles
+            .iter()
+            .any(|profile| profile.id == profile_id);
+        if !exists {
+            return false;
+        }
+        self.settings.active_profile_id = Some(profile_id.to_string());
+        true
     }
 
     /// Toggles the right Worktree & Files drawer.

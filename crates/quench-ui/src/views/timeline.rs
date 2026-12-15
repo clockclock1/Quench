@@ -442,7 +442,7 @@ fn turn_rail(
     state: Entity<MessageScrollerState>,
     tokens: &ThemeTokens,
 ) -> Option<impl IntoElement + use<>> {
-    if turns.len() < 5 || tokens.column_width < 500. {
+    if turns.len() < 3 || tokens.column_width < 500. {
         return None;
     }
     let mut rail = div()
@@ -1128,6 +1128,8 @@ fn render_item(
                 block
             });
 
+            let code_header_w = code_header_width(tokens);
+            let code_header_bg = tokens.tile;
             let on_preview_code = ctx.on_preview_code.clone();
             let mut view = TextView::markdown(
                 ElementId::Name(format!("assistant-{id}").into()),
@@ -1156,11 +1158,13 @@ fn render_item(
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
-                    .h(px(24.0))
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w(px(code_header_w))
+                    .h(px(CODE_HEADER_HEIGHT))
                     .px(px(8.0))
                     .rounded(px(ITEM_RADIUS))
-                    .bg(surface_deep.opacity(0.92))
+                    .bg(code_header_bg)
                     .border_1()
                     .border_color(border)
                     .child(
@@ -1169,42 +1173,57 @@ fn render_item(
                             .text_size(px(TEXT_MICRO_PX))
                             .text_color(text_muted),
                     )
-                    .children(is_previewable.then(|| {
-                        let key_preview = block_key.clone();
-                        let preview_lang = lang_lower.clone();
-                        Button::new(SharedString::from(format!("preview-{key_preview}")))
-                            .icon(Icons::globe(11.0, accent))
-                            .label(if preview_lang == "mermaid" {
-                                i18n::t(locale, TextKey::PreviewMermaid)
-                            } else {
-                                i18n::t(locale, TextKey::PreviewWidgetLabel)
-                            })
-                            .small()
-                            .ghost()
-                            .text_color(accent)
-                            .on_click(move |_, window, cx| {
-                                preview_cb(preview_lang.clone(), preview_src.clone(), window, cx);
-                            })
-                    }))
                     .child(
-                        Button::new(SharedString::from(format!("copy-{block_key}")))
-                            .icon(if is_copied {
-                                Icons::check(11.0, status_ok)
-                            } else {
-                                Icons::copy(11.0, text_secondary)
-                            })
-                            .label(if is_copied {
-                                i18n::t(locale, TextKey::Copied)
-                            } else {
-                                i18n::t(locale, TextKey::Copy)
-                            })
-                            .small()
-                            .ghost()
-                            .text_color(if is_copied { status_ok } else { text_secondary })
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(snippet.clone()));
-                                notify_copy(block_key.clone(), cx);
-                            }),
+                        div()
+                            .flex()
+                            .flex_none()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(is_previewable.then(|| {
+                                let key_preview = block_key.clone();
+                                let preview_lang = lang_lower.clone();
+                                Button::new(SharedString::from(format!("preview-{key_preview}")))
+                                    .icon(Icons::globe(11.0, accent))
+                                    .label(if preview_lang == "mermaid" {
+                                        i18n::t(locale, TextKey::PreviewMermaid)
+                                    } else {
+                                        i18n::t(locale, TextKey::PreviewWidgetLabel)
+                                    })
+                                    .small()
+                                    .ghost()
+                                    .text_color(accent)
+                                    .on_click(move |_, window, cx| {
+                                        preview_cb(
+                                            preview_lang.clone(),
+                                            preview_src.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                            }))
+                            .child(
+                                Button::new(SharedString::from(format!("copy-{block_key}")))
+                                    .icon(if is_copied {
+                                        Icons::check(11.0, status_ok)
+                                    } else {
+                                        Icons::copy(11.0, text_secondary)
+                                    })
+                                    .label(if is_copied {
+                                        i18n::t(locale, TextKey::Copied)
+                                    } else {
+                                        i18n::t(locale, TextKey::Copy)
+                                    })
+                                    .small()
+                                    .ghost()
+                                    .text_color(if is_copied { status_ok } else { text_secondary })
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            snippet.clone(),
+                                        ));
+                                        notify_copy(block_key.clone(), cx);
+                                    }),
+                            ),
                     )
             });
 
@@ -1811,6 +1830,19 @@ pub fn format_turn_stats_with_cost(
     } else {
         Some(parts.join(" · "))
     }
+}
+
+/// Height of the full-width header strip drawn at the top of every code block.
+const CODE_HEADER_HEIGHT: f32 = 24.0;
+
+/// Width of the code block header strip: the assistant markdown column
+/// (`MessageScroller` rows inset `px_3` per side, [`centered_row`] gutters of
+/// `CONTENT_PX` per side, capped by `tokens.reading_width`) minus the 8px insets
+/// `gpui-base` anchors `code_block_actions` at.
+fn code_header_width(tokens: &ThemeTokens) -> f32 {
+    let row = (tokens.column_width - 24.0).max(0.0);
+    let column = row.min(tokens.reading_width);
+    (column - 2.0 * CONTENT_PX - 16.0).max(120.0)
 }
 
 /// Renders the pulsing live activity row shown at the timeline tail while a turn runs.
