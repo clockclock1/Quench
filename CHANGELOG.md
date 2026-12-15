@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
+Session isolation, recoverable desktop workflows, native multi-architecture installers (`x86_64` & `arm64`), and arch-aware auto-updates.
+
+### Added
+
+- **Multi-Architecture Native Installers & Packaging** (`.github/workflows/release.yml`, `packaging/`)
+  - **Windows (`x86_64` & `arm64`)**: interactive Inno Setup 6 installer (`-setup.exe`, per-user default with optional Desktop shortcut and CLI `PATH` entry), per-machine WiX v5 installer (`.msi`), and portable `.zip`.
+  - **Linux (`x86_64` & `arm64`)**: native `.deb` (Debian/Ubuntu) and `.rpm` (Fedora/RHEL/openSUSE) packages with FreeDesktop `.desktop` entry and SVG icon, alongside portable `.tar.gz`.
+  - **macOS (`arm64`)**: compressed `.dmg` disk image with `Quench.app` bundle and `/Applications` link alongside portable `.tar.gz`.
+  - **Multi-architecture CI** (`.github/workflows/ci.yml`): runs `core` and `ui` checks natively on `windows-latest`, `windows-11-arm`, `ubuntu-24.04`, and `ubuntu-24.04-arm`.
+- **Architecture-Aware Installer-First Auto-Updater** (`crates/quench-core/src/updates.rs`)
+  - Added `pick_platform_asset_for_arch` so `x86_64` and `aarch64`/`arm64` hosts always select matching-architecture binaries (preventing alphabetical `arm64` vs `x86_64` mismatches) and prefer native installers (`.exe`/`.msi`, `.dmg`, `.deb`/`.AppImage`/`.rpm`) over archives.
+- **Session Isolation, Versioned File Confirmations & Transcript Navigation** (`crates/quench-ui/`)
+  - **TOCTOU-protected file actions**: deleting workspace files and discarding Git changes now snapshot SHA-256 + Git status on the worker thread (`FileChange::prepare`/`execute`), show localized native confirmation dialogs across all 9 locales, and refuse to apply if the file changed or the drawer/session switched.
+  - **Bridge workspace validation**: creating a session on a missing directory no longer silently falls back to another project; instead it surfaces a localized recovery prompt offering to pick a valid folder.
+  - **Per-session routing**: queued prompts, plan execution (`CreatePlanSession`), attachments, generated images, and live/file voice transcription now stay bound to their originating session even when switching tabs.
+  - **Transcript hit navigation & shared snapshots**: Command Palette search hits scroll directly to the matching block with a temporary accent highlight; `TimelineItems` shares immutable `Arc` rows and cached block grouping across frames.
+  - **User message image thumbnails**: user messages display clickable image thumbnails with lightbox preview and localized fallback when an image cannot be decoded.
+
+### Fixed
+
+- **Windows Native Tray**: implemented Win32 `SetWindowSubclass` close-to-tray hide/restore (preserving maximized window state and handling both click and double-click), Explorer `TaskbarCreated` re-registration, and a 9-locale native tray context menu (`Show Quench` / `Quit`).
+- **Settings Draft Preservation**: saving a provider profile no longer fails because of an unrelated draft in the MCP JSON editor, and `SettingsSaved` clears any previous inline save error banner.
+- **Compact Window Adaptations**: composer popovers clamp height cleanly to short viewports, welcome chips hide gracefully below `560px` height, and Settings Studio collapses rail width and padding cleanly on narrow screens.
+
 ## [0.4.0] - 2026-12-15
 
 Major desktop UI & UX parity release introducing a full-window Settings Studio, pure-Rust Markdown syntax highlighting, unified agent turn presentation, and 100% UI wiring of all Wave 1–7 backend capabilities.
