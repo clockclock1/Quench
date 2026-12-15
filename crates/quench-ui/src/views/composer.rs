@@ -256,6 +256,8 @@ pub struct ComposerProps<'a> {
     pub busy: bool,
     pub focused: bool,
     pub centered_welcome: bool,
+    /// Available logical height of the workbench window.
+    pub viewport_height: f32,
     pub workspace_name: &'a str,
     pub workspace_full_path: &'a str,
     pub model_name: &'a str,
@@ -365,6 +367,7 @@ fn render_capsule(
     actions: ComposerActions,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let menu_height = popover_height(props.viewport_height, props.centered_welcome);
     let ComposerProps {
         locale,
         textarea,
@@ -372,6 +375,7 @@ fn render_capsule(
         busy,
         focused,
         centered_welcome,
+        viewport_height: _,
         workspace_name,
         workspace_full_path,
         model_name,
@@ -573,6 +577,9 @@ fn render_capsule(
         let highlighted = slash_selected.min(rows - 1);
         let mut menu = div()
             .id("composer-slash-popover")
+            .max_h(px(menu_height))
+            .max_w_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -643,7 +650,7 @@ fn render_capsule(
             .flex_col()
             .gap(px(2.0))
             .w_full()
-            .max_h(px(230.0))
+            .max_h(px(menu_height.min(230.0)))
             .overflow_y_scroll()
             .p(px(6.0))
             .rounded(px(CARD_RADIUS))
@@ -729,6 +736,9 @@ fn render_capsule(
         ];
         let mut menu = div()
             .id("composer-mode-popover")
+            .max_h(px(menu_height))
+            .max_w_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -912,6 +922,9 @@ fn render_capsule(
         ];
         let mut menu = div()
             .id("composer-permission-popover")
+            .max_h(px(menu_height))
+            .max_w_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -1030,6 +1043,9 @@ fn render_capsule(
         ];
         let mut menu = div()
             .id("composer-thinking-popover")
+            .max_h(px(menu_height))
+            .max_w_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -1106,6 +1122,9 @@ fn render_capsule(
     let model_popover = model_menu_open.then(|| {
         let mut menu = div()
             .id("composer-model-popover")
+            .max_h(px(menu_height))
+            .max_w_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -1954,9 +1973,25 @@ fn render_capsule(
         )
 }
 
+fn popover_height(height: f32, welcome: bool) -> f32 {
+    let available = if welcome && height >= 560. {
+        height * 0.5 - 96.
+    } else {
+        height - 230.
+    };
+    available.clamp(88., 420.)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menus_fit_a_short_window() {
+        assert!(popover_height(440., true) <= 210.);
+        assert!(popover_height(560., true) <= 184.);
+        assert!(popover_height(900., false) > 300.);
+    }
 
     #[test]
     fn plain_enter_sends_trimmed_text() {

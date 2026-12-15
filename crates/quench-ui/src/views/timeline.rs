@@ -13,6 +13,8 @@
 
 use crate::bridge::TurnAction;
 use gpui_kit::AnimationExt as _;
+use gpui_kit::StyledImage as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -32,7 +34,7 @@ use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
 use crate::state::{
     FileTouchKind, ItemId, LiveActivity, LiveActivityKind, NoticeLevel, THINKING_PREVIEW_CHARS,
-    TimelineBlock, TimelineItem, ToolCardStatus, group_timeline_blocks, is_final_answer,
+    TimelineBlock, TimelineItem, TimelineItems, ToolCardStatus, is_final_answer,
     is_intermediate_assistant, single_line_preview, subagent_workers, tail_lines,
     turn_modified_files,
 };
@@ -260,6 +262,7 @@ struct TimelineRenderCtx<'a> {
     font_scale: FontScale,
     show_thinking: bool,
     turn_action: &'a TurnFn,
+    open_image: &'a CopyFn,
     turn: Option<usize>,
     toggle: &'a ToggleFn,
     toggle_group: &'a ToggleGroupFn,
@@ -296,7 +299,8 @@ pub fn render(
     model_name: String,
     font_scale: FontScale,
     show_thinking: bool,
-    items: &[TimelineItem],
+    snapshot: TimelineItems,
+    highlighted: Option<usize>,
     state: Entity<MessageScrollerState>,
     copied_code_key: Option<String>,
     expanded_groups: HashSet<ItemId>,
@@ -304,6 +308,7 @@ pub fn render(
     busy: bool,
     context_ratio: f32,
     live: Option<LiveActivity>,
+    on_image: impl Fn(String, &mut App) + 'static,
     on_turn: impl Fn(usize, TurnAction, &mut App) + 'static,
     on_toggle: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_toggle_group: impl Fn(ItemId, bool, bool, &mut Window, &mut App) + 'static,
@@ -315,12 +320,12 @@ pub fn render(
     tokens: &ThemeTokens,
     gpui_theme: &Theme,
 ) -> impl IntoElement {
-    let snapshot: Vec<TimelineItem> = items.to_vec();
-    let blocks: Vec<TimelineBlock> = group_timeline_blocks(&snapshot);
+    let open_image: CopyFn = std::rc::Rc::new(on_image);
+    let blocks = snapshot.blocks();
     let block_count = blocks.len();
     let live_block = live.as_ref().map(|_| block_count);
     let turn_action: TurnFn = std::rc::Rc::new(on_turn);
-    let turns = turn_positions(&snapshot, &blocks);
+    let turns = turn_positions(&snapshot, blocks);
     let nav = turn_rail(&turns, &snapshot, state.clone(), tokens);
     let toggle: ToggleFn = std::rc::Rc::new(on_toggle);
     let toggle_group: ToggleGroupFn = std::rc::Rc::new(on_toggle_group);
@@ -347,6 +352,7 @@ pub fn render(
                     };
                     let ctx = TimelineRenderCtx {
                         turn_action: &turn_action,
+                        open_image: &open_image,
                         turn: None,
                         locale,
                         model_name: &model_name,
@@ -369,7 +375,7 @@ pub fn render(
                     };
                     return render_live_activity(live, block_idx, &ctx);
                 }
-                let Some(block) = blocks.get(block_idx) else {
+                let Some(block) = snapshot.blocks().get(block_idx) else {
                     return div().into_any_element();
                 };
                 let turn = turns
@@ -377,6 +383,7 @@ pub fn render(
                     .checked_sub(1);
                 let ctx = TimelineRenderCtx {
                     turn_action: &turn_action,
+                    open_image: &open_image,
                     turn: if busy { None } else { turn },
                     locale,
                     model_name: &model_name,
@@ -397,7 +404,7 @@ pub fn render(
                     snapshot: &snapshot,
                     context_ratio,
                 };
-                match block {
+                let row = match block {
                     TimelineBlock::Single(item_idx) => {
                         let Some(item) = snapshot.get(*item_idx) else {
                             return div().into_any_element();
@@ -407,6 +414,16 @@ pub fn render(
                     TimelineBlock::ActivityGroup { indices, first_id } => {
                         render_activity_group(&snapshot, indices, *first_id, block_idx, &ctx)
                     }
+                };
+                if highlighted == Some(block_idx) {
+                    div()
+                        .w_full()
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(tokens.accent.opacity(0.15))
+                        .child(row)
+                        .into_any_element()
+                } else {
+                    row
                 }
             })
             .scrollbar(true)
@@ -939,7 +956,55 @@ fn render_item(
     let rich_style = text_view_style(tokens, ctx.gpui_theme);
 
     match item.clone() {
-        TimelineItem::UserMessage { id, text } => {
+        TimelineItem::UserMessage { id, text, images } => {
+            let mut thumbnails = div().flex().flex_wrap().gap(px(6.)).max_w_full();
+            let image_count = images.len();
+            let has_images = image_count != 0;
+            let image_label = format!(
+                "{} {}",
+                image_count,
+                i18n::t(locale, TextKey::AttachImageCount)
+            );
+            for (position, url) in images.into_iter().enumerate() {
+                let key = SharedString::from(format!("user-image-{id}-{position}"));
+                let cache = window.use_keyed_state(key.clone(), cx, |_, _| {
+                    (url.clone(), crate::views::gpui_image_from_data_url(&url))
+                });
+                if !Arc::ptr_eq(&cache.read(cx).0, &url) {
+                    cache.update(cx, |value, _| {
+                        *value = (url.clone(), crate::views::gpui_image_from_data_url(&url))
+                    });
+                }
+                let open = ctx.open_image.clone();
+                let tile = div()
+                    .id(key)
+                    .max_w_full()
+                    .rounded(px(ITEM_RADIUS))
+                    .overflow_hidden();
+                let tile = if let Some(img) = cache.read(cx).1.clone() {
+                    tile.cursor_pointer()
+                        .child(
+                            gpui_kit::img(img)
+                                .with_fallback(move || {
+                                    div()
+                                        .text_size(px(TEXT_SMALL_PX))
+                                        .child(i18n::t(locale, TextKey::ImagePreviewFailed))
+                                        .into_any_element()
+                                })
+                                .w(px(132.))
+                                .h(px(96.))
+                                .max_w_full(),
+                        )
+                        .on_click(move |_, _, cx| open(url.to_string(), cx))
+                } else {
+                    tile.flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(Icons::paperclip(14., tokens.text_muted))
+                        .child(i18n::t(locale, TextKey::ImagePreviewFailed))
+                };
+                thumbnails = thumbnails.child(tile);
+            }
             let value = text.clone();
             let copy_action = copy.clone();
             let bubble = div()
@@ -952,17 +1017,30 @@ fn render_item(
                 .rounded(px(USER_BUBBLE_RADIUS))
                 .rounded_br(px(4.0))
                 .bg(tokens.user_bubble)
-                .child(
-                    div()
-                        .text_size(px(body_px))
-                        .line_height(rems(ASSISTANT_LINE_HEIGHT_REMS))
-                        .text_color(tokens.text_primary)
-                        .child(
-                            TextView::markdown(ElementId::Name(format!("user-{id}").into()), text)
+                .when(has_images, |el| {
+                    el.child(thumbnails).child(
+                        div()
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_secondary)
+                            .child(image_label),
+                    )
+                })
+                .when(!text.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(body_px))
+                            .line_height(rems(ASSISTANT_LINE_HEIGHT_REMS))
+                            .text_color(tokens.text_primary)
+                            .child(
+                                TextView::markdown(
+                                    ElementId::Name(format!("user-{id}").into()),
+                                    text,
+                                )
                                 .style(rich_style)
                                 .selectable(true),
-                        ),
-                );
+                            ),
+                    )
+                });
 
             let block = div()
                 .flex()

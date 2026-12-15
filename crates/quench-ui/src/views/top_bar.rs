@@ -150,6 +150,7 @@ pub fn render(
     drawer_open: bool,
     worktree_branch: Option<&str>,
     worktree_diff_counts: Option<(usize, usize)>,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_sidebar: impl Fn(&mut Window, &mut App) + 'static,
     on_open_worktree: impl Fn(&mut Window, &mut App) + 'static,
     on_open_search: impl Fn(&mut Window, &mut App) + 'static,
@@ -325,6 +326,7 @@ pub fn render(
         );
 
     TitleBar::new()
+        .on_close_window(move |_, window, cx| on_close(window, cx))
         .h(px(TOP_BAR_HEIGHT))
         .pl(px(0.0))
         .bg(tokens.canvas)

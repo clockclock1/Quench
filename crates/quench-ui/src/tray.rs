@@ -1,7 +1,7 @@
 //! Native desktop host integration: persistent system tray icon, taskbar unread/attention
 //! flash, system keep-awake while agents run, and single-instance mutex per data directory.
 //!
-//! Uses direct Windows Win32 FFI (`shell32`, `user32`, `kernel32`) with zero extra crates,
+//! Uses direct Windows Win32 FFI (`shell32`, `user32`, `comctl32`, `kernel32`) with zero extra crates,
 //! and degrades cleanly to no-op stubs on non-Windows targets so cross-platform CI stays green.
 
 use std::path::Path;
@@ -90,6 +90,206 @@ mod win_tray {
     pub const NIM_DELETE: u32 = 0x0000_0002;
     pub const NIF_ICON: u32 = 0x0000_0002;
     pub const NIF_TIP: u32 = 0x0000_0004;
+    const NIF_MESSAGE: u32 = 1;
+    const WM_TRAY: u32 = 0x8000 + 0x515;
+    const WM_CLOSE: u32 = 0x10;
+    const WM_NCDESTROY: u32 = 0x82;
+    const WM_LBUTTONUP: isize = 0x202;
+    const WM_RBUTTONUP: isize = 0x205;
+    const SW_HIDE: i32 = 0;
+    const SW_RESTORE: i32 = 9;
+    type Subclass = unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize;
+
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(hwnd: isize, proc: Subclass, id: usize, data: usize) -> i32;
+        fn RemoveWindowSubclass(hwnd: isize, proc: Subclass, id: usize) -> i32;
+        fn DefSubclassProc(hwnd: isize, msg: u32, w: usize, l: isize) -> isize;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn PostMessageW(hwnd: isize, msg: u32, w: usize, l: isize) -> i32;
+        fn CreatePopupMenu() -> isize;
+        fn AppendMenuW(menu: isize, flags: u32, id: usize, label: *const u16) -> i32;
+        fn TrackPopupMenu(
+            menu: isize,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            hwnd: isize,
+            rect: *const std::ffi::c_void,
+        ) -> i32;
+        fn GetCursorPos(pt: *mut [i32; 2]) -> i32;
+        fn DestroyMenu(menu: isize) -> i32;
+        fn RegisterWindowMessageW(name: *const u16) -> u32;
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(Some(0)).collect()
+    }
+    fn taskbar_created() -> u32 {
+        static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) })
+    }
+    pub fn install(hwnd: isize, uid: u32, enabled: bool) -> bool {
+        // Each window owns its setting. No Rust pointers live in the native callback.
+        unsafe { SetWindowSubclass(hwnd, callback, uid as usize, usize::from(enabled)) != 0 }
+    }
+    pub fn detach(hwnd: isize, uid: u32) {
+        unsafe {
+            RemoveWindowSubclass(hwnd, callback, uid as usize);
+        }
+    }
+    pub fn post_close(hwnd: isize) -> bool {
+        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 }
+    }
+    fn hide(hwnd: isize) {
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+    fn restore(hwnd: isize) {
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+            if IsWindowVisible(hwnd) != 0 {
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+    fn menu(hwnd: isize, id: usize) {
+        unsafe {
+            let mut pt = [0; 2];
+            if GetCursorPos(&mut pt) == 0 {
+                return;
+            }
+            let menu = CreatePopupMenu();
+            if menu == 0 {
+                return;
+            }
+            AppendMenuW(menu, 0, 1, wide("显示 Quench / Show").as_ptr());
+            AppendMenuW(menu, 0, 2, wide("退出 / Quit").as_ptr());
+            SetForegroundWindow(hwnd);
+            let choice = TrackPopupMenu(menu, 0x102, pt[0], pt[1], 0, hwnd, std::ptr::null());
+            DestroyMenu(menu);
+            PostMessageW(hwnd, 0, 0, 0);
+            match choice {
+                1 => restore(hwnd),
+                2 => {
+                    detach(hwnd, id as u32);
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                _ => {}
+            }
+        }
+    }
+    unsafe extern "system" fn callback(
+        hwnd: isize,
+        msg: u32,
+        w: usize,
+        l: isize,
+        id: usize,
+        enabled: usize,
+    ) -> isize {
+        match msg {
+            WM_CLOSE if enabled != 0 => {
+                hide(hwnd);
+                return 0;
+            }
+            WM_TRAY if w == id => {
+                match l {
+                    WM_LBUTTONUP => restore(hwnd),
+                    WM_RBUTTONUP => menu(hwnd, id),
+                    _ => {}
+                }
+                return 0;
+            }
+            WM_NCDESTROY => detach(hwnd, id as u32),
+            _ if msg != 0 && msg == taskbar_created() => {
+                let data = build_data(hwnd, id as u32, "Quench");
+                if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
+                    detach(hwnd, id as u32);
+                    restore(hwnd);
+                }
+            }
+            _ => {}
+        }
+        unsafe { DefSubclassProc(hwnd, msg, w, l) }
+    }
+    // A child of a message-only parent can change its WS_VISIBLE flag without
+    // ever appearing on the user's desktop or receiving foreground focus.
+    #[test]
+    fn close_restore_and_exit_use_real_window_messages() {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateWindowExW(
+                ex: u32,
+                class: *const u16,
+                name: *const u16,
+                style: u32,
+                x: i32,
+                y: i32,
+                width: i32,
+                height: i32,
+                parent: isize,
+                menu: isize,
+                instance: isize,
+                param: *const std::ffi::c_void,
+            ) -> isize;
+            fn SendMessageW(hwnd: isize, msg: u32, w: usize, l: isize) -> isize;
+            fn IsWindow(hwnd: isize) -> i32;
+            fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+            fn DestroyWindow(hwnd: isize) -> i32;
+        }
+        const WS_VISIBLE: i32 = 0x10000000;
+        const WS_CHILD: u32 = 0x40000000;
+        unsafe {
+            let hidden = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                1,
+                1,
+                -3,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            assert_ne!(hidden, 0);
+            let hwnd = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                std::ptr::null(),
+                WS_CHILD | WS_VISIBLE as u32,
+                0,
+                0,
+                1,
+                1,
+                hidden,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            assert_ne!(hwnd, 0);
+            assert!(install(hwnd, 7, true));
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            assert_ne!(IsWindow(hwnd), 0);
+            assert_eq!(GetWindowLongW(hwnd, -16) & WS_VISIBLE, 0);
+            SendMessageW(hwnd, WM_TRAY, 7, WM_LBUTTONUP);
+            assert_ne!(GetWindowLongW(hwnd, -16) & WS_VISIBLE, 0);
+            assert!(install(hwnd, 7, false));
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            assert_eq!(IsWindow(hwnd), 0);
+            DestroyWindow(hidden);
+        }
+    }
+
     const IDI_APPLICATION: usize = 32512;
 
     #[repr(C)]
@@ -129,8 +329,8 @@ mod win_tray {
             cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
             hwnd,
             u_id: uid,
-            u_flags: NIF_ICON | NIF_TIP,
-            u_callback_message: 0,
+            u_flags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
+            u_callback_message: WM_TRAY,
             h_icon,
             sz_tip: tip,
             dw_state: 0,
@@ -157,7 +357,11 @@ impl PersistentTrayIcon {
             }
             let uid = 0x5155_454E; // "QUEN"
             let data = win_tray::build_data(hwnd, uid, tooltip);
-            let ok = unsafe { win_tray::Shell_NotifyIconW(win_tray::NIM_ADD, &data) } != 0;
+            let ok = win_tray::install(hwnd, uid, false)
+                && unsafe { win_tray::Shell_NotifyIconW(win_tray::NIM_ADD, &data) } != 0;
+            if !ok {
+                win_tray::detach(hwnd, uid);
+            }
             Self {
                 hwnd,
                 uid,
@@ -189,6 +393,25 @@ impl PersistentTrayIcon {
         }
     }
 
+    /// Enable hiding only when a working notification icon can restore this window.
+    pub fn set_close_to_tray(&self, enabled: bool) {
+        #[cfg(windows)]
+        if self.active {
+            win_tray::install(self.hwnd, self.uid, enabled);
+        }
+        #[cfg(not(windows))]
+        let _ = enabled;
+    }
+
+    /// Route a custom title bar close through the same native handler as Alt+F4.
+    pub fn request_close(&self) -> bool {
+        #[cfg(windows)]
+        if self.active {
+            return win_tray::post_close(self.hwnd);
+        }
+        false
+    }
+
     /// Whether the native tray icon is currently registered.
     pub fn is_active(&self) -> bool {
         self.active
@@ -202,6 +425,7 @@ impl Drop for PersistentTrayIcon {
         }
         #[cfg(windows)]
         {
+            win_tray::detach(self.hwnd, self.uid);
             let data = win_tray::build_data(self.hwnd, self.uid, "");
             unsafe {
                 let _ = win_tray::Shell_NotifyIconW(win_tray::NIM_DELETE, &data);

@@ -187,8 +187,6 @@ pub struct DrawerExtras<'a> {
     pub selected_snapshot_file: Option<(TurnId, &'a str)>,
     /// Optional 1-based line highlighted in the Files preview pane.
     pub preview_highlight_line: Option<usize>,
-    /// File currently armed for 2-click deletion in the Files tab.
-    pub pending_delete_file: Option<&'a str>,
     /// Latest file-manager create/delete/reveal feedback `(ok, message)`.
     pub file_manager_status: Option<(bool, &'a str)>,
     /// Input state for creating a new file or folder inside the Files tab.
@@ -1610,7 +1608,7 @@ fn render_files_tab(
             let mention_cb = actions.insert_file_mention.clone();
             let reveal_cb = actions.reveal_in_explorer.clone();
             let delete_cb = actions.delete_workspace_entry.clone();
-            let is_armed_delete = extras.pending_delete_file == Some(row.path.as_str());
+
             let path_preview = row.path.clone();
             let path_open = row.path.clone();
             let path_mention = row.path.clone();
@@ -1706,14 +1704,7 @@ fn render_files_tab(
                                             cb(path_delete.clone(), window, cx);
                                         }
                                     })
-                                    .child(if is_armed_delete {
-                                        Label::new("Del?")
-                                            .text_size(px(TEXT_MICRO_PX))
-                                            .text_color(tokens.status_error)
-                                            .into_any_element()
-                                    } else {
-                                        Icons::trash(11.0, tokens.text_muted).into_any_element()
-                                    }),
+                                    .child(Icons::trash(11.0, tokens.text_muted)),
                             )
                             .child(
                                 div()

@@ -98,9 +98,108 @@ pub enum TurnAction {
     Branch,
 }
 
+/// Resolve the request on a worker. A fallback is only a suggestion for the picker.
+pub(crate) fn resolve_session_workspace(
+    workspace: PathBuf,
+    fallback: PathBuf,
+) -> Result<PathBuf, PathBuf> {
+    WorkspaceRoot::new(&workspace)
+        .map(|_| workspace)
+        .map_err(|_| fallback)
+}
+
+/// Exact target of a file manager operation, captured before prompting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileRequest {
+    pub(crate) owner: SessionId,
+    pub(crate) workspace: PathBuf,
+    pub(crate) path: String,
+    pub(crate) revert: bool,
+    pub(crate) revision: u64,
+}
+
+/// Immutable snapshot shown to the user. Only the worker can prepare it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    pub(crate) request: FileRequest,
+    pub(crate) status: Option<String>,
+    hash: Option<[u8; 32]>,
+}
+
+impl FileChange {
+    fn prepare(request: FileRequest) -> Result<Self, String> {
+        use sha2::{Digest, Sha256};
+        let root = WorkspaceRoot::new(&request.workspace).map_err(|e| e.to_string())?;
+        let status = if request.revert {
+            let files = worktree::workspace_git_status(&request.workspace)
+                .map_err(|e| e.to_string())?
+                .files;
+            Some(
+                files
+                    .into_iter()
+                    .find(|f| f.path == request.path)
+                    .ok_or("File is no longer listed as changed")?
+                    .status,
+            )
+        } else {
+            None
+        };
+        let hash = if status.as_deref() == Some("D")
+            && !root
+                .resolve_for_write(&request.path)
+                .map_err(|e| e.to_string())?
+                .try_exists()
+                .map_err(|e| e.to_string())?
+        {
+            None
+        } else {
+            let resolved = root
+                .resolve_existing(&request.path)
+                .map_err(|e| e.to_string())?;
+            if !resolved.is_file() {
+                return Err("Select a single file".into());
+            }
+            let mut file = std::fs::File::open(resolved).map_err(|e| e.to_string())?;
+            let mut hash = Sha256::new();
+            std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+            Some(hash.finalize().into())
+        };
+        Ok(Self {
+            request,
+            status,
+            hash,
+        })
+    }
+
+    fn execute(&self) -> Result<(), String> {
+        if Self::prepare(self.request.clone())? != *self {
+            return Err("File changed since confirmation. Refresh and try again.".into());
+        }
+        let FileRequest {
+            workspace,
+            path,
+            revert,
+            ..
+        } = &self.request;
+        if *revert {
+            worktree::revert_workspace_file(workspace, path).map_err(|e| e.to_string())
+        } else {
+            workspace_fs::delete_entry(workspace, path)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
 /// Commands the GPUI layer sends to the background thread.
 #[derive(Debug, Clone)]
 pub enum BridgeCommand {
+    /// Bind the plan to the exact session created for it.
+    CreatePlanSession {
+        source: SessionId,
+        workspace: PathBuf,
+        body: String,
+    },
     /// Create a separate transcript at the selected user turn.
     ForkTurn {
         session_id: SessionId,
@@ -224,13 +323,10 @@ pub enum BridgeCommand {
         /// Repository-relative file path.
         path: String,
     },
-    /// Discard uncommitted changes to one sandboxed file in `workspace`.
-    RevertWorkspaceFile {
-        /// Workspace root.
-        workspace: PathBuf,
-        /// Repository-relative file path.
-        path: String,
-    },
+    /// Read an exact version before asking for confirmation.
+    PrepareFileChange(FileRequest),
+    /// Apply only the file version the user confirmed.
+    ApplyFileChange(FileChange),
     /// Walk the workspace directory tree for the right-drawer Files browser.
     ListWorkspaceTree {
         /// Workspace root.
@@ -379,6 +475,7 @@ pub enum BridgeCommand {
     },
     /// Generate an AI image into `<workspace>/.quench/generated/` via `/images/generations`.
     GenerateImage {
+        session_id: SessionId,
         /// Active workspace root.
         workspace: PathBuf,
         /// Text prompt.
@@ -388,6 +485,7 @@ pub enum BridgeCommand {
     },
     /// Transcribe an audio file via `/audio/transcriptions` (Whisper).
     TranscribeAudioFile {
+        session_id: SessionId,
         /// Path to a local audio file (`.wav`, `.mp3`, `.m4a`, `.webm`, ...).
         path: PathBuf,
     },
@@ -523,13 +621,6 @@ pub enum BridgeCommand {
         /// New relative path.
         to: String,
     },
-    /// Delete a file or folder inside `workspace` (sandboxed; refuses root & `.git`).
-    DeleteWorkspaceEntry {
-        /// Workspace root.
-        workspace: PathBuf,
-        /// Relative path to remove.
-        rel_path: String,
-    },
     /// Reveal a workspace file or directory in the OS file manager.
     RevealInExplorer {
         /// Workspace root.
@@ -572,6 +663,8 @@ pub enum BridgeCommand {
     },
     /// Load one workspace file for the read-only work-panel preview.
     PreviewWorkspaceFile {
+        /// Monotonic request number.
+        revision: u64,
         /// Sandbox root the path is validated against.
         workspace: PathBuf,
         /// Workspace-relative path.
@@ -606,7 +699,7 @@ pub enum BridgeCommand {
         force: bool,
     },
     /// Start capturing live microphone audio for voice input.
-    StartVoiceRecording,
+    StartVoiceRecording { session_id: SessionId },
     /// Stop live microphone capture and transcribe the captured audio.
     StopVoiceRecording,
     /// Open a file in the user's editor; never blocks the UI.
@@ -660,6 +753,21 @@ pub enum BridgeCommand {
 /// Events the background thread sends to the GPUI layer.
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
+    /// The new runtime and transcript are ready to receive this plan.
+    PlanSessionReady {
+        source: SessionId,
+        session_id: SessionId,
+        body: String,
+    },
+    /// Workspace vanished before session creation. Never substitute a different project.
+    WorkspaceUnavailable {
+        workspace: PathBuf,
+        suggestion: PathBuf,
+    },
+    /// Persisting the settings form failed.
+    SettingsSaveFailed { message: String },
+    /// Ask the foreground to confirm a versioned operation.
+    FileChangeReady(FileChange),
     /// The new transcript and runtime are ready for a branch or a revised prompt.
     TurnForked {
         source: SessionId,
@@ -935,6 +1043,7 @@ pub enum BridgeEvent {
     },
     /// Outcome of AI image generation.
     ImageGenerated {
+        session_id: SessionId,
         /// Saved image metadata & data URL on success.
         image: Option<GeneratedImage>,
         /// Error message on failure.
@@ -949,6 +1058,7 @@ pub enum BridgeEvent {
     },
     /// Outcome of Whisper audio transcription.
     AudioTranscribed {
+        session_id: SessionId,
         /// Transcribed text on success.
         text: Option<String>,
         /// Error message on failure.
@@ -1127,6 +1237,9 @@ pub enum BridgeEvent {
     },
     /// Result of [`BridgeCommand::PreviewWorkspaceFile`].
     WorkspaceFilePreviewed {
+        /// Originating workspace and request.
+        workspace: PathBuf,
+        revision: u64,
         /// Workspace-relative path that was requested.
         path: String,
         /// Loaded preview, or `None` when the file could not be read.
@@ -1460,7 +1573,7 @@ struct Worker {
     /// Monotonic counter for preview route ids.
     preview_seq: u64,
     /// Active live microphone recorder when voice capture is running.
-    voice_recorder: Option<quench_core::LiveVoiceRecorder>,
+    voice_recorder: Option<(SessionId, quench_core::LiveVoiceRecorder)>,
 }
 
 /// Loads the MCP servers contributed by the plugins visible to `workspace`.
@@ -1713,7 +1826,18 @@ impl Worker {
                 workspace,
                 title,
                 use_worktree,
-            } => self.create_session(workspace, title, use_worktree).await,
+            } => {
+                self.create_session(workspace, title, use_worktree, None)
+                    .await
+            }
+            BridgeCommand::CreatePlanSession {
+                source,
+                workspace,
+                body,
+            } => {
+                self.create_session(workspace, None, false, Some((source, body)))
+                    .await
+            }
             BridgeCommand::OpenSession { session_id } => self.open_session(session_id).await,
             BridgeCommand::SendAgentCommand {
                 session_id,
@@ -1741,23 +1865,25 @@ impl Worker {
             BridgeCommand::QueryWorktreeDiff { session_id } => {
                 self.query_worktree_diff(session_id).await;
             }
-            BridgeCommand::StartVoiceRecording => match quench_core::LiveVoiceRecorder::start() {
-                Ok(recorder) => {
-                    self.voice_recorder = Some(recorder);
-                    self.emit(BridgeEvent::VoiceRecordingState {
-                        recording: true,
-                        error: None,
-                    });
+            BridgeCommand::StartVoiceRecording { session_id } => {
+                match quench_core::LiveVoiceRecorder::start() {
+                    Ok(recorder) => {
+                        self.voice_recorder = Some((session_id, recorder));
+                        self.emit(BridgeEvent::VoiceRecordingState {
+                            recording: true,
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        self.emit(BridgeEvent::VoiceRecordingState {
+                            recording: false,
+                            error: Some(err.to_string()),
+                        });
+                    }
                 }
-                Err(err) => {
-                    self.emit(BridgeEvent::VoiceRecordingState {
-                        recording: false,
-                        error: Some(err.to_string()),
-                    });
-                }
-            },
+            }
             BridgeCommand::StopVoiceRecording => {
-                let Some(recorder) = self.voice_recorder.take() else {
+                let Some((session_id, recorder)) = self.voice_recorder.take() else {
                     self.emit(BridgeEvent::VoiceRecordingState {
                         recording: false,
                         error: None,
@@ -1811,12 +1937,14 @@ impl Worker {
                             {
                                 Ok(text) => {
                                     let _ = events.send(BridgeEvent::AudioTranscribed {
+                                        session_id,
                                         text: Some(text),
                                         error: None,
                                     });
                                 }
                                 Err(err) => {
                                     let _ = events.send(BridgeEvent::AudioTranscribed {
+                                        session_id,
                                         text: None,
                                         error: Some(err.to_string()),
                                     });
@@ -1825,12 +1953,14 @@ impl Worker {
                         }
                         Ok(Err(err)) => {
                             let _ = events.send(BridgeEvent::AudioTranscribed {
+                                session_id,
                                 text: None,
                                 error: Some(err.to_string()),
                             });
                         }
                         Err(err) => {
                             let _ = events.send(BridgeEvent::AudioTranscribed {
+                                session_id,
                                 text: None,
                                 error: Some(err.to_string()),
                             });
@@ -1911,18 +2041,44 @@ impl Worker {
                     error,
                 });
             }
-            BridgeCommand::RevertWorkspaceFile { workspace, path } => {
-                let dir = workspace.clone();
-                let rel = path.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    worktree::revert_workspace_file(&dir, &rel)
-                })
-                .await;
-                let error = match outcome {
-                    Ok(Ok(())) => None,
-                    Ok(Err(err)) => Some(err.to_string()),
+            BridgeCommand::PrepareFileChange(request) => {
+                let owner = request.owner.clone();
+                match tokio::task::spawn_blocking(move || FileChange::prepare(request)).await {
+                    Ok(Ok(change)) => self.emit(BridgeEvent::FileChangeReady(change)),
+                    Ok(Err(error)) => self.report(Some(owner), error),
+                    Err(error) => self.report(Some(owner), error.to_string()),
+                }
+            }
+            BridgeCommand::ApplyFileChange(change) => {
+                let FileRequest {
+                    owner,
+                    workspace,
+                    path,
+                    revert,
+                    ..
+                } = change.request.clone();
+                let error = match tokio::task::spawn_blocking(move || change.execute()).await {
+                    Ok(result) => result.err(),
                     Err(err) => Some(err.to_string()),
                 };
+                if let Some(message) = &error {
+                    self.report(Some(owner), message.clone());
+                }
+                if !revert {
+                    self.emit(BridgeEvent::WorkspaceFileMutated {
+                        workspace: workspace.clone(),
+                        ok: error.is_none(),
+                        message: error.unwrap_or_else(|| format!("Deleted `{path}`")),
+                    });
+                    let dir = workspace.clone();
+                    let files = tokio::task::spawn_blocking(move || {
+                        quench_core::list_workspace_files(&dir, "", 400)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    self.emit(BridgeEvent::WorkspaceTreeLoaded { workspace, files });
+                    return ControlFlow::Continue;
+                }
                 self.emit(BridgeEvent::WorkspaceFileReverted {
                     workspace: workspace.clone(),
                     path,
@@ -2325,6 +2481,7 @@ impl Worker {
                 });
             }
             BridgeCommand::GenerateImage {
+                session_id,
                 workspace,
                 prompt,
                 size,
@@ -2380,12 +2537,14 @@ impl Worker {
                     match outcome {
                         Ok(image) => {
                             let _ = events.send(BridgeEvent::ImageGenerated {
+                                session_id,
                                 image: Some(image),
                                 error: None,
                             });
                         }
                         Err(err) => {
                             let _ = events.send(BridgeEvent::ImageGenerated {
+                                session_id,
                                 image: None,
                                 error: Some(err.to_string()),
                             });
@@ -2393,7 +2552,7 @@ impl Worker {
                     }
                 });
             }
-            BridgeCommand::TranscribeAudioFile { path } => {
+            BridgeCommand::TranscribeAudioFile { path, session_id } => {
                 let settings = settings_call(self.settings_store.clone(), |store| {
                     Ok(store.load_settings()?.unwrap_or_default())
                 })
@@ -2435,12 +2594,14 @@ impl Worker {
                             {
                                 Ok(text) => {
                                     let _ = events.send(BridgeEvent::AudioTranscribed {
+                                        session_id,
                                         text: Some(text),
                                         error: None,
                                     });
                                 }
                                 Err(err) => {
                                     let _ = events.send(BridgeEvent::AudioTranscribed {
+                                        session_id,
                                         text: None,
                                         error: Some(err.to_string()),
                                     });
@@ -2449,6 +2610,7 @@ impl Worker {
                         }
                         Err(err) => {
                             let _ = events.send(BridgeEvent::AudioTranscribed {
+                                session_id,
                                 text: None,
                                 error: Some(format!("failed to read audio file: {err}")),
                             });
@@ -2643,35 +2805,6 @@ impl Worker {
                 .await;
                 let (ok, message) = match res {
                     Ok(Ok(path)) => (true, format!("Renamed to `{path}`")),
-                    Ok(Err(err)) => (false, err.to_string()),
-                    Err(err) => (false, err.to_string()),
-                };
-                self.emit(BridgeEvent::WorkspaceFileMutated {
-                    workspace: workspace.clone(),
-                    ok,
-                    message,
-                });
-                if ok {
-                    let dir2 = workspace.clone();
-                    let files = tokio::task::spawn_blocking(move || {
-                        quench_core::list_workspace_files(&dir2, "", 400)
-                    })
-                    .await
-                    .unwrap_or_default();
-                    self.emit(BridgeEvent::WorkspaceTreeLoaded { workspace, files });
-                }
-            }
-            BridgeCommand::DeleteWorkspaceEntry {
-                workspace,
-                rel_path,
-            } => {
-                let dir = workspace.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    workspace_fs::delete_entry(&dir, &rel_path)
-                })
-                .await;
-                let (ok, message) = match res {
-                    Ok(Ok(path)) => (true, format!("Deleted `{path}`")),
                     Ok(Err(err)) => (false, err.to_string()),
                     Err(err) => (false, err.to_string()),
                 };
@@ -3130,7 +3263,11 @@ impl Worker {
                     files,
                 });
             }
-            BridgeCommand::PreviewWorkspaceFile { workspace, path } => {
+            BridgeCommand::PreviewWorkspaceFile {
+                workspace,
+                path,
+                revision,
+            } => {
                 let ws = workspace.clone();
                 let lookup = path.clone();
                 let loaded = tokio::task::spawn_blocking(move || {
@@ -3143,6 +3280,8 @@ impl Worker {
                     Err(join) => (None, Some(join.to_string())),
                 };
                 self.emit(BridgeEvent::WorkspaceFilePreviewed {
+                    workspace,
+                    revision,
                     path,
                     preview,
                     error,
@@ -3274,7 +3413,7 @@ impl Worker {
             base_branch: record.base_branch,
             repo_root: workspace,
         });
-        self.attach_new_session(meta).await;
+        self.attach_new_session(meta, None).await;
     }
 
     /// Removes the checkout of an orphaned worktree and drops its registry record.
@@ -3312,7 +3451,7 @@ impl Worker {
     }
 
     /// Saves `meta`, spawns its runtime and announces the session to the shell.
-    async fn attach_new_session(&mut self, meta: SessionMeta) {
+    async fn attach_new_session(&mut self, meta: SessionMeta, plan: Option<(SessionId, String)>) {
         let session_id = meta.id.clone();
         let store = self.store.clone();
         let meta_for_store = meta.clone();
@@ -3321,7 +3460,11 @@ impl Worker {
             return;
         }
 
-        self.emit(BridgeEvent::SessionCreated { meta: meta.clone() });
+        if plan.is_some() {
+            self.emit(BridgeEvent::SessionUpdated { meta: meta.clone() });
+        } else {
+            self.emit(BridgeEvent::SessionCreated { meta: meta.clone() });
+        }
         self.refresh_plugin_mcp(&meta.primary_workspace).await;
         if let Err(error) = self.spawn_session(&meta, &[]) {
             self.report(Some(session_id), error.to_string());
@@ -3331,6 +3474,13 @@ impl Worker {
             meta: meta.clone(),
             records: Vec::new(),
         });
+        if let Some((source, body)) = plan {
+            self.emit(BridgeEvent::PlanSessionReady {
+                source,
+                session_id,
+                body,
+            });
+        }
         self.probe_git(meta.primary_workspace.clone()).await;
         self.refresh_orphans(meta.primary_workspace.clone()).await;
     }
@@ -3340,7 +3490,27 @@ impl Worker {
         workspace: PathBuf,
         title: Option<String>,
         use_worktree: bool,
+        plan: Option<(SessionId, String)>,
     ) {
+        let requested = workspace.clone();
+        let fallback = self.base.workspace.clone();
+        let validation =
+            tokio::task::spawn_blocking(move || resolve_session_workspace(requested, fallback))
+                .await;
+        match validation {
+            Ok(Ok(_)) => {}
+            Ok(Err(suggestion)) => {
+                self.emit(BridgeEvent::WorkspaceUnavailable {
+                    workspace,
+                    suggestion,
+                });
+                return;
+            }
+            Err(e) => {
+                self.report(None, e.to_string());
+                return;
+            }
+        }
         let session_id = SessionId::generate();
         let title = title.unwrap_or_else(|| DEFAULT_SESSION_TITLE.to_string());
         let mut meta = SessionMeta::new(
@@ -3374,7 +3544,7 @@ impl Worker {
             }
         }
 
-        self.attach_new_session(meta).await;
+        self.attach_new_session(meta, plan).await;
     }
 
     async fn open_session(&mut self, session_id: SessionId) {
@@ -3919,7 +4089,9 @@ impl Worker {
                     .await;
                 self.emit(BridgeEvent::SettingsSaved { settings });
             }
-            Err(error) => self.report(None, error.to_string()),
+            Err(error) => self.emit(BridgeEvent::SettingsSaveFailed {
+                message: error.to_string(),
+            }),
         }
     }
 
@@ -4184,7 +4356,7 @@ impl Worker {
             }
         }
         let title = format!("[Scheduled] {}", task.name);
-        self.create_session(task.workspace.clone(), Some(title), false)
+        self.create_session(task.workspace.clone(), Some(title), false, None)
             .await;
         if let Ok(sessions) = store_call(self.store.clone(), |s| s.list_sessions()).await
             && let Some(latest) = sessions.first()
@@ -4622,6 +4794,70 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_file_changes_recheck_contents_before_applying() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("same.rs");
+        fs::write(&file, "before").unwrap();
+        let req = FileRequest {
+            workspace: tmp.path().to_owned(),
+            owner: SessionId::generate(),
+            path: "same.rs".into(),
+            revision: 1,
+            revert: false,
+        };
+        let change = FileChange::prepare(req.clone()).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "before");
+        fs::write(&file, "edited").unwrap();
+        assert!(change.execute().is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
+        FileChange::prepare(req).unwrap().execute().unwrap();
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn missing_workspace_does_not_create_session_and_plan_targets_its_new_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().to_path_buf();
+        let store = Arc::new(FileSessionStore::open(tmp.path()).unwrap());
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(&workspace), store.clone()).unwrap();
+        bridge
+            .send(BridgeCommand::CreateSession {
+                workspace: workspace.join("missing"),
+                title: None,
+                use_worktree: false,
+            })
+            .unwrap();
+        let result = wait_for(&mut events, |e| {
+            matches!(
+                e,
+                BridgeEvent::WorkspaceUnavailable { .. } | BridgeEvent::SessionCreated { .. }
+            )
+        });
+        assert!(matches!(result, BridgeEvent::WorkspaceUnavailable { .. }));
+        assert!(store.list_sessions().unwrap().is_empty());
+        let source = SessionId::generate();
+        bridge
+            .send(BridgeCommand::CreatePlanSession {
+                workspace,
+                source: source.clone(),
+                body: "my plan".into(),
+            })
+            .unwrap();
+        let BridgeEvent::SessionOpened { meta, .. } = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SessionOpened { .. })
+        }) else {
+            unreachable!()
+        };
+        let ready = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::PlanSessionReady { .. })
+        });
+        assert!(
+            matches!(ready, BridgeEvent::PlanSessionReady{source:s,session_id,body} if s==source && session_id==meta.id && body=="my plan")
+        );
+    }
+
+    #[test]
     fn palette_and_attachments_use_the_requested_workspace_on_the_bridge() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
@@ -4808,6 +5044,49 @@ mod tests {
             .status()
             .expect("git executable");
         assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn discard_distinguishes_untracked_files_and_rechecks_their_git_state() {
+        if !git_available() {
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init"]);
+        let file = repo.path().join("new.txt");
+        fs::write(&file, "original").unwrap();
+        let request = FileRequest {
+            workspace: repo.path().to_path_buf(),
+            owner: SessionId::generate(),
+            path: "new.txt".into(),
+            revision: 1,
+            revert: true,
+        };
+        let untracked = FileChange::prepare(request.clone()).unwrap();
+        assert_eq!(untracked.status.as_deref(), Some("?"));
+        assert!(file.exists());
+        git(repo.path(), &["add", "new.txt"]);
+        git(
+            repo.path(),
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "seed",
+            ],
+        );
+        assert!(untracked.execute().is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        fs::write(&file, "changed").unwrap();
+        let tracked = FileChange::prepare(request).unwrap();
+        assert_ne!(tracked.status.as_deref(), Some("?"));
+        tracked.execute().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
     }
 
     #[test]

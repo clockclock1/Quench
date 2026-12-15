@@ -785,6 +785,7 @@ impl SettingsFocus {
 #[derive(Clone, Default)]
 pub struct SettingsActions {
     pub(crate) focus: SettingsFocus,
+    pub(crate) save_error: Option<String>,
     pub(crate) toggle_advanced: Option<Handler>,
     /// Closes the modal.
     pub close: Option<Handler>,
@@ -1064,6 +1065,7 @@ fn connection_line(
 /// Renders the centered Settings modal overlay.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
+    viewport_width: f32,
     locale: Locale,
     settings: &AppSettings,
     editing_profile_id: Option<&str>,
@@ -1440,7 +1442,13 @@ pub fn render(
                 .flex()
                 .flex_col()
                 .flex_none()
-                .w(px(SETTINGS_NAV_WIDTH))
+                .w(px(if viewport_width < 680. {
+                    148.
+                } else if viewport_width < 840. {
+                    184.
+                } else {
+                    SETTINGS_NAV_WIDTH
+                }))
                 .h_full()
                 .bg(tokens.sidebar)
                 .border_r_1()
@@ -1520,7 +1528,11 @@ pub fn render(
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .overflow_y_scroll()
-                        .px(px(SETTINGS_CONTENT_PAD_LEFT))
+                        .px(px(if viewport_width < 720. {
+                            12.
+                        } else {
+                            SETTINGS_CONTENT_PAD_LEFT
+                        }))
                         .pt(px(28.0))
                         .pb(px(36.0))
                         .child(
@@ -1555,6 +1567,17 @@ pub fn render(
                             |el, p| el.opacity(p),
                         ),
                 )
+                .children(actions.save_error.clone().map(|error| {
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .bg(tokens.status_error.opacity(0.10))
+                        .text_color(tokens.status_error)
+                        .text_size(px(TEXT_SMALL_PX))
+                        .child(error)
+                }))
                 .children((active_tab == SettingsTab::Providers).then(|| {
                     let can_delete = settings.profiles.len() > 1 && editing_profile_id.is_some();
                     div()
@@ -1563,7 +1586,11 @@ pub fn render(
                         .justify_center()
                         .w_full()
                         .py(px(12.0))
-                        .px(px(SETTINGS_CONTENT_PAD_LEFT))
+                        .px(px(if viewport_width < 720. {
+                            12.
+                        } else {
+                            SETTINGS_CONTENT_PAD_LEFT
+                        }))
                         .border_t_1()
                         .border_color(tokens.border_subtle)
                         .child(
@@ -1659,7 +1686,12 @@ fn render_providers_tab(
         .as_ref()
         .map(|profile| profile.kind)
         .unwrap_or_default();
-    let mut kind_chips = div().flex().flex_row().gap(px(6.0));
+    let mut kind_chips = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .min_w(px(0.))
+        .gap(px(6.0));
     for (kind, label) in [
         (ProviderKind::OpenAi, "OpenAI 兼容"),
         (ProviderKind::Anthropic, "Anthropic Messages"),
@@ -1714,6 +1746,7 @@ fn render_providers_tab(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
