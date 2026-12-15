@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+Major feature parity and desktop platform release aligning Quench's agent capabilities, tooling, sync, automation, and native desktop polish with modern multi-agent workspaces.
+
+### Added
+
+- **Agent Tools, Multi-Agent Orchestration & Browser Control**
+  - **Built-in `web_search` tool** (`crates/quench-tools/src/builtin/web_search.rs`): supports DuckDuckGo HTML (zero-key default), SearXNG, Tavily, and Brave Search providers with domain scoping.
+  - **Lazy per-turn tool activation & tool budget** (`crates/quench-core/src/tool_budget.rs`): keeps core built-in tools directly available while deferring overflow MCP/plugin tools behind an on-demand `activate_tools` meta-tool.
+  - **Session Orchestrator** (`crates/quench-core/src/orchestrator.rs`): `spawn_worker_session`, `list_worker_sessions`, `send_worker_message`, and `collect_worker_result` tools for running parallel, persistent, directly inspectable child Worker Sessions linked by `parent_session_id`.
+  - **Agent Browser Automation via CDP** (`crates/quench-core/src/browser_cdp.rs`): pure-Rust HTTP + RFC 6455 WebSocket CDP client exposing `browser_navigate`, `browser_read_page`, `browser_click`, `browser_type`, `browser_console`, and `browser_screenshot`.
+  - **Upgraded Computer Use** (`crates/quench-tools/src/computer.rs`): adds `list_windows`, `focus_window`, `ComputerUsePolicy` (app allow/block guardrails blocking password managers by default), and DPI coordinate scaling helpers.
+- **Message-Owned Snapshots, File Manager & Fine-Grained Permissions**
+  - **Per-turn file snapshots & arbitrary-turn rollback** (`crates/quench-core/src/snapshots.rs`): automatically records pre/post file states on every `edit_file` / `write_file` call (works in both Git and non-Git workspaces) with unified diff inspection and one-click per-file or full-turn rollback in the right Review drawer.
+  - **Project File Manager** (`crates/quench-core/src/workspace_fs.rs` + `views/worktree_drawer.rs`): create files/folders, 2-click safe delete, insert `@path` references into the composer, reveal in OS Explorer/Finder, and line-numbered preview with target line highlighting.
+  - **Permission Ceiling & External Path Grants**: `TurnPermissionCeiling` (`ReadOnly` / `AllowEdits` / `Full`), live `UserCommand::SetToolPermission`, and explicit user-approved external directory grants (`WorkspaceRoot::with_external_roots`).
+- **Remote SSH Workspaces, Cron Automations & Mobile LAN WebUI**
+  - **Real Remote SSH Workspace Tools** (`crates/quench-core/src/remote.rs`): `remote_list_dir`, `remote_read_file`, `remote_write_file`, and `remote_run_command` over non-interactive SSH with strict path-traversal rejection and cancellation.
+  - **Full 5-Field Cron Scheduler & Run History** (`crates/quench-core/src/scheduler.rs`): standard UTC Cron parser (`*`, `*/n`, ranges, lists, `@hourly`/`@daily`/`@weekly`), per-task model/mode/permission overrides, and persisted execution history (`scheduled_runs.json`).
+  - **Upgraded LAN WebUI** (`crates/quench-core/src/webui.rs`): 6-digit one-time pairing codes, deterministic SVG pairing badge, paired device registry with per-device approval toggle & revoke, SSE (`/api/events`) real-time streaming, mobile file/image attachments (up to 5 files / 10 MiB), remote Stop, model switch, and Allow-Once/Deny tool approvals.
+- **Live Voice, Configurable Image Generation & Rich Transcript UX**
+  - **Real-time Live Voice** (`crates/quench-core/src/voice.rs`): native Windows WinMM MCI microphone capture (`/mic` toggle), RIFF WAV encoding, RMS metering, and local `whisper-cli` offline model manager alongside remote Whisper API.
+  - **Dedicated Image Generation** (`crates/quench-core/src/media.rs`): configurable `ImageGenConfig` (model, size, quality, profile) and Agent-callable `generate_image` tool.
+  - **Rich Transcript & Work Panel UX**: KaTeX LaTeX/math preview, Mermaid zoom/export-SVG controls, real decoded GPUI bitmap images, session-scoped right-drawer tab memory & tab reordering, per-turn USD cost estimation, and background `TaskDock` (`/bg`).
+- **Marketplaces, Plugin Runtime Platform & Deep MCP**
+  - **Built-in Marketplaces** (`crates/quench-core/src/marketplace.rs`): curated MCP Market, Skill Market, and Plugin Market catalogs with search/filter and one-click install/uninstall.
+  - **Plugin Runtime Platform** (`crates/quench-core/src/plugin_runtime.rs`): plugin-contributed commands, custom themes, work-panel views, resident background services, `PluginConsentStore`, and in-process `PluginMessageBus`.
+  - **MCP OAuth & Per-Tool Controls** (`crates/quench-tools/src/mcp.rs`): RFC 8414 OAuth metadata discovery, RFC 7636 PKCE `S256` challenge & authorize URL builder, and per-server `disabled_tools` filtering.
+- **Projects, Cloud S3 Sync, OS Keychain, mTLS & External Importer**
+  - **Projects Registry & Git Clone** (`crates/quench-core/src/projects.rs`): `ProjectStore` CRUD/archive and cancellable `clone_git_repository`.
+  - **Auto-Scan External Session Importer** (`crates/quench-core/src/import.rs`): discovers local Claude Code, Codex, OpenCode, and Pi sessions automatically.
+  - **Pure-Rust S3 Encrypted Sync & Data Relocation** (`crates/quench-core/src/config_sync.rs`): AWS Signature Version 4 (`AWS4-HMAC-SHA256`) encrypted push/pull compatible with AWS S3 / R2 / MinIO / OSS, conflict digest tracking, and atomic `relocate_data_directory`.
+  - **OS Keychain, Crash Sentinel & Markdown Export** (`crates/quench-core/src/keychain.rs`): native Windows Credential Manager FFI (`CredWriteW`/`CredReadW`/`CredDeleteW`), unclean-shutdown `CrashSentinel`, and session Markdown exporter.
+  - **Provider Studio Upgrades**: custom CA & mTLS client certificate PEM support (`build_http_client_with_tls`), multi-account `VendorAccount` metadata, and provider/model reordering.
+- **Native Desktop Integration & Auto-Updater**
+  - **Persistent System Tray & Desktop Host** (`crates/quench-ui/src/tray.rs`): native Windows `Shell_NotifyIconW` persistent tray icon, taskbar unread attention flash, `SetThreadExecutionState` keep-awake while agents run, and per-data-directory `SingleInstanceGuard`.
+  - **Streaming SHA-256 Auto-Updater** (`crates/quench-core/src/updates.rs`): platform asset matching, streaming download into update cache with SHA-256 verification, and installer/archive launcher.
+
+## [0.2.0] - 2026-12-12
+
 ### Added
 
 - **Embedded browser panel** — the right drawer gains a third tab that hosts a real Microsoft WebView2 view inside the workbench. `quench_core::browser` owns the GUI-free contract (address normalization with a `javascript:`/`data:`/`file:` deny list, a back/forward history with browser semantics, and point-to-physical-pixel geometry conversion, 10 tests). `crates/quench-ui/src/browser_host.rs` runs the host on its own COM STA thread with a Win32 message pump, embeds a `STATIC` child window, and drives `ICoreWebView2Controller` through `webview2-com` — no `wry`, no CEF, no new heavy dependency. The panel follows the drawer's visibility and is released together with its `msedgewebview2.exe` children. Non-Windows builds fall back to a stub that reports the feature as unsupported.
