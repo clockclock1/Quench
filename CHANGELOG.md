@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
+Major desktop UI & UX parity release introducing a full-window Settings Studio, pure-Rust Markdown syntax highlighting, unified agent turn presentation, and 100% UI wiring of all Wave 1–7 backend capabilities.
+
+### Added
+
+- **Agent Conversation & Markdown Overhaul**
+  - **Pure-Rust syntax highlighting**: enabled `gpui-kit` `syntect` (`two-face`) highlighting across fenced code blocks in the timeline and Markdown file previews, with full-width language headers and copy actions.
+  - **Table contrast & horizontal scroll**: added semantic `TablePalette` tokens in `theme.rs`, fixed `TextViewStyle::is_dark`, enabled horizontal scroll on wide tables, and calibrated proportional heading scale (`HEADING_SCALE`).
+  - **Unified turn presentation**: suppressed orphan action bars under intermediate pre-tool commentary (`is_intermediate_assistant`), introduced a unified Turn Footer (model badge + context usage + regenerate/fork/copy), added live activity status feedback (`LiveActivity`) between tool execution and text streaming, borderless collapsible thinking preview, inline subagent topology card, and an upgraded `TurnChangesCard`.
+- **Full-Window Settings Studio** (`crates/quench-ui/src/views/settings.rs`, `settings_studio.rs`, `settings_market.rs`)
+  - Replaced the cramped modal with a full-window Studio layout (`< Back to app`, live localized settings search, 4 grouped sections: `Preferences / Agent / Workspace / System`, and centered `760px` content column).
+  - **Providers & AI Capabilities**: redesigned stacked provider cards (monogram badge, default pill, reorder, presets, capability toggles, `ModelTuningConfig`, `ProviderTlsConfig`, and `VendorAccount`s) plus a dedicated **AI & Capabilities** tab (`AgentMode`, `ThinkingLevel`, `WebSearchBackend`, `ToolBudgetPolicy`, `ImageGenConfig`, `VoiceConfig`).
+  - **Marketplaces, Projects, Import/Export, S3 Sync, Pairing & Updater**: live-wired 2-column Plugin / MCP / Skill marketplaces with `PluginConsentScope` (`FS / Net / Svc`), `ProjectStore` + Git Clone, auto-scan external session importer + Markdown export, S3/R2 encrypted Push/Pull + data directory relocation, WebUI pairing QR SVG + paired devices list, and Release download/verify/launch updater.
+  - **Desktop & Safety Controls**: wired `close_to_tray`, `keep_awake`, `TurnPermissionCeiling`, and external workspace path grants.
+- **Main Workbench Polish**
+  - **Live Voice Mic Button & Narrow Composer Layout**: added a dedicated monochrome microphone button (`StartVoiceRecording` / `StopVoiceRecording` with recording pulse state) next to Send/Stop and refined compact toolbar breakpoints so narrow drawer-open viewports stay clean with zero clipped icons.
+  - **Right Work Drawer**: fixed 5-tab bar overflow at 360px drawer width and added a **Preview / Source** toggle for `.md` files in the Files tab using `TextView::markdown`.
+  - **Compact Sidebar Footer**: aligned with a sleek single-row bottom utility bar (`Settings`, direct `Plugins` marketplace shortcut, `Import`, and version label).
+
 ## [0.3.0] - 2026-12-15
 
 Major feature parity and desktop platform release aligning Quench's agent capabilities, tooling, sync, automation, and native desktop polish with modern multi-agent workspaces.
