@@ -491,7 +491,7 @@ impl QuenchApp {
                 cx.stop_propagation();
             }
         });
-        let settings_inputs = SettingsInputs::new(window, cx);
+        let settings_inputs = SettingsInputs::new(locale, window, cx);
         let commit_message_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t(locale, TextKey::CommitMessage)));
         let browser_address_input = cx
@@ -1525,6 +1525,13 @@ impl QuenchApp {
             })),
             stop: Some(callback(weak.clone(), |app, _window, cx| {
                 app.request_cancel(cx)
+            })),
+            toggle_voice: Some(callback(weak.clone(), |app, _window, cx| {
+                if app.workbench.voice_recording {
+                    app.dispatch(BridgeCommand::StopVoiceRecording, cx);
+                } else {
+                    app.dispatch(BridgeCommand::StartVoiceRecording, cx);
+                }
             })),
             attach_files: Some(callback(weak.clone(), |app, window, cx| {
                 app.attach_files(window, cx)
@@ -3624,6 +3631,16 @@ impl QuenchApp {
         cx.notify();
     }
 
+    /// Opens the settings studio directly on `tab` (or switches to `tab` if already open).
+    fn open_settings_at(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.set_settings_tab(tab);
+        if !self.workbench.settings_open {
+            self.toggle_settings(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     /// Flips the settings overlay, reloading the fields whenever it opens.
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_focus = Default::default();
@@ -4102,7 +4119,12 @@ impl QuenchApp {
             clean_orphan: orphan_clean(weak.clone(), |app, short_id, force, _window, cx| {
                 app.clean_orphan_worktree(short_id, force, cx);
             }),
-            open_settings: plain(weak, |app, window, cx| app.toggle_settings(window, cx)),
+            open_settings: plain(weak.clone(), |app, window, cx| {
+                app.toggle_settings(window, cx)
+            }),
+            open_plugins: plain(weak, |app, window, cx| {
+                app.open_settings_at(SettingsTab::Plugins, window, cx)
+            }),
         }
     }
 
@@ -5252,6 +5274,10 @@ impl QuenchApp {
             close_preview: Some(callback(weak.clone(), |app, _window, cx| {
                 app.close_preview(cx);
             })),
+            toggle_preview_markdown: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.toggle_preview_markdown_rendered();
+                cx.notify();
+            })),
             browser_navigate: Some(std::rc::Rc::new({
                 let weak = weak.clone();
                 move |address: String, window: &mut Window, cx: &mut App| {
@@ -5468,6 +5494,7 @@ impl QuenchApp {
         &self,
         weak: WeakEntity<Self>,
         tokens: &ThemeTokens,
+        gpui_theme: &gpui_kit::component::Theme,
     ) -> Option<gpui_kit::AnyElement> {
         if self.right_dock.width <= 0. {
             return None;
@@ -5557,6 +5584,8 @@ impl QuenchApp {
                         .as_ref()
                         .map(|(ok, m)| (*ok, m.as_str())),
                     new_entry_input: self.file_create_input.clone(),
+                    preview_markdown_rendered: self.workbench.preview_markdown_rendered,
+                    gpui_theme,
                 },
                 self.worktree_actions(weak),
                 tokens,
@@ -5999,6 +6028,7 @@ impl Render for QuenchApp {
                     retrying: retry_text,
                     completion_dismissed: self.workbench.completion_dismissed,
                     compact_toolbar: layout.column() < COMPOSER_COMPACT_WIDTH,
+                    voice_recording: self.workbench.voice_recording,
                 },
                 actions,
                 &tokens,
@@ -6025,7 +6055,7 @@ impl Render for QuenchApp {
         let settings_panel = self.render_settings(weak.clone(), &tokens);
         let shortcuts_overlay = self.render_shortcuts_overlay(weak.clone(), &tokens);
         let search_modal = self.render_search_modal(weak.clone(), &tokens);
-        let worktree_panel = self.render_worktree_panel(weak.clone(), &tokens);
+        let worktree_panel = self.render_worktree_panel(weak.clone(), &tokens, cx.theme());
         let plans_panel = self.render_plans_panel(weak.clone(), &tokens);
         let context_popover = self.workbench.context_inspector_open.then(|| {
             let close_h = weak.clone();

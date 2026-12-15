@@ -284,4 +284,29 @@ impl Icons {
     pub fn circle_check(size: f32, color: Hsla) -> Icon {
         Self::build(IconName::CircleCheck, size, color)
     }
+
+    /// Microphone icon for live voice input.
+    pub fn mic(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Mic, size, color)
+    }
+
+    /// Muted / active-stop microphone icon.
+    pub fn mic_off(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::MicOff, size, color)
+    }
+
+    /// Plugins & extensions puzzle icon.
+    pub fn puzzle(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Puzzle, size, color)
+    }
+
+    /// Rendered preview eye icon.
+    pub fn eye(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Eye, size, color)
+    }
+
+    /// Raw source code icon.
+    pub fn code(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::Code, size, color)
+    }
 }

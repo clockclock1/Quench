@@ -3112,6 +3112,9 @@ pub struct WorkbenchState {
     pub selected_snapshot_file: Option<(TurnId, String)>,
     /// Optional 1-based line highlighted in the Files preview pane when jumping to a file line.
     pub preview_highlight_line: Option<usize>,
+    /// When `true`, Markdown files in the Files preview pane render via `TextView::markdown`;
+    /// when `false`, they show line-numbered raw source text.
+    pub preview_markdown_rendered: bool,
     /// Workspace-relative file path armed for 2-click deletion in the Files tab.
     pub pending_delete_file: Option<String>,
     /// Latest file-manager create/rename/delete/reveal feedback `(ok, message)`.
@@ -3323,6 +3326,7 @@ impl WorkbenchState {
             review_show_snapshots: false,
             selected_snapshot_file: None,
             preview_highlight_line: None,
+            preview_markdown_rendered: true,
             pending_delete_file: None,
             file_manager_status: None,
             voice_recording: false,
@@ -4501,6 +4505,11 @@ impl WorkbenchState {
     pub fn close_preview(&mut self) {
         self.preview_path = None;
         self.preview = None;
+    }
+
+    /// Toggles Markdown preview between rendered `TextView::markdown` and raw source lines.
+    pub fn toggle_preview_markdown_rendered(&mut self) {
+        self.preview_markdown_rendered = !self.preview_markdown_rendered;
     }
 
     fn sync_worktree_panel_flag(&mut self) {
@@ -8511,4 +8520,31 @@ mod plan_panel_tests {
         assert_eq!(single_line_preview("abcdefg", 6), "abcdef…");
         assert_eq!(single_line_preview("中文测试文本", 2), "中文…");
     }
+
+    #[test]
+    fn is_markdown_path_recognizes_common_extensions() {
+        assert!(is_markdown_path("README.md"));
+        assert!(is_markdown_path("docs/SPEC.MD"));
+        assert!(is_markdown_path("guide.markdown"));
+        assert!(is_markdown_path("page.mdx"));
+        assert!(!is_markdown_path("src/main.rs"));
+        assert!(!is_markdown_path("README.txt"));
+        assert!(!is_markdown_path("markdown"));
+    }
+
+    #[test]
+    fn preview_markdown_rendered_defaults_true_and_toggles() {
+        let mut wb = WorkbenchState::new("/tmp/ws", "m");
+        assert!(wb.preview_markdown_rendered);
+        wb.toggle_preview_markdown_rendered();
+        assert!(!wb.preview_markdown_rendered);
+        wb.toggle_preview_markdown_rendered();
+        assert!(wb.preview_markdown_rendered);
+    }
+}
+
+/// Returns `true` when `path` ends with a Markdown file extension (`.md`, `.markdown`, `.mdx`).
+pub fn is_markdown_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
 }

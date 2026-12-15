@@ -119,6 +119,8 @@ pub struct SidebarActions {
     pub fork: SessionCallback,
     /// Bottom fixed `Settings` footer button.
     pub open_settings: SidebarCallback,
+    /// Bottom fixed `Plugins` shortcut button (opens Settings directly on Plugins Marketplace).
+    pub open_plugins: SidebarCallback,
     /// Bottom `Import session` row: pick a transcript file and import it as a new session.
     pub import_session: SidebarCallback,
     /// Reuse an orphaned worktree (`short_id`) as a new session.
@@ -373,6 +375,7 @@ pub fn render(
     let create_normal = actions.create_normal.clone();
     let create_worktree = actions.create_worktree.clone();
     let open_settings = actions.open_settings.clone();
+    let open_plugins = actions.open_plugins.clone();
     let import_session = actions.import_session.clone();
     let worktree_available = workbench.worktree_available;
     let tile_hover = tokens.tile_hover;
@@ -485,8 +488,10 @@ pub fn render(
             div()
                 .flex_none()
                 .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
                 .w_full()
                 .px(px(10.0))
                 .py(px(8.0))
@@ -494,36 +499,15 @@ pub fn render(
                 .border_color(tokens.border_subtle)
                 .child(
                     div()
-                        .id("sidebar-import-session")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(9.0))
-                        .w_full()
-                        .h(px(SIDEBAR_ROW_HEIGHT))
-                        .px(px(10.0))
-                        .rounded(px(SIDEBAR_ROW_RADIUS))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(footer_hover))
-                        .on_click(move |_, window, cx| import_session(window, cx))
-                        .child(Icons::download(14.0, tokens.text_muted))
-                        .child(
-                            Label::new(t(locale, TextKey::ImportSession))
-                                .id("sidebar-import-label")
-                                .text_size(px(TEXT_UI_PX))
-                                .text_color(tokens.text_secondary),
-                        ),
-                )
-                .child(
-                    div()
                         .id("sidebar-settings-footer")
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(9.0))
-                        .w_full()
-                        .h(px(SIDEBAR_ROW_HEIGHT))
-                        .px(px(10.0))
+                        .gap(px(7.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(30.0))
+                        .px(px(8.0))
                         .rounded(px(SIDEBAR_ROW_RADIUS))
                         .cursor_pointer()
                         .hover(move |s| s.bg(footer_hover))
@@ -532,8 +516,48 @@ pub fn render(
                         .child(
                             Label::new(t(locale, TextKey::Settings))
                                 .id("sidebar-settings-label")
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
                                 .text_size(px(TEXT_UI_PX))
                                 .text_color(tokens.text_secondary),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            Button::new("sidebar-plugins-footer")
+                                .small()
+                                .ghost()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(SIDEBAR_ROW_RADIUS))
+                                .icon(Icons::puzzle(14.0, tokens.text_muted))
+                                .tooltip(t(locale, TextKey::PluginsTab))
+                                .on_click(move |_, window, cx| open_plugins(window, cx)),
+                        )
+                        .child(
+                            Button::new("sidebar-import-session")
+                                .small()
+                                .ghost()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(SIDEBAR_ROW_RADIUS))
+                                .icon(Icons::download(14.0, tokens.text_muted))
+                                .tooltip(t(locale, TextKey::ImportSession))
+                                .on_click(move |_, window, cx| import_session(window, cx)),
+                        )
+                        .child(
+                            Label::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .id("sidebar-version-badge")
+                                .pl(px(4.0))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted),
                         ),
                 ),
         )

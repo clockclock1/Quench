@@ -16,8 +16,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::text::TextView;
 use gpui_kit::{
-    AnyElement, App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
+    AnyElement, App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use quench_core::{
@@ -192,6 +193,10 @@ pub struct DrawerExtras<'a> {
     pub file_manager_status: Option<(bool, &'a str)>,
     /// Input state for creating a new file or folder inside the Files tab.
     pub new_entry_input: Entity<InputState>,
+    /// When `true`, `.md` files in the Files preview render as Markdown instead of raw lines.
+    pub preview_markdown_rendered: bool,
+    /// Active GPUI theme used for `TextView::markdown` syntax highlighting and table styling.
+    pub gpui_theme: &'a gpui_kit::component::Theme,
 }
 
 /// Actions emitted by the right Worktree & Files inspector drawer.
@@ -240,6 +245,8 @@ pub struct WorktreePanelActions {
     pub preview_file: Option<PreviewHandler>,
     /// Closes the read-only preview.
     pub close_preview: Option<Handler>,
+    /// Toggles Markdown preview between rendered and raw source mode.
+    pub toggle_preview_markdown: Option<Handler>,
     /// Load an address typed into the browser panel.
     pub browser_navigate: Option<BrowserHandler>,
     /// Move the browser panel back one entry.
@@ -292,20 +299,34 @@ pub fn render(
     let files_count = touched_files.len();
     let workers_count = worker_sessions.len();
 
+    let compact_tabs = drawer_width < 430.0;
+    let format_tab = |base: &str, count: usize| {
+        if count == 0 {
+            base.to_string()
+        } else if compact_tabs {
+            format!("{base}·{count}")
+        } else {
+            format!("{base} ({count})")
+        }
+    };
     let header = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap(px(4.0))
         .pb(px(10.0))
         .border_b_1()
         .border_color(tokens.border_subtle)
         .child(
             div()
+                .id("drawer-tab-strip")
                 .flex()
                 .flex_row()
                 .items_center()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_x_scroll()
                 .gap(px(2.0))
                 .p(px(2.0))
                 .rounded(px(ITEM_RADIUS))
@@ -313,60 +334,36 @@ pub fn render(
                 .child(drawer_tab_button(
                     WorkDrawerTab::Review,
                     "drawer-tab-review",
-                    {
-                        let base = i18n::t(locale, TextKey::ReviewTab);
-                        if review_count > 0 {
-                            format!("{base} ({review_count})")
-                        } else {
-                            base.to_string()
-                        }
-                    },
+                    format_tab(i18n::t(locale, TextKey::ReviewTab), review_count),
                     active_tab == WorkDrawerTab::Review,
+                    !compact_tabs || active_tab == WorkDrawerTab::Review,
                     &actions,
                     tokens,
                 ))
                 .child(drawer_tab_button(
                     WorkDrawerTab::Files,
                     "drawer-tab-files",
-                    {
-                        let base = i18n::t(locale, TextKey::FilesTab);
-                        if files_count > 0 {
-                            format!("{base} ({files_count})")
-                        } else {
-                            base.to_string()
-                        }
-                    },
+                    format_tab(i18n::t(locale, TextKey::FilesTab), files_count),
                     active_tab == WorkDrawerTab::Files,
+                    !compact_tabs || active_tab == WorkDrawerTab::Files,
                     &actions,
                     tokens,
                 ))
                 .child(drawer_tab_button(
                     WorkDrawerTab::Worktree,
                     "drawer-tab-worktree",
-                    {
-                        let base = i18n::t(locale, TextKey::WorktreeTab);
-                        if wt_count > 0 {
-                            format!("{base} ({wt_count})")
-                        } else {
-                            base.to_string()
-                        }
-                    },
+                    format_tab(i18n::t(locale, TextKey::WorktreeTab), wt_count),
                     active_tab == WorkDrawerTab::Worktree,
+                    !compact_tabs || active_tab == WorkDrawerTab::Worktree,
                     &actions,
                     tokens,
                 ))
                 .child(drawer_tab_button(
                     WorkDrawerTab::Subagents,
                     "drawer-tab-subagents",
-                    {
-                        let base = i18n::t(locale, TextKey::SubagentsTab);
-                        if workers_count > 0 {
-                            format!("{base} ({workers_count})")
-                        } else {
-                            base.to_string()
-                        }
-                    },
+                    format_tab(i18n::t(locale, TextKey::SubagentsTab), workers_count),
                     active_tab == WorkDrawerTab::Subagents,
+                    !compact_tabs || active_tab == WorkDrawerTab::Subagents,
                     &actions,
                     tokens,
                 ))
@@ -375,6 +372,7 @@ pub fn render(
                     "drawer-tab-browser",
                     i18n::t(locale, TextKey::BrowserTab).to_string(),
                     active_tab == WorkDrawerTab::Browser,
+                    !compact_tabs || active_tab == WorkDrawerTab::Browser,
                     &actions,
                     tokens,
                 )),
@@ -451,6 +449,7 @@ fn drawer_tab_button(
     id: &'static str,
     label: String,
     selected: bool,
+    show_icon: bool,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -468,10 +467,11 @@ fn drawer_tab_button(
     let hover_bg = tokens.hover;
     div()
         .id(id)
+        .flex_none()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(3.0))
         .h(px(26.0))
         .px(px(5.0))
         .rounded(px(6.0))
@@ -483,16 +483,17 @@ fn drawer_tab_button(
                 cb(tab, window, cx);
             }
         })
-        .child(match tab {
+        .children(show_icon.then(|| match tab {
             WorkDrawerTab::Review => Icons::check(11.0, fg),
             WorkDrawerTab::Worktree => Icons::branch(11.0, fg),
             WorkDrawerTab::Files => Icons::files(11.0, fg),
             WorkDrawerTab::Subagents => Icons::bot(11.0, fg),
             WorkDrawerTab::Browser => Icons::globe(11.0, fg),
-        })
+        }))
         .child(
             Label::new(SharedString::from(label))
                 .id(SharedString::from(format!("{id}-label")))
+                .whitespace_nowrap()
                 .text_size(px(TEXT_MICRO_PX))
                 .text_color(fg),
         )
@@ -1347,6 +1348,8 @@ fn render_files_tab(
             path,
             preview,
             extras.preview_highlight_line,
+            extras.preview_markdown_rendered,
+            extras.gpui_theme,
             actions,
             tokens,
         )
@@ -1752,21 +1755,48 @@ fn format_kib(bytes: usize) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_preview_pane(
     locale: Locale,
     path: String,
     preview: Option<&PreviewState>,
     highlight_line: Option<usize>,
+    markdown_rendered: bool,
+    gpui_theme: &gpui_kit::component::Theme,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let close = actions.close_preview.clone();
+    let toggle_md = actions.toggle_preview_markdown.clone();
+    let is_markdown = crate::state::is_markdown_path(&path)
+        && matches!(
+            preview,
+            Some(PreviewState::Ready(WorkspacePreview::Text { .. }))
+        );
+    let md_toggle = is_markdown.then(|| {
+        let icon = if markdown_rendered {
+            Icons::code(12.0, tokens.text_secondary)
+        } else {
+            Icons::eye(12.0, tokens.accent)
+        };
+        let label = if markdown_rendered {
+            i18n::t(locale, TextKey::PreviewSource)
+        } else {
+            i18n::t(locale, TextKey::PreviewRendered)
+        };
+        Button::new("drawer-preview-md-toggle")
+            .xsmall()
+            .ghost()
+            .icon(icon)
+            .label(label)
+            .on_click(move |_, window, cx| call(&toggle_md, window, cx))
+    });
     let header = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .pb(px(8.0))
         .border_b_1()
         .border_color(tokens.border)
@@ -1781,7 +1811,7 @@ fn render_preview_pane(
                 .child(Icons::file(13.0, tokens.text_secondary))
                 .child(
                     div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                        Label::new(SharedString::from(path))
+                        Label::new(SharedString::from(path.clone()))
                             .id("drawer-preview-path")
                             .whitespace_nowrap()
                             .overflow_hidden()
@@ -1792,12 +1822,21 @@ fn render_preview_pane(
                 ),
         )
         .child(
-            Button::new("drawer-preview-close")
-                .icon(Icons::close(13.0, tokens.text_secondary))
-                .small()
-                .ghost()
-                .tooltip(i18n::t(locale, TextKey::PreviewClose))
-                .on_click(move |_, window, cx| call(&close, window, cx)),
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .children(md_toggle)
+                .child(
+                    Button::new("drawer-preview-close")
+                        .icon(Icons::close(13.0, tokens.text_secondary))
+                        .small()
+                        .ghost()
+                        .tooltip(i18n::t(locale, TextKey::PreviewClose))
+                        .on_click(move |_, window, cx| call(&close, window, cx)),
+                ),
         );
 
     let body: AnyElement = match preview {
@@ -1830,45 +1869,66 @@ fn render_preview_pane(
                 );
             }
             let clamped = clamp_preview_text(content, PREVIEW_MAX_CHARS);
-            let mut code_lines = div()
-                .id("drawer-preview-body")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .overflow_y_scroll();
-            for (idx, line) in clamped.lines().take(600).enumerate() {
-                let line_no = idx + 1;
-                let is_hi = highlight_line == Some(line_no);
-                let mut row = div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.0))
+            if is_markdown && markdown_rendered && highlight_line.is_none() {
+                let md_body = div()
+                    .id("drawer-preview-md-body")
+                    .flex_1()
+                    .min_h(px(0.0))
                     .w_full()
                     .px(px(4.0))
-                    .py(px(0.5));
-                if is_hi {
-                    row = row.bg(tokens.active);
-                }
-                code_lines = code_lines.child(
-                    row.child(
-                        Label::new(SharedString::from(format!("{line_no:>4}")))
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(if is_hi {
-                                tokens.accent
-                            } else {
-                                tokens.text_muted
-                            }),
-                    )
+                    .py(px(6.0))
+                    .overflow_y_scroll()
+                    .text_color(tokens.text_primary)
                     .child(
-                        Label::new(SharedString::from(line.to_string()))
-                            .text_size(px(TEXT_MONO_PX))
-                            .text_color(tokens.text_primary),
-                    ),
-                );
+                        TextView::markdown(
+                            ElementId::Name(format!("drawer-md-{}", path).into()),
+                            clamped,
+                        )
+                        .style(crate::theme::text_view_style(tokens, gpui_theme))
+                        .selectable(true),
+                    );
+                column.child(md_body).into_any_element()
+            } else {
+                let mut code_lines = div()
+                    .id("drawer-preview-body")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_y_scroll();
+                for (idx, line) in clamped.lines().take(600).enumerate() {
+                    let line_no = idx + 1;
+                    let is_hi = highlight_line == Some(line_no);
+                    let mut row = div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .w_full()
+                        .px(px(4.0))
+                        .py(px(0.5));
+                    if is_hi {
+                        row = row.bg(tokens.active);
+                    }
+                    code_lines = code_lines.child(
+                        row.child(
+                            Label::new(SharedString::from(format!("{line_no:>4}")))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(if is_hi {
+                                    tokens.accent
+                                } else {
+                                    tokens.text_muted
+                                }),
+                        )
+                        .child(
+                            Label::new(SharedString::from(line.to_string()))
+                                .text_size(px(TEXT_MONO_PX))
+                                .text_color(tokens.text_primary),
+                        ),
+                    );
+                }
+                column.child(code_lines).into_any_element()
             }
-            column.child(code_lines).into_any_element()
         }
         Some(PreviewState::Ready(WorkspacePreview::Image { mime, bytes, .. })) => {
             let decoded = crate::views::gpui_image_from_mime_bytes(mime, bytes.clone());

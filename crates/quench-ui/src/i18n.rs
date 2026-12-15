@@ -687,6 +687,10 @@ pub enum TextKey {
     ExternalGrantsEmpty,
     AddPathGrantLabel,
     TaskPromptLabel,
+    VoiceRecordStartTip,
+    VoiceRecordStopTip,
+    PreviewRendered,
+    PreviewSource,
 }
 
 /// Every [`TextKey`] variant, so exhaustive coverage can be asserted in tests.
@@ -1138,6 +1142,10 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::ExternalGrantsEmpty,
     TextKey::AddPathGrantLabel,
     TextKey::TaskPromptLabel,
+    TextKey::VoiceRecordStartTip,
+    TextKey::VoiceRecordStopTip,
+    TextKey::PreviewRendered,
+    TextKey::PreviewSource,
 ];
 
 /// Returns the localized UI string for `locale` and `key`.
@@ -6186,6 +6194,50 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Instrucción de tarea",
             Locale::Fr => "Instruction de tâche",
             Locale::PtBr => "Instrução da tarefa",
+        },
+        TextKey::VoiceRecordStartTip => match locale {
+            Locale::En => "Start live voice input (/mic)",
+            Locale::ZhCn => "开始实时语音输入 (/mic)",
+            Locale::ZhTw => "開始即時語音輸入 (/mic)",
+            Locale::Ja => "リアルタイム音声入力を開始 (/mic)",
+            Locale::Ko => "실시간 음성 입력 시작 (/mic)",
+            Locale::De => "Live-Spracheingabe starten (/mic)",
+            Locale::Es => "Iniciar entrada de voz (/mic)",
+            Locale::Fr => "Démarrer la dictée vocale (/mic)",
+            Locale::PtBr => "Iniciar entrada de voz (/mic)",
+        },
+        TextKey::VoiceRecordStopTip => match locale {
+            Locale::En => "Stop voice recording and transcribe",
+            Locale::ZhCn => "停止录音并转写文字",
+            Locale::ZhTw => "停止錄音並轉寫文字",
+            Locale::Ja => "録音を停止して文字起こし",
+            Locale::Ko => "녹음 중지 및 텍스트 변환",
+            Locale::De => "Sprachaufnahme stoppen und transkribieren",
+            Locale::Es => "Detener grabación y transcribir",
+            Locale::Fr => "Arrêter l'enregistrement et transcrire",
+            Locale::PtBr => "Parar gravação e transcrever",
+        },
+        TextKey::PreviewRendered => match locale {
+            Locale::En => "Preview",
+            Locale::ZhCn => "渲染",
+            Locale::ZhTw => "渲染",
+            Locale::Ja => "プレビュー",
+            Locale::Ko => "미리보기",
+            Locale::De => "Vorschau",
+            Locale::Es => "Vista previa",
+            Locale::Fr => "Aperçu",
+            Locale::PtBr => "Visualizar",
+        },
+        TextKey::PreviewSource => match locale {
+            Locale::En => "Source",
+            Locale::ZhCn => "源码",
+            Locale::ZhTw => "原始碼",
+            Locale::Ja => "ソース",
+            Locale::Ko => "소스",
+            Locale::De => "Quelltext",
+            Locale::Es => "Código",
+            Locale::Fr => "Source",
+            Locale::PtBr => "Código",
         },
     }
 }

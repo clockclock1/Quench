@@ -266,7 +266,7 @@ impl SettingsInputs {
 
 impl SettingsInputs {
     /// Creates every field entity for the settings panel.
-    pub fn new(window: &mut Window, cx: &mut App) -> Self {
+    pub fn new(locale: Locale, window: &mut Window, cx: &mut App) -> Self {
         Self {
             name: cx.new(|cx| InputState::new(window, cx)),
             api_base: cx.new(|cx| InputState::new(window, cx)),
@@ -343,8 +343,10 @@ impl SettingsInputs {
             remote_user: cx.new(|cx| InputState::new(window, cx).placeholder("ubuntu")),
             remote_port: cx.new(|cx| InputState::new(window, cx).placeholder("22")),
             recording_shortcut: None,
-            settings_search: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Search settings...")),
+            settings_search: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(t(locale, TextKey::SettingsSearchPlaceholder))
+            }),
             tuning_max_output: cx.new(|cx| InputState::new(window, cx).placeholder("8192")),
             tuning_temperature: cx.new(|cx| InputState::new(window, cx).placeholder("0.7")),
             tls_ca_cert: cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/ca.pem")),
