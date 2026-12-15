@@ -95,9 +95,12 @@ mod win_tray {
     const WM_CLOSE: u32 = 0x10;
     const WM_NCDESTROY: u32 = 0x82;
     const WM_LBUTTONUP: isize = 0x202;
+    const WM_LBUTTONDBLCLK: isize = 0x203;
     const WM_RBUTTONUP: isize = 0x205;
     const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
+    static TRAY_LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     type Subclass = unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize;
 
     #[link(name = "comctl32")]
@@ -110,6 +113,7 @@ mod win_tray {
     unsafe extern "system" {
         fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
         fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
         fn PostMessageW(hwnd: isize, msg: u32, w: usize, l: isize) -> i32;
         fn CreatePopupMenu() -> isize;
@@ -147,6 +151,16 @@ mod win_tray {
     pub fn post_close(hwnd: isize) -> bool {
         unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 }
     }
+    pub fn set_locale(locale: crate::i18n::Locale) {
+        TRAY_LOCALE.store(locale as u8, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn current_locale() -> crate::i18n::Locale {
+        let idx = TRAY_LOCALE.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        crate::i18n::ALL_LOCALES
+            .get(idx)
+            .copied()
+            .unwrap_or(crate::i18n::Locale::En)
+    }
     fn hide(hwnd: isize) {
         unsafe {
             ShowWindow(hwnd, SW_HIDE);
@@ -154,13 +168,22 @@ mod win_tray {
     }
     fn restore(hwnd: isize) {
         unsafe {
-            ShowWindow(hwnd, SW_RESTORE);
+            // Preserve maximized windows when unhiding from tray; only restore minimized ones.
+            let cmd = if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            ShowWindow(hwnd, cmd);
             if IsWindowVisible(hwnd) != 0 {
                 SetForegroundWindow(hwnd);
             }
         }
     }
     fn menu(hwnd: isize, id: usize) {
+        let locale = current_locale();
+        let show_label = crate::i18n::t(locale, crate::i18n::TextKey::TrayShowQuench);
+        let quit_label = crate::i18n::t(locale, crate::i18n::TextKey::TrayQuit);
         unsafe {
             let mut pt = [0; 2];
             if GetCursorPos(&mut pt) == 0 {
@@ -170,8 +193,8 @@ mod win_tray {
             if menu == 0 {
                 return;
             }
-            AppendMenuW(menu, 0, 1, wide("显示 Quench / Show").as_ptr());
-            AppendMenuW(menu, 0, 2, wide("退出 / Quit").as_ptr());
+            AppendMenuW(menu, 0, 1, wide(show_label).as_ptr());
+            AppendMenuW(menu, 0, 2, wide(quit_label).as_ptr());
             SetForegroundWindow(hwnd);
             let choice = TrackPopupMenu(menu, 0x102, pt[0], pt[1], 0, hwnd, std::ptr::null());
             DestroyMenu(menu);
@@ -201,7 +224,7 @@ mod win_tray {
             }
             WM_TRAY if w == id => {
                 match l {
-                    WM_LBUTTONUP => restore(hwnd),
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore(hwnd),
                     WM_RBUTTONUP => menu(hwnd, id),
                     _ => {}
                 }
@@ -401,6 +424,16 @@ impl PersistentTrayIcon {
         }
         #[cfg(not(windows))]
         let _ = enabled;
+    }
+
+    /// Updates the language used by the native tray context menu.
+    pub fn set_locale(&self, locale: crate::i18n::Locale) {
+        #[cfg(windows)]
+        if self.active {
+            win_tray::set_locale(locale);
+        }
+        #[cfg(not(windows))]
+        let _ = locale;
     }
 
     /// Route a custom title bar close through the same native handler as Alt+F4.

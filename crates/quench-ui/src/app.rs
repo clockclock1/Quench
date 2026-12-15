@@ -491,8 +491,11 @@ impl QuenchApp {
         let file_create_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("path/to/new_file.rs"));
         let native_hwnd = window_parent_hwnd(window);
-        let tray_icon = native_hwnd
-            .map(|hwnd| crate::tray::PersistentTrayIcon::attach(hwnd, "Quench — Coding Agent"));
+        let tray_icon = native_hwnd.map(|hwnd| {
+            let icon = crate::tray::PersistentTrayIcon::attach(hwnd, "Quench — Coding Agent");
+            icon.set_locale(locale);
+            icon
+        });
         let focus_handle = cx.focus_handle();
         let composer_subscription =
             crate::views::composer::subscribe(&textarea, window, cx, |this, intent, cx| {
@@ -946,7 +949,11 @@ impl QuenchApp {
             _ => None,
         };
         let settings_loaded = matches!(&event, BridgeEvent::SettingsLoaded { .. });
-        let sync_tray = settings_loaded || matches!(&event, BridgeEvent::SettingsSaved { .. });
+        let settings_saved = matches!(&event, BridgeEvent::SettingsSaved { .. });
+        let sync_tray = settings_loaded || settings_saved;
+        if settings_saved {
+            self.settings_error = None;
+        }
         let project_context_loaded = matches!(&event, BridgeEvent::ProjectContextLoaded { .. });
         // A successful file-writing tool changes the worktree diff, but the kernel emits no "diff
         // changed" event. Without re-querying here the drawer keeps showing the summary it fetched
@@ -991,6 +998,7 @@ impl QuenchApp {
         let effect = self.workbench.apply_bridge_event(event);
         if sync_tray && let Some(tray) = &self.tray_icon {
             tray.set_close_to_tray(self.workbench.settings.close_to_tray);
+            tray.set_locale(self.workbench.locale);
         }
         if project_context_loaded {
             self.pending_memory_sync = true;
@@ -2176,6 +2184,9 @@ impl QuenchApp {
         cx: &mut Context<Self>,
     ) {
         self.workbench.set_language_setting(setting);
+        if let Some(tray) = &self.tray_icon {
+            tray.set_locale(self.workbench.locale);
+        }
         self.sync_input_placeholders(window, cx);
         let mut settings = self.workbench.settings.clone();
         settings.language = Some(setting.as_str().to_string());
@@ -3131,42 +3142,20 @@ impl QuenchApp {
 
     fn show_pending_prompts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::PromptLevel;
-        let zh = matches!(
-            self.workbench.locale,
-            crate::i18n::Locale::ZhCn | crate::i18n::Locale::ZhTw
-        );
-        let cancel = if zh { "取消" } else { "Cancel" };
+        let locale = self.workbench.locale;
+        let cancel = t(locale, TextKey::PromptCancel);
         if let Some((workspace, suggestion)) = self.unavailable_workspace.take() {
-            let title = if zh {
-                "项目目录不可用，未创建会话"
-            } else {
-                "Workspace unavailable. No session created."
-            };
-            let detail = if zh {
-                format!(
-                    "{}\n请选择有效的目录。可选项目为 {}",
-                    workspace.display(),
-                    suggestion.display()
-                )
-            } else {
-                format!(
-                    "{}\nChoose a folder, for example {}",
-                    workspace.display(),
-                    suggestion.display()
-                )
-            };
+            let title = t(locale, TextKey::WorkspaceUnavailableTitle);
+            let detail = i18n::fmt_workspace_unavailable_detail(
+                locale,
+                &workspace.display().to_string(),
+                &suggestion.display().to_string(),
+            );
             let answer = window.prompt(
                 PromptLevel::Warning,
                 title,
                 Some(&detail),
-                &[
-                    cancel,
-                    if zh {
-                        "选择目录…"
-                    } else {
-                        "Choose folder…"
-                    },
-                ],
+                &[cancel, t(locale, TextKey::PromptChooseFolder)],
                 cx,
             );
             cx.spawn_in(window, async move |this, cx| {
@@ -3184,20 +3173,16 @@ impl QuenchApp {
         if !self.workbench.accepts_file_request(request) {
             return;
         }
-        let (title, confirm) = match (zh, change.status.as_deref()) {
-            (true, None) => ("永久删除此文件？", "删除文件"),
-            (true, Some("?")) => ("未跟踪的文件无法从 Git 恢复，确定删除？", "删除未跟踪文件"),
-            (true, _) => ("丢弃已暂存和未暂存的修改，恢复到 HEAD？", "丢弃修改"),
-            (false, None) => ("Permanently delete this file?", "Delete file"),
-            (false, Some("?")) => (
-                "Git cannot restore this untracked file. Delete it?",
-                "Delete untracked file",
+        let (title_key, confirm_key) = match change.status.as_deref() {
+            None => (TextKey::DeleteFileTitle, TextKey::DeleteFileConfirm),
+            Some("?") => (
+                TextKey::DeleteUntrackedTitle,
+                TextKey::DeleteUntrackedConfirm,
             ),
-            (false, _) => (
-                "Discard staged and unstaged changes and restore HEAD?",
-                "Discard changes",
-            ),
+            Some(_) => (TextKey::DiscardChangesTitle, TextKey::DiscardChangesConfirm),
         };
+        let title = t(locale, title_key);
+        let confirm = t(locale, confirm_key);
         let project = request
             .workspace
             .file_name()
@@ -3993,12 +3978,6 @@ impl QuenchApp {
     ) {
         let mut settings = self.workbench.settings.clone();
         self.settings_error = None;
-        if let Err(message) = self.settings_inputs.apply_mcp_servers(&mut settings, cx) {
-            self.settings_error =
-                Some((self.workbench.settings_tab, format!("MCP JSON · {message}")));
-            cx.notify();
-            return;
-        }
         match settings
             .profiles
             .iter()

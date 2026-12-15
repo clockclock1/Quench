@@ -692,6 +692,17 @@ pub enum TextKey {
     VoiceRecordStopTip,
     PreviewRendered,
     PreviewSource,
+    PromptCancel,
+    PromptChooseFolder,
+    WorkspaceUnavailableTitle,
+    DeleteFileTitle,
+    DeleteFileConfirm,
+    DeleteUntrackedTitle,
+    DeleteUntrackedConfirm,
+    DiscardChangesTitle,
+    DiscardChangesConfirm,
+    TrayShowQuench,
+    TrayQuit,
 }
 
 /// Every [`TextKey`] variant, so exhaustive coverage can be asserted in tests.
@@ -1148,6 +1159,17 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::VoiceRecordStopTip,
     TextKey::PreviewRendered,
     TextKey::PreviewSource,
+    TextKey::PromptCancel,
+    TextKey::PromptChooseFolder,
+    TextKey::WorkspaceUnavailableTitle,
+    TextKey::DeleteFileTitle,
+    TextKey::DeleteFileConfirm,
+    TextKey::DeleteUntrackedTitle,
+    TextKey::DeleteUntrackedConfirm,
+    TextKey::DiscardChangesTitle,
+    TextKey::DiscardChangesConfirm,
+    TextKey::TrayShowQuench,
+    TextKey::TrayQuit,
 ];
 
 /// Returns the localized UI string for `locale` and `key`.
@@ -6252,6 +6274,154 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Source",
             Locale::PtBr => "Código",
         },
+        TextKey::PromptCancel => match locale {
+            Locale::En => "Cancel",
+            Locale::ZhCn => "取消",
+            Locale::ZhTw => "取消",
+            Locale::Ja => "キャンセル",
+            Locale::Ko => "취소",
+            Locale::De => "Abbrechen",
+            Locale::Es => "Cancelar",
+            Locale::Fr => "Annuler",
+            Locale::PtBr => "Cancelar",
+        },
+        TextKey::PromptChooseFolder => match locale {
+            Locale::En => "Choose folder…",
+            Locale::ZhCn => "选择目录…",
+            Locale::ZhTw => "選擇目錄…",
+            Locale::Ja => "フォルダーを選択…",
+            Locale::Ko => "폴더 선택…",
+            Locale::De => "Ordner wählen…",
+            Locale::Es => "Elegir carpeta…",
+            Locale::Fr => "Choisir un dossier…",
+            Locale::PtBr => "Escolher pasta…",
+        },
+        TextKey::WorkspaceUnavailableTitle => match locale {
+            Locale::En => "Workspace unavailable. No session created.",
+            Locale::ZhCn => "项目目录不可用，未创建会话",
+            Locale::ZhTw => "專案目錄不可用，未建立對話",
+            Locale::Ja => "ワークスペースが利用できないためセッションを作成できませんでした",
+            Locale::Ko => "작업 공간을 사용할 수 없어 세션이 생성되지 않았습니다",
+            Locale::De => "Arbeitsbereich nicht verfügbar. Keine Sitzung erstellt.",
+            Locale::Es => "Espacio de trabajo no disponible. No se creó ninguna sesión.",
+            Locale::Fr => "Espace de travail indisponible. Aucune session créée.",
+            Locale::PtBr => "Espaço de trabalho indisponível. Nenhuma sessão criada.",
+        },
+        TextKey::DeleteFileTitle => match locale {
+            Locale::En => "Permanently delete this file?",
+            Locale::ZhCn => "永久删除此文件？",
+            Locale::ZhTw => "永久刪除此檔案？",
+            Locale::Ja => "このファイルを完全に削除しますか？",
+            Locale::Ko => "이 파일을 영구적으로 삭제하시겠습니까?",
+            Locale::De => "Diese Datei endgültig löschen?",
+            Locale::Es => "¿Eliminar este archivo permanentemente?",
+            Locale::Fr => "Supprimer définitivement ce fichier ?",
+            Locale::PtBr => "Excluir este arquivo permanentemente?",
+        },
+        TextKey::DeleteFileConfirm => match locale {
+            Locale::En => "Delete file",
+            Locale::ZhCn => "删除文件",
+            Locale::ZhTw => "刪除檔案",
+            Locale::Ja => "ファイルを削除",
+            Locale::Ko => "파일 삭제",
+            Locale::De => "Datei löschen",
+            Locale::Es => "Eliminar archivo",
+            Locale::Fr => "Supprimer le fichier",
+            Locale::PtBr => "Excluir arquivo",
+        },
+        TextKey::DeleteUntrackedTitle => match locale {
+            Locale::En => "Git cannot restore this untracked file. Delete it?",
+            Locale::ZhCn => "未跟踪的文件无法从 Git 恢复，确定删除？",
+            Locale::ZhTw => "未追蹤的檔案無法從 Git 還原，確定刪除？",
+            Locale::Ja => "未追跡のファイルは Git から復元できません。削除しますか？",
+            Locale::Ko => "추적되지 않은 파일은 Git에서 복원할 수 없습니다. 삭제하시겠습니까?",
+            Locale::De => "Git kann diese unversionierte Datei nicht wiederherstellen. Löschen?",
+            Locale::Es => "Git no puede restaurar este archivo sin seguimiento. ¿Eliminarlo?",
+            Locale::Fr => "Git ne peut pas restaurer ce fichier non suivi. Le supprimer ?",
+            Locale::PtBr => "O Git não pode restaurar este arquivo não rastreado. Excluí-lo?",
+        },
+        TextKey::DeleteUntrackedConfirm => match locale {
+            Locale::En => "Delete untracked file",
+            Locale::ZhCn => "删除未跟踪文件",
+            Locale::ZhTw => "刪除未追蹤檔案",
+            Locale::Ja => "未追跡ファイルを削除",
+            Locale::Ko => "미추적 파일 삭제",
+            Locale::De => "Unversionierte Datei löschen",
+            Locale::Es => "Eliminar archivo sin seguimiento",
+            Locale::Fr => "Supprimer le fichier non suivi",
+            Locale::PtBr => "Excluir arquivo não rastreado",
+        },
+        TextKey::DiscardChangesTitle => match locale {
+            Locale::En => "Discard staged and unstaged changes and restore HEAD?",
+            Locale::ZhCn => "丢弃已暂存和未暂存的修改，恢复到 HEAD？",
+            Locale::ZhTw => "捨棄已暫存與未暫存的變更，還原至 HEAD？",
+            Locale::Ja => "ステージ済みおよび未ステージの変更を破棄して HEAD に戻しますか？",
+            Locale::Ko => {
+                "스테이징된 변경과 미스테이징 변경을 모두 버리고 HEAD로 복원하시겠습니까?"
+            }
+            Locale::De => "Gestagte und ungestagte Änderungen verwerfen und HEAD wiederherstellen?",
+            Locale::Es => "¿Descartar los cambios preparados y sin preparar y restaurar HEAD?",
+            Locale::Fr => {
+                "Abandonner les modifications indexées et non indexées et restaurer HEAD ?"
+            }
+            Locale::PtBr => "Descartar alterações preparadas e não preparadas e restaurar HEAD?",
+        },
+        TextKey::DiscardChangesConfirm => match locale {
+            Locale::En => "Discard changes",
+            Locale::ZhCn => "丢弃修改",
+            Locale::ZhTw => "捨棄變更",
+            Locale::Ja => "変更を破棄",
+            Locale::Ko => "변경 버리기",
+            Locale::De => "Änderungen verwerfen",
+            Locale::Es => "Descartar cambios",
+            Locale::Fr => "Abandonner les modifications",
+            Locale::PtBr => "Descartar alterações",
+        },
+        TextKey::TrayShowQuench => match locale {
+            Locale::En => "Show Quench",
+            Locale::ZhCn => "显示 Quench",
+            Locale::ZhTw => "顯示 Quench",
+            Locale::Ja => "Quench を表示",
+            Locale::Ko => "Quench 표시",
+            Locale::De => "Quench anzeigen",
+            Locale::Es => "Mostrar Quench",
+            Locale::Fr => "Afficher Quench",
+            Locale::PtBr => "Mostrar Quench",
+        },
+        TextKey::TrayQuit => match locale {
+            Locale::En => "Quit",
+            Locale::ZhCn => "退出",
+            Locale::ZhTw => "結束",
+            Locale::Ja => "終了",
+            Locale::Ko => "종료",
+            Locale::De => "Beenden",
+            Locale::Es => "Salir",
+            Locale::Fr => "Quitter",
+            Locale::PtBr => "Sair",
+        },
+    }
+}
+
+/// Formats the body of the missing-workspace confirmation prompt in `locale`.
+pub fn fmt_workspace_unavailable_detail(
+    locale: Locale,
+    workspace: &str,
+    suggestion: &str,
+) -> String {
+    match locale {
+        Locale::En => format!("{workspace}\nChoose a valid folder, for example {suggestion}"),
+        Locale::ZhCn => format!("{workspace}\n请选择有效的目录。可选项目为 {suggestion}"),
+        Locale::ZhTw => format!("{workspace}\n請選擇有效的目錄。可選專案為 {suggestion}"),
+        Locale::Ja => {
+            format!("{workspace}\n有効なフォルダーを選択してください（例: {suggestion}）")
+        }
+        Locale::Ko => format!("{workspace}\n유효한 폴더를 선택하세요(예: {suggestion})"),
+        Locale::De => format!("{workspace}\nWählen Sie einen gültigen Ordner, z. B. {suggestion}"),
+        Locale::Es => format!("{workspace}\nElige una carpeta válida, por ejemplo {suggestion}"),
+        Locale::Fr => {
+            format!("{workspace}\nChoisissez un dossier valide, par exemple {suggestion}")
+        }
+        Locale::PtBr => format!("{workspace}\nEscolha uma pasta válida, por exemplo {suggestion}"),
     }
 }
 

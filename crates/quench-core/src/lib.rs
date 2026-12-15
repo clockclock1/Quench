@@ -183,7 +183,7 @@ pub use tool_budget::{
 pub use updates::{
     DEFAULT_RELEASE_REPO, DownloadedUpdate, MAX_UPDATE_ASSET_BYTES, ReleaseAsset, ReleaseInfo,
     check_latest_release, download_and_verify_release, is_newer_version, launch_downloaded_update,
-    pick_platform_asset,
+    pick_platform_asset, pick_platform_asset_for_arch,
 };
 pub use vault::{
     CredentialVault, VAULT_FORMAT_VERSION, VAULT_SECRET_PREFIX, decrypt_payload, encrypt_payload,

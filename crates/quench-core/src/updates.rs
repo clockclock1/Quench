@@ -85,38 +85,116 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     cand > cur
 }
 
-/// Picks the best release asset matching `target_os` (`"windows"`, `"macos"`, `"linux"`).
+/// Picks the best release asset matching `target_os` (`"windows"`, `"macos"`, `"linux"`)
+/// for the current binary's CPU architecture (`std::env::consts::ARCH`).
 pub fn pick_platform_asset<'a>(
     assets: &'a [ReleaseAsset],
     target_os: &str,
 ) -> Option<&'a ReleaseAsset> {
+    pick_platform_asset_for_arch(assets, target_os, std::env::consts::ARCH)
+}
+
+/// Picks the best release asset matching both `target_os` (`"windows"`, `"macos"`, `"linux"`)
+/// and `target_arch` (`"x86_64"`, `"aarch64"`, `"arm64"`, etc.), preferring native installers
+/// (`.exe`/`.msi`, `.dmg`, `.deb`/`.AppImage`/`.rpm`) over portable archives.
+pub fn pick_platform_asset_for_arch<'a>(
+    assets: &'a [ReleaseAsset],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<&'a ReleaseAsset> {
     let os = target_os.to_ascii_lowercase();
-    assets.iter().find(|a| {
-        let lower = a.name.to_ascii_lowercase();
-        match os.as_str() {
-            "windows" => {
-                (lower.contains("windows")
-                    || lower.contains("win64")
-                    || lower.contains("pc-windows"))
-                    && (lower.ends_with(".exe")
-                        || lower.ends_with(".msi")
-                        || lower.ends_with(".zip"))
-            }
-            "macos" | "darwin" => {
-                (lower.contains("macos") || lower.contains("darwin") || lower.contains("apple"))
-                    && (lower.ends_with(".dmg")
-                        || lower.ends_with(".zip")
-                        || lower.ends_with(".tar.gz"))
-            }
-            _ => {
-                lower.contains("linux")
-                    && (lower.ends_with(".appimage")
-                        || lower.ends_with(".deb")
-                        || lower.ends_with(".tar.gz")
-                        || lower.ends_with(".zip"))
-            }
-        }
-    })
+    let arch = target_arch.to_ascii_lowercase();
+    let want_arm64 = arch == "aarch64" || arch == "arm64";
+    let want_x64 = arch == "x86_64" || arch == "x64" || arch == "amd64";
+
+    assets
+        .iter()
+        .filter_map(|asset| {
+            let lower = asset.name.to_ascii_lowercase();
+            let format_rank: u8 = match os.as_str() {
+                "windows" => {
+                    let os_ok = lower.contains("windows")
+                        || lower.contains("win64")
+                        || lower.contains("pc-windows");
+                    if !os_ok {
+                        return None;
+                    }
+                    if lower.ends_with(".exe") {
+                        40
+                    } else if lower.ends_with(".msi") {
+                        30
+                    } else if lower.ends_with(".zip") {
+                        20
+                    } else {
+                        return None;
+                    }
+                }
+                "macos" | "darwin" => {
+                    let os_ok = lower.contains("macos")
+                        || lower.contains("darwin")
+                        || lower.contains("apple");
+                    if !os_ok {
+                        return None;
+                    }
+                    if lower.ends_with(".dmg") {
+                        40
+                    } else if lower.ends_with(".zip") {
+                        25
+                    } else if lower.ends_with(".tar.gz") {
+                        20
+                    } else {
+                        return None;
+                    }
+                }
+                _ => {
+                    if !lower.contains("linux") {
+                        return None;
+                    }
+                    if lower.ends_with(".appimage") {
+                        40
+                    } else if lower.ends_with(".deb") {
+                        35
+                    } else if lower.ends_with(".rpm") {
+                        30
+                    } else if lower.ends_with(".tar.gz") {
+                        20
+                    } else if lower.ends_with(".zip") {
+                        15
+                    } else {
+                        return None;
+                    }
+                }
+            };
+
+            let has_arm64 = lower.contains("arm64") || lower.contains("aarch64");
+            let has_x64 = lower.contains("x86_64")
+                || lower.contains("x64")
+                || lower.contains("amd64")
+                || lower.contains("win64");
+            let arch_rank: u8 = if want_arm64 {
+                if has_arm64 {
+                    100
+                } else if has_x64 {
+                    return None;
+                } else {
+                    50
+                }
+            } else if want_x64 {
+                if has_x64 {
+                    100
+                } else if has_arm64 {
+                    return None;
+                } else {
+                    50
+                }
+            } else {
+                50
+            };
+
+            Some((arch_rank as u16 * 100 + format_rank as u16, asset))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, asset)| asset)
 }
 
 /// Fetches the latest published GitHub Release for `repo` (e.g. `clockclock1/Quench`).
@@ -358,24 +436,103 @@ mod tests {
     fn picks_matching_platform_asset() {
         let assets = vec![
             ReleaseAsset {
-                name: "quench-v0.3.0-linux-x64.tar.gz".into(),
-                download_url: "https://example.com/linux".into(),
+                name: "quench-v0.5.0-linux-arm64.deb".into(),
+                download_url: "https://example.com/linux-arm64-deb".into(),
                 size_bytes: 100,
             },
             ReleaseAsset {
-                name: "quench-v0.3.0-windows-x64.zip".into(),
-                download_url: "https://example.com/win".into(),
+                name: "quench-v0.5.0-linux-arm64.tar.gz".into(),
+                download_url: "https://example.com/linux-arm64-tar".into(),
+                size_bytes: 100,
+            },
+            ReleaseAsset {
+                name: "quench-v0.5.0-linux-x86_64.rpm".into(),
+                download_url: "https://example.com/linux-x64-rpm".into(),
+                size_bytes: 100,
+            },
+            ReleaseAsset {
+                name: "quench-v0.5.0-linux-x86_64.deb".into(),
+                download_url: "https://example.com/linux-x64-deb".into(),
+                size_bytes: 100,
+            },
+            ReleaseAsset {
+                name: "quench-v0.5.0-linux-x86_64.tar.gz".into(),
+                download_url: "https://example.com/linux-x64-tar".into(),
+                size_bytes: 100,
+            },
+            ReleaseAsset {
+                name: "quench-v0.5.0-macos-arm64.tar.gz".into(),
+                download_url: "https://example.com/mac-tar".into(),
+                size_bytes: 150,
+            },
+            ReleaseAsset {
+                name: "quench-v0.5.0-macos-arm64.dmg".into(),
+                download_url: "https://example.com/mac-dmg".into(),
+                size_bytes: 160,
+            },
+            ReleaseAsset {
+                name: "quench-v0.5.0-windows-arm64-setup.exe".into(),
+                download_url: "https://example.com/win-arm64-exe".into(),
+                size_bytes: 200,
+            },
+            ReleaseAsset {
+                name: "quench-v0.5.0-windows-arm64.msi".into(),
+                download_url: "https://example.com/win-arm64-msi".into(),
+                size_bytes: 200,
+            },
+            ReleaseAsset {
+                name: "quench-v0.5.0-windows-x86_64.zip".into(),
+                download_url: "https://example.com/win-x64-zip".into(),
+                size_bytes: 200,
+            },
+            ReleaseAsset {
+                name: "quench-v0.5.0-windows-x86_64.msi".into(),
+                download_url: "https://example.com/win-x64-msi".into(),
+                size_bytes: 200,
+            },
+            ReleaseAsset {
+                name: "quench-v0.5.0-windows-x86_64-setup.exe".into(),
+                download_url: "https://example.com/win-x64-exe".into(),
                 size_bytes: 200,
             },
         ];
+        // Alphabetically arm64 comes before x86_64; arch matching must not cross architectures,
+        // and native installers must rank ahead of portable archives.
         assert_eq!(
-            pick_platform_asset(&assets, "windows").unwrap().name,
-            "quench-v0.3.0-windows-x64.zip"
+            pick_platform_asset_for_arch(&assets, "windows", "x86_64")
+                .unwrap()
+                .name,
+            "quench-v0.5.0-windows-x86_64-setup.exe"
         );
         assert_eq!(
-            pick_platform_asset(&assets, "linux").unwrap().name,
-            "quench-v0.3.0-linux-x64.tar.gz"
+            pick_platform_asset_for_arch(&assets, "windows", "aarch64")
+                .unwrap()
+                .name,
+            "quench-v0.5.0-windows-arm64-setup.exe"
         );
+        assert_eq!(
+            pick_platform_asset_for_arch(&assets, "linux", "x86_64")
+                .unwrap()
+                .name,
+            "quench-v0.5.0-linux-x86_64.deb"
+        );
+        assert_eq!(
+            pick_platform_asset_for_arch(&assets, "linux", "aarch64")
+                .unwrap()
+                .name,
+            "quench-v0.5.0-linux-arm64.deb"
+        );
+        assert_eq!(
+            pick_platform_asset_for_arch(&assets, "macos", "aarch64")
+                .unwrap()
+                .name,
+            "quench-v0.5.0-macos-arm64.dmg"
+        );
+        // Opposing architecture must never be offered.
+        assert!(pick_platform_asset_for_arch(&assets, "macos", "x86_64").is_none());
+        // Host-arch convenience wrapper finds a valid asset for the running CI runner.
+        assert!(pick_platform_asset(&assets, "windows").is_some());
+        assert!(pick_platform_asset(&assets, "linux").is_some());
     }
 
     #[tokio::test]
