@@ -4,7 +4,7 @@
 //! in-memory copy held by `WorkbenchState::settings` and persists via `BridgeCommand::SaveSettings`
 //! on the background Tokio thread.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use gpui_kit::AnimationExt as _;
@@ -18,10 +18,11 @@ use gpui_kit::{
 };
 use quench_core::{
     AgentMode, AppSettings, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS,
-    DEFAULT_MAX_STEPS, ModeDefinition, ModeSource, ModelTuningConfig, PluginSource, ProviderKind,
-    ProviderProfile, ProviderTlsConfig, ReleaseInfo, RemoteProbeResult, ScheduledTask,
-    StorageStats, ThinkingLevel, ToolPermission, TurnPermissionCeiling, WebSearchBackend,
-    WebUiStatus,
+    DEFAULT_MAX_STEPS, DiscoveredExternalSession, MarketplaceCatalog, McpMarketEntry,
+    ModeDefinition, ModeSource, ModelTuningConfig, PluginConsentScope, PluginMarketEntry,
+    PluginSource, ProjectRecord, ProviderKind, ProviderProfile, ProviderTlsConfig, ReleaseAsset,
+    ReleaseInfo, RemoteProbeResult, S3SyncConfig, ScheduledTask, SkillMarketEntry, StorageStats,
+    ThinkingLevel, ToolPermission, TurnPermissionCeiling, WebSearchBackend, WebUiStatus,
 };
 
 use crate::bridge::{PluginSummary, SkillSummary};
@@ -80,6 +81,18 @@ pub struct ExtendedSettingsView<'a> {
     pub checking_updates: bool,
     pub settings_search: &'a str,
     pub provider_editor_open: bool,
+    pub marketplace_catalog: &'a MarketplaceCatalog,
+    pub market_search: &'a str,
+    pub market_feedback: Option<&'a (bool, String)>,
+    pub plugin_consents: &'a BTreeMap<String, BTreeSet<PluginConsentScope>>,
+    pub projects: &'a [ProjectRecord],
+    pub project_feedback: Option<&'a (bool, String)>,
+    pub discovered_external_sessions: &'a [DiscoveredExternalSession],
+    pub external_scan_done: bool,
+    pub export_feedback: Option<&'a (bool, String)>,
+    pub s3_feedback: Option<&'a (bool, String)>,
+    pub relocate_feedback: Option<&'a (bool, String)>,
+    pub update_download_feedback: Option<&'a (bool, String)>,
 }
 
 /// Input entities bound by the Settings modal.
@@ -202,6 +215,24 @@ pub struct SettingsInputs {
     pub voice_local_model: Entity<InputState>,
     /// External path grant directory input.
     pub external_grant_path: Entity<InputState>,
+    /// Projects tab: Git repository URL to clone.
+    pub project_clone_url: Entity<InputState>,
+    /// Projects tab: local destination folder for git clone.
+    pub project_clone_dest: Entity<InputState>,
+    /// Network tab: S3/R2 endpoint URL.
+    pub s3_endpoint: Entity<InputState>,
+    /// Network tab: S3/R2 region.
+    pub s3_region: Entity<InputState>,
+    /// Network tab: S3/R2 bucket name.
+    pub s3_bucket: Entity<InputState>,
+    /// Network tab: S3/R2 object key.
+    pub s3_object_key: Entity<InputState>,
+    /// Network tab: S3/R2 access key id.
+    pub s3_access_key: Entity<InputState>,
+    /// Network tab: S3/R2 secret access key (masked).
+    pub s3_secret_key: Entity<InputState>,
+    /// Network tab: destination directory for data relocation.
+    pub relocate_dest: Entity<InputState>,
 }
 
 impl SettingsInputs {
@@ -342,6 +373,25 @@ impl SettingsInputs {
                 .new(|cx| InputState::new(window, cx).placeholder("ggml-base.bin")),
             external_grant_path: cx
                 .new(|cx| InputState::new(window, cx).placeholder("D:/shared-lib")),
+            project_clone_url: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("https://github.com/org/repo.git")
+            }),
+            project_clone_dest: cx
+                .new(|cx| InputState::new(window, cx).placeholder("D:/code/repo")),
+            s3_endpoint: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("https://s3.us-east-1.amazonaws.com")
+            }),
+            s3_region: cx.new(|cx| InputState::new(window, cx).placeholder("us-east-1")),
+            s3_bucket: cx.new(|cx| InputState::new(window, cx).placeholder("my-quench-sync")),
+            s3_object_key: cx
+                .new(|cx| InputState::new(window, cx).placeholder("quench/settings.vault.json")),
+            s3_access_key: cx.new(|cx| InputState::new(window, cx).placeholder("AKIA...")),
+            s3_secret_key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("Secret")
+            }),
+            relocate_dest: cx.new(|cx| InputState::new(window, cx).placeholder("D:/QuenchData")),
         }
     }
 
@@ -424,6 +474,52 @@ impl SettingsInputs {
             window,
             cx,
         );
+        set(&self.s3_endpoint, &settings.s3_sync.endpoint, window, cx);
+        set(&self.s3_region, &settings.s3_sync.region, window, cx);
+        set(&self.s3_bucket, &settings.s3_sync.bucket, window, cx);
+        set(
+            &self.s3_object_key,
+            &settings.s3_sync.object_key,
+            window,
+            cx,
+        );
+        set(
+            &self.s3_access_key,
+            &settings.s3_sync.access_key_id,
+            window,
+            cx,
+        );
+        set(
+            &self.s3_secret_key,
+            &settings.s3_sync.secret_access_key,
+            window,
+            cx,
+        );
+    }
+
+    /// Reads S3/R2 sync fields from the Network tab inputs.
+    pub fn read_s3_config(&self, existing: &S3SyncConfig, cx: &App) -> S3SyncConfig {
+        let mut cfg = existing.clone();
+        cfg.endpoint = read(&self.s3_endpoint, cx).trim().to_string();
+        let region = read(&self.s3_region, cx).trim().to_string();
+        cfg.region = if region.is_empty() {
+            "us-east-1".to_string()
+        } else {
+            region
+        };
+        cfg.bucket = read(&self.s3_bucket, cx).trim().to_string();
+        let key = read(&self.s3_object_key, cx).trim().to_string();
+        cfg.object_key = if key.is_empty() {
+            "quench/settings.vault.json".to_string()
+        } else {
+            key
+        };
+        cfg.access_key_id = read(&self.s3_access_key, cx).trim().to_string();
+        let secret = read(&self.s3_secret_key, cx).trim().to_string();
+        if !secret.is_empty() {
+            cfg.secret_access_key = secret;
+        }
+        cfg
     }
 
     /// Reads per-provider TLS & tuning inputs into `settings` for `profile_id`.
@@ -634,6 +730,11 @@ type CapabilityHandler = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
 type AgentModeHandler = Rc<dyn Fn(AgentMode, &mut Window, &mut App)>;
 type ThinkingLevelHandler = Rc<dyn Fn(ThinkingLevel, &mut Window, &mut App)>;
 type CeilingHandler = Rc<dyn Fn(TurnPermissionCeiling, &mut Window, &mut App)>;
+type MarketPluginHandler = Rc<dyn Fn(PluginMarketEntry, &mut Window, &mut App)>;
+type MarketMcpHandler = Rc<dyn Fn(McpMarketEntry, &mut Window, &mut App)>;
+type MarketSkillHandler = Rc<dyn Fn(SkillMarketEntry, &mut Window, &mut App)>;
+type PluginConsentHandler = Rc<dyn Fn(String, PluginConsentScope, bool, &mut Window, &mut App)>;
+type UpdateAssetHandler = Rc<dyn Fn(ReleaseAsset, &mut Window, &mut App)>;
 
 /// Scroll target for a setting reached through the command palette.
 #[derive(Clone, Default)]
@@ -835,6 +936,36 @@ pub struct SettingsActions {
     pub remove_external_grant: Option<ProfileHandler>,
     /// Opens the session import flow from Settings → Import.
     pub open_import_dialog: Option<Handler>,
+    /// Installs a marketplace plugin bundle.
+    pub install_market_plugin: Option<MarketPluginHandler>,
+    /// Uninstalls a user plugin by id.
+    pub uninstall_market_plugin: Option<ProfileHandler>,
+    /// Installs a marketplace MCP server into `AppSettings::mcp_servers`.
+    pub install_market_mcp: Option<MarketMcpHandler>,
+    /// Installs a marketplace skill into the workspace.
+    pub install_market_skill: Option<MarketSkillHandler>,
+    /// Grants or revokes one plugin permission consent scope.
+    pub set_plugin_consent: Option<PluginConsentHandler>,
+    /// Opens a registered project directory as the active workspace.
+    pub open_project_workspace: Option<ProfileHandler>,
+    /// Removes a project record by id.
+    pub delete_project: Option<ProfileHandler>,
+    /// Clones a Git repository and registers it as a project.
+    pub clone_project_repo: Option<Handler>,
+    /// Scans standard directories for external agent sessions.
+    pub discover_external_sessions: Option<Handler>,
+    /// Imports a discovered external session file by path.
+    pub import_external_path: Option<ProfileHandler>,
+    /// Exports the active session transcript to a Markdown file.
+    pub export_active_markdown: Option<Handler>,
+    /// Encrypts and pushes settings to S3/R2 storage.
+    pub s3_sync_push: Option<Handler>,
+    /// Pulls and decrypts settings from S3/R2 storage.
+    pub s3_sync_pull: Option<Handler>,
+    /// Copies Quench's data directory to a new destination.
+    pub relocate_data_dir: Option<Handler>,
+    /// Downloads, verifies SHA-256, and launches a platform release update.
+    pub download_install_update: Option<UpdateAssetHandler>,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -1075,44 +1206,103 @@ pub fn render(
             tokens,
         )
         .into_any_element(),
-        SettingsTab::Mcp => render_mcp_tab(
-            locale,
-            settings,
-            mcp_connected_tools,
-            mcp_failures,
-            mcp_raw_json_open,
-            external_import_feedback,
-            inputs,
-            &actions,
-            tokens,
-        )
-        .into_any_element(),
-        SettingsTab::Skills => render_skills_tab(
-            locale,
-            settings,
-            discovered_skills,
-            skill_save_feedback,
-            inputs,
-            &actions,
-            tokens,
-        )
-        .into_any_element(),
+        SettingsTab::Mcp => div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .w_full()
+            .child(render_mcp_tab(
+                locale,
+                settings,
+                mcp_connected_tools,
+                mcp_failures,
+                mcp_raw_json_open,
+                external_import_feedback,
+                inputs,
+                &actions,
+                tokens,
+            ))
+            .child(crate::views::settings_market::render_mcp_marketplace(
+                locale,
+                settings,
+                extended.marketplace_catalog,
+                extended.market_search,
+                extended.market_feedback,
+                &actions,
+                tokens,
+            ))
+            .into_any_element(),
+        SettingsTab::Skills => div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .w_full()
+            .child(render_skills_tab(
+                locale,
+                settings,
+                discovered_skills,
+                skill_save_feedback,
+                inputs,
+                &actions,
+                tokens,
+            ))
+            .child(crate::views::settings_market::render_skill_marketplace(
+                locale,
+                extended.marketplace_catalog,
+                extended.market_search,
+                extended.market_feedback,
+                &actions,
+                tokens,
+            ))
+            .into_any_element(),
         SettingsTab::Subagents => {
             render_subagents_tab(locale, settings, inputs, &actions, tokens).into_any_element()
         }
-        SettingsTab::Projects => render_projects_tab(
-            locale,
-            extended.instructions,
-            extended.memory_feedback,
-            inputs,
-            &actions,
-            tokens,
-        )
-        .into_any_element(),
-        SettingsTab::Plugins => {
-            render_plugins_tab(locale, settings, extended.plugins, &actions, tokens)
-                .into_any_element()
-        }
+        SettingsTab::Projects => div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .w_full()
+            .child(crate::views::settings_market::render_projects_manager(
+                locale,
+                extended.projects,
+                extended.project_feedback,
+                inputs,
+                &actions,
+                tokens,
+            ))
+            .child(render_projects_tab(
+                locale,
+                extended.instructions,
+                extended.memory_feedback,
+                inputs,
+                &actions,
+                tokens,
+            ))
+            .into_any_element(),
+        SettingsTab::Plugins => div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .w_full()
+            .child(render_plugins_tab(
+                locale,
+                settings,
+                extended.plugins,
+                &actions,
+                tokens,
+            ))
+            .child(crate::views::settings_market::render_plugin_marketplace(
+                locale,
+                extended.marketplace_catalog,
+                extended.market_search,
+                extended.plugins,
+                extended.plugin_consents,
+                extended.market_feedback,
+                &actions,
+                tokens,
+            ))
+            .into_any_element(),
         SettingsTab::Modes => render_modes_tab(
             locale,
             extended.modes,
@@ -1124,15 +1314,28 @@ pub fn render(
             tokens,
         )
         .into_any_element(),
-        SettingsTab::Network => render_network_tab(
-            locale,
-            settings,
-            extended.sync_feedback,
-            inputs,
-            &actions,
-            tokens,
-        )
-        .into_any_element(),
+        SettingsTab::Network => div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .w_full()
+            .child(render_network_tab(
+                locale,
+                settings,
+                extended.sync_feedback,
+                inputs,
+                &actions,
+                tokens,
+            ))
+            .child(crate::views::settings_market::render_s3_and_relocate(
+                locale,
+                extended.s3_feedback,
+                extended.relocate_feedback,
+                inputs,
+                &actions,
+                tokens,
+            ))
+            .into_any_element(),
         SettingsTab::Automation => render_automation_tab(
             locale,
             settings,
@@ -1161,10 +1364,25 @@ pub fn render(
             crate::views::settings_studio::render_ai_tab(locale, settings, inputs, &actions, tokens)
                 .into_any_element()
         }
-        SettingsTab::Import => {
-            crate::views::settings_studio::render_import_tab(locale, &actions, tokens)
-                .into_any_element()
-        }
+        SettingsTab::Import => div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .w_full()
+            .child(crate::views::settings_studio::render_import_tab(
+                locale, &actions, tokens,
+            ))
+            .child(
+                crate::views::settings_market::render_external_sessions_and_export(
+                    locale,
+                    extended.discovered_external_sessions,
+                    extended.external_scan_done,
+                    extended.export_feedback,
+                    &actions,
+                    tokens,
+                ),
+            )
+            .into_any_element(),
         SettingsTab::Editor => {
             render_editor_tab(locale, inputs, &actions, tokens).into_any_element()
         }
@@ -1186,6 +1404,7 @@ pub fn render(
             extended.latest_release,
             extended.update_check_error,
             extended.checking_updates,
+            extended.update_download_feedback,
             inputs,
             &actions,
             tokens,
@@ -3298,16 +3517,9 @@ fn render_automation_tab(
                                 }),
                         ),
                 )
-                .child(
-                    Label::new(SharedString::from(format!(
-                        "6-digit pairing code: {} · Paired devices: {}",
-                        status.pairing_code,
-                        status.paired_devices.len()
-                    )))
-                    .id("webui-pairing-code")
-                    .text_size(px(TEXT_MICRO_PX))
-                    .text_color(tokens.text_secondary),
-                ),
+                .child(crate::views::settings_market::render_webui_qr_and_devices(
+                    locale, status, tokens,
+                )),
         );
     }
     if let Some(err) = webui_error {
@@ -4082,6 +4294,7 @@ fn render_tools_tab(
     latest_release: Option<&ReleaseInfo>,
     update_check_error: Option<&str>,
     checking_updates: bool,
+    update_download_feedback: Option<&(bool, String)>,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
@@ -4491,7 +4704,14 @@ fn render_tools_tab(
                         ))
                         .text_size(px(TEXT_MICRO_PX))
                         .text_color(tokens.text_secondary)
-                    }));
+                    }))
+                    .child(crate::views::settings_market::render_update_installer(
+                        locale,
+                        latest_release,
+                        update_download_feedback,
+                        actions,
+                        tokens,
+                    ));
             }
             if let Some(err) = update_check_error {
                 card = card.child(

@@ -3630,6 +3630,8 @@ impl QuenchApp {
         self.workbench.toggle_settings();
         if self.workbench.settings_open {
             self.load_settings_fields(window, cx);
+            self.dispatch(BridgeCommand::LoadProjects, cx);
+            self.dispatch(BridgeCommand::LoadPluginConsents, cx);
         } else {
             self.workbench.set_settings_search(String::new());
             self.settings_inputs
@@ -4732,6 +4734,266 @@ impl QuenchApp {
                 app.toggle_settings(window, cx);
                 app.import_transcript(window, cx);
             })),
+            install_market_plugin: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |entry: quench_core::PluginMarketEntry, _window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let ws = app.workbench.active_workspace_path();
+                        app.dispatch(BridgeCommand::InstallMarketPlugin { entry }, cx);
+                        app.dispatch(BridgeCommand::LoadProjectContext { workspace: ws }, cx);
+                    });
+                }
+            })),
+            uninstall_market_plugin: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |plugin_id: String, _window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let ws = app.workbench.active_workspace_path();
+                        app.dispatch(BridgeCommand::UninstallMarketPlugin { plugin_id }, cx);
+                        app.dispatch(BridgeCommand::LoadProjectContext { workspace: ws }, cx);
+                    });
+                }
+            })),
+            install_market_mcp: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |entry: quench_core::McpMarketEntry, window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let mut settings = app.workbench.settings.clone();
+                        let cfg = quench_core::McpServerConfig {
+                            name: entry.id.clone(),
+                            command: entry.command.clone(),
+                            args: entry.args.clone(),
+                            env: Default::default(),
+                            url: entry.url.clone(),
+                            headers: Default::default(),
+                            disabled_tools: Default::default(),
+                            oauth_enabled: false,
+                        };
+                        if !settings
+                            .mcp_servers
+                            .iter()
+                            .any(|s| s.name.eq_ignore_ascii_case(&cfg.name))
+                        {
+                            settings.mcp_servers.push(cfg);
+                            app.workbench.settings = settings.clone();
+                            app.workbench.market_feedback =
+                                Some((true, format!("Added MCP server `{}`", entry.name)));
+                            app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                            app.load_settings_fields(window, cx);
+                        }
+                    });
+                }
+            })),
+            install_market_skill: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |entry: quench_core::SkillMarketEntry, _window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let workspace = app.workbench.active_workspace_path();
+                        app.dispatch(
+                            BridgeCommand::InstallMarketSkill {
+                                workspace: workspace.clone(),
+                                entry,
+                            },
+                            cx,
+                        );
+                        app.dispatch(BridgeCommand::LoadSkills { workspace }, cx);
+                    });
+                }
+            })),
+            set_plugin_consent: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |plugin_id: String,
+                      scope: quench_core::PluginConsentScope,
+                      granted: bool,
+                      _window,
+                      cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.dispatch(
+                            BridgeCommand::SetPluginConsent {
+                                plugin_id,
+                                scope,
+                                granted,
+                            },
+                            cx,
+                        );
+                    });
+                }
+            })),
+            open_project_workspace: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |raw_path: String, window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let path = std::path::PathBuf::from(raw_path);
+                        app.workbench.primary_workspace = path.clone();
+                        app.toggle_settings(window, cx);
+                        app.dispatch(
+                            BridgeCommand::CreateSession {
+                                workspace: path,
+                                title: None,
+                                use_worktree: false,
+                            },
+                            cx,
+                        );
+                    });
+                }
+            })),
+            delete_project: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id: String, _window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.dispatch(BridgeCommand::DeleteProject { id }, cx);
+                    });
+                }
+            })),
+            clone_project_repo: Some(callback(weak.clone(), |app, window, cx| {
+                let url = app
+                    .settings_inputs
+                    .project_clone_url
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let dest = app
+                    .settings_inputs
+                    .project_clone_dest
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                if url.is_empty() || dest.is_empty() {
+                    return;
+                }
+                let dest_dir = std::path::PathBuf::from(dest);
+                let name = dest_dir
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "repo".to_string());
+                app.workbench.project_feedback = Some((true, format!("Cloning {url}...")));
+                app.dispatch(
+                    BridgeCommand::CloneProjectRepo {
+                        url,
+                        dest_dir,
+                        name,
+                    },
+                    cx,
+                );
+                app.settings_inputs
+                    .project_clone_url
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                app.settings_inputs
+                    .project_clone_dest
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                cx.notify();
+            })),
+            discover_external_sessions: Some(callback(weak.clone(), |app, _window, cx| {
+                app.dispatch(BridgeCommand::DiscoverExternalSessions, cx);
+            })),
+            import_external_path: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |raw: String, window, cx: &mut App| {
+                    let _ = weak.update(cx, |_app, cx| {
+                        let path = std::path::PathBuf::from(raw);
+                        cx.spawn_in(window, async move |this, cx| {
+                            let content =
+                                tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok);
+                            if let Some(transcript) = content
+                                && !transcript.trim().is_empty()
+                            {
+                                let _ = this.update_in(cx, |app, window, cx| {
+                                    app.toggle_settings(window, cx);
+                                    app.dispatch(
+                                        BridgeCommand::ImportTranscript {
+                                            transcript,
+                                            workspace: None,
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        })
+                        .detach();
+                    });
+                }
+            })),
+            export_active_markdown: Some(callback(weak.clone(), |app, _window, cx| {
+                if let Some(session_id) = app.workbench.active_session_id.clone() {
+                    let dest_path = app
+                        .workbench
+                        .active_workspace_path()
+                        .join(format!("quench-session-{}.md", session_id.as_str()));
+                    app.dispatch(
+                        BridgeCommand::ExportSessionMarkdown {
+                            session_id,
+                            dest_path,
+                        },
+                        cx,
+                    );
+                }
+            })),
+            s3_sync_push: Some(callback(weak.clone(), |app, _window, cx| {
+                let passphrase = app
+                    .settings_inputs
+                    .sync_passphrase
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let mut settings = app.workbench.settings.clone();
+                settings.s3_sync = app.settings_inputs.read_s3_config(&settings.s3_sync, cx);
+                app.workbench.settings = settings.clone();
+                app.dispatch(
+                    BridgeCommand::S3SyncPush {
+                        settings,
+                        passphrase,
+                    },
+                    cx,
+                );
+            })),
+            s3_sync_pull: Some(callback(weak.clone(), |app, _window, cx| {
+                let passphrase = app
+                    .settings_inputs
+                    .sync_passphrase
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let config = app
+                    .settings_inputs
+                    .read_s3_config(&app.workbench.settings.s3_sync, cx);
+                app.dispatch(BridgeCommand::S3SyncPull { config, passphrase }, cx);
+            })),
+            relocate_data_dir: Some(callback(weak.clone(), |app, _window, cx| {
+                let raw = app
+                    .settings_inputs
+                    .relocate_dest
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                if raw.is_empty() {
+                    return;
+                }
+                app.dispatch(
+                    BridgeCommand::RelocateDataDir {
+                        dest_dir: std::path::PathBuf::from(raw),
+                    },
+                    cx,
+                );
+            })),
+            download_install_update: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |asset: quench_core::ReleaseAsset, _window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.update_download_feedback =
+                            Some((true, format!("Downloading {}...", asset.name)));
+                        app.dispatch(BridgeCommand::DownloadAndInstallUpdate { asset }, cx);
+                        cx.notify();
+                    });
+                }
+            })),
         }
     }
 
@@ -5178,6 +5440,18 @@ impl QuenchApp {
                     checking_updates: self.workbench.checking_updates,
                     settings_search: &self.workbench.settings_search,
                     provider_editor_open: self.workbench.provider_editor_open,
+                    marketplace_catalog: &self.workbench.marketplace_catalog,
+                    market_search: &self.workbench.market_search,
+                    market_feedback: self.workbench.market_feedback.as_ref(),
+                    plugin_consents: &self.workbench.plugin_consents,
+                    projects: &self.workbench.projects,
+                    project_feedback: self.workbench.project_feedback.as_ref(),
+                    discovered_external_sessions: &self.workbench.discovered_external_sessions,
+                    external_scan_done: self.workbench.external_scan_done,
+                    export_feedback: self.workbench.export_feedback.as_ref(),
+                    s3_feedback: self.workbench.s3_feedback.as_ref(),
+                    relocate_feedback: self.workbench.relocate_feedback.as_ref(),
+                    update_download_feedback: self.workbench.update_download_feedback.as_ref(),
                 },
                 self.workbench.active_context_window_tokens,
                 self.workbench.active_auto_compact_ratio,

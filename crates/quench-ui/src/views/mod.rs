@@ -26,6 +26,7 @@ pub mod context_popover;
 pub mod plans_panel;
 pub mod search_modal;
 pub mod settings;
+pub mod settings_market;
 pub mod settings_studio;
 pub mod shortcuts_overlay;
 pub mod sidebar;

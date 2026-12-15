@@ -5,7 +5,7 @@
 //! thread named [`RUNTIME_THREAD_NAME`] that owns a Tokio runtime; every session gets its own
 //! [`AgentRuntime`] so switching sessions never kills a background turn.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -17,19 +17,24 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::settings::{SettingsStore, fetch_provider_models, test_provider_connection};
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, BackgroundTaskInfo,
-    BackgroundTaskManager, CoreError, DEFAULT_RELEASE_REPO, FileSessionStore, FileSettingsStore,
-    GeneratedImage, McpServerConfig, McpToolSet, ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR,
-    PermissionMode, PluginSet, PluginSource, ProjectInstructions, ProviderProfile, ReleaseInfo,
-    RemoteHost, RemoteProbeResult, RollbackOutcome, ScheduledStore, ScheduledTask, SessionId,
-    SessionMeta, SessionPersistence, SessionRecord, SessionSearchHit, SessionStore, SnapshotStore,
-    StorageStats, ThinkingLevel, TurnId, TurnSnapshot, UserCommand, WebUiChatSubmission,
-    WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo,
-    WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, build_generative_preview_html,
-    check_latest_release, delete_workspace_mode, delete_workspace_skill,
-    import_external_tool_configs, load_modes, mask_api_key, now_epoch_ms, probe_remote_host,
-    read_project_memory, read_skill_document, rebuild_conversation, save_project_memory,
+    BackgroundTaskManager, CoreError, DEFAULT_RELEASE_REPO, DiscoveredExternalSession,
+    FileSessionStore, FileSettingsStore, GeneratedImage, McpServerConfig, McpToolSet,
+    ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode, PluginConsentScope,
+    PluginConsentStore, PluginMarketEntry, PluginSet, PluginSource, ProjectInstructions,
+    ProjectRecord, ProjectStore, ProviderProfile, ReleaseAsset, ReleaseInfo, RemoteHost,
+    RemoteProbeResult, RollbackOutcome, S3SyncConfig, ScheduledStore, ScheduledTask, SessionId,
+    SessionMeta, SessionPersistence, SessionRecord, SessionSearchHit, SessionStore,
+    SkillMarketEntry, SnapshotStore, StorageStats, ThinkingLevel, TurnId, TurnSnapshot,
+    UserCommand, WebUiChatSubmission, WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot,
+    WorktreeDiffSummary, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
+    build_generative_preview_html, check_latest_release, clone_git_repository, default_plugins_dir,
+    delete_workspace_mode, delete_workspace_skill, discover_external_sessions,
+    download_and_verify_release, export_session_markdown, import_external_tool_configs,
+    install_market_plugin, install_market_skill, launch_downloaded_update, load_modes,
+    mask_api_key, now_epoch_ms, probe_remote_host, read_project_memory, read_skill_document,
+    rebuild_conversation, relocate_data_directory, s3_sync_pull, s3_sync_push, save_project_memory,
     save_workspace_mode, save_workspace_skill, sync_pull_file, sync_push_file,
-    transcribe_audio_bytes, workspace_fs, worktree,
+    transcribe_audio_bytes, uninstall_plugin, workspace_fs, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -395,6 +400,88 @@ pub enum BridgeCommand {
     },
     /// Query GitHub Releases for a newer Quench version and release notes.
     CheckForUpdates,
+    /// Download, SHA-256 verify, and launch a platform release asset.
+    DownloadAndInstallUpdate {
+        /// Selected release asset for this platform.
+        asset: ReleaseAsset,
+    },
+    /// Install a marketplace plugin bundle into `~/.quench/plugins`.
+    InstallMarketPlugin {
+        /// Plugin catalog entry.
+        entry: PluginMarketEntry,
+    },
+    /// Uninstall an installed user plugin by id.
+    UninstallMarketPlugin {
+        /// Plugin directory/slug id.
+        plugin_id: String,
+    },
+    /// Install a marketplace skill into `<workspace>/.quench/skills`.
+    InstallMarketSkill {
+        /// Target workspace root.
+        workspace: PathBuf,
+        /// Skill catalog entry.
+        entry: SkillMarketEntry,
+    },
+    /// Load persisted plugin permission consents.
+    LoadPluginConsents,
+    /// Grant or revoke one plugin permission scope.
+    SetPluginConsent {
+        /// Plugin identifier.
+        plugin_id: String,
+        /// Permission scope.
+        scope: PluginConsentScope,
+        /// Whether the scope is granted.
+        granted: bool,
+    },
+    /// Load persisted workspace projects from `ProjectStore`.
+    LoadProjects,
+    /// Save or update a project record in `ProjectStore`.
+    UpsertProject {
+        /// Project metadata to save.
+        record: ProjectRecord,
+    },
+    /// Remove a project record from `ProjectStore`.
+    DeleteProject {
+        /// Project id to remove.
+        id: String,
+    },
+    /// Clone a Git repository into `dest_dir` and register it in `ProjectStore`.
+    CloneProjectRepo {
+        /// Git remote URL.
+        url: String,
+        /// Target destination directory.
+        dest_dir: PathBuf,
+        /// Display name for the registered project.
+        name: String,
+    },
+    /// Auto-discover external agent sessions (Claude Code / Codex / OpenCode / PI-Desktop).
+    DiscoverExternalSessions,
+    /// Export one Quench session transcript to a Markdown file on disk.
+    ExportSessionMarkdown {
+        /// Session id to export.
+        session_id: SessionId,
+        /// Destination `.md` path.
+        dest_path: PathBuf,
+    },
+    /// Push encrypted settings bundle to S3/R2-compatible object storage.
+    S3SyncPush {
+        /// Settings to encrypt and upload.
+        settings: AppSettings,
+        /// Encryption passphrase.
+        passphrase: String,
+    },
+    /// Pull and decrypt settings bundle from S3/R2-compatible object storage.
+    S3SyncPull {
+        /// S3 connection configuration.
+        config: S3SyncConfig,
+        /// Decryption passphrase.
+        passphrase: String,
+    },
+    /// Relocate Quench's local data directory to a new destination folder.
+    RelocateDataDir {
+        /// Destination data directory path.
+        dest_dir: PathBuf,
+    },
     /// Send a native OS desktop / system-tray notification on the background thread.
     SendDesktopNotification {
         /// Notification title.
@@ -903,6 +990,60 @@ pub enum BridgeEvent {
         release: Option<ReleaseInfo>,
         /// Error message on failure.
         error: Option<String>,
+    },
+    /// Result of downloading, verifying, and launching a release installer.
+    UpdateDownloadFinished {
+        /// `true` on success.
+        ok: bool,
+        /// Status or error message.
+        message: String,
+    },
+    /// Result of installing or uninstalling a marketplace item.
+    MarketActionFinished {
+        /// `true` on success.
+        ok: bool,
+        /// Human-readable status or error message.
+        message: String,
+    },
+    /// Persisted plugin consent scopes keyed by plugin id.
+    PluginConsentsLoaded {
+        /// Map of `plugin_id -> granted scopes`.
+        consents: BTreeMap<String, BTreeSet<PluginConsentScope>>,
+    },
+    /// Persisted project list from `ProjectStore`.
+    ProjectsLoaded {
+        /// Registered projects.
+        projects: Vec<ProjectRecord>,
+        /// Optional status feedback (e.g. after clone/save/delete).
+        feedback: Option<(bool, String)>,
+    },
+    /// Auto-discovered external agent sessions.
+    ExternalSessionsDiscovered {
+        /// Discovered session candidates sorted newest first.
+        sessions: Vec<DiscoveredExternalSession>,
+    },
+    /// Result of exporting a session transcript as Markdown.
+    SessionMarkdownExported {
+        /// `true` on success.
+        ok: bool,
+        /// Status or error message.
+        message: String,
+    },
+    /// Result of S3/R2 cloud sync push or pull.
+    S3SyncFinished {
+        /// `true` on success.
+        ok: bool,
+        /// Status or error message.
+        message: String,
+        /// Updated settings returned on pull (or updated sha256 on push).
+        settings: Option<AppSettings>,
+    },
+    /// Result of relocating Quench's data directory.
+    DataDirRelocated {
+        /// `true` on success.
+        ok: bool,
+        /// Status or error message.
+        message: String,
     },
     /// Live MCP connection status after connecting or updating servers.
     McpStatusUpdated {
@@ -2570,6 +2711,373 @@ impl Worker {
                 session_id,
                 options,
             } => self.merge_worktree(session_id, options).await,
+            BridgeCommand::DownloadAndInstallUpdate { asset } => {
+                let settings = settings_call(self.settings_store.clone(), |store| {
+                    Ok(store.load_settings()?.unwrap_or_default())
+                })
+                .await
+                .unwrap_or_default();
+                let proxy = settings.proxy.clone();
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let cancel = CancellationToken::new();
+                    let cache_dir = quench_core::paths::data_root()
+                        .unwrap_or_else(|_| std::env::temp_dir().join("quench"))
+                        .join("updates");
+                    match download_and_verify_release(
+                        &asset,
+                        &cache_dir,
+                        None,
+                        Some(&proxy),
+                        &cancel,
+                    )
+                    .await
+                    {
+                        Ok(downloaded) => match launch_downloaded_update(&downloaded.file_path) {
+                            Ok(()) => {
+                                let _ = events.send(BridgeEvent::UpdateDownloadFinished {
+                                    ok: true,
+                                    message: format!(
+                                        "Verified SHA-256 ({}...) and launched {}",
+                                        &downloaded.sha256[..downloaded.sha256.len().min(12)],
+                                        downloaded.file_path.display()
+                                    ),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = events.send(BridgeEvent::UpdateDownloadFinished {
+                                    ok: false,
+                                    message: err.to_string(),
+                                });
+                            }
+                        },
+                        Err(err) => {
+                            let _ = events.send(BridgeEvent::UpdateDownloadFinished {
+                                ok: false,
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                });
+            }
+            BridgeCommand::InstallMarketPlugin { entry } => {
+                let name = entry.name.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let root = default_plugins_dir().ok_or_else(|| {
+                        CoreError::Config("cannot resolve user plugins directory".into())
+                    })?;
+                    install_market_plugin(&root, &entry)
+                })
+                .await;
+                let (ok, message) = match res {
+                    Ok(Ok(path)) => (true, format!("Installed `{name}` -> {}", path.display())),
+                    Ok(Err(err)) => (false, err.to_string()),
+                    Err(err) => (false, err.to_string()),
+                };
+                self.emit(BridgeEvent::MarketActionFinished { ok, message });
+            }
+            BridgeCommand::UninstallMarketPlugin { plugin_id } => {
+                let id_copy = plugin_id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let root = default_plugins_dir().ok_or_else(|| {
+                        CoreError::Config("cannot resolve user plugins directory".into())
+                    })?;
+                    uninstall_plugin(&root, &id_copy)
+                })
+                .await;
+                let (ok, message) = match res {
+                    Ok(Ok(true)) => (true, format!("Uninstalled plugin `{plugin_id}`")),
+                    Ok(Ok(false)) => (false, format!("Plugin `{plugin_id}` not found in user dir")),
+                    Ok(Err(err)) => (false, err.to_string()),
+                    Err(err) => (false, err.to_string()),
+                };
+                self.emit(BridgeEvent::MarketActionFinished { ok, message });
+            }
+            BridgeCommand::InstallMarketSkill { workspace, entry } => {
+                let name = entry.name.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || install_market_skill(&workspace, &entry))
+                        .await;
+                let (ok, message) = match res {
+                    Ok(Ok(id)) => (true, format!("Installed skill `{name}` ({id})")),
+                    Ok(Err(err)) => (false, err.to_string()),
+                    Err(err) => (false, err.to_string()),
+                };
+                self.emit(BridgeEvent::MarketActionFinished { ok, message });
+            }
+            BridgeCommand::LoadPluginConsents => {
+                let consents = tokio::task::spawn_blocking(|| {
+                    PluginConsentStore::default_location()
+                        .and_then(|store| store.load_all())
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
+                self.emit(BridgeEvent::PluginConsentsLoaded { consents });
+            }
+            BridgeCommand::SetPluginConsent {
+                plugin_id,
+                scope,
+                granted,
+            } => {
+                let consents = tokio::task::spawn_blocking(move || {
+                    let store = PluginConsentStore::default_location()?;
+                    store.set_grant(&plugin_id, scope, granted)?;
+                    store.load_all()
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+                self.emit(BridgeEvent::PluginConsentsLoaded { consents });
+            }
+            BridgeCommand::LoadProjects => {
+                let projects = tokio::task::spawn_blocking(|| {
+                    ProjectStore::default_location()
+                        .and_then(|s| s.load_all())
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
+                self.emit(BridgeEvent::ProjectsLoaded {
+                    projects,
+                    feedback: None,
+                });
+            }
+            BridgeCommand::UpsertProject { record } => {
+                let name = record.name.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let store = ProjectStore::default_location()?;
+                    store.upsert(record)
+                })
+                .await;
+                match res {
+                    Ok(Ok(projects)) => self.emit(BridgeEvent::ProjectsLoaded {
+                        projects,
+                        feedback: Some((true, format!("Saved project `{name}`"))),
+                    }),
+                    Ok(Err(err)) => self.emit(BridgeEvent::ProjectsLoaded {
+                        projects: Vec::new(),
+                        feedback: Some((false, err.to_string())),
+                    }),
+                    Err(err) => self.emit(BridgeEvent::ProjectsLoaded {
+                        projects: Vec::new(),
+                        feedback: Some((false, err.to_string())),
+                    }),
+                }
+            }
+            BridgeCommand::DeleteProject { id } => {
+                let id_copy = id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let store = ProjectStore::default_location()?;
+                    store.delete(&id_copy)
+                })
+                .await;
+                match res {
+                    Ok(Ok(projects)) => self.emit(BridgeEvent::ProjectsLoaded {
+                        projects,
+                        feedback: Some((true, format!("Removed project `{id}`"))),
+                    }),
+                    Ok(Err(err)) => self.emit(BridgeEvent::ProjectsLoaded {
+                        projects: Vec::new(),
+                        feedback: Some((false, err.to_string())),
+                    }),
+                    Err(err) => self.emit(BridgeEvent::ProjectsLoaded {
+                        projects: Vec::new(),
+                        feedback: Some((false, err.to_string())),
+                    }),
+                }
+            }
+            BridgeCommand::CloneProjectRepo {
+                url,
+                dest_dir,
+                name,
+            } => {
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let cancel = CancellationToken::new();
+                    match clone_git_repository(&url, &dest_dir, &cancel).await {
+                        Ok(cloned) => {
+                            let label = if name.trim().is_empty() {
+                                cloned
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "repo".to_string())
+                            } else {
+                                name.trim().to_string()
+                            };
+                            let slug = label
+                                .to_ascii_lowercase()
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                                .collect::<String>();
+                            let mut rec = ProjectRecord::new(slug, label.clone(), cloned.clone());
+                            rec.git_url = Some(url);
+                            let saved = tokio::task::spawn_blocking(move || {
+                                ProjectStore::default_location()?.upsert(rec)
+                            })
+                            .await;
+                            match saved {
+                                Ok(Ok(projects)) => {
+                                    let _ = events.send(BridgeEvent::ProjectsLoaded {
+                                        projects,
+                                        feedback: Some((
+                                            true,
+                                            format!("Cloned `{label}` -> {}", cloned.display()),
+                                        )),
+                                    });
+                                }
+                                Ok(Err(err)) => {
+                                    let _ = events.send(BridgeEvent::ProjectsLoaded {
+                                        projects: Vec::new(),
+                                        feedback: Some((false, err.to_string())),
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = events.send(BridgeEvent::ProjectsLoaded {
+                                        projects: Vec::new(),
+                                        feedback: Some((false, err.to_string())),
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(BridgeEvent::ProjectsLoaded {
+                                projects: Vec::new(),
+                                feedback: Some((false, err.to_string())),
+                            });
+                        }
+                    }
+                });
+            }
+            BridgeCommand::DiscoverExternalSessions => {
+                let sessions = tokio::task::spawn_blocking(|| discover_external_sessions(40))
+                    .await
+                    .unwrap_or_default();
+                self.emit(BridgeEvent::ExternalSessionsDiscovered { sessions });
+            }
+            BridgeCommand::ExportSessionMarkdown {
+                session_id,
+                dest_path,
+            } => {
+                let store = self.store.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let meta = store.load_meta(&session_id)?.ok_or_else(|| {
+                        CoreError::Config(format!("session `{}` not found", session_id.as_str()))
+                    })?;
+                    let records = store.load_records(&session_id)?;
+                    let md = export_session_markdown(&meta, &records);
+                    std::fs::write(&dest_path, md).map_err(|e| {
+                        CoreError::Config(format!(
+                            "failed to export `{}`: {e}",
+                            dest_path.display()
+                        ))
+                    })?;
+                    Ok::<_, CoreError>(dest_path)
+                })
+                .await;
+                let (ok, message) = match res {
+                    Ok(Ok(path)) => (true, format!("Exported Markdown -> {}", path.display())),
+                    Ok(Err(err)) => (false, err.to_string()),
+                    Err(err) => (false, err.to_string()),
+                };
+                self.emit(BridgeEvent::SessionMarkdownExported { ok, message });
+            }
+            BridgeCommand::S3SyncPush {
+                mut settings,
+                passphrase,
+            } => {
+                let cfg = settings.s3_sync.clone();
+                let proxy = settings.proxy.clone();
+                let settings_store = self.settings_store.clone();
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    match s3_sync_push(&cfg, &settings, &passphrase, Some(&proxy)).await {
+                        Ok(digest) => {
+                            settings.s3_sync.last_synced_sha256 = Some(digest.clone());
+                            let saved = settings.clone();
+                            let _ = settings_call(settings_store, move |store| {
+                                store.save_settings(&saved)
+                            })
+                            .await;
+                            let _ = events.send(BridgeEvent::S3SyncFinished {
+                                ok: true,
+                                message: format!(
+                                    "S3 sync pushed (sha256 {}...)",
+                                    &digest[..digest.len().min(12)]
+                                ),
+                                settings: Some(settings),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = events.send(BridgeEvent::S3SyncFinished {
+                                ok: false,
+                                message: err.to_string(),
+                                settings: None,
+                            });
+                        }
+                    }
+                });
+            }
+            BridgeCommand::S3SyncPull { config, passphrase } => {
+                let settings_store = self.settings_store.clone();
+                let proxy = settings_call(self.settings_store.clone(), |store| {
+                    Ok(store.load_settings()?.unwrap_or_default().proxy)
+                })
+                .await
+                .unwrap_or_default();
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    match s3_sync_pull(&config, &passphrase, Some(&proxy)).await {
+                        Ok((mut pulled, digest, conflict)) => {
+                            pulled.s3_sync = config;
+                            pulled.s3_sync.last_synced_sha256 = Some(digest.clone());
+                            let saved = pulled.clone();
+                            let _ = settings_call(settings_store, move |store| {
+                                store.save_settings(&saved)
+                            })
+                            .await;
+                            let note = if conflict { " (remote changed)" } else { "" };
+                            let _ = events.send(BridgeEvent::S3SyncFinished {
+                                ok: true,
+                                message: format!(
+                                    "S3 sync pulled{note} (sha256 {}...)",
+                                    &digest[..digest.len().min(12)]
+                                ),
+                                settings: Some(pulled),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = events.send(BridgeEvent::S3SyncFinished {
+                                ok: false,
+                                message: err.to_string(),
+                                settings: None,
+                            });
+                        }
+                    }
+                });
+            }
+            BridgeCommand::RelocateDataDir { dest_dir } => {
+                let res = tokio::task::spawn_blocking(move || {
+                    let src = quench_core::paths::data_root()?;
+                    relocate_data_directory(&src, &dest_dir)
+                })
+                .await;
+                let (ok, message) = match res {
+                    Ok(Ok(report)) => (
+                        true,
+                        format!(
+                            "Copied {} files ({} bytes) -> {}",
+                            report.files_copied,
+                            report.bytes_copied,
+                            report.destination.display()
+                        ),
+                    ),
+                    Ok(Err(err)) => (false, err.to_string()),
+                    Err(err) => (false, err.to_string()),
+                };
+                self.emit(BridgeEvent::DataDirRelocated { ok, message });
+            }
             BridgeCommand::CompactSession { session_id } => {
                 self.send_agent_command(session_id, UserCommand::CompactConversation)
                     .await;

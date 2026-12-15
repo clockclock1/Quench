@@ -8,7 +8,7 @@
 //! The only side effect an intent method has is returning the [`UserCommand`] the caller must hand
 //! to [`crate::bridge::TokioAgentBridge::send`]; nothing here talks to the kernel or the disk.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,13 +16,14 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 
 use quench_core::{
     AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest, AskQuestion,
-    BackgroundTaskInfo, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS, ImageGenConfig,
-    MergeStrategy, ModeDefinition, ModelTuningConfig, PermissionMode, ProviderTlsConfig,
+    BackgroundTaskInfo, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DiscoveredExternalSession, ImageGenConfig, MarketplaceCatalog, MergeStrategy, ModeDefinition,
+    ModelTuningConfig, PermissionMode, PluginConsentScope, ProjectRecord, ProviderTlsConfig,
     ReleaseInfo, RemoteProbeResult, ScheduledTask, SessionId, SessionMeta, SessionRecord,
     SessionSearchHit, StorageStats, ThinkingLevel, ToolBudgetPolicy, TurnId, TurnPermissionCeiling,
     TurnSnapshot, UserCommand, VendorAccount, VoiceConfig, WebSearchBackend, WebUiStatus,
     WorktreeDiffSummary, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
-    parse_ask_questions,
+    builtin_marketplace, parse_ask_questions,
 };
 use serde_json::Value;
 
@@ -3191,6 +3192,30 @@ pub struct WorkbenchState {
     pub update_check_error: Option<String>,
     /// Whether an update check is currently in flight.
     pub checking_updates: bool,
+    /// Built-in curated MCP, Skill, and Plugin marketplace catalog.
+    pub marketplace_catalog: MarketplaceCatalog,
+    /// Live search query inside the marketplace views.
+    pub market_search: String,
+    /// Latest feedback from installing/uninstalling a marketplace item.
+    pub market_feedback: Option<(bool, String)>,
+    /// Persisted plugin consent grants keyed by plugin id.
+    pub plugin_consents: BTreeMap<String, BTreeSet<PluginConsentScope>>,
+    /// Persisted workspace projects from `ProjectStore`.
+    pub projects: Vec<ProjectRecord>,
+    /// Latest feedback from project save/delete/clone.
+    pub project_feedback: Option<(bool, String)>,
+    /// Auto-discovered external agent sessions (Claude Code / Codex / OpenCode / PI).
+    pub discovered_external_sessions: Vec<DiscoveredExternalSession>,
+    /// Whether an external session scan has completed at least once.
+    pub external_scan_done: bool,
+    /// Latest feedback from exporting a session to Markdown.
+    pub export_feedback: Option<(bool, String)>,
+    /// Latest feedback from S3/R2 cloud sync push or pull.
+    pub s3_feedback: Option<(bool, String)>,
+    /// Latest feedback from data directory relocation.
+    pub relocate_feedback: Option<(bool, String)>,
+    /// Latest feedback from downloading/verifying/launching an update.
+    pub update_download_feedback: Option<(bool, String)>,
 }
 
 impl WorkbenchState {
@@ -3344,6 +3369,18 @@ impl WorkbenchState {
             latest_release: None,
             update_check_error: None,
             checking_updates: false,
+            marketplace_catalog: builtin_marketplace(),
+            market_search: String::new(),
+            market_feedback: None,
+            plugin_consents: BTreeMap::new(),
+            projects: Vec::new(),
+            project_feedback: None,
+            discovered_external_sessions: Vec::new(),
+            external_scan_done: false,
+            export_feedback: None,
+            s3_feedback: None,
+            relocate_feedback: None,
+            update_download_feedback: None,
         }
     }
 
@@ -5341,6 +5378,51 @@ impl WorkbenchState {
                 self.checking_updates = false;
                 self.latest_release = release;
                 self.update_check_error = error;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::UpdateDownloadFinished { ok, message } => {
+                self.update_download_feedback = Some((ok, message));
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::MarketActionFinished { ok, message } => {
+                self.market_feedback = Some((ok, message));
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::PluginConsentsLoaded { consents } => {
+                self.plugin_consents = consents;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::ProjectsLoaded { projects, feedback } => {
+                if !projects.is_empty() || feedback.as_ref().is_none_or(|(ok, _)| *ok) {
+                    self.projects = projects;
+                }
+                if feedback.is_some() {
+                    self.project_feedback = feedback;
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::ExternalSessionsDiscovered { sessions } => {
+                self.discovered_external_sessions = sessions;
+                self.external_scan_done = true;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::SessionMarkdownExported { ok, message } => {
+                self.export_feedback = Some((ok, message));
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::S3SyncFinished {
+                ok,
+                message,
+                settings,
+            } => {
+                self.s3_feedback = Some((ok, message));
+                if let Some(updated) = settings {
+                    self.settings = updated;
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::DataDirRelocated { ok, message } => {
+                self.relocate_feedback = Some((ok, message));
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::TurnSnapshotsLoaded {
