@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Quench
+GenericName=Desktop Coding Agent
+Comment=Native Rust desktop coding agent with sandboxed tools and Git worktree isolation
+Exec=/usr/bin/quench-ui %F
+Icon=quench
+Terminal=false
+Categories=Development;IDE;
+Keywords=AI;Agent;Coding;Rust;IDE;
+StartupNotify=true
+StartupWMClass=quench-ui

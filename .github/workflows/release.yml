@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: "Optional version tag for dry-run packaging (e.g. v0.4.0-rc1; does not publish a GitHub Release)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -15,29 +21,68 @@ jobs:
   build:
     name: build / ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             target: windows-x86_64
-            ext: zip
-          - os: ubuntu-latest
+            rust_target: x86_64-pc-windows-msvc
+            arch: x86_64
+            inno_arch: x64compatible
+            wix_arch: x64
+          - os: windows-11-arm
+            target: windows-arm64
+            rust_target: aarch64-pc-windows-msvc
+            arch: arm64
+            inno_arch: arm64
+            wix_arch: arm64
+          - os: ubuntu-24.04
             target: linux-x86_64
-            ext: tar.gz
+            rust_target: x86_64-unknown-linux-gnu
+            arch: x86_64
+            deb_arch: amd64
+            rpm_arch: x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            rust_target: aarch64-unknown-linux-gnu
+            arch: arm64
+            deb_arch: arm64
+            rpm_arch: aarch64
           # macOS builds ship unsigned and unnotarized so Apple Silicon users do not have to
           # build from source (the retired macos-13 Intel runner was removed because it queues
           # indefinitely on GitHub Actions).
           - os: macos-latest
             target: macos-arm64
-            ext: tar.gz
+            rust_target: aarch64-apple-darwin
+            arch: arm64
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux GPUI system libraries
+      - name: Resolve release tag and numeric version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.version_tag }}" ]]; then
+            TAG="${{ inputs.version_tag }}"
+          else
+            PKG_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -n 1)"
+            TAG="v${PKG_VER}-dev"
+          fi
+          TAG="$(printf '%s' "${TAG}" | tr -d '\r')"
+          CLEAN_VER="${TAG#v}"
+          NUMERIC_VER="${CLEAN_VER%%-*}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${CLEAN_VER}" >> "${GITHUB_OUTPUT}"
+          echo "numeric_version=${NUMERIC_VER}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved tag=${TAG}, version=${CLEAN_VER}, numeric_version=${NUMERIC_VER}"
+
+      - name: Install Linux GPUI system libraries and packagers
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -54,60 +99,247 @@ jobs:
             libvulkan-dev \
             libasound2-dev \
             libssl-dev \
-            libclang-dev
+            libclang-dev \
+            dpkg-dev \
+            rpm
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --release -p quench-cli -p quench-ui
+        run: cargo build --release --target ${{ matrix.rust_target }} -p quench-cli -p quench-ui
 
-      - name: Package Windows release archive
+      - name: Package Windows archive and installers (.zip, .exe, .msi)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $stage = "dist/stage"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/release/quench.exe" "$stage/"
-          Copy-Item "target/release/quench-ui.exe" "$stage/"
-          Copy-Item "README.md" "$stage/"
-          Copy-Item "README.zh-CN.md" "$stage/"
-          Copy-Item "CHANGELOG.md" "$stage/"
-          Copy-Item "LICENSE" "$stage/"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/quench-${{ github.ref_name }}-${{ matrix.target }}.zip" -Force
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $numVer = "${{ steps.meta.outputs.numeric_version }}"
+          $target = "${{ matrix.target }}"
+          $rustTarget = "${{ matrix.rust_target }}"
 
-      - name: Package Linux release archive
+          $dist = Join-Path $PWD "dist"
+          $stage = Join-Path $dist "stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "target\$rustTarget\release\quench.exe" "$stage\"
+          Copy-Item "target\$rustTarget\release\quench-ui.exe" "$stage\"
+          Copy-Item "README.md" "$stage\"
+          Copy-Item "README.zh-CN.md" "$stage\"
+          Copy-Item "CHANGELOG.md" "$stage\"
+          Copy-Item "LICENSE" "$stage\"
+
+          # 1. Portable .zip archive
+          $zipPath = Join-Path $dist "quench-$tag-$target.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+
+          # 2. Inno Setup 6 interactive installer (.exe)
+          $isccCandidates = @(
+            (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          if (-not $isccCandidates) {
+            choco install innosetup -y --no-progress
+            $isccCandidates = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ }
+          }
+          $iscc = $isccCandidates | Select-Object -First 1
+          if (-not $iscc) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+          & $iscc `
+            "/DMyAppVersion=$numVer" `
+            "/DMyAppTag=$tag" `
+            "/DMyAppArch=${{ matrix.inno_arch }}" `
+            "/DMyArchSuffix=${{ matrix.arch }}" `
+            "/DMyStageDir=$stage" `
+            "/DMyOutputDir=$dist" `
+            "packaging\windows\quench.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 3. WiX v5 per-machine MSI installer (.msi)
+          $dotnetTools = Join-Path $env:USERPROFILE ".dotnet\tools"
+          if (Test-Path $dotnetTools) {
+            $env:PATH = "$dotnetTools;$env:PATH"
+          }
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 5.*
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:PATH = "$dotnetTools;$env:PATH"
+          }
+          $msiPath = Join-Path $dist "quench-$tag-$target.msi"
+          wix build `
+            -arch "${{ matrix.wix_arch }}" `
+            -d "Version=$numVer" `
+            -d "StageDir=$stage" `
+            -o "$msiPath" `
+            "packaging\windows\quench.wxs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Get-ChildItem $dist -File | Format-Table Name, Length
+
+      - name: Package Linux archive and installers (.tar.gz, .deb, .rpm)
         if: runner.os == 'Linux'
         run: |
-          mkdir -p dist/stage
-          cp target/release/quench target/release/quench-ui README.md README.zh-CN.md CHANGELOG.md LICENSE dist/stage/
-          tar -czf "dist/quench-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C dist/stage .
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          NUM_VER="${{ steps.meta.outputs.numeric_version }}"
+          TARGET="${{ matrix.target }}"
+          RUST_TARGET="${{ matrix.rust_target }}"
+          DEB_ARCH="${{ matrix.deb_arch }}"
+          RPM_ARCH="${{ matrix.rpm_arch }}"
+          BIN_DIR="target/${RUST_TARGET}/release"
 
-      - name: Package macOS release archive
+          mkdir -p dist/stage
+          cp "${BIN_DIR}/quench" "${BIN_DIR}/quench-ui" README.md README.zh-CN.md CHANGELOG.md LICENSE dist/stage/
+          chmod 0755 dist/stage/quench dist/stage/quench-ui
+
+          # 1. Portable .tar.gz archive
+          tar -czf "dist/quench-${TAG}-${TARGET}.tar.gz" -C dist/stage .
+
+          # 2. Debian / Ubuntu .deb installer
+          DEB_ROOT="dist/deb"
+          rm -rf "${DEB_ROOT}"
+          mkdir -p \
+            "${DEB_ROOT}/DEBIAN" \
+            "${DEB_ROOT}/usr/bin" \
+            "${DEB_ROOT}/usr/share/applications" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
+            "${DEB_ROOT}/usr/share/doc/quench"
+
+          install -m 0755 "${BIN_DIR}/quench" "${DEB_ROOT}/usr/bin/quench"
+          install -m 0755 "${BIN_DIR}/quench-ui" "${DEB_ROOT}/usr/bin/quench-ui"
+          install -m 0644 packaging/linux/quench.desktop "${DEB_ROOT}/usr/share/applications/quench.desktop"
+          install -m 0644 packaging/linux/quench.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/quench.svg"
+          install -m 0644 README.md README.zh-CN.md CHANGELOG.md LICENSE "${DEB_ROOT}/usr/share/doc/quench/"
+
+          INSTALLED_KB="$(du -sk "${DEB_ROOT}/usr" | awk '{print $1}')"
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: quench
+          Version: ${NUM_VER}
+          Section: devel
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Installed-Size: ${INSTALLED_KB}
+          Depends: libc6, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libfontconfig1, libwayland-client0, libvulkan1, libasound2t64 | libasound2
+          Maintainer: Quench Contributors <https://github.com/clockclock1/Quench>
+          Homepage: https://github.com/clockclock1/Quench
+          Description: Native Rust desktop coding agent and CLI
+           Quench is a native Rust desktop coding agent with sandboxed tools,
+           human-in-the-loop diff approval, JSONL session persistence, and
+           Git worktree task isolation.
+          EOF
+          chmod 0644 "${DEB_ROOT}/DEBIAN/control"
+          dpkg-deb --root-owner-group --build "${DEB_ROOT}" "dist/quench-${TAG}-${TARGET}.deb"
+
+          # 3. Fedora / RHEL / openSUSE .rpm installer
+          RPM_TOP="${PWD}/dist/rpmbuild"
+          rm -rf "${RPM_TOP}"
+          mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cat > "${RPM_TOP}/SPECS/quench.spec" <<EOF
+          %global debug_package %{nil}
+          Name:           quench
+          Version:        ${NUM_VER}
+          Release:        1
+          Summary:        Native Rust desktop coding agent and CLI
+          License:        Apache-2.0
+          URL:            https://github.com/clockclock1/Quench
+          BuildArch:      ${RPM_ARCH}
+          AutoReqProv:    no
+
+          %description
+          Quench is a native Rust desktop coding agent with sandboxed tools,
+          human-in-the-loop diff approval, JSONL session persistence, and
+          Git worktree task isolation.
+
+          %install
+          mkdir -p %{buildroot}/usr/bin
+          mkdir -p %{buildroot}/usr/share/applications
+          mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps
+          mkdir -p %{buildroot}/usr/share/doc/quench
+          install -m 0755 "${PWD}/${BIN_DIR}/quench" %{buildroot}/usr/bin/quench
+          install -m 0755 "${PWD}/${BIN_DIR}/quench-ui" %{buildroot}/usr/bin/quench-ui
+          install -m 0644 "${PWD}/packaging/linux/quench.desktop" %{buildroot}/usr/share/applications/quench.desktop
+          install -m 0644 "${PWD}/packaging/linux/quench.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/quench.svg
+          install -m 0644 "${PWD}/README.md" "${PWD}/README.zh-CN.md" "${PWD}/CHANGELOG.md" "${PWD}/LICENSE" %{buildroot}/usr/share/doc/quench/
+
+          %files
+          /usr/bin/quench
+          /usr/bin/quench-ui
+          /usr/share/applications/quench.desktop
+          /usr/share/icons/hicolor/scalable/apps/quench.svg
+          /usr/share/doc/quench/README.md
+          /usr/share/doc/quench/README.zh-CN.md
+          /usr/share/doc/quench/CHANGELOG.md
+          /usr/share/doc/quench/LICENSE
+          EOF
+          rpmbuild --define "_topdir ${RPM_TOP}" --target "${RPM_ARCH}" -bb "${RPM_TOP}/SPECS/quench.spec"
+          RPM_OUT="$(find "${RPM_TOP}/RPMS" -name "*.rpm" | head -n 1)"
+          cp "${RPM_OUT}" "dist/quench-${TAG}-${TARGET}.rpm"
+
+          ls -lh dist/quench-*
+
+      - name: Package macOS archive and .dmg installer
         if: runner.os == 'macOS'
         run: |
-          mkdir -p dist/stage
-          cp target/release/quench target/release/quench-ui README.md README.zh-CN.md CHANGELOG.md LICENSE dist/stage/
-          # Unsigned and unnotarized on purpose: signing needs an Apple Developer identity that
-          # this repository does not own. Gatekeeper will warn until a maintainer adds one.
-          tar -czf "dist/quench-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C dist/stage .
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          NUM_VER="${{ steps.meta.outputs.numeric_version }}"
+          TARGET="${{ matrix.target }}"
+          BIN_DIR="target/${{ matrix.rust_target }}/release"
 
-      - name: Upload packaged archive
+          mkdir -p dist/stage
+          cp "${BIN_DIR}/quench" "${BIN_DIR}/quench-ui" README.md README.zh-CN.md CHANGELOG.md LICENSE dist/stage/
+          chmod 0755 dist/stage/quench dist/stage/quench-ui
+
+          # 1. Portable .tar.gz archive (unsigned and unnotarized)
+          tar -czf "dist/quench-${TAG}-${TARGET}.tar.gz" -C dist/stage .
+
+          # 2. macOS .app bundle packaged inside a compressed .dmg
+          DMG_STAGE="dist/dmg-stage"
+          APP_DIR="${DMG_STAGE}/Quench.app"
+          rm -rf "${DMG_STAGE}"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+          cp "${BIN_DIR}/quench-ui" "${APP_DIR}/Contents/MacOS/quench-ui"
+          cp "${BIN_DIR}/quench" "${APP_DIR}/Contents/MacOS/quench"
+          chmod 0755 "${APP_DIR}/Contents/MacOS/quench-ui" "${APP_DIR}/Contents/MacOS/quench"
+          sed "s/__VERSION__/${NUM_VER}/g" packaging/macos/Info.plist.template > "${APP_DIR}/Contents/Info.plist"
+          cp README.md README.zh-CN.md CHANGELOG.md LICENSE "${APP_DIR}/Contents/Resources/"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+
+          hdiutil create \
+            -volname "Quench ${TAG}" \
+            -srcfolder "${DMG_STAGE}" \
+            -ov \
+            -format UDZO \
+            "dist/quench-${TAG}-${TARGET}.dmg"
+
+          ls -lh dist/quench-*
+
+      - name: Upload packaged release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/quench-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.ext }}
+          path: dist/quench-*
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - name: Download release archives
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -116,10 +348,19 @@ jobs:
       - name: Generate release checksums
         run: |
           cd artifacts
-          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Upload combined checksums bundle (dry-run inspection)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run-all
+          path: artifacts/*
+          if-no-files-found: error
+
       - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*

@@ -1,0 +1,76 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Quench"
+    Manufacturer="Quench Contributors"
+    Version="$(var.Version)"
+    UpgradeCode="8D3E4C19-2A5F-4E91-A6B2-71C94E8F5B12"
+    Scope="perMachine"
+    InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Feature Id="MainFeature" Title="Quench Desktop &amp; CLI" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="PathEnvComponent" />
+    </Feature>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Quench" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="QuenchUiComponent" Guid="A21F4B08-53D9-4E30-8A6E-19B3E8C7D201" Bitness="always64">
+        <File Id="QuenchUiExe" Source="$(var.StageDir)\quench-ui.exe" KeyPath="yes">
+          <Shortcut
+            Id="QuenchStartMenuShortcut"
+            Directory="ProgramMenuFolder"
+            Name="Quench"
+            Description="Native Rust Desktop Coding Agent"
+            WorkingDirectory="INSTALLFOLDER"
+            Advertise="yes" />
+        </File>
+      </Component>
+
+      <Component Id="QuenchCliComponent" Guid="B32E5C19-64EA-4F41-9B7F-2AC4F9D8E302" Bitness="always64">
+        <File Id="QuenchCliExe" Source="$(var.StageDir)\quench.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="ReadmeEnComponent" Guid="C43F6D2A-75FB-4052-AC80-3BD50AE9F403" Bitness="always64">
+        <File Id="ReadmeMd" Source="$(var.StageDir)\README.md" KeyPath="yes" />
+      </Component>
+
+      <Component Id="ReadmeZhComponent" Guid="D5407E3B-860C-4163-BD91-4CE61BFA0504" Bitness="always64">
+        <File Id="ReadmeZhMd" Source="$(var.StageDir)\README.zh-CN.md" KeyPath="yes" />
+      </Component>
+
+      <Component Id="ChangelogComponent" Guid="E6518F4C-971D-4274-CEA2-5DF72C0B1605" Bitness="always64">
+        <File Id="ChangelogMd" Source="$(var.StageDir)\CHANGELOG.md" KeyPath="yes" />
+      </Component>
+
+      <Component Id="LicenseComponent" Guid="F762905D-A82E-4385-DFB3-6E083D1C2706" Bitness="always64">
+        <File Id="LicenseFile" Source="$(var.StageDir)\LICENSE" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="PathEnvComponent" Directory="INSTALLFOLDER" Guid="C194F862-6E3A-4D25-93D4-02D69B8E1C54" Bitness="always64">
+      <RegistryValue
+        Root="HKLM"
+        Key="Software\Quench"
+        Name="PathInstalled"
+        Type="integer"
+        Value="1"
+        KeyPath="yes" />
+      <Environment
+        Id="QuenchSystemPath"
+        Name="PATH"
+        Value="[INSTALLFOLDER]"
+        Permanent="no"
+        Part="last"
+        Action="set"
+        System="yes" />
+    </Component>
+  </Package>
+</Wix>

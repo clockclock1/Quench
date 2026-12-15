@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, windows-11-arm, ubuntu-24.04, ubuntu-24.04-arm]
 
     steps:
       - name: Checkout repository
@@ -29,6 +29,8 @@ jobs:
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-core-${{ matrix.os }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -45,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, windows-11-arm, ubuntu-24.04, ubuntu-24.04-arm]
 
     steps:
       - name: Checkout repository
@@ -77,6 +79,8 @@ jobs:
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-ui-${{ matrix.os }}
 
       # `clippy:all` minus the stack-frame size lint. The two GPUI element-tree builders
       # (`composer::render_capsule`, `timeline::render_item_inner`) legitimately hold ~0.5-0.7 MB frames
