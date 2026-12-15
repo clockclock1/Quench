@@ -5,10 +5,13 @@
 //! the active palette onto `gpui_kit::component::theme::Theme` and `gpui-base` (`TextView`,
 //! `Input`, `Textarea`, scrollbars, `TitleBar`).
 
+use std::sync::Arc;
+
 use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{
-    App, BoxShadow, HighlightStyle, Hsla, StyleRefinement, Styled as _, point, px, rems, rgb,
+    App, BoxShadow, FontWeight, HighlightStyle, Hsla, Overflow, StyleRefinement, Styled as _,
+    point, px, rems, rgb,
 };
 use quench_core::AgentState;
 
@@ -79,6 +82,13 @@ pub const MODAL_RADIUS: f32 = 16.0;
 pub const USER_BUBBLE_RADIUS: f32 = 16.0;
 pub const CARD_RADIUS: f32 = 12.0;
 pub const CODE_BLOCK_RADIUS: f32 = 10.0;
+
+/// Reserved top inset of a fenced code block so its action bar never covers the first line.
+pub const CODE_BLOCK_TOP_INSET: f32 = 34.0;
+/// Corner radius of a Markdown table frame.
+pub const TABLE_RADIUS: f32 = 8.0;
+/// Heading scale (H1..H6) applied on top of the body reading size.
+pub const HEADING_SCALE: [f32; 6] = [1.32, 1.18, 1.08, 1.0, 1.0, 1.0];
 pub const ITEM_RADIUS: f32 = 8.0;
 pub const STEP_RADIUS: f32 = 6.0;
 pub const PILL_RADIUS: f32 = 999.0;
@@ -529,27 +539,108 @@ pub const fn palette_hex(mode: UiThemeMode) -> PaletteHex {
     }
 }
 
+/// Table chrome colours derived from the active palette (dark and light alike):
+/// a high-contrast header foreground over a tonal band, soft row separators and
+/// a hover/active pair that stays legible in every [`UiThemeMode`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TablePalette {
+    /// Body background of a Markdown table.
+    pub surface: Hsla,
+    /// Alternate (even) row background; kept equal to `surface` so tables stay calm.
+    pub even: Hsla,
+    /// Header band background.
+    pub head: Hsla,
+    /// Header text colour.
+    pub head_foreground: Hsla,
+    /// Footer band background.
+    pub foot: Hsla,
+    /// Footer text colour.
+    pub foot_foreground: Hsla,
+    /// Row separator colour.
+    pub row_border: Hsla,
+    /// Hovered row background.
+    pub hover: Hsla,
+    /// Selected row background.
+    pub active: Hsla,
+    /// Selected row outline.
+    pub active_border: Hsla,
+}
+
+/// Derives the [`TablePalette`] for `tokens`.
+pub fn table_palette(tokens: &ThemeTokens) -> TablePalette {
+    TablePalette {
+        surface: tokens.surface,
+        even: tokens.surface,
+        head: tokens.tile_deep,
+        head_foreground: tokens.text_primary,
+        foot: tokens.tile,
+        foot_foreground: tokens.text_secondary,
+        row_border: tokens.border,
+        hover: tokens.hover,
+        active: tokens.active,
+        active_border: tokens.border_focus,
+    }
+}
+
 /// Rich-text / Markdown [`TextViewStyle`] tuned for the warm Claude reading column.
 pub fn text_view_style(tokens: &ThemeTokens, gpui_theme: &Theme) -> TextViewStyle {
     // `gpui-base` reserves 28px of top padding only when it draws its own
     // language badge; supplying `code_block_actions` suppresses that badge and
     // drops the inset to 14px, which lets the action chip overlap the first
-    // code line. Reserve the taller inset ourselves to keep the line clear.
+    // code line. Reserve our own inset instead so the first line stays clear.
     let code_block = StyleRefinement::default()
         .bg(tokens.surface_deep)
         .border_1()
         .border_color(tokens.border)
-        .pt(px(28.0))
+        .pt(px(CODE_BLOCK_TOP_INSET))
+        .px(px(14.0))
+        .pb(px(12.0))
         .rounded(px(CODE_BLOCK_RADIUS));
+
+    // Markdown tables: fit their content while the reading column is wide
+    // enough, wrap when it narrows and scroll horizontally below that floor, so
+    // cells are never clipped vertically in a narrow column.
+    let mut table = StyleRefinement::default()
+        .bg(tokens.surface)
+        .border_1()
+        .border_color(tokens.border)
+        .rounded(px(TABLE_RADIUS));
+    table.overflow.x = Some(Overflow::Scroll);
+
+    let palette = table_palette(tokens);
+    let mut table_head = StyleRefinement::default()
+        .bg(palette.head)
+        .text_color(palette.head_foreground)
+        .pt(px(9.0))
+        .pb(px(9.0));
+    table_head.text.font_weight = Some(FontWeight::BOLD);
+
+    let table_cell = StyleRefinement::default().px(px(12.0)).py(px(8.0));
+
+    let heading_font_size: Option<
+        Arc<dyn Fn(u8, gpui_kit::Pixels) -> gpui_kit::Pixels + Send + Sync + 'static>,
+    > = Some(Arc::new(|level, base| {
+        let scale = HEADING_SCALE
+            .get((level as usize).saturating_sub(1))
+            .copied()
+            .unwrap_or(1.0);
+        base * scale
+    }));
 
     TextViewStyle {
         paragraph_gap: rems(0.75),
+        heading_font_size,
         highlight_theme: gpui_theme.highlight_theme.clone(),
         code_block,
+        table,
+        table_head,
+        table_cell,
         inline_code: HighlightStyle {
-            background_color: Some(tokens.surface),
+            color: Some(tokens.text_primary),
+            background_color: Some(tokens.tile_deep),
             ..Default::default()
         },
+        is_dark: tokens.mode.is_dark(),
         ..Default::default()
     }
 }
@@ -638,6 +729,20 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
         c.overlay = tokens.scrim;
         c.title_bar = tokens.canvas;
         c.title_bar_border = tokens.border;
+
+        // Markdown / data tables: high-contrast header text over a tonal band,
+        // soft row separators and a hover/active pair shared by dark & light.
+        let tables = table_palette(&tokens);
+        c.table = tables.surface;
+        c.table_even = tables.even;
+        c.table_head = tables.head;
+        c.table_head_foreground = tables.head_foreground;
+        c.table_foot = tables.foot;
+        c.table_foot_foreground = tables.foot_foreground;
+        c.table_row_border = tables.row_border;
+        c.table_hover = tables.hover;
+        c.table_active = tables.active;
+        c.table_active_border = tables.active_border;
     });
 }
 
@@ -745,5 +850,50 @@ mod tests {
             formatted.dedup();
             assert_eq!(formatted.len(), colors.len());
         }
+    }
+
+    #[test]
+    fn text_view_style_tracks_mode_scrolls_tables_and_keeps_header_contrast() {
+        for mode in UiThemeMode::ALL {
+            let tokens = ThemeTokens::for_mode(mode);
+            let style = text_view_style(&tokens, &Theme::default());
+
+            assert_eq!(style.is_dark, mode.is_dark(), "{mode:?}");
+
+            // Narrow reading columns scroll horizontally instead of clipping cells.
+            assert_eq!(style.table.overflow.x, Some(Overflow::Scroll), "{mode:?}");
+            assert_eq!(style.table.background, Some(tokens.surface.into()));
+
+            // Header text is the primary ink over a tonal band, never body-surface ink.
+            let palette = table_palette(&tokens);
+            assert_eq!(palette.head, tokens.tile_deep);
+            assert_eq!(palette.head_foreground, tokens.text_primary);
+            assert_eq!(palette.row_border, tokens.border);
+            assert_eq!(style.table_head.background, Some(palette.head.into()));
+            assert_eq!(style.table_head.text.color, Some(palette.head_foreground));
+            assert_eq!(style.table_head.text.font_weight, Some(FontWeight::BOLD));
+            assert_eq!(style.inline_code.color, Some(tokens.text_primary));
+            assert_eq!(style.inline_code.background_color, Some(tokens.tile_deep));
+
+            let heading = style.heading_font_size.as_ref().expect("heading scale");
+            let base = px(TEXT_BODY_PX);
+            assert_eq!(heading(1, base), base * HEADING_SCALE[0]);
+            assert_eq!(heading(2, base), base * HEADING_SCALE[1]);
+            assert_eq!(heading(3, base), base * HEADING_SCALE[2]);
+            for level in 4..=6u8 {
+                assert_eq!(heading(level, base), base, "H{level}");
+            }
+        }
+    }
+
+    #[test]
+    fn table_palette_differs_between_dark_and_light_palettes() {
+        let dark_tokens = ThemeTokens::for_mode(UiThemeMode::WarmDark);
+        let light_tokens = ThemeTokens::for_mode(UiThemeMode::WarmLight);
+        let dark = table_palette(&dark_tokens);
+        let light = table_palette(&light_tokens);
+        assert_eq!(dark.head, dark_tokens.tile_deep);
+        assert_eq!(light.head, light_tokens.tile_deep);
+        assert_ne!(format!("{dark:?}"), format!("{light:?}"));
     }
 }

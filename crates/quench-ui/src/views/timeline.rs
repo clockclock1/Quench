@@ -31,8 +31,10 @@ use gpui_kit::{
 use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
 use crate::state::{
-    FileTouchKind, ItemId, NoticeLevel, TimelineBlock, TimelineItem, ToolCardStatus,
-    group_timeline_blocks, tail_lines, turn_modified_files,
+    FileTouchKind, ItemId, LiveActivity, LiveActivityKind, NoticeLevel, THINKING_PREVIEW_CHARS,
+    TimelineBlock, TimelineItem, ToolCardStatus, group_timeline_blocks, is_final_answer,
+    is_intermediate_assistant, single_line_preview, subagent_workers, tail_lines,
+    turn_modified_files,
 };
 use crate::theme::{
     ASSISTANT_LINE_HEIGHT_REMS, CARD_RADIUS, CONTENT_PX, FontScale, ITEM_RADIUS, MESSAGE_GAP,
@@ -267,6 +269,8 @@ struct TimelineRenderCtx<'a> {
     on_preview_code: &'a CodePreviewFn,
     on_inspect_subagent: &'a InspectSubagentFn,
     copied_code_key: Option<&'a str>,
+    snapshot: &'a [TimelineItem],
+    context_ratio: f32,
     expanded_groups: &'a HashSet<ItemId>,
     collapsed_groups: &'a HashSet<ItemId>,
     tokens: &'a ThemeTokens,
@@ -298,6 +302,8 @@ pub fn render(
     expanded_groups: HashSet<ItemId>,
     collapsed_groups: HashSet<ItemId>,
     busy: bool,
+    context_ratio: f32,
+    live: Option<LiveActivity>,
     on_turn: impl Fn(usize, TurnAction, &mut App) + 'static,
     on_toggle: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_toggle_group: impl Fn(ItemId, bool, bool, &mut Window, &mut App) + 'static,
@@ -311,6 +317,8 @@ pub fn render(
 ) -> impl IntoElement {
     let snapshot: Vec<TimelineItem> = items.to_vec();
     let blocks: Vec<TimelineBlock> = group_timeline_blocks(&snapshot);
+    let block_count = blocks.len();
+    let live_block = live.as_ref().map(|_| block_count);
     let turn_action: TurnFn = std::rc::Rc::new(on_turn);
     let turns = turn_positions(&snapshot, &blocks);
     let nav = turn_rail(&turns, &snapshot, state.clone(), tokens);
@@ -333,6 +341,34 @@ pub fn render(
         .relative()
         .child(
             MessageScroller::new("timeline", state, move |block_idx, window, cx| {
+                if Some(block_idx) == live_block {
+                    let Some(live) = live.as_ref() else {
+                        return div().into_any_element();
+                    };
+                    let ctx = TimelineRenderCtx {
+                        turn_action: &turn_action,
+                        turn: None,
+                        locale,
+                        model_name: &model_name,
+                        font_scale,
+                        show_thinking,
+                        toggle: &toggle,
+                        toggle_group: &toggle_group,
+                        copy: &copy,
+                        open: &open,
+                        on_code_copied: &code_copied,
+                        on_preview_code: &preview_code,
+                        on_inspect_subagent: &inspect_subagent,
+                        copied_code_key: copied_code_key.as_deref(),
+                        snapshot: &snapshot,
+                        context_ratio,
+                        expanded_groups: &expanded_groups,
+                        collapsed_groups: &collapsed_groups,
+                        tokens: &tokens,
+                        gpui_theme: &gpui_theme,
+                    };
+                    return render_live_activity(live, block_idx, &ctx);
+                }
                 let Some(block) = blocks.get(block_idx) else {
                     return div().into_any_element();
                 };
@@ -358,6 +394,8 @@ pub fn render(
                     collapsed_groups: &collapsed_groups,
                     tokens: &tokens,
                     gpui_theme: &gpui_theme,
+                    snapshot: &snapshot,
+                    context_ratio,
                 };
                 match block {
                     TimelineBlock::Single(item_idx) => {
@@ -374,7 +412,9 @@ pub fn render(
             .scrollbar(true)
             .jump_button(true)
             .with_jump_button_renderer(move |button| {
-                button.label(i18n::t(locale, TextKey::ScrollToBottom))
+                button
+                    .xsmall()
+                    .label(i18n::t(locale, TextKey::ScrollToBottom))
             }),
         )
         .children(nav)
@@ -650,10 +690,125 @@ fn render_activity_group(
         }
     }
 
-    // PI-Desktop TurnChangesCard: summarize modified files at the tail of a completed tool group.
+    // Inline subagent topology: one row per worker so fan-out is visible in the flow.
+    let workers = subagent_workers(snapshot, indices);
+    if !workers.is_empty() {
+        let worker_count = workers.len();
+        let mut rows = div().flex().flex_col().gap(px(4.0)).w_full();
+        for (w_idx, worker) in workers.iter().enumerate() {
+            let inspect = ctx.on_inspect_subagent.clone();
+            let pulsing = matches!(
+                worker.status,
+                ToolCardStatus::Running | ToolCardStatus::PendingApproval
+            );
+            let dot = match worker.status {
+                ToolCardStatus::Failed => Icons::alert(11.0, tokens.status_error),
+                ToolCardStatus::Running | ToolCardStatus::PendingApproval => {
+                    Icons::clock(11.0, tokens.status_running)
+                }
+                _ => Icons::check(11.0, tokens.status_ok),
+            };
+            let dot_el = if pulsing {
+                div()
+                    .flex_none()
+                    .child(dot)
+                    .with_animation("subagent-dot-pulse", crate::motion::pulse(), |el, p| {
+                        el.opacity(p)
+                    })
+                    .into_any_element()
+            } else {
+                div().flex_none().child(dot).into_any_element()
+            };
+            let row_hover = tokens.tile_hover;
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("subagent-{first_id}-{w_idx}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(tokens.surface)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(row_hover))
+                    .on_click(move |_, window, cx| inspect(window, cx))
+                    .child(dot_el)
+                    .child(
+                        Label::new(SharedString::from(worker.label.clone()))
+                            .id(SharedString::from(format!(
+                                "subagent-label-{first_id}-{w_idx}"
+                            )))
+                            .flex_none()
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_primary),
+                    )
+                    .child(
+                        Label::new(SharedString::from(worker.summary.clone()))
+                            .id(SharedString::from(format!(
+                                "subagent-summary-{first_id}-{w_idx}"
+                            )))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                    )
+                    .child(
+                        Label::new(i18n::t(locale, TextKey::InspectWorkerLabel))
+                            .id(SharedString::from(format!(
+                                "subagent-inspect-{first_id}-{w_idx}"
+                            )))
+                            .flex_none()
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.accent),
+                    ),
+            );
+        }
+        stack = stack.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w_full()
+                .mt(px(2.0))
+                .p(px(8.0))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.tile)
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(Icons::branch(12.0, tokens.text_muted))
+                        .child(
+                            Label::new(SharedString::from(i18n::fmt_subagent_topology(
+                                locale,
+                                worker_count,
+                            )))
+                            .id(SharedString::from(format!("subagent-hdr-{first_id}")))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                        ),
+                )
+                .child(rows),
+        );
+    }
+
+    // TurnChangesCard: the files a completed tool group touched, one chip per path.
     if !any_running {
         let modified = turn_modified_files(snapshot, indices);
         if !modified.is_empty() {
+            let touched = modified.len();
             let mut chips = div()
                 .flex()
                 .flex_row()
@@ -684,7 +839,7 @@ fn render_activity_group(
                         .h(px(24.0))
                         .px(px(8.0))
                         .rounded(px(PILL_RADIUS))
-                        .bg(tokens.surface)
+                        .bg(tokens.surface_deep)
                         .border_1()
                         .border_color(tokens.border_subtle)
                         .hover(move |s| s.bg(chip_hover))
@@ -705,23 +860,45 @@ fn render_activity_group(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .w_full()
                     .mt(px(2.0))
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .p(px(10.0))
                     .rounded(px(CARD_RADIUS))
                     .bg(tokens.tile)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
+                            .justify_between()
                             .gap(px(6.0))
-                            .child(Icons::files(12.0, tokens.text_muted))
                             .child(
-                                Label::new(i18n::t(locale, TextKey::TurnChangesTitle))
-                                    .id(SharedString::from(format!("turn-changes-hdr-{first_id}")))
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(Icons::files(12.0, tokens.text_muted))
+                                    .child(
+                                        Label::new(i18n::t(locale, TextKey::TurnChangesTitle))
+                                            .id(SharedString::from(format!(
+                                                "turn-changes-hdr-{first_id}"
+                                            )))
+                                            .text_size(px(TEXT_MICRO_PX))
+                                            .text_color(tokens.text_secondary),
+                                    ),
+                            )
+                            .child(
+                                Label::new(SharedString::from(touched.to_string()))
+                                    .id(SharedString::from(format!(
+                                        "turn-changes-count-{first_id}"
+                                    )))
+                                    .px(px(6.0))
+                                    .rounded(px(PILL_RADIUS))
+                                    .bg(tokens.surface_deep)
                                     .text_size(px(TEXT_MICRO_PX))
                                     .text_color(tokens.text_muted),
                             ),
@@ -858,6 +1035,13 @@ fn render_item(
             let text_primary = tokens.text_primary;
             let accent = tokens.accent;
             let status_ok = tokens.status_ok;
+            let final_answer = is_final_answer(ctx.snapshot, index);
+            let intermediate = is_intermediate_assistant(ctx.snapshot, index);
+            let text_tone = if intermediate {
+                text_secondary
+            } else {
+                text_primary
+            };
 
             let thinking_card = (ctx.show_thinking && !reasoning.trim().is_empty()).then(|| {
                 let is_actively_thinking = streaming && text.is_empty();
@@ -880,55 +1064,52 @@ fn render_item(
                 } else {
                     Icons::sparkles(12.0, text_muted).into_any_element()
                 };
-                let mut block = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .w_full()
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.tile)
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("thinking-header-{id}")))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .h(px(30.0))
-                            .px(px(10.0))
-                            .rounded(px(ITEM_RADIUS))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_click(move |_, window, cx| toggle_reasoning(index, window, cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(icon)
-                                    .child(
-                                        Label::new(header_label)
-                                            .id(SharedString::from(format!("thinking-lbl-{id}")))
-                                            .text_size(px(TEXT_SMALL_PX))
-                                            .text_color(if is_actively_thinking {
-                                                text_primary
-                                            } else {
-                                                text_secondary
-                                            }),
-                                    ),
-                            )
-                            .child(caret(expanded, text_muted)),
-                    );
+                let preview = single_line_preview(&reasoning, THINKING_PREVIEW_CHARS);
+                let mut block = div().flex().flex_col().gap(px(4.0)).w_full().child(
+                    div()
+                        .id(SharedString::from(format!("thinking-header-{id}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .h(px(24.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(move |_, window, cx| toggle_reasoning(index, window, cx))
+                        .child(icon)
+                        .child(
+                            Label::new(header_label)
+                                .id(SharedString::from(format!("thinking-lbl-{id}")))
+                                .flex_none()
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(if is_actively_thinking {
+                                    text_primary
+                                } else {
+                                    text_secondary
+                                }),
+                        )
+                        .child(
+                            Label::new(SharedString::from(format!("· {preview}")))
+                                .id(SharedString::from(format!("thinking-preview-{id}")))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(text_muted),
+                        )
+                        .child(caret(expanded, text_muted)),
+                );
                 if expanded {
                     block = block.child(
                         div()
                             .id(SharedString::from(format!("thinking-body-{id}")))
                             .max_h(px(240.0))
                             .overflow_y_scroll()
-                            .mx(px(10.0))
-                            .mb(px(8.0))
+                            .ml(px(6.0))
+                            .mb(px(4.0))
                             .pl(px(10.0))
                             .border_l_2()
                             .border_color(border)
@@ -1040,7 +1221,7 @@ fn render_item(
                 .w_full()
                 .text_size(px(body_px))
                 .line_height(rems(ASSISTANT_LINE_HEIGHT_REMS))
-                .text_color(text_primary)
+                .text_color(text_tone)
                 .children(thinking_card)
                 .children((!text.is_empty() || !streaming).then_some(view));
 
@@ -1052,50 +1233,94 @@ fn render_item(
                             .text_color(accent),
                     ),
                 );
-            } else if !value.trim().is_empty() {
+            } else if final_answer {
                 let turn_capsule =
                     format_turn_stats_with_cost(ctx.model_name, elapsed_ms, turn_tokens);
+                let context_pct = (ctx.context_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+                let model_capsule = (!ctx.model_name.trim().is_empty()).then(|| {
+                    Label::new(SharedString::from(ctx.model_name.to_string()))
+                        .id(SharedString::from(format!("turn-model-{index}")))
+                        .flex_none()
+                        .px(px(8.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .border_1()
+                        .border_color(border)
+                        .bg(surface_deep)
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(text_secondary)
+                });
+                let context_pill = (ctx.context_ratio > 0.0).then(|| {
+                    Label::new(SharedString::from(i18n::fmt_context_usage(
+                        locale,
+                        context_pct,
+                    )))
+                    .id(SharedString::from(format!("turn-context-{index}")))
+                    .flex_none()
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(text_muted)
+                });
+                let actions = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_none()
+                    .id(("assistant-tools", index))
+                    .focusable()
+                    .tab_stop(false)
+                    .in_focus(|s| s.opacity(1.))
+                    .active(|s| s.opacity(0.78))
+                    .children(turn_button(ctx, index, TurnAction::Regenerate))
+                    .children(turn_button(ctx, index, TurnAction::Branch))
+                    .child(
+                        Button::new(SharedString::from(format!("copy-assistant-{index}")))
+                            .icon(Icons::copy(13.0, text_muted))
+                            .xsmall()
+                            .ghost()
+                            .tab_stop(true)
+                            .tooltip(i18n::t(locale, TextKey::Copy))
+                            .on_click(move |_, _, cx| copy_msg(value.clone(), cx)),
+                    )
+                    .with_animation(
+                        SharedString::from(format!("assistant-actions-{index}-{hovered}")),
+                        crate::motion::enter(crate::motion::FAST_MS),
+                        move |el, p| {
+                            el.opacity(if hovered {
+                                crate::motion::lerp(0.55, 1., p)
+                            } else {
+                                0.55
+                            })
+                        },
+                    );
                 body = body.child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.0))
+                        .justify_between()
+                        .gap(px(8.0))
+                        .w_full()
                         .pt(px(2.0))
-                        .id(("assistant-tools", index))
-                        .focusable()
-                        .tab_stop(false)
-                        .in_focus(|s| s.opacity(1.))
-                        .active(|s| s.opacity(0.78))
-                        .children(turn_button(ctx, index, TurnAction::Regenerate))
-                        .children(turn_button(ctx, index, TurnAction::Branch))
                         .child(
-                            Button::new(SharedString::from(format!("copy-assistant-{index}")))
-                                .icon(Icons::copy(13.0, text_muted))
-                                .xsmall()
-                                .ghost()
-                                .tab_stop(true)
-                                .tooltip(i18n::t(locale, TextKey::Copy))
-                                .on_click(move |_, _, cx| copy_msg(value.clone(), cx)),
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .children(model_capsule)
+                                .children(context_pill)
+                                .children(turn_capsule.map(|meta| {
+                                    Label::new(SharedString::from(meta))
+                                        .id(SharedString::from(format!("turn-stats-{index}")))
+                                        .flex_none()
+                                        .text_size(px(TEXT_MICRO_PX))
+                                        .text_color(text_muted)
+                                })),
                         )
-                        .children(turn_capsule.map(|meta| {
-                            Label::new(SharedString::from(meta))
-                                .id(SharedString::from(format!("turn-stats-{index}")))
-                                .pl(px(6.0))
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(text_muted)
-                        }))
-                        .with_animation(
-                            ("assistant-actions", hovered as usize),
-                            crate::motion::enter(crate::motion::FAST_MS),
-                            move |el, p| {
-                                el.opacity(if hovered {
-                                    crate::motion::lerp(0.55, 1., p)
-                                } else {
-                                    0.55
-                                })
-                            },
-                        ),
+                        .child(actions),
                 );
             }
 
@@ -1586,6 +1811,78 @@ pub fn format_turn_stats_with_cost(
     } else {
         Some(parts.join(" · "))
     }
+}
+
+/// Renders the pulsing live activity row shown at the timeline tail while a turn runs.
+fn render_live_activity(
+    live: &LiveActivity,
+    block_idx: usize,
+    ctx: &TimelineRenderCtx<'_>,
+) -> gpui_kit::AnyElement {
+    let locale = ctx.locale;
+    let tokens = ctx.tokens;
+    let secs = live.elapsed_ms.unwrap_or(0) as u64 / 1_000;
+    let (label, color) = match live.kind {
+        LiveActivityKind::Thinking => (i18n::fmt_thinking_elapsed(locale, secs), tokens.accent),
+        LiveActivityKind::ExecutingTool => (
+            live.active_tool
+                .as_ref()
+                .map(|(tool, summary)| tool_verb_summary(locale, tool, summary))
+                .unwrap_or_else(|| i18n::t(locale, TextKey::ThinkingActive).to_string()),
+            tokens.status_running,
+        ),
+        LiveActivityKind::AwaitingApproval => (
+            i18n::state_label(locale, quench_core::AgentState::AwaitingApproval).to_string(),
+            tokens.status_approval,
+        ),
+        LiveActivityKind::Cancelling => (
+            i18n::state_label(locale, quench_core::AgentState::Cancelling).to_string(),
+            tokens.status_error,
+        ),
+    };
+    let preview = live
+        .reasoning_preview
+        .clone()
+        .map(|text| format!("✦ {text}"));
+    let row = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .w_full()
+        .pt(px(4.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .child(Icons::sparkles(12.0, color))
+                        .with_animation("live-activity-pulse", crate::motion::pulse(), |el, p| {
+                            el.opacity(p)
+                        }),
+                )
+                .child(
+                    Label::new(SharedString::from(label))
+                        .id(SharedString::from(format!("live-activity-{block_idx}")))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary),
+                ),
+        )
+        .children(preview.map(|text| {
+            div().pl(px(20.0)).w_full().overflow_hidden().child(
+                Label::new(SharedString::from(text))
+                    .id(SharedString::from(format!("live-reasoning-{block_idx}")))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted),
+            )
+        }));
+    centered_row(tokens, block_idx, px(4.0), px(4.0), row).into_any_element()
 }
 
 #[cfg(test)]

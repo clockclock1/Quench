@@ -5757,6 +5757,65 @@ pub fn fmt_todo_hidden(locale: Locale, hidden: usize) -> String {
     }
 }
 
+/// Formats the live activity row shown while the model thinks (`Thinking · 3s`).
+pub fn fmt_thinking_elapsed(locale: Locale, secs: u64) -> String {
+    match locale {
+        Locale::En => format!("Thinking · {secs}s"),
+        Locale::ZhCn => format!("思考中 · {secs}s"),
+        Locale::ZhTw => format!("思考中 · {secs}s"),
+        Locale::Ja => format!("思考中 · {secs}s"),
+        Locale::Ko => format!("생각 중 · {secs}s"),
+        Locale::De => format!("Denkt nach · {secs}s"),
+        Locale::Es => format!("Pensando · {secs}s"),
+        Locale::Fr => format!("Réflexion · {secs}s"),
+        Locale::PtBr => format!("Pensando · {secs}s"),
+    }
+}
+
+/// Formats the inline subagent topology card header, surfacing the fan-out width.
+pub fn fmt_subagent_topology(locale: Locale, workers: usize) -> String {
+    if workers <= 1 {
+        match locale {
+            Locale::En => "Subagent".to_string(),
+            Locale::ZhCn => "子代理".to_string(),
+            Locale::ZhTw => "子代理".to_string(),
+            Locale::Ja => "サブエージェント".to_string(),
+            Locale::Ko => "서브 에이전트".to_string(),
+            Locale::De => "Subagent".to_string(),
+            Locale::Es => "Subagente".to_string(),
+            Locale::Fr => "Sous-agent".to_string(),
+            Locale::PtBr => "Subagente".to_string(),
+        }
+    } else {
+        match locale {
+            Locale::En => format!("Subagents · {workers} parallel"),
+            Locale::ZhCn => format!("子代理 · {workers} 路并行"),
+            Locale::ZhTw => format!("子代理 · {workers} 路並行"),
+            Locale::Ja => format!("サブエージェント · {workers} 並列"),
+            Locale::Ko => format!("서브 에이전트 · {workers}개 병렬"),
+            Locale::De => format!("Subagenten · {workers} parallel"),
+            Locale::Es => format!("Subagentes · {workers} en paralelo"),
+            Locale::Fr => format!("Sous-agents · {workers} en parallèle"),
+            Locale::PtBr => format!("Subagentes · {workers} em paralelo"),
+        }
+    }
+}
+
+/// Formats the turn footer context-window pill (`Context 42%`).
+pub fn fmt_context_usage(locale: Locale, pct: u32) -> String {
+    match locale {
+        Locale::En => format!("Context {pct}%"),
+        Locale::ZhCn => format!("上下文 {pct}%"),
+        Locale::ZhTw => format!("上下文 {pct}%"),
+        Locale::Ja => format!("コンテキスト {pct}%"),
+        Locale::Ko => format!("컨텍스트 {pct}%"),
+        Locale::De => format!("Kontext {pct}%"),
+        Locale::Es => format!("Contexto {pct}%"),
+        Locale::Fr => format!("Contexte {pct}%"),
+        Locale::PtBr => format!("Contexto {pct}%"),
+    }
+}
+
 /// Localizes the placeholder title of a session that has no messages yet.
 ///
 /// `quench-core` persists the untranslated `New Session` default, so the sidebar

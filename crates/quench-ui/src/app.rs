@@ -1054,7 +1054,10 @@ impl QuenchApp {
         let wanted = self
             .workbench
             .active_state()
-            .map(|state| group_timeline_blocks(&state.items).len())
+            .map(|state| {
+                group_timeline_blocks(&state.items).len()
+                    + usize::from(crate::state::live_activity(state).is_some())
+            })
             .unwrap_or(0);
         if effect.active_scroller_reset {
             self.rendered_items = wanted;
@@ -5559,6 +5562,11 @@ impl Render for QuenchApp {
             let open_timeline_handle = weak.clone();
             let mermaid_handle = weak.clone();
             let inspect_sub_handle = weak.clone();
+            let context_ratio = self.workbench.active_context_usage_ratio();
+            let live_activity = self
+                .workbench
+                .active_state()
+                .and_then(crate::state::live_activity);
             let timeline = crate::views::timeline::render(
                 self.workbench.locale,
                 model.clone(),
@@ -5570,6 +5578,8 @@ impl Render for QuenchApp {
                 self.workbench.expanded_activity_groups.clone(),
                 self.workbench.collapsed_activity_groups.clone(),
                 busy,
+                context_ratio,
+                live_activity,
                 move |turn, action, cx| {
                     let _ = turn_h.update(cx, |app, cx| {
                         if let Some(session_id) = app.workbench.active_session_id.clone()
@@ -5609,7 +5619,10 @@ impl Render for QuenchApp {
                         let wanted = app
                             .workbench
                             .active_state()
-                            .map(|s| group_timeline_blocks(&s.items).len())
+                            .map(|s| {
+                                group_timeline_blocks(&s.items).len()
+                                    + usize::from(crate::state::live_activity(s).is_some())
+                            })
                             .unwrap_or(0);
                         app.scroller.update(cx, |scroller, cx| {
                             if scroller.item_count() == wanted {

@@ -855,6 +855,12 @@ impl AppState {
         !matches!(self.agent_state, AgentState::Idle)
     }
 
+    /// Milliseconds elapsed since the active turn started, while a turn is running.
+    pub fn active_turn_elapsed_ms(&self) -> Option<u128> {
+        self.turn_started_at
+            .map(|started| started.elapsed().as_millis())
+    }
+
     fn alloc_id(&mut self) -> ItemId {
         let id = self.next_id;
         self.next_id += 1;
@@ -1762,6 +1768,246 @@ pub fn turn_modified_files(items: &[TimelineItem], indices: &[usize]) -> Vec<Tou
         }
     }
     out
+}
+
+/// Tool names whose calls dispatch one or more subagent workers.
+const SUBAGENT_TOOL_NAMES: [&str; 3] = ["task", "spawn_subagent", "session_create"];
+
+/// Character ceiling for the single-line thinking preview of a collapsed row.
+pub const THINKING_PREVIEW_CHARS: usize = 60;
+
+/// Character ceiling for a worker label inside an inline subagent topology card.
+pub const SUBAGENT_LABEL_CHARS: usize = 32;
+
+/// Whether `tool_name` delegates work to a subagent worker.
+pub fn is_subagent_tool(tool_name: &str) -> bool {
+    SUBAGENT_TOOL_NAMES.contains(&tool_name)
+}
+
+/// Collapses `text` to one line and keeps at most `max_chars` characters, marking truncation.
+pub fn single_line_preview(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        head + "…"
+    } else {
+        head
+    }
+}
+
+/// Whether `items[index]` is process commentary rather than the turn's final answer.
+///
+/// A model narrates before it acts: every `AssistantMessage` that a `ToolCallCard` follows
+/// inside the same turn belongs to the activity flow and must never own a Turn Footer.
+pub fn is_intermediate_assistant(items: &[TimelineItem], index: usize) -> bool {
+    let Some(TimelineItem::AssistantMessage {
+        turn_id, streaming, ..
+    }) = items.get(index)
+    else {
+        return false;
+    };
+    if *streaming {
+        return false;
+    }
+    for item in &items[index + 1..] {
+        match item {
+            TimelineItem::ToolCallCard {
+                turn_id: tool_turn, ..
+            } => return tool_turn == turn_id,
+            TimelineItem::AssistantMessage {
+                turn_id: next_turn, ..
+            } if next_turn == turn_id => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether `items[index]` is the final answer of its turn and owns the Turn Footer.
+pub fn is_final_answer(items: &[TimelineItem], index: usize) -> bool {
+    let Some(TimelineItem::AssistantMessage {
+        text, streaming, ..
+    }) = items.get(index)
+    else {
+        return false;
+    };
+    !streaming && !text.trim().is_empty() && !is_intermediate_assistant(items, index)
+}
+
+/// What the live activity row at the timeline tail is waiting on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveActivityKind {
+    /// The model has not produced a token yet.
+    Thinking,
+    /// A tool call is executing.
+    ExecutingTool,
+    /// The kernel is blocked on a user approval.
+    AwaitingApproval,
+    /// A cancellation is unwinding the turn.
+    Cancelling,
+}
+
+/// Snapshot of the work in flight, rendered as a pulsing row so the tail never sits blank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveActivity {
+    /// Why the turn has not produced visible output.
+    pub kind: LiveActivityKind,
+    /// Single-line reasoning preview when the model is emitting thinking text.
+    pub reasoning_preview: Option<String>,
+    /// Row whose reasoning the preview came from, so the row can expand it.
+    pub reasoning_item: Option<ItemId>,
+    /// Running tool as `(tool_name, summary)`.
+    pub active_tool: Option<(String, String)>,
+    /// Milliseconds elapsed since the turn started.
+    pub elapsed_ms: Option<u128>,
+}
+
+/// Computes the live activity row for `state`.
+///
+/// Returns `None` when no turn is in flight, or when the tail already renders streaming answer
+/// text, so the indicator never duplicates visible output.
+pub fn live_activity(state: &AppState) -> Option<LiveActivity> {
+    let kind = match state.agent_state {
+        AgentState::Idle => return None,
+        AgentState::Thinking => LiveActivityKind::Thinking,
+        AgentState::ExecutingTool => LiveActivityKind::ExecutingTool,
+        AgentState::AwaitingApproval => LiveActivityKind::AwaitingApproval,
+        AgentState::Cancelling => LiveActivityKind::Cancelling,
+    };
+    if matches!(
+        state.items.last(),
+        Some(TimelineItem::AssistantMessage { streaming: true, text, .. })
+            if !text.trim().is_empty()
+    ) {
+        return None;
+    }
+    let mut reasoning_preview = None;
+    let mut reasoning_item = None;
+    for item in state.items.iter().rev() {
+        if let TimelineItem::AssistantMessage { id, reasoning, .. } = item
+            && !reasoning.trim().is_empty()
+        {
+            reasoning_item = Some(*id);
+            reasoning_preview = Some(single_line_preview(reasoning, THINKING_PREVIEW_CHARS));
+            break;
+        }
+    }
+    let active_tool = state.items.iter().rev().find_map(|item| match item {
+        TimelineItem::ToolCallCard {
+            tool_name,
+            summary,
+            status: ToolCardStatus::Running | ToolCardStatus::PendingApproval,
+            ..
+        } => Some((tool_name.clone(), summary.clone())),
+        _ => None,
+    });
+    Some(LiveActivity {
+        kind,
+        reasoning_preview,
+        reasoning_item,
+        active_tool,
+        elapsed_ms: state.active_turn_elapsed_ms(),
+    })
+}
+
+/// One worker row inside the inline subagent topology card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentWorker {
+    /// Call id of the owning tool card.
+    pub call_id: String,
+    /// Role or job title of the worker.
+    pub label: String,
+    /// One-line description of the job the worker runs.
+    pub summary: String,
+    /// Current status of the owning card.
+    pub status: ToolCardStatus,
+}
+
+/// Extracts the worker rows of every subagent call in `indices`.
+///
+/// A `task` fan-out (`jobs: [...]`) yields one row per job so the topology card shows the
+/// parallel shape; a single call yields exactly one row.
+pub fn subagent_workers(items: &[TimelineItem], indices: &[usize]) -> Vec<SubagentWorker> {
+    let mut workers = Vec::new();
+    for &index in indices {
+        let Some(TimelineItem::ToolCallCard {
+            call_id,
+            tool_name,
+            summary,
+            arguments_pretty,
+            status,
+            ..
+        }) = items.get(index)
+        else {
+            continue;
+        };
+        if !is_subagent_tool(tool_name) {
+            continue;
+        }
+        let parsed = serde_json::from_str::<Value>(arguments_pretty).ok();
+        let jobs = parsed
+            .as_ref()
+            .and_then(|value| value.get("jobs"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if jobs.is_empty() {
+            workers.push(SubagentWorker {
+                call_id: call_id.clone(),
+                label: subagent_label(parsed.as_ref(), tool_name, summary),
+                summary: subagent_job_summary(parsed.as_ref(), summary),
+                status: *status,
+            });
+        } else {
+            for job in &jobs {
+                workers.push(SubagentWorker {
+                    call_id: call_id.clone(),
+                    label: subagent_label(Some(job), tool_name, summary),
+                    summary: subagent_job_summary(Some(job), summary),
+                    status: *status,
+                });
+            }
+        }
+    }
+    workers
+}
+
+/// Resolves a worker's role label from its arguments, falling back to the card summary.
+fn subagent_label(value: Option<&Value>, tool_name: &str, fallback: &str) -> String {
+    const LABEL_KEYS: [&str; 4] = ["description", "subagent", "name", "role"];
+    if let Some(Value::Object(map)) = value {
+        for key in LABEL_KEYS {
+            if let Some(text) = map.get(key).and_then(Value::as_str) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return single_line_preview(trimmed, SUBAGENT_LABEL_CHARS);
+                }
+            }
+        }
+    }
+    let fallback = fallback.trim();
+    if fallback.is_empty() {
+        tool_name.to_string()
+    } else {
+        single_line_preview(fallback, SUBAGENT_LABEL_CHARS)
+    }
+}
+
+/// Resolves the one-line job description preview of a worker row.
+fn subagent_job_summary(value: Option<&Value>, fallback: &str) -> String {
+    const SUMMARY_KEYS: [&str; 2] = ["prompt", "description"];
+    if let Some(Value::Object(map)) = value {
+        for key in SUMMARY_KEYS {
+            if let Some(text) = map.get(key).and_then(Value::as_str) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return single_line_preview(trimmed, THINKING_PREVIEW_CHARS * 2);
+                }
+            }
+        }
+    }
+    single_line_preview(fallback, THINKING_PREVIEW_CHARS * 2)
 }
 
 /// Active section tab inside the modal Settings dialog.
@@ -7609,5 +7855,194 @@ mod plan_panel_tests {
         ];
         let by_turn = turn_modified_files_by_turn(&items);
         assert_eq!(by_turn, vec![(1, vec!["src/a.rs".to_string()])]);
+    }
+
+    fn assistant_row(id: ItemId, turn_id: TurnId, text: &str, streaming: bool) -> TimelineItem {
+        TimelineItem::AssistantMessage {
+            id,
+            turn_id,
+            text: text.to_string(),
+            reasoning: String::new(),
+            reasoning_expanded: false,
+            streaming,
+            elapsed_ms: None,
+            turn_tokens: None,
+        }
+    }
+
+    fn tool_row(id: ItemId, turn_id: TurnId, call_id: &str, tool_name: &str) -> TimelineItem {
+        TimelineItem::ToolCallCard {
+            id,
+            turn_id,
+            call_id: call_id.to_string(),
+            tool_name: tool_name.to_string(),
+            summary: "src/a.rs".to_string(),
+            file_path: None,
+            line: None,
+            arguments_pretty: "{}".to_string(),
+            status: ToolCardStatus::Running,
+            expanded: false,
+            duration_ms: None,
+            output: String::new(),
+            command_output: String::new(),
+            command_output_truncated: false,
+            started_at: None,
+        }
+    }
+
+    #[test]
+    fn commentary_before_a_tool_call_never_owns_the_turn_footer() {
+        let items = vec![
+            TimelineItem::UserMessage {
+                id: 1,
+                text: "list the tree".into(),
+            },
+            assistant_row(2, 7, "Let me inspect the workspace first.", false),
+            tool_row(3, 7, "c1", "glob"),
+            assistant_row(4, 7, "Two crates, done.", false),
+        ];
+        assert!(is_intermediate_assistant(&items, 1));
+        assert!(!is_intermediate_assistant(&items, 3));
+        assert!(!is_intermediate_assistant(&items, 0));
+        assert!(is_final_answer(&items, 3));
+        assert!(!is_final_answer(&items, 1));
+        // A later turn's tool card must not retroactively demote the final answer.
+        let mut next_turn = items.clone();
+        next_turn.push(tool_row(5, 8, "c2", "read_file"));
+        assert!(!is_intermediate_assistant(&next_turn, 3));
+        assert!(is_final_answer(&next_turn, 3));
+        // A streaming answer is never final yet.
+        let streaming = vec![assistant_row(1, 9, "partial", true)];
+        assert!(!is_intermediate_assistant(&streaming, 0));
+        assert!(!is_final_answer(&streaming, 0));
+        // Blank answers own no footer either.
+        let blank = vec![assistant_row(1, 9, "   ", false)];
+        assert!(!is_final_answer(&blank, 0));
+    }
+
+    #[test]
+    fn live_activity_fills_the_gap_until_answer_text_streams() {
+        let mut state = AppState::new("C:/work", "deepseek");
+        assert!(live_activity(&state).is_none(), "idle turns show nothing");
+
+        state.agent_state = AgentState::Thinking;
+        state.turn_started_at = Some(Instant::now() - Duration::from_secs(3));
+        let thinking = live_activity(&state).expect("thinking turn renders an indicator");
+        assert_eq!(thinking.kind, LiveActivityKind::Thinking);
+        assert!(thinking.reasoning_preview.is_none());
+        assert!(thinking.active_tool.is_none());
+        assert!(thinking.elapsed_ms.is_some_and(|ms| ms >= 3_000));
+
+        let long_reasoning = format!("{}\n{}", "字".repeat(80), "第二行".repeat(30));
+        state.items.push(TimelineItem::AssistantMessage {
+            id: 5,
+            turn_id: 1,
+            text: String::new(),
+            reasoning: long_reasoning,
+            reasoning_expanded: false,
+            streaming: true,
+            elapsed_ms: None,
+            turn_tokens: None,
+        });
+        let with_reasoning = live_activity(&state).expect("reasoning preview while thinking");
+        assert_eq!(with_reasoning.reasoning_item, Some(5));
+        let preview = with_reasoning.reasoning_preview.expect("reasoning preview");
+        assert!(preview.chars().count() <= THINKING_PREVIEW_CHARS + 1);
+        assert!(!preview.contains('\n'));
+        assert!(preview.ends_with('…'));
+
+        state.items.push(tool_row(6, 1, "c1", "run_command"));
+        state.agent_state = AgentState::ExecutingTool;
+        let executing = live_activity(&state).expect("tool wait renders an indicator");
+        assert_eq!(executing.kind, LiveActivityKind::ExecutingTool);
+        assert_eq!(
+            executing.active_tool,
+            Some(("run_command".to_string(), "src/a.rs".to_string()))
+        );
+
+        state
+            .items
+            .push(assistant_row(7, 1, "Streaming the answer now", true));
+        assert!(
+            live_activity(&state).is_none(),
+            "streaming answer text replaces the indicator"
+        );
+    }
+
+    #[test]
+    fn subagent_workers_expand_fan_out_jobs_into_parallel_rows() {
+        assert!(is_subagent_tool("task"));
+        assert!(is_subagent_tool("spawn_subagent"));
+        assert!(is_subagent_tool("session_create"));
+        assert!(!is_subagent_tool("read_file"));
+
+        let mut items = vec![
+            tool_row(1, 1, "c1", "read_file"),
+            TimelineItem::ToolCallCard {
+                id: 2,
+                turn_id: 1,
+                call_id: "c2".into(),
+                tool_name: "task".into(),
+                summary: "{\"jobs\":[]}".into(),
+                file_path: None,
+                line: None,
+                arguments_pretty: serde_json::json!({
+                    "jobs": [
+                        {"description": "audit reducer", "prompt": "Check every transition\nin state.rs"},
+                        {"description": "audit views", "prompt": "Check timeline.rs rendering"}
+                    ]
+                })
+                .to_string(),
+                status: ToolCardStatus::Running,
+                expanded: false,
+                duration_ms: None,
+                output: String::new(),
+                command_output: String::new(),
+                command_output_truncated: false,
+                started_at: None,
+            },
+            TimelineItem::ToolCallCard {
+                id: 3,
+                turn_id: 1,
+                call_id: "c3".into(),
+                tool_name: "task".into(),
+                summary: "solo job".into(),
+                file_path: None,
+                line: None,
+                arguments_pretty: serde_json::json!({
+                    "description": "solo sweep",
+                    "prompt": "Look for TODOs"
+                })
+                .to_string(),
+                status: ToolCardStatus::Succeeded,
+                expanded: false,
+                duration_ms: Some(1200),
+                output: "ok".into(),
+                command_output: String::new(),
+                command_output_truncated: false,
+                started_at: None,
+            },
+        ];
+        let workers = subagent_workers(&items, &[0, 1, 2]);
+        assert_eq!(workers.len(), 3);
+        assert_eq!(workers[0].label, "audit reducer");
+        assert_eq!(workers[0].summary, "Check every transition in state.rs");
+        assert_eq!(workers[0].status, ToolCardStatus::Running);
+        assert_eq!(workers[1].label, "audit views");
+        assert_eq!(workers[2].label, "solo sweep");
+        assert_eq!(workers[2].summary, "Look for TODOs");
+        assert_eq!(workers[2].status, ToolCardStatus::Succeeded);
+
+        // A non-subagent group yields no topology rows at all.
+        items.truncate(1);
+        assert!(subagent_workers(&items, &[0]).is_empty());
+    }
+
+    #[test]
+    fn single_line_preview_collapses_whitespace_before_truncating() {
+        assert_eq!(single_line_preview("  a \n b\tc  ", 20), "a b c");
+        assert_eq!(single_line_preview("abcdef", 6), "abcdef");
+        assert_eq!(single_line_preview("abcdefg", 6), "abcdef…");
+        assert_eq!(single_line_preview("中文测试文本", 2), "中文…");
     }
 }
