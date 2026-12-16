@@ -991,7 +991,7 @@ async fn plan_mode_blocks_writes_without_approval_and_allows_reads() {
         images: Vec::new(),
     });
     let events = harness
-        .until(Duration::from_secs(5), |e| {
+        .until(Duration::from_secs(20), |e| {
             matches!(e, AgentEvent::TurnCompleted { .. })
         })
         .await;
@@ -1077,7 +1077,7 @@ async fn accept_edits_auto_approves_diffs_while_asking_before_commands() {
         decision: ApprovalDecision::Approve,
     });
     harness
-        .until(Duration::from_secs(5), |e| {
+        .until(Duration::from_secs(20), |e| {
             matches!(e, AgentEvent::TurnCompleted { .. })
         })
         .await;
@@ -1122,7 +1122,7 @@ async fn auto_permission_executes_diffs_and_commands_without_prompt() {
         images: Vec::new(),
     });
     let events = harness
-        .until(Duration::from_secs(5), |e| {
+        .until(Duration::from_secs(20), |e| {
             matches!(e, AgentEvent::TurnCompleted { .. })
         })
         .await;

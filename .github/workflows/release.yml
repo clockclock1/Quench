@@ -181,6 +181,7 @@ jobs:
           $msiPath = Join-Path $dist "quench-$tag-$target.msi"
           wix build `
             -arch "${{ matrix.wix_arch }}" `
+            -pdbtype none `
             -d "Version=$numVer" `
             -d "StageDir=$stage" `
             -o "$msiPath" `
