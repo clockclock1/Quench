@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-17
+
+Reissues the v0.6.1 fixes below after the original packaging run could not acquire a macOS ARM64 runner. No application changes beyond the version bump.
+
 ## [0.6.1] - 2026-12-17
 
 - Route Agent browser actions to the embedded Windows WebView2 by default without opening a debugging TCP port. Keep explicit external CDP opt-in separate.
