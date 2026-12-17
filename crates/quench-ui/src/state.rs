@@ -3220,16 +3220,14 @@ pub struct WorkbenchState {
     pub preview: Option<PreviewState>,
     /// Native handle of the running browser host window, `0` before it starts.
     pub browser_host_hwnd: isize,
-    /// Address typed into the embedded browser panel.
-    pub browser_address: String,
-    /// Last address the panel actually loaded successfully.
+    /// Last address reported by the native browser, independent of the edit draft.
     pub browser_current: Option<String>,
-    /// Back/forward history of the embedded browser panel.
-    pub browser_history: quench_core::browser::BrowserHistory,
+    /// Whether the native browser has a back entry.
+    pub browser_can_go_back: bool,
+    /// Whether the native browser has a forward entry.
+    pub browser_can_go_forward: bool,
     /// Why the browser panel failed to start or load, if it did.
     pub browser_error: Option<String>,
-    /// Untranslated error the browser panel reported, kept for the next toast.
-    pub browser_pending_message: Option<String>,
     /// Whether the plan-artifact panel is on screen.
     pub plans_open: bool,
     /// Plan artifacts found in the active workspace, newest first.
@@ -3507,12 +3505,11 @@ impl WorkbenchState {
             sidebar_collapsed: false,
             sidebar_epoch: 0,
             worktree_available: false,
-            browser_address: String::new(),
             browser_current: None,
             browser_error: None,
             browser_host_hwnd: 0,
-            browser_history: quench_core::browser::BrowserHistory::new(),
-            browser_pending_message: None,
+            browser_can_go_back: false,
+            browser_can_go_forward: false,
             settings: AppSettings::default(),
             settings_open: false,
             settings_onboarding: false,
@@ -4790,14 +4787,10 @@ impl WorkbenchState {
     ///
     /// Returns the URL the host should load, or an error message stored in
     /// [`Self::browser_error`] when the input is not a loadable address.
-    pub fn submit_browser_address(&mut self) -> Option<String> {
-        let raw = self.browser_address.trim().to_string();
-        match quench_core::browser::normalize_browser_address(&raw) {
+    pub fn submit_browser_address(&mut self, raw: &str) -> Option<String> {
+        match quench_core::browser::normalize_browser_address(raw) {
             Ok(url) => {
                 self.browser_error = None;
-                self.browser_current = Some(url.clone());
-                self.browser_history.push(url.clone());
-                self.browser_address = url.clone();
                 Some(url)
             }
             Err(error) => {
@@ -4805,22 +4798,6 @@ impl WorkbenchState {
                 None
             }
         }
-    }
-
-    /// Moves the browser panel back one entry, returning the URL to load.
-    pub fn browser_back(&mut self) -> Option<String> {
-        let url = self.browser_history.back()?.to_string();
-        self.browser_current = Some(url.clone());
-        self.browser_address = url.clone();
-        Some(url)
-    }
-
-    /// Moves the browser panel forward one entry, returning the URL to load.
-    pub fn browser_forward(&mut self) -> Option<String> {
-        let url = self.browser_history.forward()?.to_string();
-        self.browser_current = Some(url.clone());
-        self.browser_address = url.clone();
-        Some(url)
     }
 
     /// Whether the drawer currently shows the embedded browser panel.
@@ -5350,8 +5327,20 @@ impl WorkbenchState {
                 self.browser_error = None;
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::BrowserLoaded { address } => {
-                self.browser_current = Some(address);
+            BridgeEvent::BrowserReveal => {
+                self.open_drawer(WorkDrawerTab::Browser);
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::BrowserState {
+                address,
+                can_go_back,
+                can_go_forward,
+            } => {
+                if let Some(address) = address {
+                    self.browser_current = Some(address);
+                }
+                self.browser_can_go_back = can_go_back;
+                self.browser_can_go_forward = can_go_forward;
                 self.browser_error = None;
                 WorkbenchEffect::REPAINT
             }
@@ -6226,6 +6215,33 @@ mod tests {
     use super::*;
     use quench_core::{ApprovalKind, DiffPreview};
     use serde_json::json;
+
+    #[test]
+    fn browser_address_and_history_belong_to_native_events() {
+        let mut work = WorkbenchState::new("C:/work", "test");
+        assert!(!work.browser_panel_visible());
+        work.apply_bridge_event(BridgeEvent::BrowserReveal);
+        assert!(work.browser_panel_visible());
+        assert_eq!(
+            work.submit_browser_address("example.test"),
+            Some("https://example.test".into())
+        );
+        assert!(
+            work.browser_current.is_none(),
+            "typing or submitting does not change the live source"
+        );
+        work.apply_bridge_event(BridgeEvent::BrowserState {
+            address: Some("https://example.test/redirected".into()),
+            can_go_back: false,
+            can_go_forward: true,
+        });
+        assert_eq!(
+            work.browser_current.as_deref(),
+            Some("https://example.test/redirected")
+        );
+        assert!(!work.browser_can_go_back);
+        assert!(work.browser_can_go_forward);
+    }
 
     fn diff_preview() -> DiffPreview {
         DiffPreview {

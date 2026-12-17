@@ -110,6 +110,11 @@ pub(crate) const MAX_PENDING_IMAGES: usize = 6;
 /// column falls below this width.
 const COMPOSER_COMPACT_WIDTH: f32 = 560.0;
 
+/// Live navigation never overwrites an address the user is still editing.
+fn browser_can_mirror_address(focused: bool, input: &str, baseline: &str) -> bool {
+    !focused || input == baseline
+}
+
 /// The platform window handle of `window`, used to parent the WebView2 host.
 fn window_parent_hwnd(window: &Window) -> Option<isize> {
     #[cfg(windows)]
@@ -391,6 +396,8 @@ pub struct QuenchApp {
     browser_host_bounds: Option<(isize, [i32; 4])>,
     /// Last address reported by WebView2, independent of the local edit draft.
     browser_synced_url: Option<String>,
+    /// Text last filled by the host or explicitly submitted, not an unsent draft.
+    browser_address_baseline: String,
     /// Kept alive so the composer autocomplete panel owns arrow/Tab/Enter/Esc keys.
     _key_interceptor: Subscription,
     /// Index of the idle composer placeholder hint currently shown.
@@ -517,14 +524,16 @@ impl QuenchApp {
         let browser_subscription = cx.subscribe_in(
             &browser_address_input,
             window,
-            |this: &mut Self, state, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
+            |this: &mut Self, state, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
                     let typed = state.read(cx).value().to_string();
                     if !typed.trim().is_empty() {
                         let parent = window_parent_hwnd(window);
                         this.navigate_browser(&typed, parent, cx);
                     }
                 }
+                InputEvent::Blur => cx.notify(),
+                _ => {}
             },
         );
         let search_subscription = cx.subscribe_in(
@@ -638,6 +647,7 @@ impl QuenchApp {
             browser_host_visible: None,
             browser_host_bounds: None,
             browser_synced_url: None,
+            browser_address_baseline: String::new(),
             pending_settings_sync: false,
             pending_placeholder_sync: false,
             placeholder_hint: 0,
@@ -660,6 +670,9 @@ impl QuenchApp {
             && let Some(state) = app.workbench.active_state_mut()
         {
             state.push_notice(NoticeLevel::Error, message);
+        }
+        if let Some(parent) = native_hwnd {
+            app.dispatch(BridgeCommand::BrowserReparent { parent }, cx);
         }
         app.spawn_pump(cx);
         app.spawn_placeholder_rotation(window, cx);
@@ -808,6 +821,11 @@ impl QuenchApp {
                 self.unavailable_workspace = Some((workspace, suggestion));
                 cx.notify();
                 return;
+            }
+            BridgeEvent::BrowserFailed { ref message }
+                if self.workbench.browser_panel_visible() =>
+            {
+                self.notify_error_text(message.clone(), cx);
             }
             BridgeEvent::SettingsSaveFailed { ref message } if self.workbench.settings_open => {
                 self.settings_error = Some((self.workbench.settings_tab, message.clone()));
@@ -4008,10 +4026,10 @@ impl QuenchApp {
     }
     /// Loads an address in the embedded browser panel, opening the drawer on its tab.
     fn navigate_browser(&mut self, address: &str, parent: Option<isize>, cx: &mut Context<Self>) {
-        self.workbench.browser_address = address.to_string();
         self.workbench.open_drawer(WorkDrawerTab::Browser);
-        match self.workbench.submit_browser_address() {
+        match self.workbench.submit_browser_address(address) {
             Some(url) => {
+                self.browser_address_baseline = address.to_owned();
                 self.dispatch(
                     BridgeCommand::BrowserNavigate {
                         address: url,
@@ -4034,23 +4052,18 @@ impl QuenchApp {
 
     /// Moves the embedded browser back (`-1`), forward (`1`) or reloads it (`0`).
     fn browser_step(&mut self, delta: i32, _window: &mut Window, cx: &mut Context<Self>) {
-        let target = match delta {
-            -1 => self.workbench.browser_back(),
-            1 => self.workbench.browser_forward(),
-            _ => self.workbench.browser_current.clone(),
-        };
-        if delta == 0 {
-            self.dispatch(BridgeCommand::BrowserReload, cx);
-        } else if let Some(url) = target {
-            self.dispatch(
-                BridgeCommand::BrowserNavigate {
-                    address: url,
-                    parent: None,
-                },
-                cx,
-            );
+        match delta {
+            -1 if self.workbench.browser_can_go_back => {
+                self.dispatch(BridgeCommand::BrowserGo { delta }, cx);
+            }
+            1 if self.workbench.browser_can_go_forward => {
+                self.dispatch(BridgeCommand::BrowserGo { delta }, cx);
+            }
+            0 if self.workbench.browser_host_hwnd != 0 => {
+                self.dispatch(BridgeCommand::BrowserReload, cx);
+            }
+            _ => {}
         }
-        cx.notify();
     }
 
     /// Native child windows cannot inherit GPUI clipping, opacity or modal stacking.
@@ -6366,15 +6379,21 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| app.navigate_browser(&address, parent, cx));
                 }
             })),
-            browser_back: Some(callback(weak.clone(), |app, window, cx| {
-                app.browser_step(-1, window, cx);
-            })),
-            browser_forward: Some(callback(weak.clone(), |app, window, cx| {
-                app.browser_step(1, window, cx);
-            })),
-            browser_reload: Some(callback(weak.clone(), |app, window, cx| {
-                app.browser_step(0, window, cx);
-            })),
+            browser_back: self.workbench.browser_can_go_back.then(|| {
+                callback(weak.clone(), |app, window, cx| {
+                    app.browser_step(-1, window, cx);
+                })
+            }),
+            browser_forward: self.workbench.browser_can_go_forward.then(|| {
+                callback(weak.clone(), |app, window, cx| {
+                    app.browser_step(1, window, cx);
+                })
+            }),
+            browser_reload: (self.workbench.browser_host_hwnd != 0).then(|| {
+                callback(weak.clone(), |app, window, cx| {
+                    app.browser_step(0, window, cx);
+                })
+            }),
         }
     }
 
@@ -6912,12 +6931,18 @@ impl Render for QuenchApp {
             self.pending_placeholder_sync = false;
             self.sync_input_placeholders(window, cx);
         }
-        if self.browser_synced_url != self.workbench.browser_current {
-            self.browser_synced_url
-                .clone_from(&self.workbench.browser_current);
-            if let Some(current) = self.browser_synced_url.clone() {
-                let input = self.browser_address_input.clone();
-                if input.read(cx).value().trim() != current.trim() {
+        if self.browser_synced_url != self.workbench.browser_current
+            && let Some(current) = self.workbench.browser_current.clone()
+        {
+            let input = self.browser_address_input.clone();
+            let state = input.read(cx);
+            let focused = state.focus_handle(cx).is_focused(window);
+            let value = state.value();
+            if browser_can_mirror_address(focused, value.as_ref(), &self.browser_address_baseline) {
+                let changed = value.as_ref() != current;
+                self.browser_address_baseline.clone_from(&current);
+                self.browser_synced_url = Some(current.clone());
+                if changed {
                     input.update(cx, |state, cx| state.set_value(current, window, cx));
                 }
             }
@@ -8173,9 +8198,31 @@ impl Render for QuenchApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{tool_may_change_workspace_files, worktree_event_invalidates_diff};
+    use super::{
+        browser_can_mirror_address, tool_may_change_workspace_files,
+        worktree_event_invalidates_diff,
+    };
     use crate::bridge::BridgeEvent;
     use quench_core::{SessionId, WorktreeMergeResult, worktree::MergeStrategy};
+
+    #[test]
+    fn browser_events_do_not_overwrite_a_focused_unsent_address() {
+        assert!(!browser_can_mirror_address(
+            true,
+            "my draft",
+            "http://example.test/"
+        ));
+        assert!(browser_can_mirror_address(
+            true,
+            "http://example.test/",
+            "http://example.test/"
+        ));
+        assert!(browser_can_mirror_address(
+            false,
+            "my draft",
+            "http://example.test/"
+        ));
+    }
 
     fn merge_result() -> WorktreeMergeResult {
         WorktreeMergeResult {

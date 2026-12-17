@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-17
+
+- Route Agent browser actions to the embedded Windows WebView2 by default without opening a debugging TCP port. Keep explicit external CDP opt-in separate.
+- Wait for observed browser navigation and synchronize the address bar, including in-page links and redirects.
+- Require a matching process and window for desktop input. Keep automated input scoped to that window and refuse unsupported background delivery rather than using the active desktop.
+- Recover from transient accessibility-driver replies with a bounded, target-scoped retry.
+
 ## [0.6.0] - 2026-12-17
 
 Reworked desktop settings and controls, plus safer updates, LAN pairing, and MCP management.

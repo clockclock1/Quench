@@ -45,9 +45,9 @@ pub use browser::{
     normalize_browser_address,
 };
 pub use browser_cdp::{
-    BROWSER_READ_MAX_CHARS, BROWSER_SHOTS_SUBDIR, CDP_COMMAND_TIMEOUT, CdpTarget,
-    DEFAULT_CDP_HTTP_URL, ENV_CDP_URL, browser_automation_tools, encode_ws_text_frame,
-    list_cdp_targets, pick_page_target, resolve_cdp_base_url, send_cdp_command,
+    BROWSER_READ_MAX_CHARS, BROWSER_SHOTS_SUBDIR, BrowserCdpRequest, CDP_COMMAND_TIMEOUT,
+    CdpTarget, ENV_CDP_URL, browser_automation_tools, encode_ws_text_frame, list_cdp_targets,
+    pick_page_target, send_cdp_command,
 };
 pub use compaction::{
     CompactionOutcome, ContextBudget, DEFAULT_KEEP_RECENT_TURNS, MAX_ROLLING_SUMMARY_CHARS,

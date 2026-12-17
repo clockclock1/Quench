@@ -768,7 +768,6 @@ pub enum BridgeCommand {
     /// Stop every session and leave the background thread.
     Shutdown,
     /// Start the embedded browser host, or navigate it when it is already running.
-    /// Start the embedded browser host, or navigate it when it is already running.
     BrowserNavigate {
         /// Absolute `http(s)` address to load.
         address: String,
@@ -777,10 +776,11 @@ pub enum BridgeCommand {
     },
     /// Reload whatever the embedded browser currently shows.
     BrowserReload,
-    /// Move the embedded browser back one history entry.
-    BrowserBack,
-    /// Move the embedded browser forward one history entry.
-    BrowserForward,
+    /// Move within the embedded browser's native history.
+    BrowserGo {
+        /// Negative for back, positive for forward.
+        delta: i32,
+    },
     /// Show or hide the embedded browser.
     BrowserSetVisible {
         /// `true` to show the page, `false` to leave it hidden behind other UI.
@@ -1294,11 +1294,17 @@ pub enum BridgeEvent {
         /// Native handle of the host window, as `isize` for platform neutrality.
         hwnd: isize,
     },
-    /// An address was handed to the embedded browser.
-    BrowserLoaded {
-        /// The address that was requested.
-        address: String,
+    /// The embedded browser reported its current main-frame URL and native history.
+    BrowserState {
+        /// Actual main-frame URL (including redirects), when available.
+        address: Option<String>,
+        /// Whether WebView2 can navigate back.
+        can_go_back: bool,
+        /// Whether WebView2 can navigate forward.
+        can_go_forward: bool,
     },
+    /// An approved Agent navigation is using the app-owned browser.
+    BrowserReveal,
     /// The embedded browser could not start or rejected the address.
     BrowserFailed {
         /// Human-readable reason.
@@ -1572,6 +1578,7 @@ fn run_background_thread(
             }
         }
         let (mcp_oauth_tx, mut mcp_oauth_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (browser_cdp_tx, mut browser_cdp_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut worker = Worker {
             base: base_config,
             store,
@@ -1588,6 +1595,7 @@ fn run_background_thread(
             mcp_plugin_configs: Vec::new(),
             connected_mcp: Vec::new(),
             browser: None,
+            browser_cdp_tx,
             browser_parent: 0,
             bg_tasks: BackgroundTaskManager::new(),
             scheduled_store,
@@ -1616,6 +1624,9 @@ fn run_background_thread(
                         }
                     }
                 },
+                Some(request) = browser_cdp_rx.recv() => {
+                    worker.browser_cdp(request);
+                }
                 Some(outcome) = mcp_oauth_rx.recv() => {
                     worker.finish_mcp_oauth(outcome).await;
                 }
@@ -1698,6 +1709,8 @@ struct Worker {
     connected_mcp: Vec<McpServerConfig>,
     /// The embedded browser host, started on demand and dropped when the app exits.
     browser: Option<crate::browser_host::BrowserHost>,
+    /// Runtime sessions enqueue only their fixed browser operations here.
+    browser_cdp_tx: UnboundedSender<quench_core::BrowserCdpRequest>,
     /// HWND of the GPUI window the browser host is parented to, or `0`.
     browser_parent: isize,
     /// Managed background shell processes displayed in the UI TaskDock.
@@ -1843,45 +1856,98 @@ impl Worker {
         }
     }
 
-    /// The remembered parent HWND as an `Option`, absent while the frontend has not reported one.
-    fn browser_parent_opt(&self) -> Option<isize> {
-        (self.browser_parent != 0).then_some(self.browser_parent)
+    /// Starts the one browser shown by the main window, used by the UI and Agent.
+    fn ensure_browser(&mut self) -> Result<(), String> {
+        if self.browser.is_some() {
+            return Ok(());
+        }
+        let events = self.events.clone();
+        let host = crate::browser_host::BrowserHost::spawn("about:blank", move |event| {
+            use crate::browser_host::BrowserHostEvent;
+            let event = match event {
+                BrowserHostEvent::State {
+                    address,
+                    can_go_back,
+                    can_go_forward,
+                } => BridgeEvent::BrowserState {
+                    address,
+                    can_go_back,
+                    can_go_forward,
+                },
+                BrowserHostEvent::NavigationFailed { message } => {
+                    BridgeEvent::BrowserFailed { message }
+                }
+            };
+            let _ = events.send(event);
+        })?;
+        let hwnd = host.hwnd();
+        if self.browser_parent != 0 {
+            host.reparent(self.browser_parent);
+        }
+        self.browser = Some(host);
+        self.emit(BridgeEvent::BrowserStarted { hwnd });
+        Ok(())
     }
 
-    /// Ensures the embedded browser host exists and loads `address` in it.
-    fn browser_navigate(&mut self, address: String, parent: Option<isize>) {
-        let url = match quench_core::browser::normalize_browser_address(&address) {
-            Ok(url) => url,
-            Err(error) => {
-                self.emit(BridgeEvent::BrowserFailed {
-                    message: error.to_string(),
-                });
-                return;
-            }
-        };
-        if self.browser.is_none() {
-            match crate::browser_host::BrowserHost::spawn(&url) {
-                Ok(host) => {
-                    let hwnd = host.hwnd();
-                    if let Some(parent) = parent {
-                        host.reparent(parent);
-                    }
+    /// Loads the address entered in the Browser pane; host events report what actually loaded.
+    fn browser_navigate(&mut self, address: String) {
+        let result = quench_core::browser::normalize_browser_address(&address)
+            .map_err(|error| error.to_string())
+            .and_then(|url| {
+                self.ensure_browser()?;
+                if let Some(host) = &self.browser {
                     host.navigate(url);
-                    self.browser = Some(host);
-                    self.emit(BridgeEvent::BrowserStarted { hwnd });
                 }
-                Err(message) => {
-                    self.emit(BridgeEvent::BrowserFailed { message });
+                Ok(())
+            });
+        if let Err(message) = result {
+            self.emit(BridgeEvent::BrowserFailed { message });
+        }
+    }
+
+    fn browser_cdp(&mut self, request: quench_core::BrowserCdpRequest) {
+        let quench_core::BrowserCdpRequest {
+            method,
+            params,
+            reply,
+        } = request;
+        if reply.is_closed() {
+            return;
+        }
+        match method {
+            "Page.navigate" => {
+                let Some(url) = params.get("url").and_then(serde_json::Value::as_str) else {
+                    let _ = reply.send(Err("Browser navigation did not include an address".into()));
+                    return;
+                };
+                if let Err(message) = self.ensure_browser() {
+                    self.emit(BridgeEvent::BrowserFailed {
+                        message: message.clone(),
+                    });
+                    let _ = reply.send(Err(message));
                     return;
                 }
+                // The caller may have canceled while WebView2 was starting.
+                if !reply.is_closed()
+                    && let Some(host) = &self.browser
+                {
+                    self.emit(BridgeEvent::BrowserReveal);
+                    host.navigate_for_agent(url.to_owned(), reply);
+                }
             }
-        } else if let Some(host) = self.browser.as_ref() {
-            if let Some(parent) = parent {
-                host.reparent(parent);
+            "Runtime.evaluate" | "Page.captureScreenshot" | "Page.getLayoutMetrics" => {
+                if let Some(host) = &self.browser {
+                    host.call_devtools(method.to_owned(), params, reply);
+                } else {
+                    let _ = reply.send(Err(
+                        "Quench Browser has no open page. Navigate to an http(s) URL first.".into(),
+                    ));
+                }
             }
-            host.navigate(url);
+            _ => {
+                let _ = reply.send(Err("Unsupported Quench Browser operation".into()));
+            }
         }
-        self.emit(BridgeEvent::BrowserLoaded { address });
     }
 
     /// Reloads the page currently shown by the embedded browser.
@@ -1891,9 +1957,11 @@ impl Worker {
         }
     }
 
-    /// Moves the embedded browser history; the panel keeps the authoritative cursor.
+    /// Moves the native embedded browser history.
     fn browser_go(&mut self, delta: i32) {
-        tracing::debug!(delta, "embedded browser history move requested");
+        if let Some(host) = self.browser.as_ref() {
+            host.go(delta);
+        }
     }
 
     /// Shows or hides the embedded browser without destroying it.
@@ -1905,8 +1973,11 @@ impl Worker {
 
     /// Re-parents the embedded browser under the app window.
     fn browser_reparent(&mut self, parent: isize) {
-        if let Some(host) = self.browser.as_ref() {
-            host.reparent(parent);
+        if parent != 0 && parent != self.browser_parent {
+            self.browser_parent = parent;
+            if let Some(host) = self.browser.as_ref() {
+                host.reparent(parent);
+            }
         }
     }
 
@@ -2162,13 +2233,12 @@ impl Worker {
             BridgeCommand::OpenInEditor { path, line } => self.open_in_editor(path, line).await,
             BridgeCommand::BrowserNavigate { address, parent } => {
                 if let Some(parent) = parent {
-                    self.browser_parent = parent;
+                    self.browser_reparent(parent);
                 }
-                self.browser_navigate(address, self.browser_parent_opt());
+                self.browser_navigate(address);
             }
             BridgeCommand::BrowserReload => self.browser_reload(),
-            BridgeCommand::BrowserBack => self.browser_go(-1),
-            BridgeCommand::BrowserForward => self.browser_go(1),
+            BridgeCommand::BrowserGo { delta } => self.browser_go(delta),
             BridgeCommand::BrowserSetVisible { visible } => self.browser_set_visible(visible),
             BridgeCommand::BrowserReparent { parent } => self.browser_reparent(parent),
             BridgeCommand::BrowserSetBounds {
@@ -4192,10 +4262,12 @@ impl Worker {
                 tools.register(tool);
             }
         }
-        // Register Agent CDP browser automation tools (kept out of the base prompt via
-        // `LazyToolSelector` until activated on demand).
-        for tool in quench_core::browser_automation_tools() {
-            tools.register(tool);
+        // The in-app browser is interactive and shared by the main window. Unattended
+        // schedules and worker sessions must not read or control another session's page.
+        if meta.parent_session_id.is_none() && scheduled.is_none() {
+            for tool in quench_core::browser_automation_tools(self.browser_cdp_tx.clone()) {
+                tools.register(tool);
+            }
         }
         // If any configured RemoteHost exists, register its remote SSH workspace tools
         // (kept deferred by `LazyToolSelector` until the model explicitly activates them).

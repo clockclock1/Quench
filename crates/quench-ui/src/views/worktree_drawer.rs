@@ -579,6 +579,7 @@ fn render_browser_tab(
                 .child(
                     Button::new("drawer-browser-back")
                         .label(i18n::t(locale, TextKey::BrowserBack).to_string())
+                        .disabled(back.browser_back.is_none())
                         .small()
                         .ghost()
                         .on_click(move |_, window, cx| call(&back.browser_back, window, cx)),
@@ -586,6 +587,7 @@ fn render_browser_tab(
                 .child(
                     Button::new("drawer-browser-forward")
                         .label(i18n::t(locale, TextKey::BrowserForward).to_string())
+                        .disabled(forward.browser_forward.is_none())
                         .small()
                         .ghost()
                         .on_click(move |_, window, cx| call(&forward.browser_forward, window, cx)),
@@ -593,6 +595,7 @@ fn render_browser_tab(
                 .child(
                     Button::new("drawer-browser-reload")
                         .label(i18n::t(locale, TextKey::BrowserReload).to_string())
+                        .disabled(reload.browser_reload.is_none())
                         .small()
                         .ghost()
                         .on_click(move |_, window, cx| call(&reload.browser_reload, window, cx)),

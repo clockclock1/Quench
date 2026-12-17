@@ -1,8 +1,8 @@
 //! Desktop control tools: `screenshot`, `click`, `type_text`, `press_key`, `scroll`, `ui_tree`.
 //!
-//! These tools act on the **real** desktop - they capture the visible screen, move the
-//! physical mouse pointer and deliver real keystrokes to whatever window has focus. They
-//! exist so the agent can inspect and drive a GUI application that has no CLI.
+//! These tools observe the real desktop. Input is limited to an explicit, validated
+//! background window; it cannot move the desktop pointer, activate a window, or fall
+//! back to the foreground. Use a window screenshot for window-local input coordinates.
 //!
 //! Every capture and every input event is delegated to the [`cua-driver`] desktop driver
 //! (<https://github.com/trycua/cua>), invoked as a short-lived `cua-driver call <tool>`
@@ -365,23 +365,6 @@ fn driver_key_name(key: &str) -> &str {
     }
 }
 
-/// The `cua-driver` tool and arguments for one validated chord.
-///
-/// A bare key goes through `press_key`; anything with a modifier needs `hotkey`, which
-/// takes the whole list at once so no modifier is left held down.
-fn chord_invocation(chord: &KeyChord) -> (&'static str, Value) {
-    if chord.modifiers.is_empty() {
-        (
-            "press_key",
-            json!({ "key": chord.driver_key(), "scope": "desktop" }),
-        )
-    } else {
-        let mut keys: Vec<String> = chord.modifiers.clone();
-        keys.push(chord.driver_key().to_string());
-        ("hotkey", json!({ "keys": keys, "scope": "desktop" }))
-    }
-}
-
 /// Resolves the PNG path for one capture and makes sure its directory exists.
 ///
 /// The directory and the file are both validated by [`WorkspaceRoot`]: the directory is
@@ -498,6 +481,7 @@ fn parse_window(entry: &Value) -> Option<DesktopWindow> {
             .to_string(),
         app_name: entry
             .get("app_name")
+            .or_else(|| entry.get("app"))
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
@@ -535,7 +519,7 @@ fn is_usable_window(window: &DesktopWindow) -> bool {
     window.width >= MIN_TARGET_WINDOW_EDGE && window.height >= MIN_TARGET_WINDOW_EDGE
 }
 
-/// The window a keystroke, wheel event or tree read should target: frontmost, on screen,
+/// The default read-only tree target: frontmost, on screen,
 /// large enough to hold content, and not the driver's own overlay.
 fn target_window(windows: &[DesktopWindow]) -> Option<&DesktopWindow> {
     windows
@@ -621,8 +605,8 @@ async fn run_cua(
         ToolError::Execution(format!("cannot encode `{tool}` arguments: {error}"))
     })?;
 
-    let stdout_task = tokio::spawn(read_capped(stdout));
-    let stderr_task = tokio::spawn(read_capped(stderr));
+    let stdout = DriverPipe::start(stdout);
+    let stderr = DriverPipe::start(stderr);
 
     // Feed the arguments and close stdin so the driver sees EOF, then wait for the exit.
     let outcome = tokio::select! {
@@ -638,8 +622,7 @@ async fn run_cua(
 
     match outcome {
         DriverExit::Exited(status) => {
-            let stdout_text = join_reader(stdout_task).await;
-            let stderr_text = join_reader(stderr_task).await;
+            let (stdout_text, stderr_text) = tokio::join!(stdout.finish(), stderr.finish());
             if !status.success() {
                 return Err(ToolError::Execution(format!(
                     "`{tool}` failed ({}): {}",
@@ -649,7 +632,7 @@ async fn run_cua(
             }
             let trimmed = stdout_text.trim();
             if trimmed.is_empty() {
-                return Err(ToolError::Execution(format!("`{tool}` produced no output")));
+                return Err(ToolError::Execution(empty_driver_output(tool)));
             }
             let parsed: Value = serde_json::from_str(trimmed).map_err(|error| {
                 ToolError::Execution(format!(
@@ -667,7 +650,8 @@ async fn run_cua(
         }
         DriverExit::TimedOut => {
             terminate(&mut child, pid).await;
-            stop_readers(stdout_task, stderr_task).await;
+            stdout.stop();
+            stderr.stop();
             Err(ToolError::Execution(format!(
                 "`{tool}` timed out after {}ms and was killed",
                 timeout.as_millis()
@@ -675,15 +659,21 @@ async fn run_cua(
         }
         DriverExit::Cancelled => {
             terminate(&mut child, pid).await;
-            stop_readers(stdout_task, stderr_task).await;
+            stdout.stop();
+            stderr.stop();
             Err(ToolError::Cancelled)
         }
         DriverExit::Failed(reason) => {
             terminate(&mut child, pid).await;
-            stop_readers(stdout_task, stderr_task).await;
+            stdout.stop();
+            stderr.stop();
             Err(ToolError::Execution(format!("`{tool}` failed: {reason}")))
         }
     }
+}
+
+fn empty_driver_output(tool: &str) -> String {
+    format!("`{tool}` produced no output")
 }
 
 /// Turns a failed driver call into one actionable line.
@@ -758,45 +748,50 @@ async fn terminate(child: &mut Child, pid: Option<u32>) {
     let _ = child.wait().await;
 }
 
-/// Waits (briefly) for both reader tasks so no pipe is left dangling.
-async fn stop_readers(
-    stdout: tokio::task::JoinHandle<String>,
-    stderr: tokio::task::JoinHandle<String>,
-) {
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        let _ = stdout.await;
-        let _ = stderr.await;
-    })
-    .await;
+/// Keep partial output independently from the pipe task. An exited driver may
+/// already have returned complete JSON even when an inherited writer delays
+/// EOF; timing out the task must not discard all buffered bytes.
+struct DriverPipe {
+    collected: Arc<std::sync::Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
 }
 
-/// Reads one stream to EOF, keeping at most [`MAX_DRIVER_OUTPUT_BYTES`].
-async fn read_capped<R>(mut reader: R) -> String
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut collected: Vec<u8> = Vec::new();
-    let mut scratch = vec![0u8; 8192];
-    loop {
-        match reader.read(&mut scratch).await {
-            Ok(0) => break,
-            Ok(read) => {
-                let remaining = MAX_DRIVER_OUTPUT_BYTES.saturating_sub(collected.len());
-                collected.extend_from_slice(&scratch[..read.min(remaining)]);
+impl DriverPipe {
+    fn start(mut reader: impl AsyncReadExt + Unpin + Send + 'static) -> Self {
+        let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let buffer = Arc::clone(&collected);
+        let task = tokio::spawn(async move {
+            let mut scratch = [0u8; 8192];
+            while let Ok(count) = reader.read(&mut scratch).await {
+                if count == 0 {
+                    break;
+                }
+                let mut output = buffer.lock().unwrap_or_else(|error| error.into_inner());
+                let remaining = MAX_DRIVER_OUTPUT_BYTES.saturating_sub(output.len());
+                output.extend_from_slice(&scratch[..count.min(remaining)]);
             }
-            Err(_) => break,
-        }
+        });
+        Self { collected, task }
     }
-    String::from_utf8_lossy(&collected).into_owned()
-}
 
-/// Joins a reader task with a bounded wait, degrading to an empty string.
-async fn join_reader(task: tokio::task::JoinHandle<String>) -> String {
-    tokio::time::timeout(Duration::from_secs(2), task)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default()
+    async fn finish(self) -> String {
+        self.finish_with_timeout(Duration::from_secs(2)).await
+    }
+
+    async fn finish_with_timeout(mut self, wait: Duration) -> String {
+        if tokio::time::timeout(wait, &mut self.task).await.is_err() {
+            self.task.abort();
+        }
+        let output = self
+            .collected
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        String::from_utf8_lossy(&output).into_owned()
+    }
+
+    fn stop(self) {
+        self.task.abort();
+    }
 }
 
 /// Renders an exit status for a model-facing error message.
@@ -884,6 +879,11 @@ fn parse_type_text(input: &Value) -> Result<String, ToolError> {
             "`text` is {length} characters; the limit is {MAX_TYPE_TEXT_CHARS}"
         )));
     }
+    if text.chars().any(char::is_control) {
+        return Err(ToolError::InvalidInput(
+            "background text must be one printable line; use a separate scoped press_key for separators".into(),
+        ));
+    }
     Ok(text.to_string())
 }
 
@@ -941,47 +941,38 @@ impl ScrollDirection {
     }
 }
 
-/// `(direction, ticks, optional pointer position)` parsed from `scroll` input.
-type ScrollInput = (ScrollDirection, u8, Option<(i32, i32)>);
-
-/// Parses `scroll` input into its validated parts.
-fn parse_scroll(input: &Value) -> Result<ScrollInput, ToolError> {
+/// Scroll direction, count, and granularity routed to an exact window.
+fn parse_scroll(input: &Value) -> Result<(ScrollDirection, u8, &'static str), ToolError> {
     let raw_direction = required_str(input, "direction")?;
     let Some(direction) = ScrollDirection::from_id(raw_direction) else {
         return Err(ToolError::InvalidInput(format!(
-            "`direction` must be one of up, down, left, right; got `{raw_direction}`"
+            "direction must be one of up, down, left, right; got {raw_direction}"
         )));
     };
     let ticks = match optional_u64(input, "amount")? {
-        None => 3u8,
-        Some(0) => {
-            return Err(ToolError::InvalidInput(
-                "`amount` must be at least 1".to_string(),
-            ));
-        }
-        Some(raw) if raw > u64::from(MAX_SCROLL_TICKS) => {
+        None => 3,
+        Some(value) if value > 0 && value <= u64::from(MAX_SCROLL_TICKS) => value as u8,
+        _ => {
             return Err(ToolError::InvalidInput(format!(
-                "`amount` must be at most {MAX_SCROLL_TICKS}, got {raw}"
+                "amount must be between 1 and {MAX_SCROLL_TICKS}"
             )));
         }
-        Some(raw) => raw as u8,
     };
-    let pointer = match (optional_u64(input, "x")?, optional_u64(input, "y")?) {
-        (None, None) => None,
-        (Some(x), Some(y)) => Some((coordinate(x, "x")?, coordinate(y, "y")?)),
+    if input.get("x").is_some() || input.get("y").is_some() {
+        return Err(ToolError::InvalidInput(
+            "background scroll does not support pointer coordinates".into(),
+        ));
+    }
+    let by = match optional_str(input, "by")?.unwrap_or("line") {
+        "line" => "line",
+        "page" => "page",
         _ => {
             return Err(ToolError::InvalidInput(
-                "`x` and `y` must be given together".to_string(),
+                "scroll granularity must be line or page".into(),
             ));
         }
     };
-    Ok((direction, ticks, pointer))
-}
-
-/// Narrows a JSON number to a signed screen coordinate.
-fn coordinate(value: u64, key: &str) -> Result<i32, ToolError> {
-    i32::try_from(value)
-        .map_err(|_| ToolError::InvalidInput(format!("`{key}` is outside the screen range")))
+    Ok((direction, ticks, by))
 }
 
 /// Parses `ui_tree` input into `(window id, node budget, depth budget)`.
@@ -1020,32 +1011,485 @@ fn parse_ui_tree(input: &Value) -> Result<(Option<u64>, u32, u32), ToolError> {
 
 /// Enumerates the desktop's top-level windows through the driver.
 async fn list_windows(ctx: &ToolContext) -> Result<Vec<DesktopWindow>, ToolError> {
-    let reply = run_cua("list_windows", &json!({}), ctx, LIST_WINDOWS_TIMEOUT).await?;
+    let args = json!({});
+    let first = run_cua("list_windows", &args, ctx, LIST_WINDOWS_TIMEOUT).await;
+    let reply = if matches!(&first, Err(ToolError::Execution(message))
+        if message == &empty_driver_output("list_windows"))
+    {
+        pause_for_driver_read_retry(ctx).await?;
+        run_cua("list_windows", &args, ctx, LIST_WINDOWS_TIMEOUT).await?
+    } else {
+        first?
+    };
     Ok(parse_windows(&reply))
 }
 
-/// Types one line of literal text into whatever window has keyboard focus.
-async fn type_literal(text: &str, ctx: &ToolContext) -> Result<(), ToolError> {
-    run_cua(
-        "type_text",
-        &json!({ "scope": "desktop", "text": text, "delivery_mode": "foreground" }),
-        ctx,
-        INPUT_TOOL_TIMEOUT,
-    )
-    .await?;
+/// Exact window address used for input. Both components must match current inventory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputTarget {
+    pid: u64,
+    window_id: u64,
+}
+
+impl InputTarget {
+    fn parse(input: &Value) -> Result<Self, ToolError> {
+        for field in ["scope", "delivery_mode", "target", "element_token", "title"] {
+            if input.get(field).is_some() {
+                return Err(ToolError::InvalidInput(format!(
+                    "{field} is not accepted; use the exact pid and window_id from list_windows. Desktop and foreground input are unavailable."
+                )));
+            }
+        }
+        fn positive(input: &Value, name: &str) -> Result<u64, ToolError> {
+            optional_u64(input, name)?
+                .filter(|value| *value > 0)
+                .ok_or_else(|| ToolError::InvalidInput(format!(
+                    "a positive integer {name} from list_windows is required for background window input"
+                )))
+        }
+        Ok(Self {
+            pid: positive(input, "pid")?,
+            window_id: positive(input, "window_id")?,
+        })
+    }
+
+    fn resolve(self, windows: &[DesktopWindow]) -> Result<&DesktopWindow, ToolError> {
+        let window = find_window(windows, self.window_id)
+            .filter(|window| window.pid == self.pid)
+            .ok_or_else(|| ToolError::InvalidInput(format!(
+                "window {} does not belong to PID {} or is no longer available; refresh list_windows",
+                self.window_id, self.pid
+            )))?;
+        if !window.is_on_screen
+            || window.minimized
+            || !is_usable_window(window)
+            || is_driver_overlay(window)
+        {
+            return Err(ToolError::InvalidInput(
+                "the selected window is not an available background input target; no desktop fallback".into(),
+            ));
+        }
+        if window.app_name.trim().is_empty() {
+            return Err(ToolError::InvalidInput(
+                "the driver could not verify the selected window's application; background input refused".into(),
+            ));
+        }
+        ComputerUsePolicy::default().check_target(&window.app_name, &window.title)?;
+        Ok(window)
+    }
+
+    fn driver_args(self, mut payload: Value) -> Value {
+        // Action addressing modes are mutually exclusive on the driver:
+        // only the modern exact target or a freshly minted exact element token.
+        payload["target"] =
+            json!({ "kind": "window", "pid": self.pid, "window_id": self.window_id });
+        payload["delivery_mode"] = json!("background");
+        payload
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ApprovedElement {
+    fingerprint: Value,
+    token: String,
+    session: String,
+    revision: Option<u64>,
+}
+
+fn element_index(input: &Value) -> Result<Option<u64>, ToolError> {
+    let index = optional_u64(input, "element_index")?;
+    if index.is_some_and(|value| value >= u64::from(MAX_UI_TREE_NODES)) {
+        return Err(ToolError::InvalidInput(
+            "element_index is outside the bounded accessibility tree".into(),
+        ));
+    }
+    Ok(index)
+}
+
+fn bound_element(
+    snapshot: &Value,
+    index: u64,
+    action: &str,
+    session: String,
+) -> Result<ApprovedElement, ToolError> {
+    let snapshot_id = snapshot
+        .get("snapshot_id")
+        .and_then(Value::as_str)
+        .filter(|id| {
+            id.len() == 9 && id.starts_with('s') && id[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .ok_or_else(|| {
+            ToolError::Execution("the driver did not issue a scoped accessibility snapshot".into())
+        })?;
+    let token = format!("{snapshot_id}:{index}");
+    let row = snapshot
+        .get("elements")
+        .and_then(Value::as_array)
+        .and_then(|all| {
+            all.iter().find(|row| {
+                row.get("element_index").and_then(Value::as_u64) == Some(index)
+                    && row.get("element_token").and_then(Value::as_str) == Some(token.as_str())
+            })
+        })
+        .ok_or_else(|| {
+            ToolError::InvalidInput(
+                "element_index is not present in the exact window's fresh tree; run ui_tree again"
+                    .into(),
+            )
+        })?;
+    let password = row.get("is_password").and_then(Value::as_bool);
+    let role = row.get("role").and_then(Value::as_str).unwrap_or("");
+    if password == Some(true)
+        || (action == "set_value"
+            && (password != Some(false) || !role.eq_ignore_ascii_case("edit")))
+    {
+        return Err(ToolError::InvalidInput(
+            "background text entry requires a verified non-password Edit control".into(),
+        ));
+    }
+    if !row
+        .get("actions")
+        .and_then(Value::as_array)
+        .is_some_and(|actions| actions.iter().any(|item| item.as_str() == Some(action)))
+    {
+        return Err(ToolError::InvalidInput(format!(
+            "the exact control does not support background {action}"
+        )));
+    }
+    Ok(ApprovedElement {
+        fingerprint: json!({"index":index, "role":role, "label":row["label"],
+            "runtime_id":row["runtime_id"], "automation_id":row["automation_id"],
+            "parent_index":row["parent_index"], "window_frame":row["screenshot_frame"]}),
+        token,
+        session,
+        revision: snapshot.get("ui_tree_revision").and_then(Value::as_u64),
+    })
+}
+
+async fn fresh_element(
+    target: &DesktopWindow,
+    index: u64,
+    action: &str,
+    ctx: &ToolContext,
+) -> Result<ApprovedElement, ToolError> {
+    static SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // Both CLI calls talk to the same driver daemon. A fresh private session
+    // prevents another observation replacing this token, and the token addresses
+    // the very same process/window verified by this exact get_window_state.
+    let session = format!(
+        "quench-window-{}-{}-{}",
+        std::process::id(),
+        unix_millis(),
+        SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let args = json!({
+        "pid":target.pid,"window_id":target.window_id,"session":session,
+        "tree_format":"elements","max_elements":MAX_UI_TREE_NODES,"max_depth":MAX_UI_TREE_DEPTH,
+        "include_screenshot":false,"timeout_ms":5000,
+    });
+    let state = read_exact_window_state(target, &args, ctx).await?;
+    bound_element(&state, index, action, session)
+}
+
+fn element_action(tool: &str) -> Option<&'static str> {
+    match tool {
+        "click" => Some("invoke"),
+        "type_text" => Some("set_value"),
+        _ => None,
+    }
+}
+
+fn scoped_input_schema(properties: Value, additional_required: &[&str]) -> Value {
+    let mut properties = properties;
+    properties["pid"] = json!({
+        "type": "integer", "minimum": 1, "description": "Owning process id from list_windows"
+    });
+    properties["window_id"] = json!({
+        "type": "integer", "minimum": 1, "description": "Exact native window id from list_windows"
+    });
+    let mut required = vec!["pid", "window_id"];
+    required.extend_from_slice(additional_required);
+    json!({
+        "type": "object", "properties": properties, "required": required, "additionalProperties": false
+    })
+}
+
+fn validate_point(window: &DesktopWindow, point: Option<(i32, i32)>) -> Result<(), ToolError> {
+    if let Some((x, y)) = point {
+        if x < 0 || y < 0 || i64::from(x) >= window.width || i64::from(y) >= window.height {
+            return Err(ToolError::InvalidInput(format!(
+                "window-relative coordinates ({x}, {y}) are outside the {}x{} selected window",
+                window.width, window.height
+            )));
+        }
+    }
     Ok(())
 }
 
-/// Presses one bare key (no modifiers) on the real desktop.
-async fn press_literal_key(key: &str, ctx: &ToolContext) -> Result<(), ToolError> {
-    run_cua(
-        "press_key",
-        &json!({ "key": key, "scope": "desktop" }),
-        ctx,
-        INPUT_TOOL_TIMEOUT,
-    )
-    .await?;
-    Ok(())
+async fn prepare_background_input(
+    input: &Value,
+    ctx: &ToolContext,
+    action: &str,
+    point: Option<(i32, i32)>,
+    tool: &str,
+) -> Result<ToolPreparation, ToolError> {
+    let target = InputTarget::parse(input)?;
+    let windows = list_windows(ctx).await?;
+    let window = target.resolve(&windows)?;
+    validate_point(window, point)?;
+    let element = match (element_index(input)?, element_action(tool)) {
+        (None, _) => None,
+        (Some(index), Some(action)) => {
+            Some(fresh_element(window, index, action, ctx).await?.fingerprint)
+        }
+        (Some(_), None) => {
+            return Err(ToolError::InvalidInput(
+                "this tool does not support element_index".into(),
+            ));
+        }
+    };
+    let name = window.title.replace(['\r', '\n'], " ");
+    let control = element
+        .as_ref()
+        .and_then(|e| e["label"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            format!(
+                " at control '{}'",
+                truncate_bytes(&s.replace(['\r', '\n'], " "), 120)
+            )
+        })
+        .unwrap_or_default();
+    Ok(ToolPreparation::NeedsExecutionApproval {
+        summary: format!(
+            "{action}{control} in '{}' ({}, PID {}, window {}) without foreground access",
+            truncate_bytes(&name, 180),
+            truncate_bytes(&window.app_name, 120),
+            target.pid,
+            target.window_id
+        ),
+        detail: json!({
+            "arguments": input,
+            "verified_window": {"app":window.app_name,"title":window.title, "width":window.width, "height":window.height},
+            "verified_element":element
+        }),
+    })
+}
+
+async fn dispatch_background_input(
+    input: &Value,
+    preparation: ToolPreparation,
+    ctx: &ToolContext,
+    tool: &str,
+    args: Value,
+    point: Option<(i32, i32)>,
+) -> Result<Value, ToolError> {
+    let target = InputTarget::parse(input)?;
+    let ToolPreparation::NeedsExecutionApproval { detail, .. } = preparation else {
+        return Err(ToolError::InvalidInput(
+            "background input must be prepared for approval before execution".into(),
+        ));
+    };
+    if detail.get("arguments") != Some(input) {
+        return Err(ToolError::InvalidInput(
+            "the input changed after approval".into(),
+        ));
+    }
+    let windows = list_windows(ctx).await?;
+    let window = target.resolve(&windows)?;
+    if detail
+        .pointer("/verified_window/app")
+        .and_then(Value::as_str)
+        != Some(window.app_name.as_str())
+        || detail
+            .pointer("/verified_window/title")
+            .and_then(Value::as_str)
+            != Some(window.title.as_str())
+    {
+        return Err(ToolError::InvalidInput(
+            "the selected window changed after approval; refresh list_windows before retrying"
+                .into(),
+        ));
+    }
+    validate_point(window, point)?;
+    if tool == "scroll" {
+        // Never ask a driver to scroll if its reported dispatch lane can be
+        // foreground/desktop after the fact. Only the verified native Windows
+        // scrollbar transport below is reachable for this mutation.
+        #[cfg(windows)]
+        {
+            let (direction, ticks, by) = parse_scroll(input)?;
+            native_window_scroll::post(target, direction, ticks, by, ctx)?;
+            return Ok(
+                json!({"effect":"unverifiable","route":"native_window_message","posted":ticks}),
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            return Err(ToolError::InvalidInput(
+                "native background window scrolling is not available on this platform; no fallback"
+                    .into(),
+            ));
+        }
+    }
+    if point.is_some()
+        && (detail
+            .pointer("/verified_window/width")
+            .and_then(Value::as_i64)
+            != Some(window.width)
+            || detail
+                .pointer("/verified_window/height")
+                .and_then(Value::as_i64)
+                != Some(window.height))
+    {
+        return Err(ToolError::InvalidInput(
+            "window resized after approval; take a fresh window screenshot before retrying".into(),
+        ));
+    }
+    let args = match (element_index(input)?, element_action(tool)) {
+        (None, _) => target.driver_args(args),
+        (Some(index), Some(action)) => {
+            let element = fresh_element(window, index, action, ctx).await?;
+            if detail.get("verified_element") != Some(&element.fingerprint) {
+                return Err(ToolError::InvalidInput(
+                    "the selected control changed after approval; refresh ui_tree before retrying"
+                        .into(),
+                ));
+            }
+            // A driver token minted from the exact PID/HWND above is itself the
+            // address. Combining it with numeric addressing is ambiguous on the
+            // driver and, intentionally, never retried with a weaker scope.
+            let mut args = args;
+            args["element_token"] = json!(element.token);
+            args["delivery_mode"] = json!("background");
+            args["session"] = json!(element.session);
+            if let Some(revision) = element.revision {
+                args["ui_tree_revision"] = json!(revision);
+            }
+            args
+        }
+        (Some(_), None) => {
+            return Err(ToolError::InvalidInput(
+                "this tool does not support element_index".into(),
+            ));
+        }
+    };
+    // Never retry input: an unclear result may still mean the action was delivered.
+    let result = run_cua(tool, &args, ctx, INPUT_TOOL_TIMEOUT)
+        .await
+        .map_err(|error| match error {
+            ToolError::Execution(message) => ToolError::Execution(format!(
+                "background {tool} for window {} (PID {}) failed: {message}. No foreground or desktop fallback was attempted.",
+                target.window_id, target.pid
+            )),
+            other => other,
+        })?;
+    if let Some(code) = result.get("code").and_then(Value::as_str) {
+        return Err(ToolError::Execution(format!(
+            "background {tool} refused for the exact window: {code}. No fallback was attempted."
+        )));
+    }
+    if result.get("route").and_then(Value::as_str) == Some("global_input")
+        || result.pointer("/delivery/mode").and_then(Value::as_str) == Some("foreground")
+    {
+        return Err(ToolError::Execution(
+            "driver reported an unexpected input route; inspect the exact window and do not retry"
+                .into(),
+        ));
+    }
+    Ok(result)
+}
+
+struct ClickInput {
+    point: Option<(i32, i32)>,
+    button: ClickButton,
+    count: u8,
+}
+
+fn validate_click(input: &Value) -> Result<ClickInput, ToolError> {
+    let button = parse_click_button(input)?;
+    let count = parse_clicks(input)?;
+    let point = if element_index(input)?.is_some() {
+        if input.get("x").is_some()
+            || input.get("y").is_some()
+            || button != ClickButton::Left
+            || count != 1
+        {
+            return Err(ToolError::InvalidInput("an accessibility click is one left activation; omit x, y and non-default button/count".into()));
+        }
+        None
+    } else {
+        Some((required_i32(input, "x")?, required_i32(input, "y")?))
+    };
+    Ok(ClickInput {
+        point,
+        button,
+        count,
+    })
+}
+
+fn validate_background_key(input: &Value) -> Result<KeyChord, ToolError> {
+    let chord = parse_press_keys(input)?;
+    // Some driver versions synthesize modifier chords through the OS input queue
+    // even when addressing a legacy window. Do not invoke that route.
+    if !chord.modifiers.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "background press_key accepts one unmodified key; modifier chords can reach desktop-wide input".into(),
+        ));
+    }
+    Ok(chord)
+}
+
+/// One bounded retry for the driver's observed transient success-with-empty-output.
+/// This read-only path never changes the resolved window on retry.
+async fn read_window_tree(
+    target: &DesktopWindow,
+    nodes: u32,
+    depth: u32,
+    ctx: &ToolContext,
+) -> Result<Value, ToolError> {
+    let args = json!({
+        "pid": target.pid, "window_id": target.window_id, "tree_format": "markdown",
+        "max_elements": nodes, "max_depth": depth, "timeout_ms": 5000, "include_screenshot": false,
+    });
+    read_exact_window_state(target, &args, ctx).await
+}
+
+async fn pause_for_driver_read_retry(ctx: &ToolContext) -> Result<(), ToolError> {
+    tokio::select! {
+        _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+        _ = tokio::time::sleep(Duration::from_millis(120)) => Ok(()),
+    }
+}
+
+async fn read_exact_window_state(
+    target: &DesktopWindow,
+    args: &Value,
+    ctx: &ToolContext,
+) -> Result<Value, ToolError> {
+    let first = run_cua("get_window_state", args, ctx, UI_TREE_TIMEOUT).await;
+    if !matches!(&first, Err(ToolError::Execution(message)) if message == &empty_driver_output("get_window_state"))
+    {
+        return first;
+    }
+    pause_for_driver_read_retry(ctx).await?;
+    let windows = list_windows(ctx).await?;
+    if !find_window(&windows, target.window_id).is_some_and(|window| {
+        window.pid == target.pid
+            && window.app_name == target.app_name
+            && window.title == target.title
+    }) {
+        return Err(ToolError::Execution(
+            "the selected window changed before the accessibility retry; refresh list_windows"
+                .into(),
+        ));
+    }
+    match run_cua("get_window_state", args, ctx, UI_TREE_TIMEOUT).await {
+        Err(ToolError::Execution(message)) if message == empty_driver_output("get_window_state") => {
+            Err(ToolError::Execution("the accessibility driver produced no output twice for this window; refresh the exact window or use a window screenshot".into()))
+        }
+        other => other,
+    }
 }
 
 /// `screenshot` - captures the desktop to a PNG inside the workspace.
@@ -1127,6 +1571,7 @@ impl Tool for ScreenshotTool {
                         "pid": window.pid,
                         "window_id": window.window_id,
                         "include_accessibility_tree": false,
+                        "max_image_dimension": 0,
                         "screenshot_out_file": out_file,
                     }),
                     ctx,
@@ -1179,7 +1624,7 @@ impl Tool for ScreenshotTool {
     }
 }
 
-/// `click` - moves the real mouse pointer to a screen pixel and clicks.
+/// Window-local background click. Never sends desktop coordinates.
 pub struct ClickTool;
 
 #[async_trait]
@@ -1187,89 +1632,52 @@ impl Tool for ClickTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: CLICK_TOOL_NAME.to_string(),
-            description: "Move the real mouse pointer to a screen pixel and click. This drives \
-                          the actual desktop, so it affects whatever window is under that pixel. \
-                          `x`/`y` are screen pixels with the origin at the top-left."
-                .to_string(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "x": {
-                        "type": "integer",
-                        "description": "Screen pixel x, origin at the top-left"
-                    },
-                    "y": {
-                        "type": "integer",
-                        "description": "Screen pixel y, origin at the top-left"
-                    },
-                    "button": {
-                        "type": "string",
-                        "enum": ["left", "right", "middle"],
-                        "description": "Mouse button (default left)"
-                    },
-                    "clicks": {
-                        "type": "integer",
-                        "description": "Number of clicks, 1-3 (default 1)"
-                    }
-                },
-                "required": ["x", "y"],
-                "additionalProperties": false
-            }),
+            description: "Activate an element_index from ui_tree, or click a point from the exact window screenshot. Both methods use background-only delivery and require the exact pid and window_id from list_windows.".into(),
+            parameters_schema: scoped_input_schema(json!({
+                "x":{"type":"integer","minimum":0,"description":"X from the exact window screenshot"},
+                "y":{"type":"integer","minimum":0,"description":"Y from the exact window screenshot"},
+                "button":{"type":"string","enum":["left","right","middle"]},
+                "clicks":{"type":"integer","minimum":1,"maximum":MAX_CLICKS},
+                "element_index":{"type":"integer","minimum":0,"description":"One actionable index from the exact window's ui_tree; omit x/y for an accessibility activation"}
+            }), &[]),
         }
     }
 
     async fn prepare(
         &self,
         input: &Value,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
-        required_i32(input, "x")?;
-        required_i32(input, "y")?;
-        parse_click_button(input)?;
-        parse_clicks(input)?;
-        Ok(ToolPreparation::Ready)
+        let click = validate_click(input)?;
+        let action = match click.point {
+            Some((x, y)) => format!(
+                "Click {} ×{} at ({x}, {y})",
+                click.button.name(),
+                click.count
+            ),
+            None => "Activate accessibility control".into(),
+        };
+        prepare_background_input(input, ctx, &action, click.point, "click").await
     }
 
     async fn execute(
         &self,
         input: Value,
-        _preparation: ToolPreparation,
+        preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let x = required_i32(&input, "x")?;
-        let y = required_i32(&input, "y")?;
-        let button = parse_click_button(&input)?;
-        let clicks = parse_clicks(&input)?;
-
-        run_cua(
-            "click",
-            &json!({
-                "scope": "desktop",
-                "x": x,
-                "y": y,
-                "button": button.name(),
-                "count": clicks,
-            }),
-            ctx,
-            INPUT_TOOL_TIMEOUT,
-        )
-        .await?;
-        tracing::debug!(x, y, button = button.name(), clicks, "click sent");
-
-        Ok(ToolOutput {
-            content: format!("clicked {} {clicks}x at ({x}, {y})", button.name()),
-            is_error: false,
-            metadata: Some(json!({
-                "x": x,
-                "y": y,
-                "button": button.name(),
-                "clicks": clicks,
-            })),
-        })
+        let click = validate_click(&input)?;
+        let args = match click.point {
+            Some((x, y)) => json!({"x":x,"y":y,"button":click.button.name(),"count":click.count}),
+            None => json!({}),
+        };
+        let reply =
+            dispatch_background_input(&input, preparation, ctx, "click", args, click.point).await?;
+        Ok(background_input_output("Click", &reply, &input))
     }
 }
 
-/// `type_text` - types text into the focused window on the real desktop.
+/// Exact-window background text input.
 pub struct TypeTextTool;
 
 #[async_trait]
@@ -1277,69 +1685,56 @@ impl Tool for TypeTextTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: TYPE_TEXT_TOOL_NAME.to_string(),
-            description: "Type text into whatever window currently has keyboard focus on the \
-                          real desktop (up to 4000 characters, newlines become Enter). This \
-                          drives the actual desktop; use `press_key` for shortcuts and special \
-                          keys."
-                .to_string(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "text": {
-                        "type": "string",
-                        "description": "Text to type (1-4000 characters)"
-                    }
-                },
-                "required": ["text"],
-                "additionalProperties": false
-            }),
+            description: "Type one literal line into the selected background window. Use an element_index from ui_tree to type into an exact non-password Edit. Unsupported background actions fail without fallback.".into(),
+            parameters_schema: scoped_input_schema(json!({
+                "text":{"type":"string","minLength":1,"maxLength":MAX_TYPE_TEXT_CHARS},
+                "element_index":{"type":"integer","minimum":0,"description":"Exact window ui_tree index of a verified non-password Edit."}
+            }), &["text"]),
         }
     }
 
     async fn prepare(
         &self,
         input: &Value,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
-        parse_type_text(input)?;
-        Ok(ToolPreparation::Ready)
+        let text = parse_type_text(input)?;
+        let verb = if element_index(input)?.is_some() {
+            "Type into the exact control using"
+        } else {
+            "Type"
+        };
+        prepare_background_input(
+            input,
+            ctx,
+            &format!("{verb} {} characters", text.chars().count()),
+            None,
+            "type_text",
+        )
+        .await
     }
 
     async fn execute(
         &self,
         input: Value,
-        _preparation: ToolPreparation,
+        preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         let text = parse_type_text(&input)?;
-        let characters = text.chars().count();
-
-        // The driver inserts text literally, so every line break is an explicit Enter.
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut breaks = 0usize;
-        for (index, line) in normalized.split('\n').enumerate() {
-            if index > 0 {
-                press_literal_key("return", ctx).await?;
-                breaks += 1;
-            }
-            if !line.is_empty() {
-                type_literal(line, ctx).await?;
-            }
-        }
-        tracing::debug!(characters, breaks, "text typed");
-
-        Ok(ToolOutput {
-            content: format!("typed {characters} characters into the focused window"),
-            is_error: false,
-            metadata: Some(json!({
-                "characters": characters,
-                "line_breaks": breaks,
-            })),
-        })
+        let reply = dispatch_background_input(
+            &input,
+            preparation,
+            ctx,
+            "type_text",
+            json!({"text":text,"literal":true}),
+            None,
+        )
+        .await?;
+        Ok(background_input_output("Text input", &reply, &input))
     }
 }
 
-/// `press_key` - presses one key chord on the real desktop.
+/// One bare key, dispatched only to an explicit background window.
 pub struct PressKeyTool;
 
 #[async_trait]
@@ -1347,62 +1742,214 @@ impl Tool for PressKeyTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: PRESS_KEY_TOOL_NAME.to_string(),
-            description:
-                "Press a key chord on the real desktop, e.g. [\"ctrl\", \"shift\", \"t\"]. \
-                          Modifiers: ctrl, shift, alt, win. Keys: enter, tab, escape, space, \
-                          backspace, delete, arrows, home, end, pageup, pagedown, f1-f24, single \
-                          letters and digits. The chord goes to whatever window has keyboard \
-                          focus, which may be this application: a bare escape can cancel the \
-                          turn you are in, so prefer clicking the target first."
-                    .to_string(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "keys": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Chord parts, e.g. [\"ctrl\", \"shift\", \"t\"]"
-                    }
-                },
-                "required": ["keys"],
-                "additionalProperties": false
-            }),
+            description: "Send a single unmodified key to one exact background window. Modifier chords and desktop shortcuts are not accepted.".into(),
+            parameters_schema: scoped_input_schema(json!({
+                "keys":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":1,
+                  "description":"One key: enter, tab, escape, space, backspace, delete, arrows, home, end, pageup, pagedown, f1–f24, one ASCII letter or digit"}
+            }), &["keys"]),
         }
     }
 
     async fn prepare(
         &self,
         input: &Value,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
-        parse_press_keys(input)?;
-        Ok(ToolPreparation::Ready)
+        let chord = validate_background_key(input)?;
+        prepare_background_input(
+            input,
+            ctx,
+            &format!("Press {}", chord.label()),
+            None,
+            "press_key",
+        )
+        .await
     }
 
     async fn execute(
         &self,
         input: Value,
-        _preparation: ToolPreparation,
+        preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let chord = parse_press_keys(&input)?;
-        let label = chord.label();
-        let (tool, args) = chord_invocation(&chord);
-        run_cua(tool, &args, ctx, INPUT_TOOL_TIMEOUT).await?;
-        tracing::debug!(chord = %label, "key chord sent");
-
-        Ok(ToolOutput {
-            content: format!("pressed {label}"),
-            is_error: false,
-            metadata: Some(json!({
-                "keys": chord.modifiers.iter().chain(std::iter::once(&chord.key)).cloned().collect::<Vec<String>>(),
-                "chord": label,
-            })),
-        })
+        let chord = validate_background_key(&input)?;
+        let reply = dispatch_background_input(
+            &input,
+            preparation,
+            ctx,
+            "press_key",
+            json!({"key":chord.driver_key()}),
+            None,
+        )
+        .await?;
+        Ok(background_input_output("Key press", &reply, &input))
     }
 }
 
-/// `scroll` - turns the wheel on the real desktop so the model can reach off-screen UI.
+/// Direct Win32 standard-scrollbar messages. Do not route stock Windows
+/// scrolling through a driver that may pick the foreground/global input lane.
+#[cfg(windows)]
+mod native_window_scroll {
+    use super::{InputTarget, ScrollDirection, ToolContext, ToolError};
+
+    const GA_ROOT: u32 = 2;
+    const GWL_STYLE: i32 = -16;
+    const WS_HSCROLL: i32 = 0x0010_0000;
+    const WS_VSCROLL: i32 = 0x0020_0000;
+    const WM_HSCROLL: u32 = 0x0114;
+    const WM_VSCROLL: u32 = 0x0115;
+    const SB_HORZ: i32 = 0;
+    const SB_VERT: i32 = 1;
+    const SIF_RANGE: u32 = 1;
+    const SIF_PAGE: u32 = 2;
+    const HWND_BROADCAST: isize = 0xffff;
+
+    #[repr(C)]
+    struct ScrollInfo {
+        size: u32,
+        mask: u32,
+        minimum: i32,
+        maximum: i32,
+        page: u32,
+        position: i32,
+        track_position: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetAncestor(hwnd: isize, flags: u32) -> isize;
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsWindowEnabled(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn GetScrollInfo(hwnd: isize, bar: i32, info: *mut ScrollInfo) -> i32;
+        fn PostMessageW(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    /// A line/page command to the window's standard nonclient scrollbar,
+    /// never a wheel event or a message to a child process/desktop queue.
+    pub(super) fn message(direction: ScrollDirection, by: &str) -> (u32, usize) {
+        let msg = match direction {
+            ScrollDirection::Up | ScrollDirection::Down => WM_VSCROLL,
+            ScrollDirection::Left | ScrollDirection::Right => WM_HSCROLL,
+        };
+        let code = match (by, direction) {
+            ("page", ScrollDirection::Up | ScrollDirection::Left) => 2, // SB_PAGEUP/LEFT
+            ("page", ScrollDirection::Down | ScrollDirection::Right) => 3, // SB_PAGEDOWN/RIGHT
+            (_, ScrollDirection::Up | ScrollDirection::Left) => 0,      // SB_LINEUP/LEFT
+            (_, ScrollDirection::Down | ScrollDirection::Right) => 1,   // SB_LINEDOWN/RIGHT
+        };
+        (msg, code)
+    }
+
+    fn owned_root(target: InputTarget) -> Result<isize, ToolError> {
+        let pid = u32::try_from(target.pid)
+            .ok()
+            .filter(|pid| *pid != 0)
+            .ok_or_else(|| ToolError::InvalidInput("invalid Windows scroll PID".into()))?;
+        let hwnd = isize::try_from(target.window_id)
+            .ok()
+            .filter(|hwnd| *hwnd > 0 && *hwnd != HWND_BROADCAST)
+            .ok_or_else(|| {
+                ToolError::InvalidInput(
+                    "invalid Windows scroll HWND; broadcast and desktop handles are not permitted"
+                        .into(),
+                )
+            })?;
+        let mut owner = 0u32;
+        // SAFETY: owner is writable u32 storage. These Win32 queries accept a
+        // numeric handle and fail if it is invalid; they do not send input.
+        let valid = unsafe {
+            GetWindowThreadProcessId(hwnd, &mut owner) != 0
+                && owner == pid
+                && GetAncestor(hwnd, GA_ROOT) == hwnd
+                && IsWindowVisible(hwnd) != 0
+                && IsWindowEnabled(hwnd) != 0
+                && IsIconic(hwnd) == 0
+        };
+        if !valid {
+            return Err(ToolError::InvalidInput(
+                "Windows could not verify a visible, enabled top-level window with the exact PID/HWND; no scroll was sent".into(),
+            ));
+        }
+        Ok(hwnd)
+    }
+
+    pub(super) fn verify(target: InputTarget, direction: ScrollDirection) -> Result<(), ToolError> {
+        let hwnd = owned_root(target)?;
+        let (style, bar) = match direction {
+            ScrollDirection::Up | ScrollDirection::Down => (WS_VSCROLL, SB_VERT),
+            ScrollDirection::Left | ScrollDirection::Right => (WS_HSCROLL, SB_HORZ),
+        };
+        let mut info = ScrollInfo {
+            size: std::mem::size_of::<ScrollInfo>() as u32,
+            mask: SIF_RANGE | SIF_PAGE,
+            minimum: 0,
+            maximum: 0,
+            page: 0,
+            position: 0,
+            track_position: 0,
+        };
+        // SAFETY: the C-layout data is initialized with the expected size;
+        // the scrollbar type belongs to this validated HWND, not a child.
+        let supported = unsafe {
+            GetWindowLongW(hwnd, GWL_STYLE) & style != 0 && GetScrollInfo(hwnd, bar, &mut info) != 0
+        };
+        if !supported
+            || i64::from(info.maximum) - i64::from(info.minimum) < i64::from(info.page.max(1))
+        {
+            return Err(ToolError::InvalidInput(
+                "the exact Windows window has no scrollable standard scrollbar on this axis; nested or custom scrolling is not sent through a desktop fallback".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn post(
+        target: InputTarget,
+        direction: ScrollDirection,
+        ticks: u8,
+        by: &str,
+        ctx: &ToolContext,
+    ) -> Result<(), ToolError> {
+        let (msg, code) = message(direction, by);
+        verify(target, direction)?;
+        for posted in 0..ticks {
+            if ctx.cancel.is_cancelled() {
+                if posted == 0 {
+                    return Err(ToolError::Cancelled);
+                }
+                return Err(ToolError::Execution(format!(
+                    "scroll cancelled after queuing {posted} of {ticks} messages; effect not verified, no retry"
+                )));
+            }
+            // Revalidate immediately before every post. Never post to NULL,
+            // HWND_BROADCAST, a child HWND, or a different process.
+            let hwnd = match owned_root(target) {
+                Ok(hwnd) => hwnd,
+                Err(error) if posted == 0 => return Err(error),
+                Err(_) => {
+                    return Err(ToolError::Execution(format!(
+                        "scroll target changed after queuing {posted} of {ticks} messages; effect not verified, no retry"
+                    )));
+                }
+            };
+            // SAFETY: isolated HWND was verified above; this is a standard
+            // nonclient scroll message with a documented integer code and
+            // null scroll-control parameter, never a pointer or system input.
+            if unsafe { PostMessageW(hwnd, msg, code, 0) } == 0 {
+                return Err(ToolError::Execution(format!(
+                    "Windows refused to queue this scroll after {posted} of {ticks} messages: {}; no fallback",
+                    std::io::Error::last_os_error()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Background scroll targeted to an explicit window's supported scroll container.
 pub struct ScrollTool;
 
 #[async_trait]
@@ -1410,90 +1957,84 @@ impl Tool for ScrollTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: SCROLL_TOOL_NAME.to_string(),
-            description: "Turn the mouse wheel on the real desktop. Pass `x`/`y` to move the \
-                          pointer onto the pane that should scroll first; without them the \
-                          frontmost window receives the wheel."
-                .to_string(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "direction": {
-                        "type": "string",
-                        "enum": ["up", "down", "left", "right"],
-                        "description": "Wheel direction."
-                    },
-                    "amount": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": MAX_SCROLL_TICKS,
-                        "description": "Wheel ticks to synthesise; defaults to 3."
-                    },
-                    "x": { "type": "integer", "description": "Optional pointer X, in screen pixels." },
-                    "y": { "type": "integer", "description": "Optional pointer Y, in screen pixels." }
-                },
-                "required": ["direction"],
-                "additionalProperties": false
-            }),
+            description: "Scroll an exact Windows top-level window using its standard scrollbar in background. No desktop pointer, nested/custom child-scroller, or foreground fallback.".into(),
+            parameters_schema: scoped_input_schema(json!({
+                "direction":{"type":"string","enum":["up","down","left","right"]},
+                "amount":{"type":"integer","minimum":1,"maximum":MAX_SCROLL_TICKS},
+                "by":{"type":"string","enum":["line","page"]}
+            }), &["direction"]),
         }
     }
 
     async fn prepare(
         &self,
         input: &Value,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
-        parse_scroll(input)?;
-        Ok(ToolPreparation::Ready)
+        #[cfg(windows)]
+        {
+            let (direction, ticks, by) = parse_scroll(input)?;
+            native_window_scroll::verify(InputTarget::parse(input)?, direction)?;
+            prepare_background_input(
+                input,
+                ctx,
+                &format!("Scroll {} {ticks} {by}(s)", direction.as_str()),
+                None,
+                "scroll",
+            )
+            .await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (input, ctx);
+            Err(ToolError::InvalidInput(
+                "native background window scrolling is not available on this platform; no fallback"
+                    .into(),
+            ))
+        }
     }
 
     async fn execute(
         &self,
         input: Value,
-        _preparation: ToolPreparation,
+        preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let (direction, ticks, pointer) = parse_scroll(&input)?;
-        // Wheel events are dropped by some surfaces in background mode, so both branches ask
-        // for foreground delivery; the driver would otherwise answer `background_unavailable`
-        // and the model would have no way to recover.
-        let args = match pointer {
-            Some((x, y)) => json!({
-                "scope": "desktop",
-                "x": x,
-                "y": y,
-                "direction": direction.as_str(),
-                "amount": ticks,
-                "delivery_mode": "foreground",
-            }),
-            None => {
-                // Without a pointer the driver needs an explicit window; use the frontmost one.
-                let windows = list_windows(ctx).await?;
-                let window = target_window(&windows).ok_or_else(|| {
-                    ToolError::Execution(
-                        "no on-screen window to scroll; pass `x`/`y` to target a pane".to_string(),
-                    )
-                })?;
-                json!({
-                    "pid": window.pid,
-                    "direction": direction.as_str(),
-                    "amount": ticks,
-                    "delivery_mode": "foreground",
-                })
-            }
-        };
-        run_cua("scroll", &args, ctx, INPUT_TOOL_TIMEOUT).await?;
-        tracing::debug!(direction = direction.as_str(), ticks, "wheel events sent");
+        let (direction, ticks, by) = parse_scroll(&input)?;
+        let reply = dispatch_background_input(
+            &input,
+            preparation,
+            ctx,
+            "scroll",
+            json!({"direction":direction.as_str(),"amount":ticks,"by":by}),
+            None,
+        )
+        .await?;
+        Ok(background_input_output("Scroll", &reply, &input))
+    }
+}
 
-        Ok(ToolOutput {
-            content: format!("scrolled {} by {ticks} tick(s)", direction.as_str()),
-            is_error: false,
-            metadata: Some(json!({
-                "direction": direction.as_str(),
-                "ticks": ticks,
-                "x": pointer.map(|(x, _)| x),
-                "y": pointer.map(|(_, y)| y),
-            })),
-        })
+fn background_input_output(action: &str, reply: &Value, input: &Value) -> ToolOutput {
+    // Input can have side effects even when a platform cannot verify the result.
+    // Do not misreport a transport acknowledgement as a confirmed UI mutation.
+    let effect = reply
+        .get("effect")
+        .and_then(Value::as_str)
+        .unwrap_or("unverifiable");
+    let result = match effect {
+        "confirmed" => "confirmed by the driver",
+        "partial" => "partly delivered; inspect the exact window before any retry",
+        "suspected_noop" => {
+            "sent, but the driver suspects it had no effect; inspect the exact window"
+        }
+        _ => "sent in background; effect not verified, inspect the exact window",
+    };
+    ToolOutput {
+        content: format!("{action} for window {}: {result}.", input["window_id"]),
+        is_error: false,
+        metadata: Some(
+            json!({"pid":input["pid"],"window_id":input["window_id"],"effect":effect,"route":reply["route"],"posted":reply["posted"]}),
+        ),
     }
 }
 
@@ -1565,22 +2106,7 @@ impl Tool for UiTreeTool {
             })?,
         };
 
-        let reply = run_cua(
-            "get_window_state",
-            &json!({
-                "pid": target.pid,
-                "window_id": target.window_id,
-                "tree_format": "markdown",
-                "max_elements": nodes,
-                "max_depth": depth,
-                "timeout_ms": 5000,
-                "include_screenshot": false,
-            }),
-            ctx,
-            UI_TREE_TIMEOUT,
-        )
-        .await?;
-
+        let reply = read_window_tree(&target, nodes, depth, ctx).await?;
         let tree = reply
             .get("tree_markdown")
             .and_then(Value::as_str)
@@ -1608,6 +2134,7 @@ impl Tool for UiTreeTool {
             is_error: false,
             metadata: Some(json!({
                 "window": target.window_id,
+                "pid": target.pid,
                 "title": target.title,
                 "app_name": target.app_name,
                 "lines": reported,
@@ -1629,9 +2156,10 @@ impl Tool for ListWindowsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: LIST_WINDOWS_TOOL_NAME.to_string(),
-            description: "List visible desktop windows (id, app name, title, bounds) so you can \
-                          focus or inspect a specific window before clicking."
-                .to_string(),
+            description:
+                "List visible desktop windows (window_id, pid, app name, title, bounds) so you can \
+                          capture or select the exact window before background input."
+                    .to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1662,8 +2190,7 @@ impl Tool for ListWindowsTool {
         let filter = optional_str(&input, "app_filter")?
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        let reply = run_cua("list_windows", &json!({}), ctx, LIST_WINDOWS_TIMEOUT).await?;
-        let windows = parse_windows(&reply);
+        let windows = list_windows(ctx).await?;
         let filtered: Vec<&DesktopWindow> = windows
             .iter()
             .filter(|w| match &filter {
@@ -1685,102 +2212,53 @@ impl Tool for ListWindowsTool {
             .iter()
             .map(|w| {
                 format!(
-                    "- id={} app=`{}` title=`{}` ({}x{})",
-                    w.window_id, w.app_name, w.title, w.width, w.height
+                    "- window_id={} pid={} app=`{}` title=`{}` ({}x{})",
+                    w.window_id, w.pid, w.app_name, w.title, w.width, w.height
                 )
             })
             .collect();
         Ok(ToolOutput {
             content: lines.join("\n"),
             is_error: false,
-            metadata: Some(json!({ "count": filtered.len() })),
+            metadata: Some(
+                json!({ "count": filtered.len(), "windows": filtered.iter().map(|w| json!({"window_id":w.window_id,"pid":w.pid,"width":w.width,"height":w.height})).collect::<Vec<_>>() }),
+            ),
         })
     }
 }
 
-/// Brings a desktop window to the foreground after validating against [`ComputerUsePolicy`].
+/// Legacy public type, not registered: activating another application would
+/// violate the computer-use no-foreground contract.
 pub struct FocusWindowTool;
 
 #[async_trait]
 impl Tool for FocusWindowTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: FOCUS_WINDOW_TOOL_NAME.to_string(),
-            description: "Bring a specific desktop window to the foreground by window_id or title."
-                .to_string(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "window_id": { "type": "string", "description": "Window id from `list_windows`." },
-                    "title": { "type": "string", "description": "Case-insensitive title substring to focus." }
-                },
-                "additionalProperties": false
-            }),
+            name: FOCUS_WINDOW_TOOL_NAME.into(),
+            description: "Unavailable: Quench computer-use does not activate foreground windows."
+                .into(),
+            parameters_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
         }
     }
-
     async fn prepare(
         &self,
-        input: &Value,
+        _input: &Value,
         _ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
-        let wid = optional_str(input, "window_id")?
-            .map(str::trim)
-            .unwrap_or("");
-        let title = optional_str(input, "title")?.map(str::trim).unwrap_or("");
-        if wid.is_empty() && title.is_empty() {
-            return Err(ToolError::InvalidInput(
-                "provide either `window_id` or `title`".to_string(),
-            ));
-        }
-        let policy = ComputerUsePolicy::default();
-        if !title.is_empty() {
-            policy.check_target("", title)?;
-        }
-        let label = if !wid.is_empty() { wid } else { title };
-        Ok(ToolPreparation::NeedsExecutionApproval {
-            summary: format!("Focus desktop window `{label}`"),
-            detail: input.clone(),
-        })
+        Err(ToolError::InvalidInput(
+            "foreground window activation is unavailable; use the exact background window".into(),
+        ))
     }
-
     async fn execute(
         &self,
-        input: Value,
+        _input: Value,
         _preparation: ToolPreparation,
-        ctx: &ToolContext,
+        _ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let wid = optional_str(&input, "window_id")?
-            .map(str::trim)
-            .unwrap_or("");
-        let title = optional_str(&input, "title")?.map(str::trim).unwrap_or("");
-        let target_id = if !wid.is_empty() {
-            wid.to_string()
-        } else {
-            let reply = run_cua("list_windows", &json!({}), ctx, LIST_WINDOWS_TIMEOUT).await?;
-            let needle = title.to_ascii_lowercase();
-            let windows = parse_windows(&reply);
-            let matched = windows
-                .into_iter()
-                .find(|w| w.title.to_ascii_lowercase().contains(&needle))
-                .ok_or_else(|| {
-                    ToolError::InvalidInput(format!("no window matching title `{title}`"))
-                })?;
-            ComputerUsePolicy::default().check_target(&matched.app_name, &matched.title)?;
-            matched.window_id.to_string()
-        };
-        let _ = run_cua(
-            "bring_to_front",
-            &json!({ "window_id": target_id }),
-            ctx,
-            INPUT_TOOL_TIMEOUT,
-        )
-        .await?;
-        Ok(ToolOutput {
-            content: format!("Focused desktop window `{target_id}`."),
-            is_error: false,
-            metadata: Some(json!({ "window_id": target_id })),
-        })
+        Err(ToolError::InvalidInput(
+            "foreground window activation is unavailable; use the exact background window".into(),
+        ))
     }
 }
 
@@ -1794,7 +2272,6 @@ pub fn computer_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(ScrollTool),
         Arc::new(UiTreeTool),
         Arc::new(ListWindowsTool),
-        Arc::new(FocusWindowTool),
     ]
 }
 
@@ -1821,46 +2298,150 @@ mod tests {
         parts.iter().map(|part| (*part).to_string()).collect()
     }
 
-    #[tokio::test]
-    async fn empty_text_is_rejected() {
-        let (_dir, root) = workspace();
-        let ctx = context(&root);
-        for text in ["", "   ", "\n\t"] {
-            let error = TypeTextTool
-                .prepare(&json!({ "text": text }), &ctx)
-                .await
-                .expect_err("empty text must be rejected");
-            assert!(
-                matches!(error, ToolError::InvalidInput(_)),
-                "unexpected error: {error}"
-            );
+    #[test]
+    fn background_requests_bind_exact_window_and_block_legacy_routes() {
+        let target = InputTarget::parse(&json!({"pid":25,"window_id":123})).unwrap();
+        for input in [
+            json!({"x":1,"y":2}),
+            json!({"pid":25}),
+            json!({"pid":0,"window_id":123}),
+            json!({"pid":25,"window_id":123,"scope":"desktop"}),
+            json!({"pid":25,"window_id":123,"delivery_mode":"foreground"}),
+            json!({"pid":25,"window_id":123,"target":{"kind":"desktop"}}),
+            json!({"pid":25,"window_id":123,"element_token":"s00000001:0"}),
+        ] {
+            assert!(InputTarget::parse(&input).is_err(), "{input}");
         }
-        assert!(matches!(
-            TypeTextTool.prepare(&json!({ "text": "hi" }), &ctx).await,
-            Ok(ToolPreparation::Ready)
-        ));
+        let args = target.driver_args(json!({"x": 2, "y": 3}));
+        assert!(args.get("pid").is_none());
+        assert!(args.get("window_id").is_none());
+        assert_eq!(
+            args["target"],
+            json!({"kind":"window","pid":25,"window_id":123})
+        );
+        assert!(args.get("scope").is_none());
+        assert_eq!(args["delivery_mode"], "background");
+        for unsafe_chord in [
+            json!({"keys":["ctrl","t"]}),
+            json!({"keys":["alt","tab"]}),
+            json!({"keys":["win","x"]}),
+        ] {
+            assert!(validate_background_key(&unsafe_chord).is_err());
+        }
+        assert_eq!(
+            validate_background_key(&json!({"keys":["f8"]}))
+                .unwrap()
+                .driver_key(),
+            "f8"
+        );
+    }
+
+    #[test]
+    fn window_owner_bounds_and_policy_are_checked() {
+        let target = InputTarget {
+            pid: 19,
+            window_id: 41,
+        };
+        let mut state = json!({"pid": 19, "window_id":41, "app_name":"Quench QA", "title":"Synthetic",
+            "bounds":{"width":440,"height":220}});
+        let window = parse_window(&state).unwrap();
+        assert!(target.resolve(std::slice::from_ref(&window)).is_ok());
+        assert!(validate_point(&window, Some((439, 219))).is_ok());
+        assert!(validate_point(&window, Some((-1, 40))).is_err());
+        assert!(validate_point(&window, Some((440, 40))).is_err());
+        assert!(validate_point(&window, Some((40, 220))).is_err());
+        for (field, value) in [
+            ("pid", json!(42)),
+            ("app_name", json!("Bitwarden")),
+            ("minimized", json!(true)),
+        ] {
+            let previous = state[field].clone();
+            state[field] = value;
+            assert!(target.resolve(&[parse_window(&state).unwrap()]).is_err());
+            state[field] = previous;
+        }
+    }
+
+    #[test]
+    fn control_token_must_belong_to_fresh_snapshot_and_never_type_into_passwords() {
+        let clean = json!({
+            "snapshot_id":"s12345678","ui_tree_revision":7,
+            "elements":[{"element_index":1,"element_token":"s12345678:1",
+                "label":"QA serial number","role":"Edit","actions":["set_value"],"is_password":false}]
+        });
+        let current = bound_element(&clean, 1, "set_value", "test".into()).unwrap();
+        assert_eq!(current.token, "s12345678:1");
+        assert_eq!(current.revision, Some(7));
+        assert!(bound_element(&clean, 7, "set_value", "test".into()).is_err());
+        assert!(bound_element(&clean, 1, "invoke", "test".into()).is_err());
+        for (property, value) in [
+            ("element_token", json!("s87654321:1")),
+            ("role", json!("Password")),
+            ("is_password", json!(true)),
+            ("is_password", Value::Null),
+        ] {
+            let mut altered = clean.clone();
+            altered["elements"][0][property] = value;
+            assert!(bound_element(&altered, 1, "set_value", "test".into()).is_err());
+        }
     }
 
     #[tokio::test]
-    async fn over_long_text_is_rejected() {
+    async fn unscoped_input_is_rejected_before_the_driver_starts() {
         let (_dir, root) = workspace();
         let ctx = context(&root);
-        let exact = "a".repeat(MAX_TYPE_TEXT_CHARS);
-        assert!(
-            matches!(
-                TypeTextTool.prepare(&json!({ "text": exact }), &ctx).await,
-                Ok(ToolPreparation::Ready)
-            ),
-            "the limit itself must be accepted"
+        let cases: [(&dyn Tool, Value); 4] = [
+            (&ClickTool, json!({"x":1,"y":2})),
+            (&TypeTextTool, json!({"text":"no"})),
+            (&PressKeyTool, json!({"keys":["escape"]})),
+            (&ScrollTool, json!({"direction":"down"})),
+        ];
+        for (tool, args) in cases {
+            assert!(matches!(
+                tool.prepare(&args, &ctx).await,
+                Err(ToolError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                tool.execute(args, ToolPreparation::Ready, &ctx).await,
+                Err(ToolError::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn input_payload_is_validated_independently_of_the_driver() {
+        for text in ["", "   ", "hi\nthere", "hi\tthere", "\0"] {
+            assert!(parse_type_text(&json!({"text":text})).is_err());
+        }
+        assert_eq!(
+            parse_type_text(&json!({"text":"bonjour 你好"})).unwrap(),
+            "bonjour 你好"
         );
-        let too_long = "a".repeat(MAX_TYPE_TEXT_CHARS + 1);
-        let error = TypeTextTool
-            .prepare(&json!({ "text": too_long }), &ctx)
-            .await
-            .expect_err("over-long text must be rejected");
+        assert!(parse_type_text(&json!({"text":"a".repeat(MAX_TYPE_TEXT_CHARS)})).is_ok());
+        assert!(parse_type_text(&json!({"text":"a".repeat(MAX_TYPE_TEXT_CHARS+1)})).is_err());
+
+        for count in [0, 4, 250] {
+            assert!(validate_click(&json!({"x":1,"y":2,"clicks":count})).is_err());
+        }
+        for bad in [
+            json!({"x":1}),
+            json!({"x":1,"y":2.5}),
+            json!({"x":1,"y":2,"button":"thumb"}),
+        ] {
+            assert!(validate_click(&bad).is_err());
+        }
+        let valid = validate_click(&json!({"x":1,"y":2,"clicks":3})).unwrap();
+        assert_eq!(
+            (valid.point, valid.button, valid.count),
+            (Some((1, 2)), ClickButton::Left, 3)
+        );
+        assert!(validate_click(&json!({"element_index":0,"x":1,"y":2})).is_err());
+        assert!(validate_click(&json!({"element_index":0,"clicks":2})).is_err());
         assert!(
-            format!("{error}").contains(&MAX_TYPE_TEXT_CHARS.to_string()),
-            "the limit must be named: {error}"
+            validate_click(&json!({"element_index":0}))
+                .unwrap()
+                .point
+                .is_none()
         );
     }
 
@@ -1913,83 +2494,6 @@ mod tests {
         assert_eq!(function.driver_key(), "f24");
         let digit = parse_key_chord(&keys(&["7"])).expect("digit");
         assert_eq!(digit.driver_key(), "7");
-    }
-
-    #[test]
-    fn a_chord_becomes_a_press_or_a_hotkey() {
-        let bare = parse_key_chord(&keys(&["ENTER"])).expect("chord");
-        let (tool, args) = chord_invocation(&bare);
-        assert_eq!(tool, "press_key");
-        assert_eq!(args["key"], "return");
-        assert_eq!(args["scope"], "desktop");
-        assert!(
-            args.get("keys").is_none(),
-            "a bare key must not be sent as a hotkey"
-        );
-
-        let combo = parse_key_chord(&keys(&["shift", "ctrl", "t"])).expect("chord");
-        let (tool, args) = chord_invocation(&combo);
-        assert_eq!(tool, "hotkey");
-        assert_eq!(args["keys"], json!(["ctrl", "shift", "t"]));
-        assert_eq!(args["scope"], "desktop");
-    }
-
-    #[tokio::test]
-    async fn too_many_clicks_are_rejected() {
-        let (_dir, root) = workspace();
-        let ctx = context(&root);
-        for clicks in [0, 4, 250] {
-            let error = ClickTool
-                .prepare(&json!({ "x": 1, "y": 2, "clicks": clicks }), &ctx)
-                .await
-                .expect_err("out-of-range clicks must be rejected");
-            assert!(
-                format!("{error}").contains("between 1 and 3"),
-                "unexpected error: {error}"
-            );
-        }
-        assert!(matches!(
-            ClickTool
-                .prepare(&json!({ "x": 1, "y": 2, "clicks": 3 }), &ctx)
-                .await,
-            Ok(ToolPreparation::Ready)
-        ));
-    }
-
-    #[tokio::test]
-    async fn an_unknown_mouse_button_is_rejected() {
-        let (_dir, root) = workspace();
-        let ctx = context(&root);
-        let error = ClickTool
-            .prepare(&json!({ "x": 1, "y": 2, "button": "thumb" }), &ctx)
-            .await
-            .expect_err("unknown button must be rejected");
-        assert!(
-            format!("{error}").contains("left, right, middle"),
-            "unexpected error: {error}"
-        );
-        assert!(matches!(
-            ClickTool
-                .prepare(
-                    &json!({ "x": 5, "y": 6, "button": "middle", "clicks": 2 }),
-                    &ctx
-                )
-                .await,
-            Ok(ToolPreparation::Ready)
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_click_requires_both_coordinates() {
-        let (_dir, root) = workspace();
-        let ctx = context(&root);
-        assert!(ClickTool.prepare(&json!({ "x": 1 }), &ctx).await.is_err());
-        assert!(
-            ClickTool
-                .prepare(&json!({ "x": 1, "y": 2.5 }), &ctx)
-                .await
-                .is_err()
-        );
     }
 
     #[tokio::test]
@@ -2135,6 +2639,18 @@ mod tests {
         assert_eq!(truncate_bytes("exact", 5), "exact");
     }
 
+    #[tokio::test]
+    async fn driver_reply_survives_when_an_inherited_pipe_delays_eof() {
+        let (mut writer, reader) = tokio::io::duplex(128);
+        let pipe = DriverPipe::start(reader);
+        let expected = br#"{"tree_markdown":"fixture"}"#;
+        writer.write_all(expected).await.unwrap();
+        // Writer stays alive to model a driver child with an inherited descriptor.
+        let received = pipe.finish_with_timeout(Duration::from_millis(30)).await;
+        assert_eq!(received.as_bytes(), expected);
+        drop(writer);
+    }
+
     #[test]
     fn driver_failures_render_their_code_and_message() {
         assert_eq!(
@@ -2152,54 +2668,88 @@ mod tests {
         assert_eq!(driver_error_message("", ""), "no output");
     }
 
-    /// End-to-end smoke test against the real `cua-driver`.
-    ///
-    /// Ignored by default because it moves the real pointer and types into whatever window
-    /// has focus. Run it explicitly with
-    /// `cargo test -p quench-tools --lib live_desktop -- --ignored --nocapture`
-    /// while a desktop session is available.
+    /// Run only with a dedicated synthetic fixture. Requires its exact desktop
+    /// PID/HWND/title plus observed button/Edit indices discovered below. No
+    /// desktop-wide, foreground, keyboard shortcut, or arbitrary-app action is sent.
     #[tokio::test]
-    #[ignore = "drives the real desktop; run explicitly with --ignored"]
-    async fn live_desktop_round_trip() {
-        let (dir, root) = workspace();
+    #[ignore = "requires an explicitly configured isolated WinForms fixture and cua-driver"]
+    async fn live_exact_window_round_trip() {
+        let env_number = |name: &str| {
+            std::env::var(name)
+                .unwrap_or_else(|_| panic!("missing {name}"))
+                .parse::<u64>()
+                .unwrap()
+        };
+        let pid = env_number("QUENCH_TEST_FIXTURE_PID");
+        let window_id = env_number("QUENCH_TEST_FIXTURE_WINDOW_ID");
+        let (_dir, root) = workspace();
         let ctx = context(&root);
-
-        let screenshot = ScreenshotTool
-            .execute(json!({ "region": "full" }), ToolPreparation::Ready, &ctx)
-            .await
-            .expect("desktop capture");
-        let meta = screenshot.metadata.expect("metadata");
-        let width = meta["width"].as_u64().expect("width");
-        let height = meta["height"].as_u64().expect("height");
-        assert!(width > 0 && height > 0, "capture must report its size");
-        assert!(meta["bytes"].as_u64().expect("bytes") > 1024);
-        let saved = dir.path().join(".quench/screenshots");
-        assert!(
-            std::fs::read_dir(&saved).expect("screenshots dir").count() >= 1,
-            "the PNG must exist on disk"
+        let windows = list_windows(&ctx).await.expect("window enumeration");
+        let target = InputTarget { pid, window_id }
+            .resolve(&windows)
+            .expect("exact fixture address");
+        assert_eq!(
+            target.title, "Quench CUA Agent QA (Synthetic)",
+            "refusing input into a non-QA window"
         );
-
-        // A real window tree, addressed through the frontmost window.
-        let tree = UiTreeTool
-            .execute(json!({}), ToolPreparation::Ready, &ctx)
-            .await
-            .expect("accessibility tree");
-        assert!(!tree.content.trim().is_empty());
-
-        // Real input synthesis: a no-op chord and a wheel tick are enough to prove the path.
-        PressKeyTool
-            .execute(json!({ "keys": ["escape"] }), ToolPreparation::Ready, &ctx)
-            .await
-            .expect("escape key");
-        ScrollTool
+        let screenshot = ScreenshotTool
             .execute(
-                json!({ "direction": "down", "amount": 1, "x": 10, "y": 10 }),
+                json!({"region":"window","window_id":window_id}),
                 ToolPreparation::Ready,
                 &ctx,
             )
             .await
-            .expect("wheel tick");
+            .expect("exact fixture screenshot");
+        assert!(screenshot.metadata.unwrap()["bytes"].as_u64().unwrap() > 1024);
+        let tree = UiTreeTool
+            .execute(json!({"window":window_id}), ToolPreparation::Ready, &ctx)
+            .await
+            .expect("exact fixture tree");
+        let find = |title: &str| {
+            let row = tree
+                .content
+                .lines()
+                .find(|line| line.contains(title))
+                .expect("fixture control");
+            row.trim_start()
+                .strip_prefix("- [")
+                .unwrap()
+                .split(']')
+                .next()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let edit = find("QA serial number");
+        let button = find("Record synthetic serial");
+        let type_args =
+            json!({"pid":pid,"window_id":window_id,"element_index":edit,"text":"QCH-ISOLATED-371"});
+        let approval = TypeTextTool
+            .prepare(&type_args, &ctx)
+            .await
+            .expect("typed approval request");
+        let typed = TypeTextTool
+            .execute(type_args, approval, &ctx)
+            .await
+            .expect("scoped typing");
+        assert!(!typed.is_error);
+        let click = json!({"pid":pid,"window_id":window_id,"element_index":button});
+        let approval = ClickTool
+            .prepare(&click, &ctx)
+            .await
+            .expect("click approval request");
+        let clicked = ClickTool
+            .execute(click, approval, &ctx)
+            .await
+            .expect("scoped button invocation");
+        assert!(!clicked.is_error);
+        let updated = UiTreeTool
+            .execute(json!({"window":window_id}), ToolPreparation::Ready, &ctx)
+            .await
+            .expect("fixture postcondition tree");
+        assert!(updated.content.contains("Recorded (synthetic)"));
     }
+
     #[test]
     fn the_computer_tools_are_exported_in_a_stable_order() {
         let tools = computer_tools();
@@ -2214,7 +2764,6 @@ mod tests {
                 SCROLL_TOOL_NAME.to_string(),
                 UI_TREE_TOOL_NAME.to_string(),
                 LIST_WINDOWS_TOOL_NAME.to_string(),
-                FOCUS_WINDOW_TOOL_NAME.to_string(),
             ]
         );
         for tool in &tools {
@@ -2229,6 +2778,61 @@ mod tests {
                 tool.spec().name
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_scrolling_is_standard_window_message_only() {
+        use ScrollDirection::{Down, Left, Right, Up};
+        assert_eq!(native_window_scroll::message(Down, "page"), (0x0115, 3));
+        assert_eq!(native_window_scroll::message(Up, "line"), (0x0115, 0));
+        assert_eq!(native_window_scroll::message(Left, "page"), (0x0114, 2));
+        assert_eq!(native_window_scroll::message(Right, "line"), (0x0114, 1));
+        for special in [0, 0xffff, u64::MAX] {
+            assert!(
+                native_window_scroll::verify(
+                    InputTarget {
+                        pid: 1,
+                        window_id: special
+                    },
+                    Down
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires exact isolated Windows scroll fixture; no arbitrary window accepted"]
+    async fn live_native_window_scroll() {
+        let number = |name: &str| std::env::var(name).unwrap().parse::<u64>().unwrap();
+        let pid = number("QUENCH_TEST_SCROLL_PID");
+        let window_id = number("QUENCH_TEST_SCROLL_HWND");
+        let (_dir, root) = workspace();
+        let ctx = context(&root);
+        let windows = list_windows(&ctx).await.unwrap();
+        let window = InputTarget { pid, window_id }.resolve(&windows).unwrap();
+        assert_eq!(
+            window.title, "Quench native-scroll QA (Synthetic)",
+            "refusing to scroll any non-fixture window"
+        );
+        let wrong = json!({"pid":pid+1,"window_id":window_id,"direction":"down"});
+        assert!(ScrollTool.prepare(&wrong, &ctx).await.is_err());
+        let input =
+            json!({"pid":pid,"window_id":window_id,"direction":"down","amount":3,"by":"page"});
+        let prepared = ScrollTool
+            .prepare(&input, &ctx)
+            .await
+            .expect("exact native scroll approval");
+        let outcome = ScrollTool
+            .execute(input, prepared, &ctx)
+            .await
+            .expect("exact native scroll dispatch");
+        let meta = outcome.metadata.unwrap();
+        assert_eq!(meta["route"], "native_window_message");
+        assert_eq!(meta["effect"], "unverifiable");
+        assert_eq!(meta["posted"], 3);
     }
 
     #[test]
@@ -2264,12 +2868,12 @@ mod tests {
         ));
         assert_eq!(
             parse_scroll(&json!({ "direction": "down" })).expect("defaults"),
-            (ScrollDirection::Down, 3, None)
+            (ScrollDirection::Down, 3, "line")
         );
         assert_eq!(
-            parse_scroll(&json!({ "direction": "right", "amount": 5, "x": 7, "y": 9 }))
+            parse_scroll(&json!({ "direction": "right", "amount": 5, "by": "page" }))
                 .expect("explicit"),
-            (ScrollDirection::Right, 5, Some((7, 9)))
+            (ScrollDirection::Right, 5, "page")
         );
     }
 

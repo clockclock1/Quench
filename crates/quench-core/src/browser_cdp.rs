@@ -1,16 +1,8 @@
 //! Agent-callable Chrome DevTools Protocol (CDP) browser automation tools.
 //!
-//! Connects to a local CDP-enabled browser (Edge / Chrome / Chromium started with
-//! `--remote-debugging-port=9222` or configured via `QUENCH_CDP_URL`) using pure Rust
-//! HTTP + RFC 6455 WebSocket frames over `tokio::net::TcpStream`.
-//!
-//! Exposes 6 two-phase tools:
-//! - `browser_navigate`: open an `http(s)` URL (validated via [`crate::browser::normalize_browser_address`])
-//! - `browser_read_page`: extract title, URL and visible text (whole page or CSS selector)
-//! - `browser_click`: click an element matching a CSS selector
-//! - `browser_type`: fill text into an input/textarea matching a CSS selector
-//! - `browser_console`: read recent console entries / evaluate diagnostic expression
-//! - `browser_screenshot`: capture PNG screenshot into `.quench/browser_shots/` inside the workspace
+//! Desktop Agent tools use the app-owned WebView2 through an in-process request channel.
+//! An operator can instead opt in to one local, dedicated external CDP page with
+//! `QUENCH_CDP_URL`. Tool arguments cannot select an endpoint or execute arbitrary JavaScript.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,13 +15,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::browser::normalize_browser_address;
 
-/// Default CDP HTTP endpoint used when neither `cdp_url` nor `QUENCH_CDP_URL` is set.
-pub const DEFAULT_CDP_HTTP_URL: &str = "http://127.0.0.1:9222";
-/// Environment variable overriding the default CDP HTTP endpoint.
+/// Explicit operator opt-in to a dedicated loopback CDP endpoint.
 pub const ENV_CDP_URL: &str = "QUENCH_CDP_URL";
 /// Workspace-relative folder where browser screenshots are written.
 pub const BROWSER_SHOTS_SUBDIR: &str = ".quench/browser_shots";
@@ -57,17 +48,129 @@ pub struct CdpTarget {
     pub ws_url: String,
 }
 
-/// Resolves the CDP HTTP base URL from explicit input, environment, or default.
-pub fn resolve_cdp_base_url(override_url: Option<&str>) -> String {
-    if let Some(url) = override_url.map(str::trim).filter(|u| !u.is_empty()) {
-        return url.trim_end_matches('/').to_string();
+/// Request for the app-owned browser, not exposed to instrumented pages or to tool callers.
+pub struct BrowserCdpRequest {
+    /// Fixed CDP method selected by the tool implementation.
+    pub method: &'static str,
+    /// Parameters constructed by the tool implementation.
+    pub params: Value,
+    /// Native host response, or a user-readable failure.
+    pub reply: oneshot::Sender<Result<Value, String>>,
+}
+
+#[derive(Clone)]
+enum BrowserBackend {
+    Embedded(mpsc::UnboundedSender<BrowserCdpRequest>),
+    External(String),
+}
+
+impl BrowserBackend {
+    async fn command(
+        &self,
+        method: &'static str,
+        params: Value,
+        cancel: &CancellationToken,
+    ) -> Result<Value, ToolError> {
+        match self {
+            Self::Embedded(requests) => {
+                if cancel.is_cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                let (reply, response) = oneshot::channel();
+                requests
+                    .send(BrowserCdpRequest {
+                        method,
+                        params,
+                        reply,
+                    })
+                    .map_err(|_| ToolError::InvalidInput("Quench Browser is unavailable".into()))?;
+                // Native navigation includes browser startup and the main document load.
+                let timeout = if method == "Page.navigate" {
+                    Duration::from_secs(60)
+                } else {
+                    CDP_COMMAND_TIMEOUT
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(ToolError::Cancelled),
+                    _ = tokio::time::sleep(timeout) => Err(ToolError::InvalidInput(
+                        format!("Quench Browser `{method}` timed out after {}s", timeout.as_secs()),
+                    )),
+                    result = response => result
+                        .map_err(|_| ToolError::InvalidInput("Quench Browser closed before replying".into()))?
+                        .map_err(ToolError::InvalidInput),
+                }
+            }
+            Self::External(configured) => {
+                let ws = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(ToolError::Cancelled),
+                    result = active_page_ws(configured) => result?,
+                };
+                send_cdp_command(&ws, method, params, cancel).await
+            }
+        }
     }
-    if let Ok(env_url) = std::env::var(ENV_CDP_URL)
-        && !env_url.trim().is_empty()
+
+    async fn evaluate(
+        &self,
+        expression: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Value, ToolError> {
+        let reply = self
+            .command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "returnByValue": true,
+                }),
+                cancel,
+            )
+            .await?;
+        if reply.get("exceptionDetails").is_some() {
+            return Err(ToolError::InvalidInput(
+                "Browser operation failed, possibly because the selector is invalid or the page changed"
+                    .into(),
+            ));
+        }
+        reply
+            .get("result")
+            .and_then(|result| result.get("value"))
+            .cloned()
+            .ok_or_else(|| ToolError::InvalidInput("Browser returned no value".into()))
+    }
+}
+
+fn invalid(message: impl Into<String>) -> ToolError {
+    ToolError::InvalidInput(message.into())
+}
+
+fn loopback_host(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+fn external_cdp_url(configured: &str) -> Result<reqwest::Url, ToolError> {
+    let parsed = reqwest::Url::parse(configured)
+        .map_err(|_| invalid("QUENCH_CDP_URL must be an http:// loopback host and port"))?;
+    if parsed.scheme() != "http"
+        || !loopback_host(&parsed)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
     {
-        return env_url.trim().trim_end_matches('/').to_string();
+        return Err(invalid(
+            "QUENCH_CDP_URL must be an http:// loopback host and port",
+        ));
     }
-    DEFAULT_CDP_HTTP_URL.to_string()
+    Ok(parsed)
 }
 
 /// Fetches available `page` targets from `<cdp_base>/json/list`.
@@ -75,11 +178,13 @@ pub async fn list_cdp_targets(cdp_base: &str) -> Result<Vec<CdpTarget>, ToolErro
     let url = format!("{}/json/list", cdp_base.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| ToolError::InvalidInput(format!("cdp http client: {e}")))?;
     let resp = client.get(&url).send().await.map_err(|e| {
         ToolError::InvalidInput(format!(
-            "cannot reach browser CDP at `{cdp_base}` ({e}). Start Chrome/Edge with `--remote-debugging-port=9222` or set `QUENCH_CDP_URL`."
+            "cannot reach browser CDP at `{cdp_base}` ({e}). Check the explicitly configured dedicated CDP browser."
         ))
     })?;
     if !resp.status().is_success() {
@@ -95,12 +200,13 @@ pub async fn list_cdp_targets(cdp_base: &str) -> Result<Vec<CdpTarget>, ToolErro
     Ok(targets)
 }
 
-/// Picks the first usable `page` target with a WebSocket debugger URL.
+/// Returns a usable CDP page only when exactly one page is available.
 pub fn pick_page_target(targets: &[CdpTarget]) -> Option<&CdpTarget> {
-    targets
+    let mut pages = targets
         .iter()
-        .find(|t| t.kind == "page" && !t.ws_url.trim().is_empty())
-        .or_else(|| targets.iter().find(|t| !t.ws_url.trim().is_empty()))
+        .filter(|target| target.kind == "page" && !target.ws_url.trim().is_empty());
+    let page = pages.next()?;
+    pages.next().is_none().then_some(page)
 }
 
 /// Minimal RFC 6455 client frame encoder (text frame, masked as required by RFC 6455 §5.3).
@@ -199,9 +305,10 @@ pub async fn send_cdp_command(
         None => parsed.path().to_string(),
     };
     let addr = format!("{host}:{port}");
+    let socket_host = host.trim_matches(['[', ']']);
 
     let fut = async {
-        let mut stream = TcpStream::connect(&addr)
+        let mut stream = TcpStream::connect((socket_host, port))
             .await
             .map_err(|e| ToolError::InvalidInput(format!("cdp connect `{addr}`: {e}")))?;
 
@@ -313,41 +420,104 @@ pub async fn send_cdp_command(
     }
 }
 
-async fn active_page_ws(input: &Value) -> Result<String, ToolError> {
-    let base = resolve_cdp_base_url(input.get("cdp_url").and_then(Value::as_str));
-    let targets = list_cdp_targets(&base).await?;
+async fn active_page_ws(configured: &str) -> Result<String, ToolError> {
+    let base = external_cdp_url(configured)?;
+    let targets = list_cdp_targets(base.as_str()).await?;
     let target = pick_page_target(&targets).ok_or_else(|| {
-        ToolError::InvalidInput(format!("no open browser page target found at `{base}`"))
+        invalid("The explicit external CDP browser must have exactly one debuggable page")
     })?;
-    Ok(target.ws_url.clone())
+    let ws = reqwest::Url::parse(&target.ws_url)
+        .map_err(|_| invalid("External CDP returned an invalid WebSocket URL"))?;
+    if ws.scheme() != "ws"
+        || ws.host_str() != base.host_str()
+        || ws.port_or_known_default() != base.port_or_known_default()
+        || !ws.username().is_empty()
+        || ws.password().is_some()
+        || ws.fragment().is_some()
+    {
+        return Err(invalid(
+            "External CDP advertised a WebSocket outside the configured endpoint",
+        ));
+    }
+    Ok(ws.to_string())
 }
 
-/// Returns all 6 Agent Browser Automation tools (`browser_navigate`, `browser_read_page`,
-/// `browser_click`, `browser_type`, `browser_console`, `browser_screenshot`).
-pub fn browser_automation_tools() -> Vec<Arc<dyn Tool>> {
+/// Creates the six deferred browser tools. The app-owned browser is the default;
+/// only the desktop process operator can opt in to the alternate endpoint.
+pub fn browser_automation_tools(
+    requests: mpsc::UnboundedSender<BrowserCdpRequest>,
+) -> Vec<Arc<dyn Tool>> {
+    let configured = std::env::var(ENV_CDP_URL).ok();
+    tools_for(configured_browser_backend(requests, configured.as_deref()))
+}
+
+fn configured_browser_backend(
+    requests: mpsc::UnboundedSender<BrowserCdpRequest>,
+    configured: Option<&str>,
+) -> BrowserBackend {
+    configured
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map_or(BrowserBackend::Embedded(requests), |url| {
+            BrowserBackend::External(url.to_owned())
+        })
+}
+
+fn tools_for(backend: BrowserBackend) -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(BrowserNavigateTool),
-        Arc::new(BrowserReadPageTool),
-        Arc::new(BrowserClickTool),
-        Arc::new(BrowserTypeTool),
-        Arc::new(BrowserConsoleTool),
-        Arc::new(BrowserScreenshotTool),
+        Arc::new(BrowserNavigateTool(backend.clone())),
+        Arc::new(BrowserReadPageTool(backend.clone())),
+        Arc::new(BrowserClickTool(backend.clone())),
+        Arc::new(BrowserTypeTool(backend.clone())),
+        Arc::new(BrowserConsoleTool(backend.clone())),
+        Arc::new(BrowserScreenshotTool(backend)),
     ]
 }
 
-struct BrowserNavigateTool;
+fn validate_browser_input(input: &Value) -> Result<(), ToolError> {
+    if input.get("cdp_url").is_some() {
+        return Err(invalid(
+            "Browser endpoint selection is an operator setting, not a tool argument",
+        ));
+    }
+    if input.get("expression").is_some() {
+        return Err(invalid(
+            "Browser diagnostics do not accept JavaScript expressions",
+        ));
+    }
+    Ok(())
+}
+
+fn navigation_url(input: &Value) -> Result<String, ToolError> {
+    validate_browser_input(input)?;
+    let raw = input.get("url").and_then(Value::as_str).unwrap_or("");
+    let normalized = normalize_browser_address(raw)
+        .map_err(|error| invalid(format!("Invalid browser URL: {error}")))?;
+    let parsed = reqwest::Url::parse(&normalized).map_err(|_| invalid("Invalid browser URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.has_host()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(invalid(
+            "Use an http(s) browser URL without embedded credentials",
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
+struct BrowserNavigateTool(BrowserBackend);
 
 #[async_trait]
 impl Tool for BrowserNavigateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser_navigate".to_string(),
-            description: "Navigate the connected CDP browser tab to an http(s) URL.".to_string(),
+            description: "Open an http(s) URL in the app-owned browser (or the explicitly configured external browser).".to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "Target http(s) URL." },
-                    "cdp_url": { "type": "string", "description": "Optional CDP endpoint override (default http://127.0.0.1:9222)." }
+                    "url": { "type": "string", "description": "Target http(s) URL." }
                 },
                 "required": ["url"],
                 "additionalProperties": false
@@ -360,9 +530,7 @@ impl Tool for BrowserNavigateTool {
         input: &Value,
         _ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
-        let raw = input.get("url").and_then(Value::as_str).unwrap_or("");
-        let normalized = normalize_browser_address(raw)
-            .map_err(|e| ToolError::InvalidInput(format!("invalid url: {e}")))?;
+        let normalized = navigation_url(input)?;
         Ok(ToolPreparation::NeedsExecutionApproval {
             summary: format!("Navigate browser to {normalized}"),
             detail: input.clone(),
@@ -375,21 +543,29 @@ impl Tool for BrowserNavigateTool {
         _preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let raw = input.get("url").and_then(Value::as_str).unwrap_or("");
-        let url = normalize_browser_address(raw)
-            .map_err(|e| ToolError::InvalidInput(format!("invalid url: {e}")))?;
-        let ws = active_page_ws(&input).await?;
-        let result =
-            send_cdp_command(&ws, "Page.navigate", json!({ "url": url }), &ctx.cancel).await?;
+        let url = navigation_url(&input)?;
+        let result = self
+            .0
+            .command("Page.navigate", json!({ "url": url }), &ctx.cancel)
+            .await?;
+        if let Some(error) = result.get("errorText").and_then(Value::as_str) {
+            return Err(invalid(format!("Browser navigation failed: {error}")));
+        }
+        if result.get("isDownload").and_then(Value::as_bool) == Some(true) {
+            return Err(invalid(
+                "Browser navigation triggered a download instead of opening a page",
+            ));
+        }
+        let destination = result.get("url").and_then(Value::as_str).unwrap_or(&url);
         Ok(ToolOutput {
-            content: format!("Navigated browser to {url}."),
+            content: format!("Navigated browser to {destination}."),
             is_error: false,
             metadata: Some(result),
         })
     }
 }
 
-struct BrowserReadPageTool;
+struct BrowserReadPageTool(BrowserBackend);
 
 #[async_trait]
 impl Tool for BrowserReadPageTool {
@@ -403,8 +579,7 @@ impl Tool for BrowserReadPageTool {
                 "type": "object",
                 "properties": {
                     "selector": { "type": "string", "description": "Optional CSS selector to read." },
-                    "max_chars": { "type": "integer", "minimum": 100, "maximum": BROWSER_READ_MAX_CHARS },
-                    "cdp_url": { "type": "string" }
+                    "max_chars": { "type": "integer", "minimum": 100, "maximum": BROWSER_READ_MAX_CHARS }
                 },
                 "additionalProperties": false
             }),
@@ -413,9 +588,10 @@ impl Tool for BrowserReadPageTool {
 
     async fn prepare(
         &self,
-        _input: &Value,
+        input: &Value,
         _ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
+        validate_browser_input(input)?;
         Ok(ToolPreparation::Ready)
     }
 
@@ -425,6 +601,7 @@ impl Tool for BrowserReadPageTool {
         _preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
+        validate_browser_input(&input)?;
         let selector_json = serde_json::to_string(
             input
                 .get("selector")
@@ -440,34 +617,69 @@ impl Tool for BrowserReadPageTool {
             .unwrap_or(12_000);
         let expr = format!(
             "(() => {{\
+                if (!['http:', 'https:'].includes(location.protocol)) return JSON.stringify({{found: false, error: 'No active http(s) page'}});\
                 const sel = {selector_json};\
                 const el = sel ? document.querySelector(sel) : document.body;\
-                const text = el ? (el.innerText || el.textContent || '') : '';\
+                const style = el && getComputedStyle(el);\
+                const visible = el && el.getClientRects().length > 0 && style.visibility === 'visible';\
+                const text = visible ? (el.innerText || '') : '';\
                 return JSON.stringify({{ title: document.title, url: location.href, found: !!el, text: text.slice(0, {max_chars}) }});\
             }})()"
         );
-        let ws = active_page_ws(&input).await?;
-        let res = send_cdp_command(
-            &ws,
-            "Runtime.evaluate",
-            json!({ "expression": expr, "returnByValue": true }),
-            &ctx.cancel,
-        )
-        .await?;
-        let raw_json = res
-            .get("result")
-            .and_then(|r| r.get("value"))
-            .and_then(Value::as_str)
-            .unwrap_or("{}");
+        let value = self.0.evaluate(&expr, &ctx.cancel).await?;
+        let raw_json = value
+            .as_str()
+            .ok_or_else(|| invalid("Browser page content was not text"))?;
+        let metadata: Value = serde_json::from_str(raw_json)
+            .map_err(|_| invalid("Browser page response was not valid JSON"))?;
         Ok(ToolOutput {
             content: raw_json.to_string(),
-            is_error: false,
-            metadata: serde_json::from_str(raw_json).ok(),
+            is_error: metadata.get("found").and_then(Value::as_bool) != Some(true),
+            metadata: Some(metadata),
         })
     }
 }
 
-struct BrowserClickTool;
+const PAGE_IDENTITY: &str = "(() => ['http:', 'https:'].includes(location.protocol) ? location.origin + location.pathname : '')()";
+
+async fn approve_page_action(
+    backend: &BrowserBackend,
+    input: &Value,
+    ctx: &ToolContext,
+    action: &str,
+) -> Result<ToolPreparation, ToolError> {
+    validate_browser_input(input)?;
+    let selector = input
+        .get("selector")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if selector.is_empty() || selector.len() > 4_096 {
+        return Err(invalid("selector must contain between 1 and 4096 bytes"));
+    }
+    let page = backend.evaluate(PAGE_IDENTITY, &ctx.cancel).await?;
+    let page = page
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid("Open an http(s) page in Browser before interacting with it"))?;
+    Ok(ToolPreparation::NeedsExecutionApproval {
+        summary: format!("{action} browser element `{selector}` on {page}"),
+        detail: json!({ "page": page, "arguments": input }),
+    })
+}
+
+fn approved_page(preparation: ToolPreparation) -> Result<String, ToolError> {
+    let ToolPreparation::NeedsExecutionApproval { detail, .. } = preparation else {
+        return Err(invalid("Browser interaction is missing its prepared page"));
+    };
+    detail
+        .get("page")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("Browser interaction is missing its prepared page"))
+}
+
+struct BrowserClickTool(BrowserBackend);
 
 #[async_trait]
 impl Tool for BrowserClickTool {
@@ -479,8 +691,7 @@ impl Tool for BrowserClickTool {
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
-                    "selector": { "type": "string", "description": "CSS selector of the element to click." },
-                    "cdp_url": { "type": "string" }
+                    "selector": { "type": "string", "description": "CSS selector of the element to click." }
                 },
                 "required": ["selector"],
                 "additionalProperties": false
@@ -491,57 +702,35 @@ impl Tool for BrowserClickTool {
     async fn prepare(
         &self,
         input: &Value,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
-        let sel = input
-            .get("selector")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if sel.is_empty() {
-            return Err(ToolError::InvalidInput(
-                "`selector` must not be empty".to_string(),
-            ));
-        }
-        Ok(ToolPreparation::NeedsExecutionApproval {
-            summary: format!("Click browser element `{sel}`"),
-            detail: input.clone(),
-        })
+        approve_page_action(&self.0, input, ctx, "Click").await
     }
 
     async fn execute(
         &self,
         input: Value,
-        _preparation: ToolPreparation,
+        preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
+        validate_browser_input(&input)?;
+        let page_json = json!(approved_page(preparation)?).to_string();
         let sel = input["selector"].as_str().unwrap_or("").trim();
         let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
         let expr = format!(
-            "(() => {{ const el = document.querySelector({sel_json}); if (!el) return 'NOT_FOUND'; el.click(); return 'CLICKED'; }})()"
+            "(() => {{ if (location.origin + location.pathname !== {page_json}) return 'PAGE_CHANGED'; const el = document.querySelector({sel_json}); if (!el) return 'NOT_FOUND'; if (!(el instanceof HTMLElement) || el.disabled || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return 'NOT_CLICKABLE'; if (el instanceof HTMLAnchorElement && el.hasAttribute('href') && !['http:', 'https:'].includes(el.protocol)) return 'UNSAFE_LINK'; el.click(); return 'CLICKED'; }})()"
         );
-        let ws = active_page_ws(&input).await?;
-        let res = send_cdp_command(
-            &ws,
-            "Runtime.evaluate",
-            json!({ "expression": expr, "returnByValue": true }),
-            &ctx.cancel,
-        )
-        .await?;
-        let status = res
-            .get("result")
-            .and_then(|r| r.get("value"))
-            .and_then(Value::as_str)
-            .unwrap_or("UNKNOWN");
+        let value = self.0.evaluate(&expr, &ctx.cancel).await?;
+        let status = value.as_str().unwrap_or("UNKNOWN");
         Ok(ToolOutput {
             content: format!("browser_click `{sel}` -> {status}"),
-            is_error: status == "NOT_FOUND",
+            is_error: status != "CLICKED",
             metadata: None,
         })
     }
 }
 
-struct BrowserTypeTool;
+struct BrowserTypeTool(BrowserBackend);
 
 #[async_trait]
 impl Tool for BrowserTypeTool {
@@ -554,8 +743,7 @@ impl Tool for BrowserTypeTool {
                 "properties": {
                     "selector": { "type": "string" },
                     "text": { "type": "string" },
-                    "clear": { "type": "boolean" },
-                    "cdp_url": { "type": "string" }
+                    "clear": { "type": "boolean" }
                 },
                 "required": ["selector", "text"],
                 "additionalProperties": false
@@ -566,30 +754,19 @@ impl Tool for BrowserTypeTool {
     async fn prepare(
         &self,
         input: &Value,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
-        let sel = input
-            .get("selector")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if sel.is_empty() {
-            return Err(ToolError::InvalidInput(
-                "`selector` must not be empty".to_string(),
-            ));
-        }
-        Ok(ToolPreparation::NeedsExecutionApproval {
-            summary: format!("Type text into browser element `{sel}`"),
-            detail: input.clone(),
-        })
+        approve_page_action(&self.0, input, ctx, "Type into").await
     }
 
     async fn execute(
         &self,
         input: Value,
-        _preparation: ToolPreparation,
+        preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
+        validate_browser_input(&input)?;
+        let page_json = json!(approved_page(preparation)?).to_string();
         let sel = input["selector"].as_str().unwrap_or("").trim();
         let text = input["text"].as_str().unwrap_or("");
         let clear = input.get("clear").and_then(Value::as_bool).unwrap_or(true);
@@ -597,8 +774,9 @@ impl Tool for BrowserTypeTool {
         let text_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
         let expr = format!(
             "(() => {{\
-                const el = document.querySelector({sel_json});\
+                if (location.origin + location.pathname !== {page_json}) return 'PAGE_CHANGED'; const el = document.querySelector({sel_json});\
                 if (!el) return 'NOT_FOUND';\
+                if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) || el.disabled || el.readOnly || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible' || ['password','file','hidden','button','submit','reset','image','checkbox','radio'].includes(el.type)) return 'NOT_EDITABLE_TEXT';\
                 el.focus();\
                 el.value = ({clear} ? '' : (el.value || '')) + {text_json};\
                 el.dispatchEvent(new Event('input', {{ bubbles: true }}));\
@@ -606,53 +784,34 @@ impl Tool for BrowserTypeTool {
                 return 'TYPED';\
             }})()"
         );
-        let ws = active_page_ws(&input).await?;
-        let res = send_cdp_command(
-            &ws,
-            "Runtime.evaluate",
-            json!({ "expression": expr, "returnByValue": true }),
-            &ctx.cancel,
-        )
-        .await?;
-        let status = res
-            .get("result")
-            .and_then(|r| r.get("value"))
-            .and_then(Value::as_str)
-            .unwrap_or("UNKNOWN");
+        let value = self.0.evaluate(&expr, &ctx.cancel).await?;
+        let status = value.as_str().unwrap_or("UNKNOWN");
         Ok(ToolOutput {
             content: format!("browser_type `{sel}` -> {status}"),
-            is_error: status == "NOT_FOUND",
+            is_error: status != "TYPED",
             metadata: None,
         })
     }
 }
 
-struct BrowserConsoleTool;
+struct BrowserConsoleTool(BrowserBackend);
 
 #[async_trait]
 impl Tool for BrowserConsoleTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser_console".to_string(),
-            description: "Inspect browser document state, performance errors, or evaluate a \
-                          read-only JavaScript diagnostic expression."
-                .to_string(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "expression": { "type": "string", "description": "Optional JS expression to evaluate (defaults to page diagnostics)." },
-                    "cdp_url": { "type": "string" }
-                },
-                "additionalProperties": false
-            }),
+            description: "Read built-in page diagnostics (URL, title, readiness, link/form counts). Does not execute caller-supplied JavaScript.".to_string(),
+            parameters_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
         }
     }
 
     async fn prepare(
         &self,
-        _input: &Value,
+        input: &Value,
         _ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
+        validate_browser_input(input)?;
         Ok(ToolPreparation::Ready)
     }
 
@@ -662,39 +821,23 @@ impl Tool for BrowserConsoleTool {
         _preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let expr = input
-            .get("expression")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(
-                "JSON.stringify({ url: location.href, title: document.title, readyState: document.readyState, links: document.links.length, forms: document.forms.length })",
-            );
-        let ws = active_page_ws(&input).await?;
-        let res = send_cdp_command(
-            &ws,
-            "Runtime.evaluate",
-            json!({ "expression": expr, "returnByValue": true }),
+        validate_browser_input(&input)?;
+        let value = self.0.evaluate(
+            "JSON.stringify({ url: location.href, title: document.title, readyState: document.readyState, links: document.links.length, forms: document.forms.length })",
             &ctx.cancel,
-        )
-        .await?;
-        let rendered = res
-            .get("result")
-            .and_then(|r| r.get("value"))
-            .map(|v| match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            })
-            .unwrap_or_else(|| res.to_string());
+        ).await?;
+        let rendered = value
+            .as_str()
+            .ok_or_else(|| invalid("Browser diagnostics were not text"))?;
         Ok(ToolOutput {
-            content: rendered,
+            content: rendered.to_owned(),
             is_error: false,
             metadata: None,
         })
     }
 }
 
-struct BrowserScreenshotTool;
+struct BrowserScreenshotTool(BrowserBackend);
 
 #[async_trait]
 impl Tool for BrowserScreenshotTool {
@@ -707,8 +850,7 @@ impl Tool for BrowserScreenshotTool {
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
-                    "full_page": { "type": "boolean" },
-                    "cdp_url": { "type": "string" }
+                    "full_page": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }),
@@ -717,9 +859,10 @@ impl Tool for BrowserScreenshotTool {
 
     async fn prepare(
         &self,
-        _input: &Value,
+        input: &Value,
         _ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
+        validate_browser_input(input)?;
         Ok(ToolPreparation::Ready)
     }
 
@@ -729,27 +872,39 @@ impl Tool for BrowserScreenshotTool {
         _preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
+        validate_browser_input(&input)?;
         let full_page = input
             .get("full_page")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let ws = active_page_ws(&input).await?;
-        let res = send_cdp_command(
-            &ws,
-            "Page.captureScreenshot",
-            json!({ "format": "png", "captureBeyondViewport": full_page }),
-            &ctx.cancel,
-        )
-        .await?;
+        let mut params = json!({ "format": "png" });
+        if full_page {
+            let metrics = self
+                .0
+                .command("Page.getLayoutMetrics", json!({}), &ctx.cancel)
+                .await?;
+            params["captureBeyondViewport"] = Value::Bool(true);
+            params["clip"] = screenshot_clip(&metrics)?;
+        }
+        let res = self
+            .0
+            .command("Page.captureScreenshot", params, &ctx.cancel)
+            .await?;
         let b64 = res.get("data").and_then(Value::as_str).ok_or_else(|| {
             ToolError::InvalidInput("CDP returned no screenshot data".to_string())
         })?;
+        if b64.len() > 32 * 1024 * 1024 {
+            return Err(invalid("Browser screenshot exceeds the 24 MiB size limit"));
+        }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| ToolError::InvalidInput(format!("invalid base64 png: {e}")))?;
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(invalid("Browser screenshot is not a PNG"));
+        }
         let ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
+            .map_or(0, |d| d.as_nanos());
         let rel = format!("{BROWSER_SHOTS_SUBDIR}/page-{ms}.png");
         let target = ctx.workspace.resolve_for_write(&rel)?;
         if let Some(parent) = target.parent() {
@@ -766,6 +921,40 @@ impl Tool for BrowserScreenshotTool {
             metadata: Some(json!({ "path": display, "bytes": bytes.len() })),
         })
     }
+}
+
+fn screenshot_clip(metrics: &Value) -> Result<Value, ToolError> {
+    let size = metrics
+        .get("cssContentSize")
+        .or_else(|| metrics.get("contentSize"))
+        .ok_or_else(|| invalid("Browser did not return full-page dimensions"))?;
+    let width = size
+        .get("width")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .ceil();
+    let height = size
+        .get("height")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .ceil();
+    if width <= 0.0
+        || height <= 0.0
+        || width > 16_384.0
+        || height > 16_384.0
+        || width * height > 16_000_000.0
+    {
+        return Err(invalid(
+            "Page exceeds the full-page screenshot size limit; capture the viewport instead",
+        ));
+    }
+    Ok(json!({
+        "x": size.get("x").and_then(Value::as_f64).unwrap_or(0.0).max(0.0),
+        "y": size.get("y").and_then(Value::as_f64).unwrap_or(0.0).max(0.0),
+        "width": width,
+        "height": height,
+        "scale": 1.0,
+    }))
 }
 
 #[cfg(test)]
@@ -802,6 +991,203 @@ mod tests {
             },
         ];
         assert_eq!(pick_page_target(&targets).unwrap().id, "p1");
+    }
+
+    fn fixture_context(root: &std::path::Path) -> ToolContext {
+        ToolContext {
+            call_id: "browser-fixture".into(),
+            workspace: quench_tools::WorkspaceRoot::new(root).unwrap(),
+            cancel: CancellationToken::new(),
+            output_tx: None,
+        }
+    }
+
+    #[test]
+    fn external_is_opt_in_loopback_and_requires_an_unambiguous_page() {
+        let (requests, _listener) = mpsc::unbounded_channel();
+        assert!(matches!(
+            configured_browser_backend(requests.clone(), None),
+            BrowserBackend::Embedded(_)
+        ));
+        assert!(matches!(
+            configured_browser_backend(requests.clone(), Some(" ")),
+            BrowserBackend::Embedded(_)
+        ));
+        assert!(matches!(
+            configured_browser_backend(requests, Some(" http://127.0.0.1:9123 ")),
+            BrowserBackend::External(address) if address == "http://127.0.0.1:9123"
+        ));
+        for valid in [
+            "http://127.0.0.1:9123",
+            "http://localhost:8080",
+            "http://[::1]:2222",
+        ] {
+            assert!(external_cdp_url(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "https://127.0.0.1:9123",
+            "http://127.0.0.1:9123/arbitrary",
+            "http://x.test:9123",
+            "http://user:pass@127.0.0.1:9123",
+            "http://192.168.0.1:9123",
+        ] {
+            assert!(external_cdp_url(invalid).is_err(), "{invalid}");
+        }
+        let page = CdpTarget {
+            id: "a".into(),
+            kind: "page".into(),
+            title: String::new(),
+            url: String::new(),
+            ws_url: "ws://127.0.0.1:9123/page".into(),
+        };
+        assert!(pick_page_target(&[page.clone(), page]).is_none());
+    }
+
+    #[tokio::test]
+    async fn native_default_uses_channel_and_reports_completed_redirect() {
+        let workspace = tempfile::tempdir().unwrap();
+        let ctx = fixture_context(workspace.path());
+        let (requests, mut host) = mpsc::unbounded_channel();
+        let tool = BrowserNavigateTool(configured_browser_backend(requests, None));
+        let input = json!({"url": "http://127.0.0.1:21001/start"});
+        let pending = tool.prepare(&input, &ctx).await.unwrap();
+        assert!(matches!(
+            pending,
+            ToolPreparation::NeedsExecutionApproval { .. }
+        ));
+        assert!(
+            host.try_recv().is_err(),
+            "prepare must not start navigation"
+        );
+        let respond = async {
+            let request = host.recv().await.unwrap();
+            assert_eq!(request.method, "Page.navigate");
+            assert_eq!(request.params["url"], "http://127.0.0.1:21001/start");
+            request
+                .reply
+                .send(Ok(json!({"url":"http://127.0.0.1:21001/final"})))
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(tool.execute(input, pending, &ctx), respond);
+        assert_eq!(
+            result.unwrap().content,
+            "Navigated browser to http://127.0.0.1:21001/final."
+        );
+    }
+
+    #[tokio::test]
+    async fn tools_cannot_select_a_browser_or_supply_console_code() {
+        let workspace = tempfile::tempdir().unwrap();
+        let ctx = fixture_context(workspace.path());
+        let (requests, mut host) = mpsc::unbounded_channel();
+        for tool in tools_for(BrowserBackend::Embedded(requests)) {
+            assert!(
+                tool.spec().parameters_schema["properties"]
+                    .get("cdp_url")
+                    .is_none()
+            );
+            let forbidden_input = json!({"cdp_url":"http://127.0.0.1:9222"});
+            assert!(tool.prepare(&forbidden_input, &ctx).await.is_err());
+            if tool.spec().name == "browser_console" {
+                assert!(
+                    tool.spec().parameters_schema["properties"]
+                        .get("expression")
+                        .is_none()
+                );
+                let forbidden_input = json!({"expression":"document.body.remove()"});
+                assert!(tool.prepare(&forbidden_input, &ctx).await.is_err());
+                assert!(
+                    tool.execute(forbidden_input, ToolPreparation::Ready, &ctx)
+                        .await
+                        .is_err()
+                );
+            }
+        }
+        assert!(host.try_recv().is_err());
+        for url in [
+            "about:blank",
+            "file:///tmp/a",
+            "http://user:pass@localhost/",
+        ] {
+            assert!(navigation_url(&json!({"url":url})).is_err(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn click_is_prepared_against_a_page_and_fails_when_that_page_changes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let ctx = fixture_context(workspace.path());
+        let (requests, mut host) = mpsc::unbounded_channel();
+        let tool = BrowserClickTool(BrowserBackend::Embedded(requests));
+        let input = json!({"selector": "#fixture"});
+        let harness = async {
+            let probe = host.recv().await.unwrap();
+            assert_eq!(probe.method, "Runtime.evaluate");
+            assert_eq!(probe.params["expression"], PAGE_IDENTITY);
+            probe
+                .reply
+                .send(Ok(
+                    json!({"result":{"value":"http://127.0.0.1:21001/before"}}),
+                ))
+                .unwrap();
+            let action = host.recv().await.unwrap();
+            assert_eq!(action.method, "Runtime.evaluate");
+            let expression = action.params["expression"].as_str().unwrap();
+            assert!(expression.contains("http://127.0.0.1:21001/before"));
+            assert!(
+                expression.find("PAGE_CHANGED").unwrap() < expression.find(".click()").unwrap()
+            );
+            action
+                .reply
+                .send(Ok(json!({"result":{"value":"PAGE_CHANGED"}})))
+                .unwrap();
+        };
+        let client = async {
+            let prepared = tool.prepare(&input, &ctx).await.unwrap();
+            assert!(
+                matches!(&prepared, ToolPreparation::NeedsExecutionApproval { summary, .. } if summary.contains("/before"))
+            );
+            let outcome = tool.execute(input, prepared, &ctx).await.unwrap();
+            assert!(outcome.is_error);
+            assert!(outcome.content.contains("PAGE_CHANGED"));
+        };
+        tokio::join!(client, harness);
+    }
+
+    #[tokio::test]
+    async fn closed_or_canceled_native_backend_never_falls_back_to_external() {
+        let (requests, mut host) = mpsc::unbounded_channel();
+        let backend = BrowserBackend::Embedded(requests);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            backend.command("Page.navigate", json!({}), &cancel).await,
+            Err(ToolError::Cancelled)
+        ));
+        assert!(
+            host.try_recv().is_err(),
+            "a canceled call must not reach the host"
+        );
+        drop(host);
+        let error = backend
+            .command("Page.navigate", json!({}), &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Quench Browser is unavailable"));
+    }
+
+    #[test]
+    fn full_page_screenshot_dimensions_are_bounded() {
+        let clip =
+            screenshot_clip(&json!({"cssContentSize":{"x":0,"y":0,"width":300,"height":511.5}}))
+                .unwrap();
+        assert_eq!(clip["height"].as_f64(), Some(512.0));
+        for value in [
+            json!({}),
+            json!({"cssContentSize":{"width":4000,"height":5000}}),
+        ] {
+            assert!(screenshot_clip(&value).is_err());
+        }
     }
 
     #[tokio::test]
