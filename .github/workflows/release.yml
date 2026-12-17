@@ -7,362 +7,164 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: "Optional version tag for dry-run packaging (e.g. v0.4.0-rc1; does not publish a GitHub Release)"
-        required: false
+        description: "Optional tag for dry-run asset names (never publishes)"
         default: ""
+        type: string
+      include_macos:
+        description: "Also build macOS in the dry run"
+        type: boolean
+        default: true
 
 permissions:
-  contents: write
+  contents: read
 
-env:
-  CARGO_TERM_COLOR: always
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: build / ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: windows-x86_64
-            rust_target: x86_64-pc-windows-msvc
-            arch: x86_64
-            inno_arch: x64compatible
-            wix_arch: x64
-          - os: windows-11-arm
-            target: windows-arm64
-            rust_target: aarch64-pc-windows-msvc
-            arch: arm64
-            inno_arch: arm64
-            wix_arch: arm64
-          - os: ubuntu-24.04
-            target: linux-x86_64
-            rust_target: x86_64-unknown-linux-gnu
-            arch: x86_64
-            deb_arch: amd64
-            rpm_arch: x86_64
-          - os: ubuntu-24.04-arm
-            target: linux-arm64
-            rust_target: aarch64-unknown-linux-gnu
-            arch: arm64
-            deb_arch: arm64
-            rpm_arch: aarch64
-          # macOS builds ship unsigned and unnotarized so Apple Silicon users do not have to
-          # build from source (the retired macos-13 Intel runner was removed because it queues
-          # indefinitely on GitHub Actions).
-          - os: macos-latest
-            target: macos-arm64
-            rust_target: aarch64-apple-darwin
-            arch: arm64
+  core:
+    name: Windows and Linux
+    uses: ./.github/workflows/release-build.yml
+    with:
+      version_tag: ${{ inputs.version_tag || '' }}
+      targets: >-
+        {"include":[
+          {"os":"windows-latest","target":"windows-x86_64","rust_target":"x86_64-pc-windows-msvc","arch":"x86_64","inno_arch":"x64compatible","wix_arch":"x64"},
+          {"os":"windows-11-arm","target":"windows-arm64","rust_target":"aarch64-pc-windows-msvc","arch":"arm64","inno_arch":"arm64","wix_arch":"arm64"},
+          {"os":"ubuntu-24.04","target":"linux-x86_64","rust_target":"x86_64-unknown-linux-gnu","deb_arch":"amd64","rpm_arch":"x86_64"},
+          {"os":"ubuntu-24.04-arm","target":"linux-arm64","rust_target":"aarch64-unknown-linux-gnu","deb_arch":"arm64","rpm_arch":"aarch64"}
+        ]}
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+  macos:
+    name: Optional macOS
+    if: github.event_name == 'push' || inputs.include_macos
+    uses: ./.github/workflows/release-build.yml
+    with:
+      version_tag: ${{ inputs.version_tag || '' }}
+      targets: >-
+        {"include":[{"os":"macos-latest","target":"macos-arm64","rust_target":"aarch64-apple-darwin"}]}
 
-      - name: Resolve release tag and numeric version
-        id: meta
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.version_tag }}" ]]; then
-            TAG="${{ inputs.version_tag }}"
-          else
-            PKG_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -n 1)"
-            TAG="v${PKG_VER}-dev"
-          fi
-          TAG="$(printf '%s' "${TAG}" | tr -d '\r')"
-          CLEAN_VER="${TAG#v}"
-          NUMERIC_VER="${CLEAN_VER%%-*}"
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "version=${CLEAN_VER}" >> "${GITHUB_OUTPUT}"
-          echo "numeric_version=${NUMERIC_VER}" >> "${GITHUB_OUTPUT}"
-          echo "Resolved tag=${TAG}, version=${CLEAN_VER}, numeric_version=${NUMERIC_VER}"
-
-      - name: Install Linux GPUI system libraries and packagers
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libxcb1-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxcb-render0-dev \
-            libfontconfig1-dev \
-            libwayland-dev \
-            libvulkan-dev \
-            libasound2-dev \
-            libssl-dev \
-            libclang-dev \
-            dpkg-dev \
-            rpm
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_target }}
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
-
-      - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.rust_target }} -p quench-cli -p quench-ui
-
-      - name: Package Windows archive and installers (.zip, .exe, .msi)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $numVer = "${{ steps.meta.outputs.numeric_version }}"
-          $target = "${{ matrix.target }}"
-          $rustTarget = "${{ matrix.rust_target }}"
-
-          $dist = Join-Path $PWD "dist"
-          $stage = Join-Path $dist "stage"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-
-          Copy-Item "target\$rustTarget\release\quench.exe" "$stage\"
-          Copy-Item "target\$rustTarget\release\quench-ui.exe" "$stage\"
-          Copy-Item "README.md" "$stage\"
-          Copy-Item "README.zh-CN.md" "$stage\"
-          Copy-Item "CHANGELOG.md" "$stage\"
-          Copy-Item "LICENSE" "$stage\"
-
-          # 1. Portable .zip archive
-          $zipPath = Join-Path $dist "quench-$tag-$target.zip"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
-
-          # 2. Inno Setup 6 interactive installer (.exe)
-          $isccCandidates = @(
-            (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
-            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-            "C:\Program Files\Inno Setup 6\ISCC.exe"
-          ) | Where-Object { $_ -and (Test-Path $_) }
-          if (-not $isccCandidates) {
-            choco install innosetup -y --no-progress
-            $isccCandidates = @(
-              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-              "C:\Program Files\Inno Setup 6\ISCC.exe"
-            ) | Where-Object { Test-Path $_ }
-          }
-          $iscc = $isccCandidates | Select-Object -First 1
-          if (-not $iscc) {
-            throw "Inno Setup compiler (ISCC.exe) not found."
-          }
-          & $iscc `
-            "/DMyAppVersion=$numVer" `
-            "/DMyAppTag=$tag" `
-            "/DMyAppArch=${{ matrix.inno_arch }}" `
-            "/DMyArchSuffix=${{ matrix.arch }}" `
-            "/DMyStageDir=$stage" `
-            "/DMyOutputDir=$dist" `
-            "packaging\windows\quench.iss"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          # 3. WiX v5 per-machine MSI installer (.msi)
-          $dotnetTools = Join-Path $env:USERPROFILE ".dotnet\tools"
-          if (Test-Path $dotnetTools) {
-            $env:PATH = "$dotnetTools;$env:PATH"
-          }
-          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
-            dotnet tool install --global wix --version 5.*
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $env:PATH = "$dotnetTools;$env:PATH"
-          }
-          $msiPath = Join-Path $dist "quench-$tag-$target.msi"
-          wix build `
-            -arch "${{ matrix.wix_arch }}" `
-            -pdbtype none `
-            -d "Version=$numVer" `
-            -d "StageDir=$stage" `
-            -o "$msiPath" `
-            "packaging\windows\quench.wxs"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          Get-ChildItem $dist -File | Format-Table Name, Length
-
-      - name: Package Linux archive and installers (.tar.gz, .deb, .rpm)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          NUM_VER="${{ steps.meta.outputs.numeric_version }}"
-          TARGET="${{ matrix.target }}"
-          RUST_TARGET="${{ matrix.rust_target }}"
-          DEB_ARCH="${{ matrix.deb_arch }}"
-          RPM_ARCH="${{ matrix.rpm_arch }}"
-          BIN_DIR="target/${RUST_TARGET}/release"
-
-          mkdir -p dist/stage
-          cp "${BIN_DIR}/quench" "${BIN_DIR}/quench-ui" README.md README.zh-CN.md CHANGELOG.md LICENSE dist/stage/
-          chmod 0755 dist/stage/quench dist/stage/quench-ui
-
-          # 1. Portable .tar.gz archive
-          tar -czf "dist/quench-${TAG}-${TARGET}.tar.gz" -C dist/stage .
-
-          # 2. Debian / Ubuntu .deb installer
-          DEB_ROOT="dist/deb"
-          rm -rf "${DEB_ROOT}"
-          mkdir -p \
-            "${DEB_ROOT}/DEBIAN" \
-            "${DEB_ROOT}/usr/bin" \
-            "${DEB_ROOT}/usr/share/applications" \
-            "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
-            "${DEB_ROOT}/usr/share/doc/quench"
-
-          install -m 0755 "${BIN_DIR}/quench" "${DEB_ROOT}/usr/bin/quench"
-          install -m 0755 "${BIN_DIR}/quench-ui" "${DEB_ROOT}/usr/bin/quench-ui"
-          install -m 0644 packaging/linux/quench.desktop "${DEB_ROOT}/usr/share/applications/quench.desktop"
-          install -m 0644 packaging/linux/quench.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/quench.svg"
-          install -m 0644 README.md README.zh-CN.md CHANGELOG.md LICENSE "${DEB_ROOT}/usr/share/doc/quench/"
-
-          INSTALLED_KB="$(du -sk "${DEB_ROOT}/usr" | awk '{print $1}')"
-          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
-          Package: quench
-          Version: ${NUM_VER}
-          Section: devel
-          Priority: optional
-          Architecture: ${DEB_ARCH}
-          Installed-Size: ${INSTALLED_KB}
-          Depends: libc6, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libfontconfig1, libwayland-client0, libvulkan1, libasound2t64 | libasound2
-          Maintainer: Quench Contributors <https://github.com/clockclock1/Quench>
-          Homepage: https://github.com/clockclock1/Quench
-          Description: Native Rust desktop coding agent and CLI
-           Quench is a native Rust desktop coding agent with sandboxed tools,
-           human-in-the-loop diff approval, JSONL session persistence, and
-           Git worktree task isolation.
-          EOF
-          chmod 0644 "${DEB_ROOT}/DEBIAN/control"
-          dpkg-deb --root-owner-group --build "${DEB_ROOT}" "dist/quench-${TAG}-${TARGET}.deb"
-
-          # 3. Fedora / RHEL / openSUSE .rpm installer
-          RPM_TOP="${PWD}/dist/rpmbuild"
-          rm -rf "${RPM_TOP}"
-          mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-          cat > "${RPM_TOP}/SPECS/quench.spec" <<EOF
-          %global debug_package %{nil}
-          Name:           quench
-          Version:        ${NUM_VER}
-          Release:        1
-          Summary:        Native Rust desktop coding agent and CLI
-          License:        Apache-2.0
-          URL:            https://github.com/clockclock1/Quench
-          BuildArch:      ${RPM_ARCH}
-          AutoReqProv:    no
-
-          %description
-          Quench is a native Rust desktop coding agent with sandboxed tools,
-          human-in-the-loop diff approval, JSONL session persistence, and
-          Git worktree task isolation.
-
-          %install
-          mkdir -p %{buildroot}/usr/bin
-          mkdir -p %{buildroot}/usr/share/applications
-          mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps
-          mkdir -p %{buildroot}/usr/share/doc/quench
-          install -m 0755 "${PWD}/${BIN_DIR}/quench" %{buildroot}/usr/bin/quench
-          install -m 0755 "${PWD}/${BIN_DIR}/quench-ui" %{buildroot}/usr/bin/quench-ui
-          install -m 0644 "${PWD}/packaging/linux/quench.desktop" %{buildroot}/usr/share/applications/quench.desktop
-          install -m 0644 "${PWD}/packaging/linux/quench.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/quench.svg
-          install -m 0644 "${PWD}/README.md" "${PWD}/README.zh-CN.md" "${PWD}/CHANGELOG.md" "${PWD}/LICENSE" %{buildroot}/usr/share/doc/quench/
-
-          %files
-          /usr/bin/quench
-          /usr/bin/quench-ui
-          /usr/share/applications/quench.desktop
-          /usr/share/icons/hicolor/scalable/apps/quench.svg
-          /usr/share/doc/quench/README.md
-          /usr/share/doc/quench/README.zh-CN.md
-          /usr/share/doc/quench/CHANGELOG.md
-          /usr/share/doc/quench/LICENSE
-          EOF
-          rpmbuild --define "_topdir ${RPM_TOP}" --target "${RPM_ARCH}" -bb "${RPM_TOP}/SPECS/quench.spec"
-          RPM_OUT="$(find "${RPM_TOP}/RPMS" -name "*.rpm" | head -n 1)"
-          cp "${RPM_OUT}" "dist/quench-${TAG}-${TARGET}.rpm"
-
-          ls -lh dist/quench-*
-
-      - name: Package macOS archive and .dmg installer
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          NUM_VER="${{ steps.meta.outputs.numeric_version }}"
-          TARGET="${{ matrix.target }}"
-          BIN_DIR="target/${{ matrix.rust_target }}/release"
-
-          mkdir -p dist/stage
-          cp "${BIN_DIR}/quench" "${BIN_DIR}/quench-ui" README.md README.zh-CN.md CHANGELOG.md LICENSE dist/stage/
-          chmod 0755 dist/stage/quench dist/stage/quench-ui
-
-          # 1. Portable .tar.gz archive (unsigned and unnotarized)
-          tar -czf "dist/quench-${TAG}-${TARGET}.tar.gz" -C dist/stage .
-
-          # 2. macOS .app bundle packaged inside a compressed .dmg
-          DMG_STAGE="dist/dmg-stage"
-          APP_DIR="${DMG_STAGE}/Quench.app"
-          rm -rf "${DMG_STAGE}"
-          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
-          cp "${BIN_DIR}/quench-ui" "${APP_DIR}/Contents/MacOS/quench-ui"
-          cp "${BIN_DIR}/quench" "${APP_DIR}/Contents/MacOS/quench"
-          chmod 0755 "${APP_DIR}/Contents/MacOS/quench-ui" "${APP_DIR}/Contents/MacOS/quench"
-          sed "s/__VERSION__/${NUM_VER}/g" packaging/macos/Info.plist.template > "${APP_DIR}/Contents/Info.plist"
-          cp README.md README.zh-CN.md CHANGELOG.md LICENSE "${APP_DIR}/Contents/Resources/"
-          ln -s /Applications "${DMG_STAGE}/Applications"
-
-          hdiutil create \
-            -volname "Quench ${TAG}" \
-            -srcfolder "${DMG_STAGE}" \
-            -ov \
-            -format UDZO \
-            "dist/quench-${TAG}-${TARGET}.dmg"
-
-          ls -lh dist/quench-*
-
-      - name: Upload packaged release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-${{ matrix.target }}
-          path: dist/quench-*
-          if-no-files-found: error
-
-  release:
-    name: Publish GitHub Release
-    needs: build
+  publish_core:
+    name: Publish Windows and Linux
+    needs: core
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.manifest.outputs.tag }}
     steps:
-      - name: Download release artifacts
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download Windows and Linux bundles
         uses: actions/download-artifact@v4
         with:
+          pattern: release-{windows,linux}-*
           path: artifacts
           merge-multiple: true
-
-      - name: Generate release checksums
+      - name: Verify complete bundles and compute checksums
+        id: manifest
+        env:
+          INPUT_TAG: ${{ inputs.version_tag }}
         run: |
-          cd artifacts
-          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Upload combined checksums bundle (dry-run inspection)
-        if: "!startsWith(github.ref, 'refs/tags/v')"
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            tag="$GITHUB_REF_NAME"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          else
+            version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+            tag="v$version-dev"
+          fi
+          python3 -B -m unittest discover -s packaging -p test_prepare_release_assets.py
+          missing="$(python3 packaging/prepare_release_assets.py core "$tag" artifacts)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ -n "$missing" ]]; then
+            printf 'Missing Windows/Linux targets: %s\n' "$missing" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          {
+            echo "Build artifacts from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+            echo
+            if [[ -n "$missing" ]]; then
+              printf 'Unavailable Windows/Linux targets: %s.\n\n' "$missing"
+            fi
+            echo "macOS ARM64 packages are built separately and added here when available."
+          } > packaging-notes.md
+      - name: Save validated Windows and Linux manifest
         uses: actions/upload-artifact@v4
         with:
-          name: release-dry-run-all
+          name: release-core-manifest
+          path: artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          overwrite: true
+      - name: Save Windows and Linux packages for dry-run inspection
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run-core
           path: artifacts/*
           if-no-files-found: error
+          overwrite: true
+      - name: Publish Windows and Linux without waiting for macOS
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Keep failed uploads out of the public release.
+          gh release create "$TAG" artifacts/* --verify-tag --draft --generate-notes --notes-file packaging-notes.md
+          gh release edit "$TAG" --draft=false
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  publish_macos:
+    name: Add macOS to the same release
+    needs: [macos, publish_core]
+    if: ${{ !cancelled() && needs.macos.result == 'success' && needs.publish_core.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.publish_core.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
         with:
-          files: artifacts/*
-          generate_release_notes: true
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: macos
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-core-manifest
+          path: core
+      - name: Verify macOS bundle and merge checksums
+        run: python3 packaging/prepare_release_assets.py mac "$TAG" macos --base core/SHA256SUMS.txt
+      - name: Save macOS packages for dry-run inspection
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run-macos
+          path: macos/*
+          if-no-files-found: error
+          overwrite: true
+      - name: Upload macOS and refresh the shared checksum manifest
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")"
+          for file in macos/quench-*; do
+            name="$(basename "$file")"
+            actual="sha256:$(sha256sum "$file" | cut -d ' ' -f 1)"
+            existing="$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<<"$release_json")"
+            if [[ -z "$existing" ]]; then
+              gh release upload "$TAG" "$file"
+            elif [[ "$existing" != "$actual" ]]; then
+              echo "Refusing to replace published package: $name" >&2
+              exit 1
+            fi
+          done
+          gh release upload "$TAG" macos/SHA256SUMS.txt --clobber
