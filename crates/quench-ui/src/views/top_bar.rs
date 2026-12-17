@@ -23,8 +23,15 @@ use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::state::AppState;
 use crate::theme::{
-    ITEM_RADIUS, PILL_RADIUS, SIDEBAR_PX, TEXT_SMALL_PX, TEXT_UI_PX, TOP_BAR_HEIGHT, ThemeTokens,
+    ITEM_RADIUS, PILL_RADIUS, TEXT_SMALL_PX, TEXT_UI_PX, TOP_BAR_HEIGHT, ThemeTokens,
 };
+
+const BRAND_LANE_WIDTH: f32 = 118.;
+const BRANCH_PILL_WIDTH: f32 = 140.;
+
+fn brand_lane_width(sidebar_width: f32) -> f32 {
+    sidebar_width.max(BRAND_LANE_WIDTH)
+}
 
 /// Localized label of a runtime state.
 pub fn state_label(locale: Locale, state: AgentState) -> &'static str {
@@ -158,15 +165,11 @@ pub fn render(
     on_open_plans: impl Fn(&mut Window, &mut App) + 'static,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let left_reserved = if sidebar_collapsed {
-        118.0
-    } else {
-        sidebar_width
-    };
+    let left_reserved = brand_lane_width(sidebar_width);
     let branch_reserved = if worktree_branch.is_some() {
-        140.0
+        BRANCH_PILL_WIDTH
     } else {
-        0.0
+        0.
     };
     // Right action buttons (~108px) + native Windows controls (~148px) + padding (~32px).
     let title_budget = (viewport_width - left_reserved - branch_reserved - 288.0).clamp(0.0, 460.0);
@@ -201,30 +204,30 @@ pub fn render(
                 ),
         );
 
-    let left_header = if sidebar_collapsed {
-        div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .h_full()
-            .pl(px(12.0))
-            .pr(px(6.0))
-            .child(brand_group)
-    } else {
-        div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .w(px(sidebar_width))
-            .h_full()
-            .px(px(SIDEBAR_PX + 2.0))
-            .bg(tokens.sidebar)
-            .border_r_1()
-            .border_color(tokens.border_subtle)
-            .child(brand_group)
-    };
+    // Keep one brand/button subtree and a fixed minimum lane throughout the
+    // transition. The toggle stays under the pointer during a rapid second click.
+    let show_sidebar_seam = !sidebar_collapsed && sidebar_width >= BRAND_LANE_WIDTH;
+    let left_header = div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w(px(left_reserved))
+        .h_full()
+        .pl(px(12.0))
+        .pr(px(6.0))
+        .bg(if show_sidebar_seam {
+            tokens.sidebar
+        } else {
+            tokens.canvas
+        })
+        .border_r_1()
+        .border_color(if show_sidebar_seam {
+            tokens.border_subtle
+        } else {
+            tokens.canvas
+        })
+        .child(brand_group);
 
     let center_cluster = div()
         .flex()
@@ -253,6 +256,7 @@ pub fn render(
         .children(worktree_branch.map(|branch| {
             let label = worktree_pill_label(branch, worktree_diff_counts);
             let hover_bg = tokens.tile_hover;
+            let tooltip_label = label.clone();
             div()
                 .id("open-worktree-panel")
                 .flex_none()
@@ -260,16 +264,26 @@ pub fn render(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
+                .max_w(px(BRANCH_PILL_WIDTH))
+                .overflow_hidden()
                 .h(px(24.0))
                 .px(px(10.0))
                 .rounded(px(PILL_RADIUS))
                 .bg(tokens.tile)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tooltip_label.clone())
+                        .build(window, cx)
+                })
                 .on_click(move |_, window, cx| on_open_worktree(window, cx))
                 .child(Icons::branch(12.0, tokens.text_secondary))
                 .child(
                     Label::new(SharedString::from(label))
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_primary),
                 )
@@ -440,6 +454,14 @@ mod tests {
             Some("Fix parser")
         );
         assert_eq!(display_session_title("New chat", true), Some("New chat"));
+    }
+
+    #[test]
+    fn sidebar_animation_never_shrinks_the_brand_lane_below_its_toggle() {
+        for width in [0., 8., 80., BRAND_LANE_WIDTH] {
+            assert_eq!(brand_lane_width(width), BRAND_LANE_WIDTH);
+        }
+        assert_eq!(brand_lane_width(274.), 274.);
     }
 
     #[test]

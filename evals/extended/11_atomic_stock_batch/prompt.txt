@@ -1,0 +1,9 @@
+Fix this small Rust inventory library. Keep the public API in src/lib.rs unchanged and use only std.
+A Batch contains an ordered slice of Adjustment values. Apply each adjustment against balances
+produced by preceding adjustments in the same batch, including repeated SKU entries. Committing
+the whole batch must be atomic: if any adjustment fails, return its BatchError with the zero-based
+input index and leave every stock entry exactly as it was, including new SKUs.
+Unknown SKUs start at quantity zero. Increment must reject u32 overflow; decrement must reject
+underflow. An adjustment of zero units must not create a new entry. An empty batch succeeds without
+changes. A previously known SKU that reaches zero must remain known. Keep unaffected SKUs and
+existing tests intact. Run cargo test --offline to confirm the result.

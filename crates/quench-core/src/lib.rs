@@ -102,7 +102,8 @@ pub use marketplace::{
     uninstall_plugin,
 };
 pub use mcp::{
-    McpToolSet, parse_server_configs, register_mcp_tools, registry_with_mcp, render_server_configs,
+    McpOAuthGrant, McpOAuthLogin, McpToolSet, parse_server_configs, register_mcp_tools,
+    registry_with_mcp, render_server_configs,
 };
 pub use media::{
     DEFAULT_IMAGE_GEN_MODEL, DEFAULT_IMAGE_GEN_SIZE, GenerateImageTool, GeneratedImage,
@@ -144,8 +145,9 @@ pub use quench_tools::{
     PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME, SkillTool, TodoItem, TodoStatus,
     ToolRegistry, WebSearchBackend, WorkspacePreview, WorkspaceRoot, build_mcp_oauth_authorize_url,
     builtin_registry, builtin_tool_names, computer_tools, default_plugins_dir,
-    delete_workspace_skill, derive_pkce_s256, discover_mcp_oauth_metadata, parse_ask_questions,
-    read_skill_document, render_todo_list, save_workspace_skill,
+    delete_workspace_skill, derive_pkce_s256, discover_mcp_oauth_metadata, edit_workspace_skill,
+    load_workspace_skill, parse_ask_questions, read_skill_document, render_todo_list,
+    save_workspace_skill,
 };
 pub use remote::{
     REMOTE_CMD_TIMEOUT, REMOTE_READ_MAX_BYTES, RemoteCommandOutput, RemoteDirEntry, RemoteHost,

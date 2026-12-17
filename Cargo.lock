@@ -5227,8 +5227,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quench-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "quench-core",
@@ -5242,7 +5248,7 @@ dependencies = [
 
 [[package]]
 name = "quench-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5251,6 +5257,7 @@ dependencies = [
  "futures-util",
  "hex",
  "httpdate",
+ "qrcode",
  "quench-tools",
  "reqwest",
  "serde",
@@ -5266,7 +5273,7 @@ dependencies = [
 
 [[package]]
 name = "quench-eval"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5283,11 +5290,12 @@ dependencies = [
 
 [[package]]
 name = "quench-tools"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "directories",
  "dunce",
+ "getrandom 0.3.4",
  "hex",
  "ignore",
  "libc",
@@ -5306,7 +5314,7 @@ dependencies = [
 
 [[package]]
 name = "quench-ui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

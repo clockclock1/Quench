@@ -296,6 +296,7 @@ pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Clone)]
 pub struct OpenAiCompatibleProvider {
     client: reqwest::Client,
+    config_error: Option<String>,
     chat_url: String,
     api_key: String,
     retry: RetryPolicy,
@@ -333,6 +334,7 @@ impl OpenAiCompatibleProvider {
             api_key: api_key.into(),
             retry: RetryPolicy::default(),
             headers: Vec::new(),
+            config_error: None,
         })
     }
 
@@ -341,7 +343,7 @@ impl OpenAiCompatibleProvider {
         mut self,
         proxy: &crate::config::NetworkProxyConfig,
     ) -> Result<Self, LlmError> {
-        if proxy.enabled && !proxy.url.trim().is_empty() {
+        if proxy.direct || proxy.enabled {
             self.client = crate::llm::build_http_client(Some(proxy), None)?;
         }
         Ok(self)
@@ -457,6 +459,9 @@ impl From<&crate::config::AgentConfig> for OpenAiCompatibleProvider {
                 api_key: config.api_key.clone(),
                 retry: RetryPolicy::default(),
                 headers: config.headers.clone(),
+                config_error: Some(
+                    "HTTP client configuration failed; check the network/proxy settings".into(),
+                ),
             })
     }
 }
@@ -590,6 +595,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
         cancel: CancellationToken,
         sink: mpsc::UnboundedSender<LlmStreamEvent>,
     ) -> Result<(), LlmError> {
+        if let Some(message) = &self.config_error {
+            return Err(LlmError::Config(message.clone()));
+        }
         if self.api_key.trim().is_empty() && !is_local_endpoint(&self.chat_url) {
             return Err(LlmError::Config(
                 "QUENCH_API_KEY is not set; export it before starting Quench".into(),

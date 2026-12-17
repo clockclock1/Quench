@@ -71,6 +71,7 @@ pub fn row_actions_visible(active: bool, hovered: bool, renaming: bool) -> bool 
 /// Callback invoked by sidebar actions that need no session id.
 pub type SidebarCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type ProjectCallback = Rc<dyn Fn(PathBuf, Option<PathBuf>, &mut App)>;
+type LoadMoreCallback = Rc<dyn Fn(PathBuf, &mut App)>;
 
 /// Callback invoked by sidebar rows targeting a specific session.
 pub type SessionCallback = Rc<dyn Fn(SessionId, &mut Window, &mut App)>;
@@ -87,6 +88,7 @@ pub type OrphanCleanCallback = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
 /// Callbacks the sidebar reports user intents through.
 #[derive(Clone)]
 pub struct SidebarActions {
+    pub(crate) load_more: LoadMoreCallback,
     /// `+ New chat` — create a session in the primary workspace.
     pub create_normal: SidebarCallback,
     /// Fold a group or move the dragged project to this slot.
@@ -129,25 +131,38 @@ pub struct SidebarActions {
     pub clean_orphan: OrphanCleanCallback,
 }
 
-fn status_dot(status: SidebarStatus, tokens: &ThemeTokens) -> Option<impl IntoElement> {
+fn relative_session_time(locale: Locale, now_ms: u64, then_ms: u64) -> String {
+    let elapsed_minutes = now_ms.saturating_sub(then_ms) / 60_000;
+    let (amount, units) = match elapsed_minutes {
+        0..=59 => (elapsed_minutes, ["m", "分钟", "分鐘"]),
+        60..=1439 => (elapsed_minutes / 60, ["h", "小时", "小時"]),
+        _ => (elapsed_minutes / 1440, ["d", "天", "天"]),
+    };
+    let unit = match locale {
+        Locale::ZhCn => units[1],
+        Locale::ZhTw => units[2],
+        _ => units[0],
+    };
+    format!("{amount}{unit}")
+}
+
+fn status_dot(status: SidebarStatus, tokens: &ThemeTokens) -> impl IntoElement {
     let color = sidebar_status_color(status, tokens);
     let dot_color = match status {
         SidebarStatus::Idle => color.opacity(0.42),
         _ => color,
     };
     let dot = div().flex_none().size(px(6.0)).rounded_full().bg(dot_color);
-    Some(match status {
-        SidebarStatus::Running => dot
-            .with_animation("session-pulse", crate::motion::pulse(), |el, p| {
-                el.opacity(p)
-            })
-            .into_any_element(),
+    // The active conversation already conveys progress with motion. Keep rail
+    // status readable without requesting animation frames for every busy session.
+    match status {
         SidebarStatus::AwaitingApproval => Icons::alert(12., color).into_any_element(),
         SidebarStatus::Error => Icons::close(12., color).into_any_element(),
         _ => dot.into_any_element(),
-    })
+    }
 }
-fn section_header(label: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
+fn section_header(label: impl Into<SharedString>, tokens: &ThemeTokens) -> impl IntoElement {
+    let label = label.into();
     div()
         .flex()
         .flex_none()
@@ -158,7 +173,7 @@ fn section_header(label: &'static str, tokens: &ThemeTokens) -> impl IntoElement
         .pt(px(10.0))
         .pb(px(2.0))
         .child(
-            Label::new(label)
+            Label::new(label.clone())
                 .id(SharedString::from(format!("sidebar-sec-{label}")))
                 .text_size(px(TEXT_MICRO_PX))
                 .text_color(tokens.text_muted),
@@ -308,7 +323,29 @@ pub fn render(
             }
         } else {
             if !recents_heading_drawn {
-                list = list.child(section_header(t(locale, TextKey::Recents), tokens));
+                let recent_title = t(locale, TextKey::Recents);
+                let show_badge = workbench
+                    .settings
+                    .sidebar_running_indicators
+                    .unwrap_or(true)
+                    && workbench.settings.sidebar_running_badge.unwrap_or(false);
+                let running = if show_badge {
+                    workbench
+                        .sessions
+                        .iter()
+                        .filter(|meta| {
+                            matches!(workbench.session_status(&meta.id), SidebarStatus::Running)
+                        })
+                        .count()
+                } else {
+                    0
+                };
+                let heading = if running > 0 {
+                    format!("{recent_title} · {running}")
+                } else {
+                    recent_title.to_string()
+                };
+                list = list.child(section_header(heading, tokens));
                 recents_heading_drawn = true;
             }
             let folded = workbench.sidebar_filter.trim().is_empty()
@@ -326,12 +363,34 @@ pub fn render(
         if !group.pinned && groups.len() > 1 {
             group_body = group_body.pl(px(10.0));
         }
-        for meta in &group.sessions {
+        let page_size = workbench.settings.recent_session_page_size();
+        let pages = workbench
+            .sidebar_recent_pages
+            .get(group.workspace)
+            .copied()
+            .unwrap_or(1);
+        let limit = if group.pinned || !workbench.sidebar_filter.trim().is_empty() {
+            group.sessions.len()
+        } else {
+            page_size.saturating_mul(pages)
+        };
+        for (index, meta) in group.sessions.iter().enumerate() {
+            if index >= limit && active.as_ref() != Some(&meta.id) {
+                continue;
+            }
             let row_view = RowView {
                 active: active.as_ref() == Some(&meta.id),
                 hovered: hovered.as_ref() == Some(&meta.id),
                 pinned: group.pinned,
                 worker: meta.parent_session_id.is_some(),
+                show_running: workbench
+                    .settings
+                    .sidebar_running_indicators
+                    .unwrap_or(true),
+                show_updated: workbench
+                    .settings
+                    .sidebar_session_timestamps
+                    .unwrap_or(false),
                 status: workbench.session_status(&meta.id),
                 renaming: renaming.as_ref() == Some(&meta.id),
                 menu_open: menu_session.as_ref() == Some(&meta.id),
@@ -348,6 +407,21 @@ pub fn render(
                 &actions,
                 tokens,
             ));
+        }
+        if group.sessions.len() > limit {
+            let callback = actions.load_more.clone();
+            let workspace = group.workspace.to_path_buf();
+            group_body = group_body.child(
+                Button::new(SharedString::from(format!(
+                    "sidebar-load-more:{}",
+                    workspace.display()
+                )))
+                .label(t(locale, TextKey::SettingsSidebarLoadMore))
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .on_click(move |_, _, cx| callback(workspace.clone(), cx)),
+            );
         }
         list = list.child(group_body);
     }
@@ -530,27 +604,39 @@ pub fn render(
                         .flex_row()
                         .items_center()
                         .gap(px(2.0))
-                        .child(
-                            Button::new("sidebar-plugins-footer")
-                                .small()
-                                .ghost()
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded(px(SIDEBAR_ROW_RADIUS))
-                                .icon(Icons::puzzle(14.0, tokens.text_muted))
-                                .tooltip(t(locale, TextKey::PluginsTab))
-                                .on_click(move |_, window, cx| open_plugins(window, cx)),
+                        .when(
+                            workbench.settings.sidebar_plugins.unwrap_or(true),
+                            |toolbar| {
+                                toolbar.child(
+                                    Button::new("sidebar-plugins-footer")
+                                        .small()
+                                        .ghost()
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(SIDEBAR_ROW_RADIUS))
+                                        .icon(Icons::puzzle(14.0, tokens.text_muted))
+                                        .tooltip(t(locale, TextKey::PluginsTab))
+                                        .accessibility_label(t(locale, TextKey::PluginsTab))
+                                        .on_click(move |_, window, cx| open_plugins(window, cx)),
+                                )
+                            },
                         )
-                        .child(
-                            Button::new("sidebar-import-session")
-                                .small()
-                                .ghost()
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded(px(SIDEBAR_ROW_RADIUS))
-                                .icon(Icons::download(14.0, tokens.text_muted))
-                                .tooltip(t(locale, TextKey::ImportSession))
-                                .on_click(move |_, window, cx| import_session(window, cx)),
+                        .when(
+                            workbench.settings.sidebar_import.unwrap_or(true),
+                            |toolbar| {
+                                toolbar.child(
+                                    Button::new("sidebar-import-session")
+                                        .small()
+                                        .ghost()
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(SIDEBAR_ROW_RADIUS))
+                                        .icon(Icons::download(14.0, tokens.text_muted))
+                                        .tooltip(t(locale, TextKey::ImportSession))
+                                        .accessibility_label(t(locale, TextKey::ImportSession))
+                                        .on_click(move |_, window, cx| import_session(window, cx)),
+                                )
+                            },
                         )
                         .child(
                             Label::new(concat!("v", env!("CARGO_PKG_VERSION")))
@@ -568,6 +654,8 @@ struct RowView {
     hovered: bool,
     pinned: bool,
     worker: bool,
+    show_running: bool,
+    show_updated: bool,
     status: SidebarStatus,
     renaming: bool,
     menu_open: bool,
@@ -628,21 +716,21 @@ fn session_row(
         menu_open,
         dirty,
         worker,
+        show_running,
+        show_updated,
     } = row_view;
     let id = meta.id.clone();
 
     let background = if active {
         tokens.tile_deep
     } else if status == SidebarStatus::AwaitingApproval {
-        tokens.status_running.opacity(0.12)
+        tokens.status_approval.opacity(0.12)
     } else if hovered || menu_open {
         tokens.tile_hover
     } else {
         tokens.sidebar
     };
     let focus_bg = tokens.tile_deep;
-    let animate = hovered && !active && status != SidebarStatus::AwaitingApproval;
-    let fade_id = SharedString::from(format!("session-hover-{}-{animate}", meta.id.as_str()));
     let select = actions.select.clone();
     let select_id = id.clone();
     let hover_cb = actions.hover.clone();
@@ -680,7 +768,10 @@ fn session_row(
         .h(px(32.0))
         .px(px(10.0))
         .overflow_hidden()
-        .children(status_dot(status, tokens));
+        .when(
+            show_running || !matches!(status, SidebarStatus::Running),
+            |line| line.child(status_dot(status, tokens)),
+        );
 
     if renaming {
         let commit = actions.commit_rename.clone();
@@ -762,6 +853,19 @@ fn session_row(
                 ),
         );
 
+        if show_updated
+            && meta.updated_at_ms > 0
+            && !row_actions_visible(active, hovered || menu_open, renaming)
+        {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64);
+            line = line.child(
+                Label::new(relative_session_time(locale, now_ms, meta.updated_at_ms))
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted),
+            );
+        }
         if meta.worktree_branch.is_some() {
             line = line.child(Icons::branch(12.0, tokens.text_muted));
         }
@@ -792,6 +896,9 @@ fn session_row(
                         |el, p| el.opacity(p),
                     ),
             );
+        } else {
+            // A row's title must not jump or change its truncation on hover.
+            line = line.child(div().flex_none().size(px(22.0)));
         }
     }
 
@@ -969,17 +1076,7 @@ fn session_row(
         );
     }
 
-    row.with_animation(
-        fade_id,
-        crate::motion::enter(crate::motion::FAST_MS),
-        move |el, p| {
-            if animate {
-                el.bg(background.opacity(p))
-            } else {
-                el
-            }
-        },
-    )
+    row
 }
 
 /// Renders worktrees left behind by an earlier run that no session owns any more.

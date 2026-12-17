@@ -33,6 +33,16 @@ pub fn build_http_client_with_tls(
     tls: Option<&crate::settings::ProviderTlsConfig>,
     timeout: Option<std::time::Duration>,
 ) -> Result<reqwest::Client, LlmError> {
+    build_http_client_builder(proxy, tls, timeout)?
+        .build()
+        .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))
+}
+
+pub(crate) fn build_http_client_builder(
+    proxy: Option<&crate::config::NetworkProxyConfig>,
+    tls: Option<&crate::settings::ProviderTlsConfig>,
+    timeout: Option<std::time::Duration>,
+) -> Result<reqwest::ClientBuilder, LlmError> {
     let mut builder =
         reqwest::Client::builder().user_agent(concat!("quench/", env!("CARGO_PKG_VERSION")));
     if let Some(t) = timeout {
@@ -60,20 +70,22 @@ pub fn build_http_client_with_tls(
             builder = builder.identity(identity);
         }
     }
-    if let Some(cfg) = proxy
+    if proxy.is_some_and(|config| config.direct) {
+        builder = builder.no_proxy();
+    } else if let Some(cfg) = proxy
         && cfg.enabled
-        && !cfg.url.trim().is_empty()
     {
+        if cfg.url.trim().is_empty() {
+            return Err(LlmError::Config("custom proxy requires a proxy URL".into()));
+        }
         let mut req_proxy = reqwest::Proxy::all(cfg.url.trim())
-            .map_err(|err| LlmError::Config(format!("invalid proxy URL `{}`: {err}", cfg.url)))?;
+            .map_err(|_| LlmError::Config("invalid custom proxy URL".into()))?;
         if !cfg.no_proxy.trim().is_empty() {
             req_proxy = req_proxy.no_proxy(reqwest::NoProxy::from_string(cfg.no_proxy.trim()));
         }
         builder = builder.proxy(req_proxy);
     }
-    builder
-        .build()
-        .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))
+    Ok(builder)
 }
 
 /// Builds the provider that `config` describes, so the runtime never hard-codes one wire
@@ -167,4 +179,52 @@ pub trait LlmProvider: Send + Sync {
         cancel: CancellationToken,
         sink: mpsc::UnboundedSender<LlmStreamEvent>,
     ) -> Result<(), LlmError>;
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+    use crate::config::{NetworkProxyConfig, NetworkProxyMode};
+
+    #[test]
+    fn proxy_modes_keep_legacy_values_and_preserve_saved_connection() {
+        let mut proxy: NetworkProxyConfig = serde_json::from_str(
+            r#"{"enabled":true,"url":"http://127.0.0.1:7890","no_proxy":"localhost"}"#,
+        )
+        .unwrap();
+        assert_eq!(proxy.mode(), NetworkProxyMode::Custom);
+        proxy.set_mode(NetworkProxyMode::Direct);
+        assert_eq!(proxy.mode(), NetworkProxyMode::Direct);
+        assert!(!proxy.enabled && proxy.direct);
+        proxy.set_mode(NetworkProxyMode::System);
+        assert_eq!(proxy.mode(), NetworkProxyMode::System);
+        proxy.set_mode(NetworkProxyMode::Custom);
+        assert_eq!(proxy.url, "http://127.0.0.1:7890");
+        assert_eq!(proxy.no_proxy, "localhost");
+    }
+
+    #[tokio::test]
+    async fn invalid_custom_proxy_does_not_attempt_either_provider_request() {
+        let mut config = crate::config::AgentConfig::new(".");
+        config.api_base = "http://127.0.0.1:9".into();
+        config.proxy.set_mode(NetworkProxyMode::Custom);
+        for kind in [
+            crate::config::ProviderKind::OpenAi,
+            crate::config::ProviderKind::Anthropic,
+        ] {
+            config.provider_kind = kind;
+            let provider = provider_for(&config);
+            let (tx, _) = mpsc::unbounded_channel();
+            let result = provider
+                .stream(
+                    LlmRequest::new("fixture", Vec::new(), Vec::new()),
+                    CancellationToken::new(),
+                    tx,
+                )
+                .await;
+            assert!(
+                matches!(result, Err(LlmError::Config(message)) if message.contains("network/proxy"))
+            );
+        }
+    }
 }

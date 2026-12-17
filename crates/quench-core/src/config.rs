@@ -237,18 +237,51 @@ impl TurnPermissionCeiling {
     }
 }
 
+/// Routing policy for app-managed HTTP(S) clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkProxyMode {
+    /// Honor the operating environment's default proxy configuration.
+    System,
+    /// Connect without applying inherited or custom proxy settings.
+    Direct,
+    /// Use the explicitly configured HTTP(S)/SOCKS5 proxy.
+    Custom,
+}
+
 /// HTTP/HTTPS/SOCKS5 network proxy settings applied to LLM API requests.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NetworkProxyConfig {
     /// Whether the proxy URL below is active.
     #[serde(default)]
     pub enabled: bool,
+    /// When no custom proxy is active, explicitly bypass system proxies.
+    #[serde(default)]
+    pub direct: bool,
     /// Proxy URL (`http://127.0.0.1:7890`, `socks5h://127.0.0.1:1080`, ...).
     #[serde(default)]
     pub url: String,
     /// Comma-separated hosts that bypass the proxy (e.g. `localhost,127.0.0.1`).
     #[serde(default)]
     pub no_proxy: String,
+}
+
+impl NetworkProxyConfig {
+    /// Resolves the routing mode, retaining compatibility with the legacy `enabled` flag.
+    pub fn mode(&self) -> NetworkProxyMode {
+        if self.direct {
+            NetworkProxyMode::Direct
+        } else if self.enabled {
+            NetworkProxyMode::Custom
+        } else {
+            NetworkProxyMode::System
+        }
+    }
+
+    /// Changes routing without discarding saved custom URL or bypass hosts.
+    pub fn set_mode(&mut self, mode: NetworkProxyMode) {
+        self.enabled = mode == NetworkProxyMode::Custom;
+        self.direct = mode == NetworkProxyMode::Direct;
+    }
 }
 
 /// Configuration of one [`crate::runtime::AgentRuntime`].
@@ -276,6 +309,8 @@ pub struct AgentConfig {
     pub agent_mode: AgentMode,
     /// Tool approval policy (`ask`, `accept-edits`, or `auto`).
     pub permission_mode: PermissionMode,
+    /// Allow interactive Goal mode to auto-approve; scheduled runs never use this shortcut.
+    pub goal_auto_approve: bool,
     /// Requested reasoning effort for thinking-capable models.
     pub thinking_level: ThinkingLevel,
     /// Whether `AGENTS.md` / `CLAUDE.md` / `QUENCH.md` are appended to the system prompt.
@@ -323,7 +358,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("max_steps", &self.max_steps)
             .field("context_window_tokens", &self.context_window_tokens)
             .field("auto_compact_ratio", &self.auto_compact_ratio)
-            .field("system_prompt", &self.system_prompt)
+            .field("system_prompt_bytes", &self.system_prompt.len())
             .field("agent_mode", &self.agent_mode)
             .field("custom_mode", &self.custom_mode)
             .field("permission_mode", &self.permission_mode)
@@ -362,6 +397,7 @@ impl AgentConfig {
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             agent_mode: AgentMode::default(),
             permission_mode: PermissionMode::default(),
+            goal_auto_approve: true,
             thinking_level: ThinkingLevel::default(),
             project_instructions: true,
             plugins: true,

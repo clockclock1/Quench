@@ -45,23 +45,45 @@ fn rows(state: &WorkbenchState) -> Vec<Row> {
             })
             .collect();
     if !query.is_empty() {
-        let needle = query.to_lowercase();
-        for &(tab, section, keys) in SETTINGS {
-            for &key in keys {
-                let title = t(locale, key);
-                if title.to_lowercase().contains(&needle)
-                    || t(Locale::En, key).to_lowercase().contains(&needle)
-                {
-                    rows.push(Row {
-                        section: Settings,
-                        title: title.into(),
-                        detail: t(locale, section).into(),
-                        target: Target::Setting(tab, key),
-                        enabled: true,
-                    });
-                }
+        let exact = t_matches_exact(query);
+        let tabs = matching_settings_destinations(query, locale);
+        let add_tab = |tab: SettingsTab| Row {
+            section: Settings,
+            title: t(locale, tab.text_key()).into(),
+            detail: t(locale, tab.group().text_key()).into(),
+            target: Target::Setting(tab, tab.text_key()),
+            enabled: true,
+        };
+        // An exact page name opens the page. Otherwise put actual controls before broad
+        // page-level keyword hits so Enter takes you to the setting, not just its department.
+        rows.extend(
+            tabs.iter()
+                .copied()
+                .filter(|tab| exact(locale, tab.text_key()))
+                .map(add_tab),
+        );
+        let matching_fields = || matching_setting_fields(query, locale);
+        for (tab, key) in matching_fields()
+            .filter(|(_, key)| exact(locale, *key))
+            .chain(matching_fields().filter(|(_, key)| !exact(locale, *key)))
+        {
+            // A localized heading may have the same spelling as the destination name.
+            if tab.text_key() == key || same_setting_label(locale, key, tab.text_key()) {
+                continue;
             }
+            rows.push(Row {
+                section: Settings,
+                title: t(locale, key).into(),
+                detail: t(locale, tab.text_key()).into(),
+                target: Target::Setting(tab, key),
+                enabled: true,
+            });
         }
+        rows.extend(
+            tabs.into_iter()
+                .filter(|tab| !exact(locale, tab.text_key()))
+                .map(add_tab),
+        );
     }
     for path in &state.file_hits {
         let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
@@ -107,10 +129,58 @@ fn rows(state: &WorkbenchState) -> Vec<Row> {
 }
 
 use TextKey::*;
-const SETTINGS: &[(SettingsTab, TextKey, &[TextKey])] = &[
+const SETTING_FIELDS: &[(SettingsTab, &[TextKey])] = &[
+    (
+        SettingsTab::Appearance,
+        &[
+            ThemePaletteSection,
+            LanguageSection,
+            FontSizeSection,
+            SettingsInterfaceFont,
+            SettingsReplySize,
+            SettingsPromptTextSize,
+            SettingsSidebarRecentCount,
+            SettingsSidebarRunningBadge,
+            SettingsSidebarIndicators,
+            SettingsSidebarTimestamps,
+        ],
+    ),
+    (
+        SettingsTab::Conversation,
+        &[
+            ShowThinkingLabel,
+            SettingsAutoCollapseThinking,
+            SettingsContextUsage,
+            SettingsEnterToSend,
+        ],
+    ),
+    (
+        SettingsTab::Shortcuts,
+        &[ShortcutsTitle, SettingsResetAllShortcuts],
+    ),
+    (
+        SettingsTab::Voice,
+        &[
+            VoiceTitle,
+            VoiceUseLocalLabel,
+            VoiceSttModelLabel,
+            VoiceLanguageLabel,
+            SettingsVoiceMicrophone,
+            SettingsVoiceProvider,
+        ],
+    ),
+    (
+        SettingsTab::Ai,
+        &[
+            DefaultAgentModeLabel,
+            PermissionLabel,
+            SessionAutoArchiveLabel,
+            ComputerUseLabel,
+            ToolsPermissionsTitle,
+        ],
+    ),
     (
         SettingsTab::Providers,
-        TabProviders,
         &[
             SavedProfiles,
             DisplayName,
@@ -122,26 +192,91 @@ const SETTINGS: &[(SettingsTab, TextKey, &[TextKey])] = &[
             ContextWindowLabel,
             AutoCompactPctLabel,
             ProviderHeadersLabel,
-            McpServersLabel,
         ],
     ),
     (
-        SettingsTab::Appearance,
-        TabAppearance,
-        &[ThemePaletteSection, LanguageSection, FontSizeSection],
-    ),
-    (
-        SettingsTab::Tools,
-        TabTools,
+        SettingsTab::Instructions,
         &[
-            ComputerUseLabel,
-            ToolsPermissionsTitle,
-            ToolsSubagentDepthTitle,
+            GlobalInstructionsLabel,
+            ProjectInstructionsTitle,
+            ProjectMemoryTitle,
+            SaveMemory,
         ],
     ),
-    (SettingsTab::Editor, TabEditor, &[EditorCommandLabel]),
-    (SettingsTab::Shortcuts, TabShortcuts, &[ShortcutsTitle]),
+    (
+        SettingsTab::Mcp,
+        &[McpServersLabel, McpCommandOrUrlLabel, McpRawJsonToggle],
+    ),
+    (
+        SettingsTab::Subagents,
+        &[
+            ToolsSubagentDepthTitle,
+            AddSubagent,
+            SubagentModelLabel,
+            SubagentFallbackLabel,
+        ],
+    ),
+    (
+        SettingsTab::Network,
+        &[
+            NetworkProxyTitle,
+            ProxyUrlLabel,
+            LanWebUiTitle,
+            StorageCleanupTitle,
+            NotificationsTitle,
+        ],
+    ),
+    (
+        SettingsTab::CloudSync,
+        &[EncryptedSyncTitle, SyncPathLabel, SyncPassphraseLabel],
+    ),
+    (SettingsTab::RemoteHosts, &[RemoteHostsTitle, AddRemoteHost]),
+    (SettingsTab::Info, &[UpdatesTitle, CheckUpdatesBtn]),
+    (SettingsTab::Automation, &[ScheduledTasksTitle]),
+    (SettingsTab::Editor, &[EditorCommandLabel]),
 ];
+
+fn t_matches_exact(query: &str) -> impl Fn(Locale, TextKey) -> bool {
+    let needle = query.trim().to_lowercase();
+    move |locale, key| {
+        [locale, Locale::En]
+            .into_iter()
+            .any(|lang| t(lang, key).to_lowercase() == needle)
+    }
+}
+
+fn same_setting_label(locale: Locale, a: TextKey, b: TextKey) -> bool {
+    t(locale, a).eq_ignore_ascii_case(t(locale, b))
+}
+
+fn matching_setting_fields(
+    query: &str,
+    locale: Locale,
+) -> impl Iterator<Item = (SettingsTab, TextKey)> {
+    let needle = query.trim().to_lowercase();
+    SETTING_FIELDS.iter().copied().flat_map(move |(tab, keys)| {
+        let needle = needle.clone();
+        keys.iter().copied().filter_map(move |key| {
+            (!needle.is_empty()
+                && [locale, Locale::En]
+                    .into_iter()
+                    .any(|lang| t(lang, key).to_lowercase().contains(&needle)))
+            .then_some((tab, key))
+        })
+    })
+}
+
+/// Filters the settings rail by localized page names, aliases, or control labels.
+pub(super) fn matching_settings_destinations(query: &str, locale: Locale) -> Vec<SettingsTab> {
+    let page_hits = SettingsTab::matching_tabs(query, locale);
+    let field_hits: Vec<_> = matching_setting_fields(query, locale)
+        .map(|(tab, _)| tab)
+        .collect();
+    SettingsTab::ALL
+        .into_iter()
+        .filter(|tab| page_hits.contains(tab) || field_hits.contains(tab))
+        .collect()
+}
 
 fn selected(rows: &[Row], active: Option<&Target>) -> Option<usize> {
     rows.iter()
@@ -356,6 +491,64 @@ mod tests {
     use crate::{bridge::BridgeEvent, state::CommandAction};
 
     #[test]
+    fn exact_setting_match_precedes_its_broad_page_hit() {
+        let mut state = WorkbenchState::new("project", "model");
+        state.toggle_search();
+        state.locale = Locale::En;
+        state.set_search_query("Show thinking process");
+        assert_eq!(
+            current(&state),
+            Some(Target::Setting(
+                SettingsTab::Conversation,
+                ShowThinkingLabel
+            )),
+        );
+        state.set_search_query("MCP");
+        assert_eq!(
+            current(&state),
+            Some(Target::Setting(SettingsTab::Mcp, McpTab))
+        );
+    }
+
+    #[test]
+    fn settings_rail_filters_by_visible_control_labels_including_translations() {
+        for (locale, key, tab) in [
+            (Locale::ZhCn, CheckUpdatesBtn, SettingsTab::Info),
+            (Locale::De, ProxyUrlLabel, SettingsTab::Network),
+            (Locale::Fr, VoiceSttModelLabel, SettingsTab::Voice),
+            (Locale::ZhCn, SyncPassphraseLabel, SettingsTab::CloudSync),
+        ] {
+            assert!(matching_settings_destinations(t(locale, key), locale).contains(&tab));
+        }
+        assert!(matching_settings_destinations("qq-no-matching-setting", Locale::ZhCn).is_empty());
+    }
+
+    #[test]
+    fn palette_results_follow_the_regrouped_settings() {
+        let mut state = WorkbenchState::new("project", "model");
+        state.toggle_search();
+        state.locale = Locale::ZhCn;
+        for (query, tab, key) in [
+            ("Whisper", SettingsTab::Voice, SettingsVoice),
+            ("SSH", SettingsTab::RemoteHosts, SettingsRemoteHosts),
+            ("S3", SettingsTab::CloudSync, SettingsCloudSync),
+            (
+                "show thinking",
+                SettingsTab::Conversation,
+                ShowThinkingLabel,
+            ),
+        ] {
+            state.set_search_query(query);
+            assert!(
+                rows(&state)
+                    .into_iter()
+                    .any(|row| row.target == Target::Setting(tab, key)),
+                "missing setting or destination for {query}",
+            );
+        }
+    }
+
+    #[test]
     fn palette_selection_tracks_visible_localized_rows_and_rejects_late_files() {
         let mut state = WorkbenchState::new("project", "model");
         state.locale = Locale::ZhCn;
@@ -369,7 +562,7 @@ mod tests {
         state.set_search_query("MCP");
         assert_eq!(
             current(&state),
-            Some(Target::Setting(SettingsTab::Providers, McpServersLabel))
+            Some(Target::Setting(SettingsTab::Mcp, McpTab))
         );
         state.set_search_query("navigator");
         let response = |revision, root: &str| BridgeEvent::SearchResults {

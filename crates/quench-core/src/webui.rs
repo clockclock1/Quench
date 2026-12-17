@@ -11,9 +11,15 @@
 //!   embedded WebView2 panel.
 
 use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use qrcode::{Color, EcLevel, QrCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,11 +29,13 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::error::CoreError;
 use crate::session::{SessionId, SessionStore};
 
-/// Maximum HTTP request head+body read from one LAN WebUI connection (22 MiB for attachments).
-const MAX_HTTP_REQUEST_BYTES: usize = 22 * 1024 * 1024;
-/// Maximum attachments accepted per mobile message (matches PI-Desktop limit).
+/// Maximum combined raw upload size per LAN message.
+pub const WEBUI_MAX_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum HTTP request head+body, including base64 overhead and JSON metadata.
+const MAX_HTTP_REQUEST_BYTES: usize = WEBUI_MAX_TOTAL_ATTACHMENT_BYTES.div_ceil(3) * 4 + 256 * 1024;
+/// Maximum attachments accepted per mobile message.
 pub const WEBUI_MAX_ATTACHMENTS: usize = 5;
-/// Maximum encoded size per attachment (10 MiB raw ≈ 14 MiB base64).
+/// Maximum decoded size of each attachment.
 pub const WEBUI_MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 
 /// One attachment uploaded from a paired LAN browser.
@@ -37,22 +45,189 @@ pub struct WebUiAttachment {
     pub name: String,
     /// MIME type (e.g. `image/png`, `text/plain`).
     pub mime: String,
-    /// Base64 or `data:` URL payload.
+    /// Base64-encoded data URL payload.
     pub data_url: String,
 }
 
+#[derive(Deserialize)]
+struct ChatRequest {
+    #[serde(default)]
+    prompt: String,
+    session_id: Option<String>,
+    #[serde(default)]
+    attachments: Vec<WebUiAttachment>,
+}
+
+struct LanFile {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+struct DecodedAttachments {
+    images: Vec<String>,
+    files: Vec<LanFile>,
+}
+
+impl DecodedAttachments {
+    fn parse(attachments: Vec<WebUiAttachment>) -> Result<Self, (u16, &'static str)> {
+        let invalid = (
+            400,
+            "invalid attachment: expected a filename and base64 data URL",
+        );
+        let too_large = (
+            413,
+            "attachments must be at most 10 MiB each and 20 MiB combined",
+        );
+        if attachments.len() > WEBUI_MAX_ATTACHMENTS {
+            return Err((400, "at most 5 attachments are allowed per message"));
+        }
+        let mut images = Vec::new();
+        let mut files = Vec::new();
+        let mut total = 0;
+        for attachment in attachments {
+            if attachment.name.trim().is_empty()
+                || attachment.name.len() > 1024
+                || attachment.name.contains(['/', '\\', ':'])
+                || attachment.name.chars().any(char::is_control)
+                || matches!(attachment.name.as_str(), "." | "..")
+            {
+                return Err(invalid);
+            }
+            let (header, payload) = attachment.data_url.split_once(',').ok_or(invalid)?;
+            let mime = header
+                .strip_prefix("data:")
+                .and_then(|s| s.strip_suffix(";base64"))
+                .ok_or(invalid)?;
+            if mime.len() > 128
+                || !mime.eq_ignore_ascii_case(&attachment.mime)
+                || !mime.contains('/')
+                || !mime.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'+' | b'-' | b'_')
+                })
+            {
+                return Err(invalid);
+            }
+            if payload.len() > WEBUI_MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 {
+                return Err(too_large);
+            }
+            let bytes = BASE64.decode(payload).map_err(|_| invalid)?;
+            total += bytes.len();
+            if bytes.len() > WEBUI_MAX_ATTACHMENT_BYTES || total > WEBUI_MAX_TOTAL_ATTACHMENT_BYTES
+            {
+                return Err(too_large);
+            }
+            // Active document formats (including SVG) follow the ordinary-file path.
+            if !bytes.is_empty()
+                && matches!(
+                    mime.to_ascii_lowercase().as_str(),
+                    "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
+                )
+            {
+                images.push(attachment.data_url);
+            } else {
+                files.push(LanFile {
+                    name: attachment.name,
+                    bytes,
+                });
+            }
+        }
+        Ok(Self { images, files })
+    }
+}
+
+/// Stage upload bytes in the selected session's actual workspace, in a fresh directory.
+/// The caller retains the directory only after it queues the prompt successfully.
+fn stage_lan_files(
+    workspace: &Path,
+    session_id: &SessionId,
+    files: Vec<LanFile>,
+) -> Result<(tempfile::TempDir, Vec<String>), CoreError> {
+    let root = quench_tools::WorkspaceRoot::new(workspace)?;
+    let dir = Path::new(".quench")
+        .join("lan-uploads")
+        .join(session_id.as_str());
+    let storage_error = |err: std::io::Error| CoreError::Session(err.to_string());
+    let path = root.resolve_for_write(&dir)?;
+    // Refuse aliases, even ones pointing back into the workspace.
+    if path != root.root().join(&dir) {
+        return Err(CoreError::Session(
+            "LAN upload directory is redirected".into(),
+        ));
+    }
+    fs::create_dir_all(&path).map_err(storage_error)?;
+    if root.resolve_existing(&dir)? != path {
+        return Err(CoreError::Session("LAN upload directory moved".into()));
+    }
+    let staging = tempfile::Builder::new()
+        .prefix("message-")
+        .tempdir_in(path)
+        .map_err(storage_error)?;
+    // A fresh per-message ignore rule keeps uploaded inputs out of Git staging and
+    // worktree dirty checks while explicit sandboxed reads still work.
+    write_new_lan_file(&root, &staging.path().join(".gitignore"), b"*\n")?;
+    let mut refs = Vec::with_capacity(files.len());
+    for (index, file) in files.into_iter().enumerate() {
+        let name: String = file
+            .name
+            .chars()
+            .take(45)
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let filename = format!("{:02}-{}", index + 1, name.trim_matches('.'));
+        let destination = staging.path().join(filename);
+        let written = write_new_lan_file(&root, &destination, &file.bytes)?;
+        refs.push(root.display_path(&written));
+    }
+    Ok((staging, refs))
+}
+
+fn write_new_lan_file(
+    root: &quench_tools::WorkspaceRoot,
+    destination: &Path,
+    bytes: &[u8],
+) -> Result<PathBuf, CoreError> {
+    let validated = root.resolve_for_write(destination)?;
+    if validated != destination {
+        return Err(CoreError::Session("LAN upload destination moved".into()));
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&validated)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(|err| CoreError::Session(err.to_string()))?;
+    Ok(validated)
+}
+
+fn append_lan_file_refs(prompt: &mut String, refs: &[String]) {
+    if !prompt.is_empty() {
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str("[Attached files]");
+    for path in refs {
+        prompt.push_str("\n- ");
+        prompt.push_str(path);
+    }
+}
+
 /// Action submitted from a paired LAN WebUI client into the desktop bridge.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum WebUiAction {
-    /// Submit a chat prompt (optionally with images/files).
-    Chat {
-        /// Target session id, or `None` for active session.
-        session_id: Option<String>,
-        /// Prompt text.
-        prompt: String,
-        /// Attached images/files (`data:` URLs).
-        attachments: Vec<WebUiAttachment>,
+    /// Acknowledge that an upload was queued in the workspace it was staged for.
+    Upload {
+        /// Snapshot of the session workspace used for staging.
+        workspace: PathBuf,
+        /// True only when the desktop Agent accepted the message into its channel.
+        accepted: oneshot::Sender<bool>,
     },
+    /// Pairing succeeded and the desktop should refresh the displayed code and devices.
+    PairingChanged,
     /// Stop/cancel generation in the target (or active) session.
     Stop {
         /// Target session id, or `None` for active session.
@@ -77,7 +252,7 @@ pub enum WebUiAction {
 }
 
 /// Prompt submitted from the LAN WebUI mobile/browser client.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct WebUiChatSubmission {
     /// Target session id, or `None` to target the active desktop session.
     pub session_id: Option<String>,
@@ -112,10 +287,8 @@ pub struct WebUiStatus {
     pub running: bool,
     /// Bound socket port (`0` when stopped).
     pub port: u16,
-    /// Full pairing URL including the auth token (`http://<lan-ip>:<port>/?token=...`).
+    /// Public landing page for the code exchange. Never includes a bearer token.
     pub url: String,
-    /// Pairing auth token.
-    pub token: String,
     /// 6-digit one-time pairing code accepted by `/api/pair`.
     pub pairing_code: String,
     /// Currently paired devices.
@@ -257,8 +430,10 @@ impl WebUiServer {
         WebUiStatus {
             running: true,
             port: self.addr.port(),
-            url: format!("http://{host}:{}/?token={}", self.addr.port(), self.token),
-            token: self.token.clone(),
+            url: format!(
+                "http://{}/",
+                SocketAddr::new(host.parse().unwrap_or(self.addr.ip()), self.addr.port())
+            ),
             pairing_code,
             paired_devices,
         }
@@ -298,50 +473,29 @@ impl Drop for WebUiServer {
     }
 }
 
-/// Generates a deterministic compact SVG pairing matrix badge for a pairing URL.
-///
-/// Uses a clean finder-pattern + hash-encoded 21x21 module matrix so desktop UI and
-/// browser pairing cards can display a scannable-style visual pairing badge offline.
-pub fn render_pairing_badge_svg(payload: &str) -> String {
-    let mut grid = [[false; 21]; 21];
-    // Draw the 3 standard 7x7 corner finder squares.
-    for (ox, oy) in [(0usize, 0usize), (14, 0), (0, 14)] {
-        for r in 0..7 {
-            for c in 0..7 {
-                let border = r == 0 || r == 6 || c == 0 || c == 6;
-                let inner = (2..=4).contains(&r) && (2..=4).contains(&c);
-                grid[oy + r][ox + c] = border || inner;
+/// Render a standards-compliant, locally generated QR with a four-module quiet zone.
+pub fn render_pairing_badge_svg(payload: &str) -> Option<String> {
+    let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M).ok()?;
+    const QUIET_ZONE: usize = 4;
+    let size = code.width() + 2 * QUIET_ZONE;
+    let mut svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {size} {size}' width='160' height='160' shape-rendering='crispEdges'><rect width='{size}' height='{size}' fill='white'/>"
+    );
+    for y in 0..code.width() {
+        for x in 0..code.width() {
+            if code[(x, y)] == Color::Dark {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    svg,
+                    "<rect x='{}' y='{}' width='1' height='1'/>",
+                    x + QUIET_ZONE,
+                    y + QUIET_ZONE
+                );
             }
         }
     }
-    let digest = Sha256::digest(payload.as_bytes());
-    let mut bit_idx = 0usize;
-    for (r, row) in grid.iter_mut().enumerate() {
-        for (c, cell) in row.iter_mut().enumerate() {
-            let in_finder = (r < 8 && c < 8) || (r < 8 && c >= 13) || (r >= 13 && c < 8);
-            if !in_finder {
-                let byte = digest[(bit_idx / 8) % digest.len()];
-                *cell = ((byte >> (bit_idx % 8)) & 1) == 1;
-                bit_idx += 1;
-            }
-        }
-    }
-    let mut rects = String::new();
-    for (r, row) in grid.iter().enumerate() {
-        for (c, &dark) in row.iter().enumerate() {
-            if dark {
-                let x = (c + 2) * 8;
-                let y = (r + 2) * 8;
-                rects.push_str(&format!(
-                    "<rect x='{x}' y='{y}' width='8' height='8' fill='#1f1e1d'/>"
-                ));
-            }
-        }
-    }
-    format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200' width='160' height='160'>\
-         <rect width='200' height='200' rx='12' fill='#faf9f5'/>{rects}</svg>"
-    )
+    svg.push_str("</svg>");
+    Some(svg)
 }
 
 /// Wraps a Mermaid diagram, LaTeX math block, or raw HTML snippet in a clean self-contained HTML page.
@@ -514,6 +668,15 @@ async fn handle_connection(
     if raw_bytes.is_empty() {
         return Ok(());
     }
+    if raw_bytes.len() > MAX_HTTP_REQUEST_BYTES {
+        return write_response(
+            &mut stream,
+            413,
+            "application/json",
+            r#"{"error":"request exceeds the LAN upload limit"}"#,
+        )
+        .await;
+    }
     let raw = String::from_utf8_lossy(&raw_bytes);
     let mut lines = raw.lines();
     let request_line = lines.next().unwrap_or_default();
@@ -569,6 +732,12 @@ async fn handle_connection(
         });
         return match paired {
             Some((device_id, token)) => {
+                let _ = chat_tx.send(WebUiChatSubmission {
+                    session_id: None,
+                    prompt: String::new(),
+                    images: Vec::new(),
+                    action: Some(WebUiAction::PairingChanged),
+                });
                 let body = serde_json::json!({
                     "ok": true,
                     "device_id": device_id,
@@ -679,68 +848,108 @@ async fn handle_connection(
         }
         ("POST", "/api/chat") => {
             let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-            let prompt = parsed
-                .get("prompt")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let session_id = parsed
-                .get("session_id")
-                .and_then(|v| v.as_str())
+            let request: ChatRequest = match serde_json::from_str(body) {
+                Ok(request) => request,
+                Err(_) => return chat_error(&mut stream, 400, "invalid chat request").await,
+            };
+            let mut prompt = request.prompt.trim().to_owned();
+            let session_id = match request
+                .session_id
+                .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let attachments: Vec<WebUiAttachment> = parsed
-                .get("attachments")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            if attachments.len() > WEBUI_MAX_ATTACHMENTS {
-                return write_response(
-                    &mut stream,
-                    400,
-                    "application/json",
-                    r#"{"error":"at most 5 attachments allowed per message"}"#,
-                )
-                .await;
-            }
-            if attachments
-                .iter()
-                .any(|a| a.data_url.len() > WEBUI_MAX_ATTACHMENT_BYTES * 2)
+                .filter(|id| !id.is_empty())
+                .map(SessionId::new)
+                .transpose()
             {
-                return write_response(
-                    &mut stream,
-                    413,
-                    "application/json",
-                    r#"{"error":"attachment exceeds 10 MiB limit"}"#,
-                )
-                .await;
+                Ok(id) => id,
+                Err(_) => return chat_error(&mut stream, 400, "invalid session id").await,
+            };
+            let submitted_files = !request.attachments.is_empty();
+            let DecodedAttachments { images, files } =
+                match DecodedAttachments::parse(request.attachments) {
+                    Ok(decoded) => decoded,
+                    Err((status, error)) => return chat_error(&mut stream, status, error).await,
+                };
+            if prompt.is_empty() && images.is_empty() && files.is_empty() {
+                return chat_error(&mut stream, 400, "empty prompt").await;
             }
-            let images: Vec<String> = attachments
-                .iter()
-                .filter(|a| a.mime.starts_with("image/") || a.data_url.starts_with("data:image/"))
-                .map(|a| a.data_url.clone())
-                .collect();
-            if prompt.is_empty() && images.is_empty() {
-                return write_response(
-                    &mut stream,
-                    400,
-                    "application/json",
-                    r#"{"error":"empty prompt"}"#,
-                )
+            // An uploaded file must always be routed to the session that owns its workspace.
+            // Never fall back to an arbitrary open session when the explicit target disappeared.
+            let staged = if submitted_files {
+                let Some(id) = session_id.clone() else {
+                    return chat_error(&mut stream, 400, "choose a session before attaching files")
+                        .await;
+                };
+                let result = tokio::task::spawn_blocking(move || {
+                    let Some(meta) = store.load_meta(&id)? else {
+                        return Ok::<_, CoreError>(None);
+                    };
+                    if meta.archived {
+                        return Ok(None);
+                    }
+                    let stage = (!files.is_empty())
+                        .then(|| stage_lan_files(&meta.workspace, &id, files))
+                        .transpose()?;
+                    Ok(Some((meta.workspace, stage)))
+                })
                 .await;
-            }
-            let _ = chat_tx.send(WebUiChatSubmission {
-                session_id: session_id.clone(),
-                prompt: prompt.clone(),
-                images,
-                action: Some(WebUiAction::Chat {
-                    session_id,
+                match result {
+                    Ok(Ok(Some((workspace, Some((dir, refs)))))) => {
+                        append_lan_file_refs(&mut prompt, &refs);
+                        Some((workspace, Some(dir)))
+                    }
+                    Ok(Ok(Some((workspace, None)))) => Some((workspace, None)),
+                    Ok(Ok(None)) => {
+                        return chat_error(&mut stream, 404, "session is unavailable").await;
+                    }
+                    _ => {
+                        return chat_error(
+                            &mut stream,
+                            500,
+                            "could not save attachments for this session",
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                None
+            };
+            let (action, receipt) = if let Some((workspace, staged)) = staged {
+                let (accepted, response) = oneshot::channel();
+                (
+                    Some(WebUiAction::Upload {
+                        workspace,
+                        accepted,
+                    }),
+                    Some((response, staged)),
+                )
+            } else {
+                (None, None)
+            };
+            if chat_tx
+                .send(WebUiChatSubmission {
+                    session_id: session_id.map(|id| id.as_str().to_owned()),
                     prompt,
-                    attachments,
-                }),
-            });
+                    images,
+                    action,
+                })
+                .is_err()
+            {
+                return chat_error(&mut stream, 503, "the desktop agent is unavailable").await;
+            }
+            if let Some((response, staged)) = receipt {
+                if !matches!(response.await, Ok(true)) {
+                    return chat_error(
+                        &mut stream,
+                        409,
+                        "the session changed or is unavailable; please retry",
+                    )
+                    .await;
+                }
+                if let Some(dir) = staged {
+                    let _ = dir.keep();
+                }
+            }
             write_response(&mut stream, 200, "application/json", r#"{"ok":true}"#).await
         }
         ("POST", "/api/stop") => {
@@ -852,6 +1061,11 @@ async fn handle_connection(
     }
 }
 
+async fn chat_error(stream: &mut TcpStream, status: u16, error: &str) -> std::io::Result<()> {
+    let body = serde_json::json!({"error": error}).to_string();
+    write_response(stream, status, "application/json", &body).await
+}
+
 fn extract_query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
@@ -875,7 +1089,10 @@ async fn write_response(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let resp = format!(
@@ -908,6 +1125,11 @@ button{background:#d97757;color:#fff;border:none;border-radius:10px;padding:12px
 <div id="err" class="err"></div>
 </div>
 <script>
+const scannedCode = new URLSearchParams(location.hash.slice(1)).get('code');
+if (/^[0-9]{6}$/.test(scannedCode || '')) {
+  document.getElementById('code').value = scannedCode;
+  history.replaceState(null, '', location.pathname + location.search);
+}
 async function pair(){
   const res = await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:document.getElementById('code').value.trim(),name:document.getElementById('name').value.trim()})});
   const data = await res.json();
@@ -939,6 +1161,7 @@ button.sec{{background:#383734;color:#ecebe4}}
 </style></head><body>
 <header><strong>Quench</strong><select id="sessions"></select><button class="sec" type="button" onclick="stopRun()">Stop</button></header>
 <main id="log"></main>
+<div id="chat-error" role="alert" style="color:#e68f8f;padding:0 12px"></div>
 <form id="f"><input type="file" id="files" multiple style="max-width:110px;color:#a6a49b"><input type="text" id="p" placeholder="Continue from phone..."><button>Send</button></form>
 <script>
 const tok = "{tok}";
@@ -952,12 +1175,26 @@ async function refresh() {{
   const list = await api("/api/sessions");
   const sel = document.getElementById("sessions");
   if (!activeId && list.length) activeId = list[0].id;
-  sel.innerHTML = list.map(s => `<option value="${{s.id}}" ${{s.id===activeId?'selected':''}}>${{s.title}}</option>`).join("");
+  if (!Array.isArray(list)) return;
+  sel.replaceChildren(...list.map(s => {{
+    const option = document.createElement("option");
+    option.value = s.id;
+    option.textContent = s.title;
+    option.selected = s.id === activeId;
+    return option;
+  }}));
   if (activeId) {{
     const recs = await api("/api/sessions/" + activeId);
     const log = document.getElementById("log");
-    log.innerHTML = recs.filter(r => r.type==="user_message" || r.type==="assistant_message")
-      .map(r => `<div class="msg ${{r.type==='user_message'?'user':'assistant'}}">${{(r.content||'').replace(/</g,'&lt;')}}</div>`).join("");
+    if (!Array.isArray(recs)) return;
+    log.replaceChildren(...recs
+      .filter(r => r.kind === "user_message" || r.kind === "assistant_message")
+      .map(r => {{
+        const message = document.createElement("div");
+        message.className = "msg " + (r.kind === "user_message" ? "user" : "assistant");
+        message.textContent = r.content || "";
+        return message;
+      }}));
     log.scrollTop = log.scrollHeight;
   }}
 }}
@@ -967,15 +1204,45 @@ document.getElementById("f").onsubmit = async e => {{
   e.preventDefault();
   const inp = document.getElementById("p");
   const filesEl = document.getElementById("files");
-  const attachments = [];
-  for (const file of Array.from(filesEl.files || []).slice(0,5)) {{
-    const data_url = await new Promise(res => {{ const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(file); }});
-    attachments.push({{ name: file.name, mime: file.type || "application/octet-stream", data_url }});
+  const error = document.getElementById("chat-error");
+  const selected = Array.from(filesEl.files || []);
+  const target = activeId;
+  const prompt = inp.value;
+  const button = e.currentTarget.querySelector("button");
+  if (!prompt.trim() && !selected.length) return;
+  error.textContent = "";
+  if (selected.length && !target) {{
+    error.textContent = "Choose a session before attaching files.";
+    return;
   }}
-  if (!inp.value.trim() && !attachments.length) return;
-  await api("/api/chat", {{ method: "POST", headers: {{"Content-Type":"application/json"}}, body: JSON.stringify({{ session_id: activeId, prompt: inp.value, attachments }}) }});
-  inp.value = ""; filesEl.value = "";
-  setTimeout(refresh, 400);
+  if (selected.length > 5 || selected.some(file => file.size > 10 * 1024 * 1024) ||
+      selected.reduce((sum, file) => sum + file.size, 0) > 20 * 1024 * 1024) {{
+    error.textContent = "Choose up to 5 files, at most 10 MiB each and 20 MiB total.";
+    return;
+  }}
+  button.disabled = filesEl.disabled = inp.disabled = true;
+  try {{
+    const attachments = [];
+    for (const file of selected) {{
+      const data_url = await new Promise((resolve, reject) => {{
+        const fr = new FileReader();
+        fr.onload = () => resolve(fr.result);
+        fr.onerror = () => reject(new Error("Could not read the selected file."));
+        fr.onabort = () => reject(new Error("Attachment loading was cancelled."));
+        fr.readAsDataURL(file);
+      }});
+      const mime = data_url.slice(5, data_url.indexOf(";base64,"));
+      attachments.push({{ name: file.name, mime, data_url }});
+    }}
+    const result = await api("/api/chat", {{ method: "POST", headers: {{"Content-Type":"application/json"}}, body: JSON.stringify({{ session_id: target || null, prompt, attachments }}) }});
+    if (!result.ok) throw new Error(result.error || "Could not send the message.");
+    inp.value = ""; filesEl.value = "";
+    setTimeout(refresh, 400);
+  }} catch (failure) {{
+    error.textContent = failure.message || "Could not send the message.";
+  }} finally {{
+    button.disabled = filesEl.disabled = inp.disabled = false;
+  }}
 }};
 const es = new EventSource("/api/events?token=" + encodeURIComponent(tok));
 es.onmessage = () => refresh();
@@ -1011,6 +1278,27 @@ mod tests {
         // Pair using the 6-digit one-time pairing code.
         let code = server.pairing_code();
         assert_eq!(code.len(), 6);
+        let status = server.status();
+        assert_eq!(status.url, format!("http://{}/", server.addr()));
+        let landing = client
+            .get(&status.url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(landing.contains("Quench LAN Pairing"));
+        assert!(!landing.contains(server.token()));
+        let payload = format!("{}#code={code}", status.url);
+        let svg = render_pairing_badge_svg(&payload).expect("QR");
+        let modules = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M)
+            .unwrap()
+            .width()
+            + 8;
+        assert!(svg.contains(&format!("viewBox='0 0 {modules} {modules}'")));
+        assert!(svg.contains("<rect x='4' y='4'"));
+        assert!(!svg.contains(server.token()));
         let pair_resp = client
             .post(format!("http://{}/api/pair", server.addr()))
             .json(&serde_json::json!({ "code": code, "name": "Test Phone" }))
@@ -1021,6 +1309,10 @@ mod tests {
         let pair_json: serde_json::Value = pair_resp.json().await.unwrap();
         let device_token = pair_json["token"].as_str().unwrap().to_string();
         let device_id = pair_json["device_id"].as_str().unwrap().to_string();
+        assert!(matches!(
+            rx.recv().await.unwrap().action,
+            Some(WebUiAction::PairingChanged)
+        ));
 
         // Device token can list sessions and submit chat/stop/approve actions.
         let authed = client
@@ -1049,6 +1341,89 @@ mod tests {
         let submitted = rx.recv().await.unwrap();
         assert_eq!(submitted.prompt, "hi from phone");
 
+        // File-only submissions survive the HTTP-to-agent bridge with real workspace bytes,
+        // while images retain their existing inline representation.
+        let chat_url = format!("{}api/chat", status.url);
+        let slide = "data:image/png;base64,iVBORw0KGgo=";
+        let ordinary = serde_json::json!({
+            "name": "notes.txt",
+            "mime": "text/plain",
+            "data_url": "data:text/plain;base64,bGFuIG5vdGVzCg=="
+        });
+        let pending = client
+            .post(&chat_url)
+            .bearer_auth(&device_token)
+            .json(&serde_json::json!({
+                "session_id": meta.id,
+                "attachments": [
+                    ordinary,
+                    {"name":"slide.png", "mime":"image/png", "data_url":slide}
+                ]
+            }));
+        let response = tokio::spawn(async move { pending.send().await.unwrap() });
+        let chat = rx.recv().await.unwrap();
+        let Some(WebUiAction::Upload {
+            workspace,
+            accepted,
+        }) = chat.action
+        else {
+            panic!("missing bridge admission");
+        };
+        assert_eq!(workspace, meta.workspace);
+        accepted.send(true).unwrap();
+        assert_eq!(response.await.unwrap().status(), 200);
+        assert_eq!(chat.session_id.as_deref(), Some(meta.id.as_str()));
+        assert_eq!(chat.images, [slide]);
+        let path = chat.prompt.strip_prefix("[Attached files]\n- ").unwrap();
+        assert!(path.starts_with(&format!(
+            ".quench/lan-uploads/{}/message-",
+            meta.id.as_str()
+        )));
+        assert!(path.ends_with("/01-notes.txt"));
+        assert_eq!(
+            std::fs::read(dir.path().join(path)).unwrap(),
+            b"lan notes\n"
+        );
+
+        // Invalid file requests fail visibly and never reach the Agent.
+        for (request, status) in [
+            (
+                serde_json::json!({"session_id": "missing", "attachments": [ordinary]}),
+                404,
+            ),
+            (
+                serde_json::json!({"session_id": "wrong/format", "attachments": [ordinary]}),
+                400,
+            ),
+            (serde_json::json!({"attachments": [ordinary]}), 400),
+            (
+                serde_json::json!({"session_id": meta.id, "attachments": [
+                    {"name":"nested/notes.txt", "mime":"text/plain", "data_url":"data:text/plain;base64,AQ=="}
+                ]}),
+                400,
+            ),
+            (
+                serde_json::json!({"session_id": meta.id, "attachments": [
+                    {"name":"notes.txt", "mime":"text/plain", "data_url":"data:text/plain;base64,invalid!"}
+                ]}),
+                400,
+            ),
+            (
+                serde_json::json!({"session_id": meta.id, "attachments": vec![ordinary; 6]}),
+                400,
+            ),
+        ] {
+            let rejected = client
+                .post(&chat_url)
+                .bearer_auth(&device_token)
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rejected.status(), status);
+            assert!(rx.try_recv().is_err());
+        }
+
         // Disabling approval permission for the device rejects `/api/approve` with 403.
         assert!(server.set_device_can_approve(&device_id, false));
         let denied_approve = client
@@ -1076,7 +1451,7 @@ mod tests {
             .unwrap();
         assert_eq!(revoked.status(), 401);
 
-        // Local generative preview + QR badge SVG both render cleanly.
+        // Local generative preview still works.
         let preview_url = server.register_preview_html(
             "demo",
             build_generative_preview_html("mermaid", "graph TD; A-->B;"),
@@ -1084,9 +1459,6 @@ mod tests {
         let preview = client.get(&preview_url).send().await.unwrap();
         assert_eq!(preview.status(), 200);
         assert!(preview.text().await.unwrap().contains("mermaid"));
-
-        let svg = render_pairing_badge_svg(&server.status().url);
-        assert!(svg.starts_with("<svg") && svg.contains("<rect"));
 
         server.stop();
     }

@@ -47,6 +47,7 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use crate::error::ToolError;
+use crate::mcp_oauth::McpOAuthGrant;
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolPreparation, ToolSpec};
 
 /// Protocol revision this client implements.
@@ -95,6 +96,12 @@ pub struct McpServerConfig {
     /// Whether this HTTP MCP server uses OAuth 2.0 discovery / PKCE login.
     #[serde(default)]
     pub oauth_enabled: bool,
+    /// Optional pre-registered public OAuth client ID; otherwise use dynamic registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    /// Prevents this server from starting for new agent sessions.
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 impl McpServerConfig {
@@ -113,6 +120,8 @@ impl McpServerConfig {
             headers: BTreeMap::new(),
             disabled_tools: Vec::new(),
             oauth_enabled: false,
+            oauth_client_id: None,
+            disabled: false,
         }
     }
 
@@ -134,6 +143,8 @@ impl McpServerConfig {
                 .collect(),
             disabled_tools: Vec::new(),
             oauth_enabled: false,
+            oauth_client_id: None,
+            disabled: false,
         }
     }
 
@@ -173,6 +184,9 @@ impl McpServerConfig {
         }
         match self.url.as_deref() {
             Some(url) => validate_http_url(&self.name, url),
+            None if self.oauth_enabled => Err(ToolError::InvalidInput(
+                "MCP OAuth is available only for HTTP servers".into(),
+            )),
             None if self.command.trim().is_empty() => Err(ToolError::InvalidInput(format!(
                 "MCP server `{}` has an empty command",
                 self.name
@@ -430,6 +444,7 @@ pub struct McpHttpServer {
     url: String,
     headers: BTreeMap<String, String>,
     client: reqwest::Client,
+    oauth: Option<Arc<McpOAuthGrant>>,
     session_id: StdMutex<Option<String>>,
     next_id: AtomicU64,
 }
@@ -452,7 +467,18 @@ impl McpHttpServer {
     /// Fails when [`McpServerConfig::url`] is absent (that is a stdio server) or when the
     /// endpoint does not answer within [`MCP_HANDSHAKE_TIMEOUT`].
     pub async fn connect(config: &McpServerConfig) -> Result<Self, ToolError> {
+        Self::connect_with_grant(config, None).await
+    }
+
+    async fn connect_with_grant(
+        config: &McpServerConfig,
+        oauth: Option<Arc<McpOAuthGrant>>,
+    ) -> Result<Self, ToolError> {
         config.validate()?;
+        let oauth = oauth.filter(|grant| grant.matches(config));
+        if config.oauth_enabled && oauth.is_none() {
+            return Err(ToolError::Execution("MCP OAuth sign-in required".into()));
+        }
         let url = config
             .url
             .as_deref()
@@ -464,7 +490,11 @@ impl McpHttpServer {
                     config.name
                 ))
             })?;
-        let client = reqwest::Client::builder().build().map_err(|error| {
+        let mut builder = reqwest::Client::builder();
+        if oauth.is_some() {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        let client = builder.build().map_err(|error| {
             ToolError::Execution(format!(
                 "could not build an HTTP client for MCP server `{}`: {error}",
                 config.name
@@ -476,6 +506,7 @@ impl McpHttpServer {
             url: url.to_string(),
             headers: config.headers.clone(),
             client,
+            oauth,
             session_id: StdMutex::new(None),
             next_id: AtomicU64::new(1),
         };
@@ -614,18 +645,46 @@ impl McpHttpServer {
             .header("mcp-protocol-version", MCP_PROTOCOL_VERSION)
             .body(body);
         for (key, value) in &self.headers {
+            if self.oauth.is_some() && key.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
             request = request.header(key.as_str(), value.as_str());
         }
         if let Some(session) = self.session_id() {
             request = request.header("mcp-session-id", session);
         }
-
-        let response = request.send().await.map_err(|error| {
+        let send_error = |error: reqwest::Error| {
             ToolError::Execution(format!(
-                "MCP server `{}` is unreachable for `{method}`: {error}",
-                self.name
+                "MCP server `{}` is unreachable for `{method}`: {}",
+                self.name,
+                error.without_url()
             ))
-        })?;
+        };
+        let response = if let Some(oauth) = &self.oauth {
+            let bearer = oauth.authorization(None).await?;
+            let retry = request.try_clone();
+            let first = request
+                .header("authorization", bearer.clone())
+                .send()
+                .await
+                .map_err(send_error)?;
+            if first.status() == reqwest::StatusCode::UNAUTHORIZED {
+                if let Some(retry) = retry {
+                    let refreshed = oauth.authorization(Some(&bearer)).await?;
+                    retry
+                        .header("authorization", refreshed)
+                        .send()
+                        .await
+                        .map_err(send_error)?
+                } else {
+                    first
+                }
+            } else {
+                first
+            }
+        } else {
+            request.send().await.map_err(send_error)?
+        };
 
         // Servers that use sessions announce the id once; later requests must echo it.
         let announced = response
@@ -664,6 +723,18 @@ impl McpHttpServer {
             .map(|value| value.to_ascii_lowercase())
             .is_some_and(|value| value.contains("text/event-stream"));
         if !status.is_success() {
+            if self.oauth.is_some() {
+                let message = if status == reqwest::StatusCode::UNAUTHORIZED {
+                    "Sign in to the MCP server again."
+                } else {
+                    ""
+                };
+                return Err(ToolError::Execution(format!(
+                    "MCP server `{}` answered `{method}` with HTTP {}. {message}",
+                    self.name,
+                    status.as_u16()
+                )));
+            }
             let body = response.text().await.unwrap_or_default();
             return Err(ToolError::Execution(format!(
                 "MCP server `{}` answered `{method}` with HTTP {}: {}",
@@ -1067,12 +1138,23 @@ impl Tool for McpTool {
 pub async fn connect_all(
     configs: &[McpServerConfig],
 ) -> (Vec<McpConnection>, Vec<McpTool>, Vec<(String, ToolError)>) {
+    connect_all_authenticated(configs, &std::collections::HashMap::new()).await
+}
+
+/// Connects configured MCP servers with transient OAuth grants, when present.
+pub async fn connect_all_authenticated(
+    configs: &[McpServerConfig],
+    oauth: &std::collections::HashMap<String, Arc<McpOAuthGrant>>,
+) -> (Vec<McpConnection>, Vec<McpTool>, Vec<(String, ToolError)>) {
     let mut connections = Vec::new();
     let mut tools = Vec::new();
     let mut failures = Vec::new();
 
     for config in configs {
-        let connection = match connect_one(config).await {
+        if config.disabled {
+            continue;
+        }
+        let connection = match connect_one(config, oauth.get(&config.name).cloned()).await {
             Ok(connection) => connection,
             Err(error) => {
                 failures.push((config.name.clone(), error));
@@ -1105,9 +1187,12 @@ pub async fn connect_all(
 }
 
 /// Connects one config over the transport its fields describe.
-async fn connect_one(config: &McpServerConfig) -> Result<McpConnection, ToolError> {
+async fn connect_one(
+    config: &McpServerConfig,
+    grant: Option<Arc<McpOAuthGrant>>,
+) -> Result<McpConnection, ToolError> {
     if config.is_http() {
-        let server = McpHttpServer::connect(config).await?;
+        let server = McpHttpServer::connect_with_grant(config, grant).await?;
         Ok(McpConnection::Http(Arc::new(server)))
     } else {
         let server = McpServer::connect(config).await?;
@@ -1134,7 +1219,7 @@ pub struct McpOAuthMetadata {
 }
 
 /// RFC 7636 PKCE verifier + `S256` challenge pair for browser OAuth flows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PkcePair {
     /// Secret code verifier sent during token exchange.
     pub verifier: String,
@@ -1319,6 +1404,18 @@ for line in sys.stdin:
             "mcp_fs_read_file",
             "characters outside the safe set become underscores"
         );
+    }
+
+    #[tokio::test]
+    async fn disabled_mcp_servers_do_not_spawn() {
+        let mut config = McpServerConfig::new(
+            "disabled",
+            "quench-nonexistent-eval-program",
+            std::iter::empty::<&str>(),
+        );
+        config.disabled = true;
+        let (connections, tools, failures) = connect_all(&[config]).await;
+        assert!(connections.is_empty() && tools.is_empty() && failures.is_empty());
     }
 
     #[test]

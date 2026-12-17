@@ -1,0 +1,10 @@
+Fix the existing line-label command-line program. Keep the name line-label and use only Rust's standard library.
+It accepts exactly one argument, a path to a UTF-8 text file; support paths containing spaces or
+Unicode. On success (exit 0), trim each nonempty line, skip whitespace-only lines, and print the
+line's original one-based file line number followed by colon, one space, and the trimmed text.
+Use LF for output, accept both LF and CRLF input, and leave stderr empty. A blank-only file produces
+no output. With zero or more than one argument, exit 2, leave stdout empty, and write exactly
+"usage: line-label <file>" and one LF to stderr. If the file cannot be read or is not UTF-8,
+exit 1, leave stdout empty, and write exactly "error: could not read input" and one LF to stderr.
+Do not panic for those errors. Read/validate the whole file before printing so bad UTF-8 never
+produces partial stdout. Run cargo test --offline to verify the change.

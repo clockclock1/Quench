@@ -352,7 +352,12 @@ pub async fn transcribe_audio_with_config(
     filename: &str,
     voice: &VoiceConfig,
 ) -> Result<String, CoreError> {
-    if voice.use_local_whisper && !voice.local_model_path.trim().is_empty() {
+    if voice.use_local_whisper {
+        if voice.local_model_path.trim().is_empty() {
+            return Err(CoreError::Config(
+                "Set a local Whisper model in Settings > Voice (audio was not uploaded)".into(),
+            ));
+        }
         return crate::voice::transcribe_with_local_whisper(voice, &audio_bytes).await;
     }
     if audio_bytes.is_empty() {

@@ -21,6 +21,12 @@ pub const VOICE_MODELS_SUBDIR: &str = "voice_models";
 /// Persisted speech-to-text & live-voice settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceConfig {
+    /// Enable the composer microphone. Absent keeps microphone capture opt-in.
+    #[serde(default)]
+    pub microphone_enabled: bool,
+    /// Bind remote speech-to-text to one provider; absent uses the active chat provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_profile_id: Option<String>,
     /// Model name sent to `/audio/transcriptions` (default `whisper-1`).
     #[serde(default = "default_stt_model")]
     pub stt_model: String,
@@ -45,6 +51,8 @@ fn default_stt_model() -> String {
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
+            microphone_enabled: false,
+            provider_profile_id: None,
             stt_model: default_stt_model(),
             language: String::new(),
             use_local_whisper: false,

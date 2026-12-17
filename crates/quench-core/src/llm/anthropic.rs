@@ -343,6 +343,7 @@ fn is_tool_result(block: &Value) -> bool {
 #[derive(Clone)]
 pub struct AnthropicProvider {
     client: reqwest::Client,
+    config_error: Option<String>,
     messages_url: String,
     api_key: String,
     max_tokens: u32,
@@ -382,6 +383,7 @@ impl AnthropicProvider {
             api_key: api_key.into(),
             max_tokens: crate::models::DEFAULT_CAPABILITIES.max_output_tokens,
             headers: Vec::new(),
+            config_error: None,
             retry: RetryPolicy::default(),
         })
     }
@@ -391,7 +393,7 @@ impl AnthropicProvider {
         mut self,
         proxy: &crate::config::NetworkProxyConfig,
     ) -> Result<Self, LlmError> {
-        if proxy.enabled && !proxy.url.trim().is_empty() {
+        if proxy.direct || proxy.enabled {
             self.client = crate::llm::build_http_client(Some(proxy), None)?;
         }
         Ok(self)
@@ -525,6 +527,9 @@ impl From<&crate::config::AgentConfig> for AnthropicProvider {
                 api_key: config.api_key.clone(),
                 max_tokens: max_tokens.max(1),
                 headers: config.headers.clone(),
+                config_error: Some(
+                    "HTTP client configuration failed; check the network/proxy settings".into(),
+                ),
                 retry: RetryPolicy::default(),
             },
         }
@@ -784,6 +789,9 @@ impl LlmProvider for AnthropicProvider {
         cancel: CancellationToken,
         sink: mpsc::UnboundedSender<LlmStreamEvent>,
     ) -> Result<(), LlmError> {
+        if let Some(message) = &self.config_error {
+            return Err(LlmError::Config(message.clone()));
+        }
         if self.api_key.trim().is_empty() && !is_local_endpoint(&self.messages_url) {
             return Err(LlmError::Config(
                 "QUENCH_API_KEY is not set; export it before starting Quench".into(),

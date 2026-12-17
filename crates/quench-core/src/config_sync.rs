@@ -348,30 +348,67 @@ pub fn relocate_data_directory(
     source: &Path,
     destination: &Path,
 ) -> Result<RelocationReport, CoreError> {
-    if source == destination {
+    let source = std::fs::canonicalize(source)
+        .map_err(|err| CoreError::Config(format!("invalid source directory: {err}")))?;
+    if !source.is_dir() || !destination.is_absolute() {
         return Err(CoreError::Config(
-            "source and destination data directories must differ".into(),
+            "choose an absolute destination directory".into(),
         ));
     }
-    std::fs::create_dir_all(destination).map_err(|e| {
-        CoreError::Config(format!(
-            "failed to create destination `{}`: {e}",
-            destination.display()
-        ))
-    })?;
+    let destination = match std::fs::canonicalize(destination) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let parent = destination
+                .parent()
+                .ok_or_else(|| CoreError::Config("missing destination parent".into()))?;
+            let name = destination
+                .file_name()
+                .ok_or_else(|| CoreError::Config("missing destination folder name".into()))?;
+            std::fs::canonicalize(parent)
+                .map_err(|err| CoreError::Config(format!("invalid destination parent: {err}")))?
+                .join(name)
+        }
+        Err(err) => {
+            return Err(CoreError::Config(format!(
+                "invalid destination directory: {err}"
+            )));
+        }
+    };
+    if destination.starts_with(&source) || source.starts_with(&destination) {
+        return Err(CoreError::Config(
+            "source and destination directories must not overlap".into(),
+        ));
+    }
+    if !destination.exists() {
+        std::fs::create_dir(&destination)
+            .map_err(|err| CoreError::Config(format!("failed to create destination: {err}")))?;
+    }
+    let is_empty = std::fs::read_dir(&destination)
+        .map_err(|err| CoreError::Config(format!("failed to inspect destination: {err}")))?
+        .next()
+        .is_none();
+    if !is_empty {
+        return Err(CoreError::Config(
+            "destination directory must be empty".into(),
+        ));
+    }
     let lock_path = destination.join(".relocation.lock");
-    std::fs::write(&lock_path, format!("pid={}\n", std::process::id()))
-        .map_err(|e| CoreError::Config(format!("failed to acquire relocation lock: {e}")))?;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .map_err(|err| CoreError::Config(format!("failed to acquire relocation lock: {err}")))?;
 
     let mut files_copied = 0usize;
     let mut bytes_copied = 0u64;
-    let copy_res = copy_dir_recursive(source, destination, &mut files_copied, &mut bytes_copied);
+    let copy_res = copy_dir_recursive(&source, &destination, &mut files_copied, &mut bytes_copied);
+    drop(lock);
     let _ = std::fs::remove_file(&lock_path);
     copy_res?;
 
     Ok(RelocationReport {
-        source: source.to_path_buf(),
-        destination: destination.to_path_buf(),
+        source,
+        destination,
         files_copied,
         bytes_copied,
     })
@@ -393,19 +430,29 @@ fn copy_dir_recursive(
             )));
         }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| CoreError::Config(format!("failed reading source directory: {err}")))?;
         let name = entry.file_name();
         if name == ".relocation.lock" || name == ".running.lock" {
             continue;
         }
         let src_path = entry.path();
         let dst_path = dst.join(&name);
-        if src_path.is_dir() {
-            std::fs::create_dir_all(&dst_path).map_err(|e| {
+        let file_type = entry
+            .file_type()
+            .map_err(|err| CoreError::Config(format!("failed reading source metadata: {err}")))?;
+        if file_type.is_symlink() {
+            return Err(CoreError::Config(
+                "cannot copy a data directory containing symbolic links".into(),
+            ));
+        }
+        if file_type.is_dir() {
+            std::fs::create_dir(&dst_path).map_err(|e| {
                 CoreError::Config(format!("failed to create `{}`: {e}", dst_path.display()))
             })?;
             copy_dir_recursive(&src_path, &dst_path, files_copied, bytes_copied)?;
-        } else if src_path.is_file() {
+        } else if file_type.is_file() {
             let copied = std::fs::copy(&src_path, &dst_path).map_err(|e| {
                 CoreError::Config(format!(
                     "failed to copy `{}` to `{}`: {e}",
@@ -503,6 +550,26 @@ mod tests {
         assert!(changed);
         assert_eq!(pulled.editor_command.as_deref(), Some("code -g"));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn data_copy_rejects_nested_and_nonempty_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("destination");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(src.join("settings.json"), "settings").unwrap();
+        std::fs::write(dst.join("keep.txt"), "keep").unwrap();
+        let nested = src.join("nested");
+        assert!(relocate_data_directory(&src, &nested).is_err());
+        assert!(!nested.exists());
+        assert!(relocate_data_directory(&src, &dst).is_err());
+        assert!(!dst.join("settings.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(dst.join("keep.txt")).unwrap(),
+            "keep"
+        );
     }
 
     #[test]

@@ -33,6 +33,9 @@ pub struct ProjectRecord {
     /// Whether the project is archived (hidden from the default sidebar).
     #[serde(default)]
     pub archived: bool,
+    /// Whether the project is pinned in the Project archive and sidebar.
+    #[serde(default)]
+    pub pinned: bool,
     /// Creation epoch milliseconds.
     #[serde(default)]
     pub created_at_ms: u64,
@@ -62,6 +65,7 @@ impl ProjectRecord {
             icon: String::new(),
             git_url: None,
             archived: false,
+            pinned: false,
             created_at_ms: now,
             updated_at_ms: now,
         }
@@ -142,13 +146,55 @@ impl ProjectStore {
         Ok(all)
     }
 
+    /// Registers a local workspace directory once, preserving any existing record.
+    pub fn register_folder(&self, path: &Path) -> Result<Vec<ProjectRecord>, CoreError> {
+        use sha2::{Digest as _, Sha256};
+        let workspace = quench_tools::WorkspaceRoot::new(path)
+            .map_err(|err| CoreError::Config(err.to_string()))?;
+        let root = workspace.root();
+        let mut all = self.load_all()?;
+        let key = root.to_string_lossy();
+        let key = if cfg!(windows) {
+            key.to_lowercase()
+        } else {
+            key.into_owned()
+        };
+        let id = format!("local-{}", hex::encode(Sha256::digest(key.as_bytes())));
+        if all
+            .iter()
+            .any(|project| project.id == id || project.path == root)
+        {
+            return Ok(all);
+        }
+        all.push(ProjectRecord::new(id, "", root));
+        self.save_all(&all)?;
+        Ok(all)
+    }
+
     /// Archives or unarchives a project by `id`.
     pub fn set_archived(&self, id: &str, archived: bool) -> Result<Vec<ProjectRecord>, CoreError> {
+        self.set_flags(id, Some(archived), None)
+    }
+
+    /// Updates only the supplied flags; existing names, paths and sessions are not touched.
+    pub fn set_flags(
+        &self,
+        id: &str,
+        archived: Option<bool>,
+        pinned: Option<bool>,
+    ) -> Result<Vec<ProjectRecord>, CoreError> {
         let mut all = self.load_all()?;
-        if let Some(existing) = all.iter_mut().find(|p| p.id == id) {
+        let existing = all
+            .iter_mut()
+            .find(|project| project.id == id)
+            .ok_or_else(|| CoreError::Config("project no longer exists".into()))?;
+        if let Some(archived) = archived {
             existing.archived = archived;
-            existing.updated_at_ms = crate::scheduler::now_epoch_ms();
         }
+        if let Some(pinned) = pinned {
+            existing.pinned = pinned;
+        }
+        existing.updated_at_ms = crate::scheduler::now_epoch_ms();
         self.save_all(&all)?;
         Ok(all)
     }
@@ -231,6 +277,28 @@ pub async fn clone_git_repository(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_folder_and_change_flags_preserves_the_workspace() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace = folder.path().join("working-project");
+        std::fs::create_dir(&workspace).unwrap();
+        let mark = workspace.join("keep.txt");
+        std::fs::write(&mark, "keep me").unwrap();
+        let store = ProjectStore::open(folder.path().join("registry"));
+        let first = store.register_folder(&workspace).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, "working-project");
+        assert_eq!(store.register_folder(&workspace.join(".")).unwrap(), first);
+        let id = &first[0].id;
+        let pinned = store.set_flags(id, None, Some(true)).unwrap();
+        assert!(pinned[0].pinned && !pinned[0].archived);
+        let archived = store.set_archived(id, true).unwrap();
+        assert!(archived[0].pinned && archived[0].archived);
+        assert!(!store.set_archived(id, false).unwrap()[0].archived);
+        assert!(store.register_folder(&mark).is_err());
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "keep me");
+    }
 
     #[test]
     fn project_store_crud_and_archive_round_trip() {

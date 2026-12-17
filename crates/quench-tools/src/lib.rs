@@ -8,6 +8,7 @@ pub mod builtin;
 pub mod computer;
 pub mod error;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod plugins;
 pub mod registry;
 pub mod render;
@@ -58,8 +59,8 @@ pub use plugins::{
     MAX_PLUGINS, MAX_SKILL_BYTES, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS,
     MAX_SKILLS_PER_PLUGIN, PLUGIN_MANIFEST, PLUGIN_SCHEMA_VERSION, PLUGINS_SUBDIR, Plugin,
     PluginManifest, PluginMode, PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME,
-    SKILLS_HEADER, SkillTool, default_plugins_dir, delete_workspace_skill, load_plugin,
-    load_plugins_in, read_skill_document, save_workspace_skill,
+    SKILLS_HEADER, SkillTool, default_plugins_dir, delete_workspace_skill, edit_workspace_skill,
+    load_plugin, load_plugins_in, load_workspace_skill, read_skill_document, save_workspace_skill,
 };
 
 pub use registry::ToolRegistry;

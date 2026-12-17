@@ -1029,6 +1029,14 @@ impl AppState {
 
     /// Applies one kernel event to the state.
     pub fn apply_event(&mut self, event: AgentEvent) -> ReduceEffect {
+        self.apply_event_with_folding(event, true)
+    }
+
+    fn apply_event_with_folding(
+        &mut self,
+        event: AgentEvent,
+        auto_collapse_thinking: bool,
+    ) -> ReduceEffect {
         match event {
             AgentEvent::StateChanged { state } => {
                 let changed = self.agent_state != state;
@@ -1096,7 +1104,7 @@ impl AppState {
                         ..
                     }) = self.items.streaming_tail()
                     {
-                        if text.is_empty() && !reasoning.is_empty() {
+                        if auto_collapse_thinking && text.is_empty() && !reasoning.is_empty() {
                             *reasoning_expanded = false;
                         }
                         text.push_str(&delta);
@@ -1271,7 +1279,9 @@ impl AppState {
                         text.clone_from(&final_text);
                     }
                     *streaming = false;
-                    *reasoning_expanded = false;
+                    if auto_collapse_thinking {
+                        *reasoning_expanded = false;
+                    }
                     *elapsed_ms = elapsed;
                     *turn_tokens = usage_snap;
                     effect = ReduceEffect {
@@ -1968,33 +1978,60 @@ pub fn live_activity(state: &AppState) -> Option<LiveActivity> {
         AgentState::AwaitingApproval => LiveActivityKind::AwaitingApproval,
         AgentState::Cancelling => LiveActivityKind::Cancelling,
     };
-    if matches!(
+    if !matches!(
+        kind,
+        LiveActivityKind::AwaitingApproval | LiveActivityKind::Cancelling
+    ) && matches!(
         state.items.last(),
         Some(TimelineItem::AssistantMessage { streaming: true, text, .. })
             if !text.trim().is_empty()
     ) {
         return None;
     }
-    let mut reasoning_preview = None;
-    let mut reasoning_item = None;
-    for item in state.items.iter().rev() {
-        if let TimelineItem::AssistantMessage { id, reasoning, .. } = item
-            && !reasoning.trim().is_empty()
-        {
-            reasoning_item = Some(*id);
-            reasoning_preview = Some(single_line_preview(reasoning, THINKING_PREVIEW_CHARS));
-            break;
-        }
-    }
-    let active_tool = state.items.iter().rev().find_map(|item| match item {
-        TimelineItem::ToolCallCard {
-            tool_name,
-            summary,
-            status: ToolCardStatus::Running | ToolCardStatus::PendingApproval,
-            ..
-        } => Some((tool_name.clone(), summary.clone())),
-        _ => None,
-    });
+    let current_turn = || {
+        state
+            .items
+            .iter()
+            .rev()
+            .take_while(|item| !matches!(item, TimelineItem::UserMessage { .. }))
+    };
+    let reasoning = (kind == LiveActivityKind::Thinking)
+        .then(|| {
+            current_turn().find_map(|item| match item {
+                TimelineItem::AssistantMessage { id, reasoning, .. }
+                    if !reasoning.trim().is_empty() =>
+                {
+                    Some((*id, single_line_preview(reasoning, THINKING_PREVIEW_CHARS)))
+                }
+                _ => None,
+            })
+        })
+        .flatten();
+    let active_tool = matches!(
+        kind,
+        LiveActivityKind::ExecutingTool | LiveActivityKind::AwaitingApproval
+    )
+    .then(|| {
+        current_turn().find_map(|item| match item {
+            TimelineItem::ToolCallCard {
+                tool_name,
+                summary,
+                status,
+                ..
+            } if (kind == LiveActivityKind::ExecutingTool
+                && *status == ToolCardStatus::Running)
+                || (kind == LiveActivityKind::AwaitingApproval
+                    && *status == ToolCardStatus::PendingApproval) =>
+            {
+                Some((tool_name.clone(), summary.clone()))
+            }
+            _ => None,
+        })
+    })
+    .flatten();
+    let (reasoning_item, reasoning_preview) = reasoning
+        .map(|(id, preview)| (Some(id), Some(preview)))
+        .unwrap_or_default();
     Some(LiveActivity {
         kind,
         reasoning_preview,
@@ -2103,95 +2140,92 @@ fn subagent_job_summary(value: Option<&Value>, fallback: &str) -> String {
     single_line_preview(fallback, THINKING_PREVIEW_CHARS * 2)
 }
 
-/// Active section tab inside the modal Settings dialog.
+/// A settings destination, independent of the conversation beneath the modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
-    /// Provider profiles, API keys, presets and connection probing.
     #[default]
-    Providers,
-    /// Visual MCP server manager (stdio / HTTP servers + raw JSON fallback).
-    Mcp,
-    /// Discovered user & workspace Skills catalog + inline creator.
-    Skills,
-    /// Custom reusable subagent personas (`CustomSubagent` with model & fallback model).
-    Subagents,
-    /// Project instructions (`AGENTS.md`, `CLAUDE.md`) and `.quench/MEMORY.md` editor.
-    Projects,
-    /// Discovered user & workspace plugins manager.
-    Plugins,
-    /// Custom workspace & user modes editor.
-    Modes,
-    /// Network proxy, local encrypted credential vault, and encrypted config sync.
-    Network,
-    /// Scheduled tasks, LAN WebUI pairing, and remote SSH hosts.
-    Automation,
-    /// Theme selection (PI Dark / PI Light / Warm Dark / Warm Light) and language.
     Appearance,
-    /// Default agent/reasoning behaviour, web search, tool budget, image generation and voice.
-    Ai,
-    /// External editor command configuration.
-    Editor,
-    /// Keyboard shortcuts reference.
+    Conversation,
     Shortcuts,
-    /// Screen-control tools (screenshot / click / type_text / press_key) opt-in.
-    Tools,
-    /// Import a transcript file as a new session.
+    Voice,
+    Ai,
+    Providers,
+    Instructions,
+    Skills,
+    Mcp,
+    Subagents,
+    Modes,
+    Projects,
+    Network,
+    CloudSync,
+    RemoteHosts,
+    Info,
+    Plugins,
+    Automation,
     Import,
+    Editor,
 }
 
-/// Navigation group in the full-window Settings Studio sidebar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Visual groups in the Settings rail. They are not separate navigation levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsGroup {
-    /// Everyday preferences: appearance, AI defaults, keyboard shortcuts.
     Preferences,
-    /// Agent capability configuration: providers, modes, skills, MCP, subagents, plugins.
     Agent,
-    /// Workspace-scoped settings: projects & memory, session import.
     Workspace,
-    /// System-level settings: network, automation, tools/safety, editor.
     System,
+    Extensions,
 }
 
 impl SettingsGroup {
-    /// Every group in sidebar order.
-    pub const ALL: [Self; 4] = [
+    /// Groups in rail order.
+    pub const ALL: [Self; 5] = [
         Self::Preferences,
         Self::Agent,
         Self::Workspace,
         Self::System,
+        Self::Extensions,
     ];
 
-    /// Localized group heading.
-    pub fn label(self) -> &'static str {
+    /// Localized heading key for this rail group.
+    pub fn text_key(self) -> TextKey {
         match self {
-            Self::Preferences => "Preferences",
-            Self::Agent => "Agent",
-            Self::Workspace => "Workspace",
-            Self::System => "System",
+            Self::Preferences => TextKey::SettingsGroupPreferences,
+            Self::Agent => TextKey::SettingsGroupAgent,
+            Self::Workspace => TextKey::SettingsGroupWorkspace,
+            Self::System => TextKey::SettingsGroupSystem,
+            Self::Extensions => TextKey::SettingsGroupExtensions,
         }
     }
 
-    /// Tabs belonging to this group, in sidebar order.
-    pub fn tabs(self) -> &'static [SettingsTab] {
+    /// Ordered destinations in this group.
+    pub const fn tabs(self) -> &'static [SettingsTab] {
         match self {
             Self::Preferences => &[
                 SettingsTab::Appearance,
-                SettingsTab::Ai,
+                SettingsTab::Conversation,
                 SettingsTab::Shortcuts,
+                SettingsTab::Voice,
             ],
             Self::Agent => &[
+                SettingsTab::Ai,
                 SettingsTab::Providers,
-                SettingsTab::Modes,
+                SettingsTab::Instructions,
                 SettingsTab::Skills,
                 SettingsTab::Mcp,
                 SettingsTab::Subagents,
-                SettingsTab::Plugins,
+                SettingsTab::Modes,
             ],
-            Self::Workspace => &[SettingsTab::Projects, SettingsTab::Import],
+            Self::Workspace => &[SettingsTab::Projects],
             Self::System => &[
                 SettingsTab::Network,
+                SettingsTab::CloudSync,
+                SettingsTab::RemoteHosts,
+                SettingsTab::Info,
+            ],
+            Self::Extensions => &[
+                SettingsTab::Plugins,
                 SettingsTab::Automation,
-                SettingsTab::Tools,
+                SettingsTab::Import,
                 SettingsTab::Editor,
             ],
         }
@@ -2199,193 +2233,332 @@ impl SettingsGroup {
 }
 
 impl SettingsTab {
-    /// Short navigation label inside the Settings modal.
+    /// English title, also used for settings search.
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Providers => "Providers",
-            Self::Mcp => "MCP",
-            Self::Skills => "Skills",
-            Self::Subagents => "Subagents",
-            Self::Projects => "Projects",
-            Self::Plugins => "Plugins",
-            Self::Modes => "Modes",
-            Self::Network => "Network",
-            Self::Automation => "Automation",
-            Self::Appearance => "Appearance",
-            Self::Ai => "AI",
-            Self::Editor => "Editor",
-            Self::Shortcuts => "Shortcuts",
-            Self::Tools => "Tools",
-            Self::Import => "Import",
-        }
+        t(Locale::En, self.text_key())
     }
 
-    /// Sidebar group this tab belongs to.
+    /// Top-level group, used by the filtering rail.
     pub fn group(self) -> SettingsGroup {
         match self {
-            Self::Appearance | Self::Ai | Self::Shortcuts => SettingsGroup::Preferences,
-            Self::Providers
-            | Self::Modes
+            Self::Appearance | Self::Conversation | Self::Shortcuts | Self::Voice => {
+                SettingsGroup::Preferences
+            }
+            Self::Ai
+            | Self::Providers
+            | Self::Instructions
             | Self::Skills
             | Self::Mcp
             | Self::Subagents
-            | Self::Plugins => SettingsGroup::Agent,
-            Self::Projects | Self::Import => SettingsGroup::Workspace,
-            Self::Network | Self::Automation | Self::Tools | Self::Editor => SettingsGroup::System,
+            | Self::Modes => SettingsGroup::Agent,
+            Self::Projects => SettingsGroup::Workspace,
+            Self::Network | Self::CloudSync | Self::RemoteHosts | Self::Info => {
+                SettingsGroup::System
+            }
+            Self::Plugins | Self::Automation | Self::Import | Self::Editor => {
+                SettingsGroup::Extensions
+            }
         }
     }
 
-    /// Every tab in sidebar order (group by group).
-    pub const ALL: [Self; 15] = [
+    /// Every destination, in settings rail order.
+    pub const ALL: [Self; 20] = [
         Self::Appearance,
-        Self::Ai,
+        Self::Conversation,
         Self::Shortcuts,
+        Self::Voice,
+        Self::Ai,
         Self::Providers,
-        Self::Modes,
+        Self::Instructions,
         Self::Skills,
         Self::Mcp,
         Self::Subagents,
-        Self::Plugins,
+        Self::Modes,
         Self::Projects,
-        Self::Import,
         Self::Network,
+        Self::CloudSync,
+        Self::RemoteHosts,
+        Self::Info,
+        Self::Plugins,
         Self::Automation,
-        Self::Tools,
+        Self::Import,
         Self::Editor,
     ];
 
-    /// Extra search aliases (English + Chinese) matched by [`matching_settings_tabs`].
-    pub fn search_keywords(self) -> &'static [&'static str] {
+    /// Find destinations by localized or English label and feature aliases.
+    pub fn matching_tabs(query: &str, locale: Locale) -> Vec<Self> {
+        let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        Self::ALL
+            .into_iter()
+            .filter(|tab| {
+                let en = tab.label().to_lowercase();
+                let localized = t(locale, tab.text_key()).to_lowercase();
+                terms.iter().all(|term| {
+                    en.contains(term)
+                        || localized.contains(term)
+                        || tab
+                            .search_keywords()
+                            .iter()
+                            .any(|alias| alias.contains(term))
+                })
+            })
+            .collect()
+    }
+
+    /// Localized navigation title key.
+    pub const fn text_key(self) -> TextKey {
+        match self {
+            Self::Appearance => TextKey::TabAppearance,
+            Self::Conversation => TextKey::SettingsConversation,
+            Self::Shortcuts => TextKey::TabShortcuts,
+            Self::Voice => TextKey::SettingsVoice,
+            Self::Ai => TextKey::SettingsBehavior,
+            Self::Providers => TextKey::SettingsModels,
+            Self::Instructions => TextKey::SettingsInstructions,
+            Self::Skills => TextKey::SkillsTab,
+            Self::Mcp => TextKey::McpTab,
+            Self::Subagents => TextKey::SubagentsTab,
+            Self::Modes => TextKey::ModesTab,
+            Self::Projects => TextKey::ProjectsTab,
+            Self::Network => TextKey::SettingsSystem,
+            Self::CloudSync => TextKey::SettingsCloudSync,
+            Self::RemoteHosts => TextKey::SettingsRemoteHosts,
+            Self::Info => TextKey::SettingsInfo,
+            Self::Plugins => TextKey::PluginsTab,
+            Self::Automation => TextKey::SettingsSchedules,
+            Self::Import => TextKey::ImportSession,
+            Self::Editor => TextKey::TabEditor,
+        }
+    }
+
+    fn search_keywords(self) -> &'static [&'static str] {
         match self {
             Self::Appearance => &[
                 "theme",
                 "appearance",
                 "language",
                 "font",
-                "tray",
-                "托盘",
-                "主题",
+                "颜色",
                 "外观",
+                "主题",
                 "语言",
                 "字号",
-                "关闭",
-                "常亮",
+            ],
+            Self::Conversation => &[
+                "reasoning",
+                "thinking",
+                "transcript",
+                "composer",
+                "思考",
+                "推理",
+                "消息",
+            ],
+            Self::Shortcuts => &["shortcut", "keyboard", "hotkey", "快捷键", "按键"],
+            Self::Voice => &[
+                "voice", "whisper", "audio", "speech", "语音", "音频", "转录",
             ],
             Self::Ai => &[
                 "ai",
                 "agent",
-                "reasoning",
-                "thinking",
-                "web search",
+                "behavior",
                 "search",
                 "tavily",
                 "brave",
                 "searxng",
                 "duckduckgo",
                 "tool budget",
-                "image",
-                "voice",
-                "whisper",
-                "语音",
-                "搜索",
-                "联网",
-                "生图",
-                "图像",
-                "推理",
-                "工具预算",
-                "模式",
-            ],
-            Self::Shortcuts => &["shortcut", "keyboard", "hotkey", "快捷键", "键盘"],
-            Self::Providers => &[
-                "provider", "model", "api key", "llm", "tls", "vendor", "厂商", "账户", "密钥",
-                "接口", "模型", "服务",
-            ],
-            Self::Modes => &[
-                "mode",
-                "custom mode",
-                "prompt",
-                "模式",
-                "自定义模式",
-                "指令",
-            ],
-            Self::Skills => &["skill", "skill", "技能"],
-            Self::Mcp => &["mcp", "server", "stdio", "服务"],
-            Self::Subagents => &["subagent", "agent", "worker", "子代理"],
-            Self::Plugins => &["plugin", "extension", "插件", "扩展"],
-            Self::Projects => &["project", "memory", "agents.md", "项目", "记忆"],
-            Self::Import => &["import", "transcript", "session", "导入", "会话"],
-            Self::Network => &[
-                "network", "proxy", "sync", "s3", "webdav", "网络", "代理", "同步",
-            ],
-            Self::Automation => &[
-                "cron", "schedule", "remote", "ssh", "webui", "定时", "远程", "任务",
-            ],
-            Self::Tools => &[
                 "tool",
                 "permission",
                 "safety",
                 "grant",
                 "path",
                 "computer use",
+                "image",
+                "行为",
                 "工具",
                 "权限",
                 "安全",
                 "路径",
-                "授权",
+                "绘图",
+                "图片",
+            ],
+            Self::Providers => &[
+                "provider",
+                "model",
+                "api key",
+                "llm",
+                "tls",
+                "vendor",
+                "供应商",
+                "账户",
+                "密钥",
+                "接口",
+                "模型",
+                "厂商",
+            ],
+            Self::Instructions => &[
+                "instruction",
+                "memory",
+                "agents.md",
+                "claude.md",
+                "指令",
+                "规则",
+                "记忆",
+            ],
+            Self::Skills => &["skill", "技能"],
+            Self::Mcp => &["mcp", "server", "stdio", "oauth", "服务器", "协议"],
+            Self::Subagents => &["subagent", "worker", "parallel", "子智能体", "子代理"],
+            Self::Modes => &["mode", "custom mode", "prompt", "模式", "自定义模式"],
+            Self::Projects => &[
+                "project",
+                "git clone",
+                "workspace",
+                "项目",
+                "工作区",
+                "克隆",
+            ],
+            Self::Network => &[
+                "system",
+                "network",
+                "proxy",
+                "lan",
+                "webui",
+                "pairing",
+                "storage",
+                "tray",
+                "power",
+                "notification",
+                "vault",
+                "系统",
+                "网络",
+                "代理",
+                "存储",
+                "迁移",
+                "托盘",
+                "省电",
+                "配对",
+                "密钥库",
+            ],
+            Self::CloudSync => &[
+                "sync", "backup", "s3", "r2", "webdav", "cloud", "同步", "备份", "云端",
+            ],
+            Self::RemoteHosts => &["remote", "ssh", "host", "远程", "主机"],
+            Self::Info => &[
+                "about",
+                "info",
+                "version",
+                "upgrade",
+                "update",
+                "release",
+                "changelog",
+                "关于",
+                "信息",
+                "版本",
+                "升级",
+                "更新",
+            ],
+            Self::Plugins => &["plugin", "extension", "market", "插件", "扩展"],
+            Self::Automation => &[
+                "cron",
+                "schedule",
+                "automation",
+                "定时",
+                "计划任务",
+                "自动化",
+            ],
+            Self::Import => &[
+                "import",
+                "export",
+                "transcript",
+                "session",
+                "导入",
+                "导出",
+                "会话",
             ],
             Self::Editor => &["editor", "vim", "nvim", "vscode", "编辑器"],
         }
     }
+}
 
-    /// Returns the tabs matching `query` in sidebar order.
-    ///
-    /// An empty/whitespace query returns every tab. Otherwise each whitespace-separated
-    /// term must match a tab's canonical label, its localized label, or its search aliases
-    /// (case-insensitive).
-    pub fn matching_tabs(query: &str, locale: Locale) -> Vec<Self> {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|term| term.to_lowercase())
-            .collect();
-        if terms.is_empty() {
-            return Self::ALL.to_vec();
-        }
-        Self::ALL
+#[cfg(test)]
+mod settings_navigation_tests {
+    use super::*;
+
+    #[test]
+    fn pi_desktop_destinations_and_quench_extensions_have_a_single_canonical_order() {
+        use SettingsTab::*;
+        let core = [
+            Appearance,
+            Conversation,
+            Shortcuts,
+            Voice,
+            Ai,
+            Providers,
+            Instructions,
+            Skills,
+            Mcp,
+            Subagents,
+            Modes,
+            Projects,
+            Network,
+            CloudSync,
+            RemoteHosts,
+            Info,
+        ];
+        let grouped: Vec<_> = SettingsGroup::ALL
             .into_iter()
-            .filter(|tab| {
-                let label = tab.label().to_lowercase();
-                let localized = t(locale, tab.text_key()).to_lowercase();
-                terms.iter().all(|term| {
-                    label.contains(term)
-                        || localized.contains(term)
-                        || tab
-                            .search_keywords()
-                            .iter()
-                            .any(|keyword| keyword.to_lowercase().contains(term))
-                })
-            })
-            .collect()
+            .flat_map(SettingsGroup::tabs)
+            .copied()
+            .collect();
+        assert_eq!(grouped, SettingsTab::ALL);
+        assert_eq!(&grouped[..core.len()], core.as_slice());
+        assert_eq!(
+            core.map(|tab| t(Locale::ZhCn, tab.text_key())),
+            [
+                "外观",
+                "对话",
+                "快捷键",
+                "语音",
+                "行为",
+                "模型",
+                "指令",
+                "技能",
+                "MCP",
+                "子智能体",
+                "模式",
+                "项目",
+                "系统",
+                "云同步",
+                "远程主机",
+                "信息",
+            ]
+        );
+        for group in SettingsGroup::ALL {
+            for tab in group.tabs() {
+                assert_eq!(tab.group(), group);
+            }
+        }
     }
 
-    /// Localized navigation label key.
-    pub fn text_key(self) -> TextKey {
-        match self {
-            Self::Providers => TextKey::TabProviders,
-            Self::Mcp => TextKey::McpTab,
-            Self::Skills => TextKey::SkillsTab,
-            Self::Subagents => TextKey::SubagentsTab,
-            Self::Projects => TextKey::ProjectsTab,
-            Self::Plugins => TextKey::PluginsTab,
-            Self::Modes => TextKey::ModesTab,
-            Self::Network => TextKey::NetworkSyncTab,
-            Self::Automation => TextKey::AutomationRemoteTab,
-            Self::Appearance => TextKey::TabAppearance,
-            Self::Ai => TextKey::TabAi,
-            Self::Editor => TextKey::TabEditor,
-            Self::Shortcuts => TextKey::TabShortcuts,
-            Self::Tools => TextKey::TabTools,
-            Self::Import => TextKey::ImportSession,
-        }
+    #[test]
+    fn moved_controls_remain_searchable_from_their_new_destinations() {
+        assert_eq!(
+            matching_settings_tabs("代理", Locale::ZhCn),
+            [SettingsTab::Subagents, SettingsTab::Network]
+        );
+        assert_eq!(
+            matching_settings_tabs("云同步", Locale::ZhCn),
+            [SettingsTab::CloudSync]
+        );
+        assert_eq!(
+            matching_settings_tabs("SSH", Locale::De),
+            [SettingsTab::RemoteHosts]
+        );
+        assert_eq!(
+            matching_settings_tabs("computer use", Locale::En),
+            [SettingsTab::Ai]
+        );
+        assert_eq!(matching_settings_tabs("not-a-setting", Locale::En), []);
     }
 }
 
@@ -3105,6 +3278,7 @@ pub struct WorkbenchState {
     pub agent_mode: AgentMode,
     /// Active approval permission policy (`Ask`, `AcceptEdits`, or `Auto`).
     pub permission_mode: PermissionMode,
+    session_execution_settings: HashMap<SessionId, (AgentMode, PermissionMode)>,
     /// Whether the composer's agent mode picker popover is open.
     pub mode_menu_open: bool,
     /// Whether the composer's permission policy picker popover is open.
@@ -3157,6 +3331,7 @@ pub struct WorkbenchState {
     /// Set when the user dismissed the open autocomplete panel with `Esc`; cleared on the next edit.
     pub completion_dismissed: bool,
     pub sidebar_filter: String,
+    pub(crate) sidebar_recent_pages: std::collections::BTreeMap<PathBuf, usize>,
     /// Dynamic left sidebar width in logical pixels (drag-resizable).
     pub sidebar_width: f32,
     /// Dynamic right work drawer width in logical pixels (drag-resizable).
@@ -3226,6 +3401,10 @@ pub struct WorkbenchState {
     pub mcp_connected_tools: usize,
     /// MCP server connection failures as `(server_name, error)`.
     pub mcp_failures: Vec<(String, String)>,
+    /// Volatile OAuth status for the saved HTTP MCP rows.
+    pub mcp_oauth_status: std::collections::HashMap<String, crate::bridge::McpOAuthStatus>,
+    /// On-demand probe results for MCP rows (None means a probe is running).
+    pub mcp_test_status: HashMap<String, Option<Result<usize, String>>>,
     /// Whether the raw JSON editor disclosure in Settings -> MCP is expanded.
     pub mcp_raw_json_open: bool,
     /// Discovered user & workspace skills for Settings -> Skills.
@@ -3274,6 +3453,8 @@ pub struct WorkbenchState {
     pub sync_feedback: Option<(bool, String)>,
     /// Persisted recurring scheduled tasks.
     pub scheduled_tasks: Vec<ScheduledTask>,
+    /// Recent scheduled execution history.
+    pub scheduled_runs: Vec<quench_core::ScheduledRunRecord>,
     /// Live LAN WebUI status, when running.
     pub webui_status: Option<WebUiStatus>,
     /// Error from starting LAN WebUI, if any.
@@ -3367,6 +3548,7 @@ impl WorkbenchState {
             font_scale: FontScale::default(),
             agent_mode: AgentMode::default(),
             permission_mode: PermissionMode::default(),
+            session_execution_settings: HashMap::new(),
             mode_menu_open: false,
             settings_search: String::new(),
             provider_editor_open: false,
@@ -3393,6 +3575,7 @@ impl WorkbenchState {
             slash_selected: 0,
             completion_dismissed: false,
             sidebar_filter: String::new(),
+            sidebar_recent_pages: Default::default(),
             sidebar_width: crate::theme::SIDEBAR_WIDTH,
             drawer_width: crate::theme::DRAWER_WIDTH,
             session_menu: None,
@@ -3435,6 +3618,8 @@ impl WorkbenchState {
             workspace_tree_files: Vec::new(),
             mcp_connected_tools: 0,
             mcp_failures: Vec::new(),
+            mcp_oauth_status: std::collections::HashMap::new(),
+            mcp_test_status: HashMap::new(),
             mcp_raw_json_open: false,
             discovered_skills: Vec::new(),
             skill_save_feedback: None,
@@ -3459,6 +3644,7 @@ impl WorkbenchState {
             mode_save_feedback: None,
             sync_feedback: None,
             scheduled_tasks: Vec::new(),
+            scheduled_runs: Vec::new(),
             webui_status: None,
             webui_error: None,
             remote_probes: HashMap::new(),
@@ -3738,6 +3924,7 @@ impl WorkbenchState {
     pub fn set_agent_mode(&mut self, mode: AgentMode) -> Option<BridgeCommand> {
         self.agent_mode = mode;
         self.mode_menu_open = false;
+        self.remember_session_execution_settings();
         self.sync_active_session_modes()
     }
 
@@ -3748,7 +3935,23 @@ impl WorkbenchState {
             return None;
         }
         self.permission_mode = mode;
+        self.remember_session_execution_settings();
         self.sync_active_session_modes()
+    }
+
+    fn remember_session_execution_settings(&mut self) {
+        if let Some(id) = self.active_session_id.clone() {
+            self.session_execution_settings
+                .insert(id, (self.agent_mode, self.permission_mode));
+        }
+    }
+
+    fn restore_session_execution_settings(&mut self) {
+        (self.agent_mode, self.permission_mode) = self
+            .active_session_id
+            .as_ref()
+            .and_then(|id| self.session_execution_settings.get(id).copied())
+            .unwrap_or((self.settings.agent_mode, self.settings.permission_mode));
     }
 
     /// Emits the current UI `agent_mode` and `permission_mode` for the active session.
@@ -3969,6 +4172,11 @@ impl WorkbenchState {
     /// Pops queued prompt `id` back into the active composer (restoring its attachments).
     pub fn take_queued_prompt_for_edit(&mut self, id: u64) -> Option<QueuedPrompt> {
         let session_id = self.active_session_id.clone()?;
+        if !self.draft_text_for(&session_id).trim().is_empty()
+            || !self.active_attachments().is_empty()
+        {
+            return None;
+        }
         let queue = self.queued_prompts.get_mut(&session_id)?;
         let pos = queue.iter().position(|item| item.id == id)?;
         let item = queue.remove(pos);
@@ -4209,9 +4417,23 @@ impl WorkbenchState {
         let (pinned, recents) = self.filtered_ordered_sessions();
         let mut groups = group_by_workspace(pinned, true);
         groups.extend(group_by_workspace(recents, false));
+        groups.retain(|group| {
+            !self
+                .projects
+                .iter()
+                .any(|project| project.archived && project.path == group.workspace)
+                || group
+                    .sessions
+                    .iter()
+                    .any(|session| self.active_session_id.as_ref() == Some(&session.id))
+        });
         groups.sort_by_key(|g| {
             (
                 !g.pinned,
+                !self
+                    .projects
+                    .iter()
+                    .any(|project| project.pinned && project.path == g.workspace),
                 self.settings
                     .project_order
                     .iter()
@@ -4524,6 +4746,7 @@ impl WorkbenchState {
             return;
         }
         self.active_session_id = id;
+        self.restore_session_execution_settings();
         self.lightbox_image = None;
         self.file_revision = self.file_revision.wrapping_add(1);
         self.close_preview();
@@ -5062,8 +5285,7 @@ impl WorkbenchState {
         self.language_setting = language_setting;
         self.locale = language_setting.resolve();
         self.font_scale = FontScale::from_setting(self.settings.font_scale.as_deref());
-        self.agent_mode = self.settings.agent_mode;
-        self.permission_mode = self.settings.permission_mode;
+        self.restore_session_execution_settings();
         self.thinking_level = self.settings.thinking_level;
         self.show_thinking = self.settings.show_thinking.unwrap_or(true);
     }
@@ -5147,6 +5369,10 @@ impl WorkbenchState {
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::SessionCreated { meta } => {
+                self.session_execution_settings.insert(
+                    meta.id.clone(),
+                    (self.settings.agent_mode, self.settings.permission_mode),
+                );
                 self.activate(Some(meta.id.clone()));
                 self.upsert_meta(meta);
                 WorkbenchEffect::REPAINT
@@ -5156,6 +5382,9 @@ impl WorkbenchState {
                     return WorkbenchEffect::REPAINT;
                 }
                 let state = AppState::from_meta_and_records(&meta, &records);
+                self.session_execution_settings
+                    .entry(meta.id.clone())
+                    .or_insert((self.settings.agent_mode, self.settings.permission_mode));
                 let activate = self
                     .active_session_id
                     .as_ref()
@@ -5180,6 +5409,7 @@ impl WorkbenchState {
                 self.draft_texts.remove(&session_id);
                 self.queued_prompts.remove(&session_id);
                 self.pinned_sessions.retain(|id| id != &session_id);
+                self.session_execution_settings.remove(&session_id);
                 if self
                     .dirty_delete_prompt
                     .as_ref()
@@ -5282,8 +5512,15 @@ impl WorkbenchState {
                 self.settings = settings;
                 self.settings_onboarding = needs_onboarding;
                 self.settings_open = needs_onboarding;
+                if needs_onboarding {
+                    self.settings_tab = SettingsTab::Providers;
+                }
                 self.apply_settings_preferences();
                 self.apply_settings_budget();
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::AgentDefaultsSaved { settings } => {
+                self.settings = settings;
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::SettingsSaved { settings } => {
@@ -5362,7 +5599,10 @@ impl WorkbenchState {
                 let active = self.active_session_id.as_ref() == Some(&session_id);
                 let usage = matches!(&event, AgentEvent::UsageUpdated { .. });
                 let effect = match self.states.get_mut(&session_id) {
-                    Some(state) => state.apply_event(event),
+                    Some(state) => state.apply_event_with_folding(
+                        event,
+                        self.settings.auto_collapse_thinking.unwrap_or(true),
+                    ),
                     None => ReduceEffect::NONE,
                 };
                 if usage
@@ -5447,6 +5687,7 @@ impl WorkbenchState {
                     WorkbenchEffect::NONE
                 }
             }
+            BridgeEvent::WorkspaceSkillEditLoaded { .. } => WorkbenchEffect::REPAINT,
             BridgeEvent::SkillsLoaded { workspace, skills } => {
                 if workspace == self.active_workspace_path() {
                     self.discovered_skills = skills;
@@ -5542,8 +5783,9 @@ impl WorkbenchState {
                 self.sync_feedback = Some((ok, message));
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::ScheduledTasksLoaded { tasks } => {
+            BridgeEvent::ScheduledTasksLoaded { tasks, runs } => {
                 self.scheduled_tasks = tasks;
+                self.scheduled_runs = runs;
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::WebUiStatusChanged { status, error } => {
@@ -5709,6 +5951,18 @@ impl WorkbenchState {
                 } else {
                     WorkbenchEffect::NONE
                 }
+            }
+            BridgeEvent::McpServerTested { name, result } => {
+                self.mcp_test_status.insert(name, result);
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::McpOAuthStatus { name, status } => {
+                if status == crate::bridge::McpOAuthStatus::Disconnected {
+                    self.mcp_oauth_status.remove(&name);
+                } else {
+                    self.mcp_oauth_status.insert(name, status);
+                }
+                WorkbenchEffect::REPAINT
             }
             BridgeEvent::McpStatusUpdated {
                 connected_tools,
@@ -7795,7 +8049,7 @@ mod workbench_tests {
     fn theme_mode_settings_tab_and_model_menu_transitions() {
         let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
         assert_eq!(workbench.theme_mode, UiThemeMode::PiDark);
-        assert_eq!(workbench.settings_tab, SettingsTab::Providers);
+        assert_eq!(workbench.settings_tab, SettingsTab::Appearance);
         assert!(!workbench.model_menu_open);
         assert_eq!(workbench.active_session_title(), "New chat");
         assert_eq!(workbench.active_workspace_name(), "Quench");
@@ -7905,6 +8159,30 @@ mod workbench_tests {
     }
 
     #[test]
+    fn behavior_defaults_do_not_change_an_open_sessions_execution_policy() {
+        let mut wb = WorkbenchState::new("workspace", "test");
+        let old = SessionMeta::new(SessionId::generate(), "Existing", "workspace", "test");
+        wb.apply_bridge_event(BridgeEvent::SessionCreated { meta: old.clone() });
+        assert_eq!(wb.agent_mode, AgentMode::Agent);
+        assert_eq!(wb.permission_mode, PermissionMode::Ask);
+        let mut new_settings = wb.settings.clone();
+        new_settings.agent_mode = AgentMode::Plan;
+        new_settings.permission_mode = PermissionMode::AcceptEdits;
+        wb.apply_bridge_event(BridgeEvent::AgentDefaultsSaved {
+            settings: new_settings,
+        });
+        assert_eq!(wb.agent_mode, AgentMode::Agent);
+        assert_eq!(wb.permission_mode, PermissionMode::Ask);
+        let fresh = SessionMeta::new(SessionId::generate(), "Fresh", "workspace", "test");
+        wb.apply_bridge_event(BridgeEvent::SessionCreated { meta: fresh });
+        assert_eq!(wb.agent_mode, AgentMode::Plan);
+        assert_eq!(wb.permission_mode, PermissionMode::AcceptEdits);
+        wb.activate(Some(old.id));
+        assert_eq!(wb.agent_mode, AgentMode::Agent);
+        assert_eq!(wb.permission_mode, PermissionMode::Ask);
+    }
+
+    #[test]
     fn computer_use_toggle_is_persisted_on_the_settings_snapshot() {
         let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
         assert!(
@@ -7912,9 +8190,9 @@ mod workbench_tests {
             "screen control must stay opt-in by default"
         );
 
-        workbench.set_settings_tab(SettingsTab::Tools);
-        assert_eq!(workbench.settings_tab, SettingsTab::Tools);
-        assert_eq!(SettingsTab::Tools.label(), "Tools");
+        workbench.set_settings_tab(SettingsTab::Ai);
+        assert_eq!(workbench.settings_tab, SettingsTab::Ai);
+        assert_eq!(SettingsTab::Ai.label(), "Behavior");
 
         workbench.set_computer_use(true);
         assert!(workbench.settings.computer_use);
@@ -8028,6 +8306,34 @@ mod workbench_tests {
 
         let popped = workbench.pop_next_queued_prompt(&a.id).unwrap();
         assert_eq!(popped.id, q1);
+        assert!(workbench.active_queued_prompts().is_empty());
+    }
+
+    #[test]
+    fn editing_queued_prompt_preserves_an_unrelated_composer_draft() {
+        let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
+        let a = meta("sess-q-draft", "Queue test");
+        workbench.apply_bridge_event(BridgeEvent::SessionCreated { meta: a.clone() });
+        let queued = workbench
+            .enqueue_prompt("Queued".into(), vec!["queued.rs".into()])
+            .expect("prompt queued");
+
+        workbench.save_draft_text(&a.id, "Unsent".into());
+        assert!(workbench.take_queued_prompt_for_edit(queued).is_none());
+        assert_eq!(workbench.draft_text_for(&a.id), "Unsent");
+        assert_eq!(workbench.active_queued_prompts()[0].id, queued);
+
+        workbench.save_draft_text(&a.id, String::new());
+        workbench.attach_files(["draft.rs".to_owned()]);
+        assert!(workbench.take_queued_prompt_for_edit(queued).is_none());
+        assert_eq!(workbench.active_attachments(), ["draft.rs"]);
+
+        workbench.clear_active_attachments();
+        let edited = workbench
+            .take_queued_prompt_for_edit(queued)
+            .expect("composer is empty");
+        assert_eq!(edited.text, "Queued");
+        assert_eq!(workbench.active_attachments(), ["queued.rs"]);
         assert!(workbench.active_queued_prompts().is_empty());
     }
 
@@ -8531,6 +8837,40 @@ mod plan_panel_tests {
     }
 
     #[test]
+    fn reasoning_remains_expanded_when_auto_collapse_is_disabled() {
+        let mut state = AppState::new("C:/work/quench", "reasoning-model");
+        state.apply_event_with_folding(
+            AgentEvent::ReasoningDelta {
+                turn_id: 1,
+                delta: "working".into(),
+            },
+            false,
+        );
+        state.apply_event_with_folding(
+            AgentEvent::TextDelta {
+                turn_id: 1,
+                delta: "answer".into(),
+            },
+            false,
+        );
+        state.apply_event_with_folding(
+            AgentEvent::TurnCompleted {
+                turn_id: 1,
+                final_text: "answer".into(),
+            },
+            false,
+        );
+        assert!(matches!(
+            state.items.last(),
+            Some(TimelineItem::AssistantMessage {
+                reasoning_expanded: true,
+                streaming: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn thinking_stream_auto_collapses_on_answer_and_toggles() {
         let mut state = AppState::new("C:/work/quench", "deepseek-r1");
         state.apply_event(AgentEvent::StateChanged {
@@ -8878,6 +9218,42 @@ mod plan_panel_tests {
             live_activity(&state).is_none(),
             "streaming answer text replaces the indicator"
         );
+    }
+
+    #[test]
+    fn live_activity_does_not_reuse_previous_turn_reasoning_or_tools() {
+        let mut state = AppState::new("C:/work", "deepseek");
+        state.items.push(TimelineItem::AssistantMessage {
+            id: 1,
+            turn_id: 1,
+            text: String::new(),
+            reasoning: "Old reasoning".into(),
+            reasoning_expanded: false,
+            streaming: false,
+            elapsed_ms: None,
+            turn_tokens: None,
+        });
+        state.items.push(tool_row(2, 1, "old", "run_command"));
+        state.items.push(TimelineItem::UserMessage {
+            id: 3,
+            images: vec![],
+            text: "New turn".into(),
+        });
+        state.agent_state = AgentState::Thinking;
+        let thinking = live_activity(&state).expect("model wait is visible");
+        assert!(thinking.reasoning_preview.is_none());
+        assert!(thinking.active_tool.is_none());
+
+        state.agent_state = AgentState::ExecutingTool;
+        assert!(live_activity(&state).unwrap().active_tool.is_none());
+
+        state
+            .items
+            .push(assistant_row(4, 2, "Streaming partial output", true));
+        state.agent_state = AgentState::Cancelling;
+        let cancelling = live_activity(&state).expect("progress is still shown while stopping");
+        assert_eq!(cancelling.kind, LiveActivityKind::Cancelling);
+        assert!(cancelling.reasoning_preview.is_none());
     }
 
     #[test]

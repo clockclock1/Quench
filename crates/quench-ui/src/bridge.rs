@@ -22,19 +22,19 @@ use quench_core::{
     ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode, PluginConsentScope,
     PluginConsentStore, PluginMarketEntry, PluginSet, PluginSource, ProjectInstructions,
     ProjectRecord, ProjectStore, ProviderProfile, ReleaseAsset, ReleaseInfo, RemoteHost,
-    RemoteProbeResult, RollbackOutcome, S3SyncConfig, ScheduledStore, ScheduledTask, SessionId,
-    SessionMeta, SessionPersistence, SessionRecord, SessionSearchHit, SessionStore,
-    SkillMarketEntry, SnapshotStore, StorageStats, ThinkingLevel, TurnId, TurnSnapshot,
-    UserCommand, WebUiChatSubmission, WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot,
-    WorktreeDiffSummary, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
-    build_generative_preview_html, check_latest_release, clone_git_repository, default_plugins_dir,
-    delete_workspace_mode, delete_workspace_skill, discover_external_sessions,
+    RemoteProbeResult, RollbackOutcome, S3SyncConfig, ScheduledRunRecord, ScheduledStore,
+    ScheduledTask, SessionId, SessionMeta, SessionPersistence, SessionRecord, SessionSearchHit,
+    SessionStore, SkillMarketEntry, SnapshotStore, StorageStats, ThinkingLevel, TurnId,
+    TurnSnapshot, UserCommand, WebUiChatSubmission, WebUiServer, WebUiStatus, WorkspacePreview,
+    WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult,
+    WorktreeRecord, build_generative_preview_html, check_latest_release, clone_git_repository,
+    default_plugins_dir, delete_workspace_mode, delete_workspace_skill, discover_external_sessions,
     download_and_verify_release, export_session_markdown, import_external_tool_configs,
     install_market_plugin, install_market_skill, launch_downloaded_update, load_modes,
     mask_api_key, now_epoch_ms, probe_remote_host, read_project_memory, read_skill_document,
     rebuild_conversation, relocate_data_directory, s3_sync_pull, s3_sync_push, save_project_memory,
-    save_workspace_mode, save_workspace_skill, sync_pull_file, sync_push_file,
-    transcribe_audio_bytes, uninstall_plugin, workspace_fs, worktree,
+    save_workspace_mode, save_workspace_skill, sync_pull_file, sync_push_file, uninstall_plugin,
+    workspace_fs, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -42,6 +42,21 @@ use tokio::task::JoinHandle as TaskHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::state::PlanEntry;
+
+/// Desktop sign-in state for one MCP server.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum McpOAuthStatus {
+    /// Discovery or browser authorization is pending.
+    Pending,
+    /// A session-only grant was installed.
+    SignedIn,
+    /// There is no active grant or pending authorization.
+    Disconnected,
+    /// Sign-in failed with a credential-free explanation.
+    Failed(String),
+}
+
+type McpOAuthResult = (String, u64, Result<quench_core::McpOAuthGrant, String>);
 
 /// Name of the OS thread that owns the Tokio runtime and every agent session.
 pub const RUNTIME_THREAD_NAME: &str = "quench-tokio-runtime";
@@ -283,11 +298,26 @@ pub enum BridgeCommand {
     },
     /// Load persisted settings, seeding a default profile from the environment once.
     LoadSettings,
+    /// Probe one saved MCP server without replacing the active tool registry.
+    TestMcpServer { name: String },
+    /// Starts OAuth for one user-configured HTTP MCP server.
+    StartMcpOAuth { name: String },
+    /// Cancels sign-in or forgets one session-only OAuth grant.
+    DisconnectMcpOAuth { name: String },
     /// Persist visual preferences without touching runtime or provider configuration.
     SaveLayout {
         reading_width: Option<u16>,
         collapsed_projects: Vec<PathBuf>,
         project_order: Vec<PathBuf>,
+    },
+    /// Change only persisted defaults for sessions created in the future.
+    SaveAgentDefaults {
+        /// Default mode or no change.
+        agent_mode: Option<AgentMode>,
+        /// Default permission or no change.
+        permission_mode: Option<PermissionMode>,
+        /// Automatic archival setting or no change. The inner `None` disables it.
+        archive_days: Option<Option<u16>>,
     },
     /// Persist settings and hot-switch every running session.
     SaveSettings {
@@ -337,10 +367,19 @@ pub enum BridgeCommand {
         /// Active workspace root.
         workspace: PathBuf,
     },
-    /// Save a new workspace skill Markdown file and reload the catalog.
+    /// Load a complete editable skill document, not the preview.
+    LoadWorkspaceSkillEdit {
+        /// Active workspace root.
+        workspace: PathBuf,
+        /// Existing app-managed skill ID.
+        skill_id: String,
+    },
+    /// Save a workspace skill Markdown file and reload the catalog.
     SaveWorkspaceSkill {
         /// Active workspace root.
         workspace: PathBuf,
+        /// When editing, preserve this app-managed skill ID.
+        existing_id: Option<String>,
         /// Display name of the skill.
         name: String,
         /// One-line description.
@@ -400,7 +439,14 @@ pub enum BridgeCommand {
         /// Active workspace root.
         workspace: PathBuf,
     },
-    /// Persist workspace `.quench/MEMORY.md` and refresh project context.
+    /// Open a known workspace instruction document in the external editor.
+    OpenProjectInstruction {
+        /// Workspace to validate.
+        workspace: PathBuf,
+        /// A previously discovered workspace-relative instruction path.
+        path: String,
+    },
+    /// Save persistent project memory within the workspace.
     SaveProjectMemory {
         /// Active workspace root.
         workspace: PathBuf,
@@ -537,6 +583,14 @@ pub enum BridgeCommand {
     UpsertProject {
         /// Project metadata to save.
         record: ProjectRecord,
+    },
+    /// Register a local folder selected by the user, without creating a session.
+    RegisterProjectFolder { path: PathBuf },
+    /// Change project archive/pin state without overwriting the rest of the record.
+    SetProjectFlags {
+        id: String,
+        archived: Option<bool>,
+        pinned: Option<bool>,
     },
     /// Remove a project record from `ProjectStore`.
     DeleteProject {
@@ -700,6 +754,8 @@ pub enum BridgeCommand {
     },
     /// Start capturing live microphone audio for voice input.
     StartVoiceRecording { session_id: SessionId },
+    /// End microphone capture without transcription or network transmission.
+    DiscardVoiceRecording,
     /// Stop live microphone capture and transcribe the captured audio.
     StopVoiceRecording,
     /// Open a file in the user's editor; never blocks the UI.
@@ -868,6 +924,11 @@ pub enum BridgeEvent {
         /// `true` when the shell should show the onboarding flow.
         needs_onboarding: bool,
     },
+    /// Session defaults were saved without changing an already-open session.
+    AgentDefaultsSaved {
+        /// Complete settings with the merged persisted values.
+        settings: AppSettings,
+    },
     /// Settings were persisted by [`BridgeCommand::SaveSettings`].
     SettingsSaved {
         /// Settings that are now stored and applied.
@@ -933,6 +994,15 @@ pub enum BridgeEvent {
         workspace: PathBuf,
         /// Discovered skills across user and workspace plugins.
         skills: Vec<SkillSummary>,
+    },
+    /// Complete workspace skill body, loaded only on explicit Edit.
+    WorkspaceSkillEditLoaded {
+        /// Requested workspace.
+        workspace: PathBuf,
+        /// Requested skill ID.
+        skill_id: String,
+        /// Name, description and Markdown body, or a load failure.
+        result: Result<(String, String, String), String>,
     },
     /// Outcome of saving a workspace skill.
     SkillSaved {
@@ -1028,6 +1098,8 @@ pub enum BridgeEvent {
     ScheduledTasksLoaded {
         /// Current scheduled tasks.
         tasks: Vec<ScheduledTask>,
+        /// Recent execution history, newest first.
+        runs: Vec<ScheduledRunRecord>,
     },
     /// LAN WebUI server started, stopped, or failed to bind.
     WebUiStatusChanged {
@@ -1154,6 +1226,18 @@ pub enum BridgeEvent {
         ok: bool,
         /// Status or error message.
         message: String,
+    },
+    /// Live status of one requested MCP probe.
+    McpServerTested {
+        /// Saved server name.
+        name: String,
+        /// None while probing, or the tool count / redacted failure.
+        result: Option<Result<usize, String>>,
+    },
+    /// OAuth status contains no redirect URL or credentials.
+    McpOAuthStatus {
+        name: String,
+        status: McpOAuthStatus,
     },
     /// Live MCP connection status after connecting or updating servers.
     McpStatusUpdated {
@@ -1300,7 +1384,12 @@ impl TokioAgentBridge {
             .map_err(|error| anyhow::anyhow!("failed to open the session store: {error}"))?;
         let settings_store = FileSettingsStore::default_location()
             .map_err(|error| anyhow::anyhow!("failed to open the settings store: {error}"))?;
-        Self::start_with_stores(base_config, Arc::new(store), Arc::new(settings_store))
+        Self::start_with_scheduler(
+            base_config,
+            Arc::new(store),
+            Arc::new(settings_store),
+            ScheduledStore::default_location().ok(),
+        )
     }
 
     /// Starts a bridge with an explicit [`SessionStore`] and in-memory settings (used by tests).
@@ -1325,6 +1414,15 @@ impl TokioAgentBridge {
         store: Arc<dyn SessionStore>,
         settings_store: Arc<dyn SettingsStore>,
     ) -> anyhow::Result<(Self, UnboundedReceiver<BridgeEvent>)> {
+        Self::start_with_scheduler(base_config, store, settings_store, None)
+    }
+
+    fn start_with_scheduler(
+        base_config: AgentConfig,
+        store: Arc<dyn SessionStore>,
+        settings_store: Arc<dyn SettingsStore>,
+        scheduled_store: Option<ScheduledStore>,
+    ) -> anyhow::Result<(Self, UnboundedReceiver<BridgeEvent>)> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (startup_tx, startup_rx) = mpsc::channel();
@@ -1337,6 +1435,7 @@ impl TokioAgentBridge {
                     base_config,
                     store,
                     settings_store,
+                    scheduled_store,
                     cmd_rx,
                     event_tx,
                     startup_tx,
@@ -1432,10 +1531,12 @@ enum Startup {
     Failed(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_background_thread(
     base_config: AgentConfig,
     store: Arc<dyn SessionStore>,
     settings_store: Arc<dyn SettingsStore>,
+    scheduled_store: Option<ScheduledStore>,
     mut cmd_rx: UnboundedReceiver<BridgeCommand>,
     event_tx: UnboundedSender<BridgeEvent>,
     startup_tx: mpsc::Sender<Startup>,
@@ -1460,6 +1561,17 @@ fn run_background_thread(
         }
         let (webui_chat_tx, mut webui_chat_rx) =
             tokio::sync::mpsc::unbounded_channel::<WebUiChatSubmission>();
+        let (scheduled_done_tx, mut scheduled_done_rx) =
+            tokio::sync::mpsc::unbounded_channel::<ScheduledRunRecord>();
+        if let Some(store) = scheduled_store.clone() {
+            match tokio::task::spawn_blocking(move || store.interrupt_pending_runs(now_epoch_ms()))
+                .await
+            {
+                Ok(Ok(())) => {}
+                other => tracing::warn!(?other, "could not recover scheduled task history"),
+            }
+        }
+        let (mcp_oauth_tx, mut mcp_oauth_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut worker = Worker {
             base: base_config,
             store,
@@ -1468,13 +1580,19 @@ fn run_background_thread(
             events: event_tx.clone(),
             sessions: HashMap::new(),
             mcp: McpToolSet::default(),
+            mcp_oauth_tx,
+            mcp_oauth_seq: 0,
+            mcp_oauth_pending: HashMap::new(),
+            mcp_oauth_grants: HashMap::new(),
             mcp_configs: Vec::new(),
             mcp_plugin_configs: Vec::new(),
             connected_mcp: Vec::new(),
             browser: None,
             browser_parent: 0,
             bg_tasks: BackgroundTaskManager::new(),
-            scheduled_store: ScheduledStore::default_location().ok(),
+            scheduled_store,
+            scheduled_inflight: HashMap::new(),
+            scheduled_done_tx,
             webui: None,
             webui_chat_tx,
             preview_server: None,
@@ -1498,8 +1616,14 @@ fn run_background_thread(
                         }
                     }
                 },
+                Some(outcome) = mcp_oauth_rx.recv() => {
+                    worker.finish_mcp_oauth(outcome).await;
+                }
                 Some(sub) = webui_chat_rx.recv() => {
                     worker.handle_webui_chat(sub).await;
+                }
+                Some(run) = scheduled_done_rx.recv() => {
+                    worker.finish_scheduled_run(run).await;
                 }
                 _ = sched_interval.tick() => {
                     worker.tick_scheduler().await;
@@ -1509,6 +1633,16 @@ fn run_background_thread(
         }
 
         worker.shutdown_all().await;
+        while let Ok(run) = scheduled_done_rx.try_recv() {
+            worker.finish_scheduled_run(run).await;
+        }
+        let interrupted = std::mem::take(&mut worker.scheduled_inflight);
+        for (_, mut run) in interrupted {
+            run.status = "interrupted".into();
+            run.duration_ms = now_epoch_ms().saturating_sub(run.started_at_ms);
+            run.summary = "App closed before this run finished.".into();
+            worker.save_scheduled_run(run).await;
+        }
         drop(worker);
         drop(event_tx);
     });
@@ -1517,6 +1651,8 @@ fn run_background_thread(
 /// One live agent session owned by the worker.
 struct RunningSession {
     workspace: PathBuf,
+    agent_mode: AgentMode,
+    permission_mode: PermissionMode,
     cmd_tx: UnboundedSender<UserCommand>,
     runtime_task: TaskHandle<Result<(), CoreError>>,
     relay: TaskHandle<()>,
@@ -1550,6 +1686,10 @@ struct Worker {
 
     /// MCP tools connected once for the whole app; shared by every session runtime.
     mcp: McpToolSet,
+    mcp_oauth_tx: UnboundedSender<McpOAuthResult>,
+    mcp_oauth_seq: u64,
+    mcp_oauth_pending: HashMap<String, (u64, CancellationToken)>,
+    mcp_oauth_grants: HashMap<String, Arc<quench_core::McpOAuthGrant>>,
     /// MCP servers declared in the settings file, kept so a reconnect can re-merge them.
     mcp_configs: Vec<McpServerConfig>,
     /// MCP servers contributed by the plugins visible to the current workspace.
@@ -1564,6 +1704,8 @@ struct Worker {
     bg_tasks: BackgroundTaskManager,
     /// Recurring scheduled tasks store.
     scheduled_store: Option<ScheduledStore>,
+    scheduled_inflight: HashMap<String, ScheduledRunRecord>,
+    scheduled_done_tx: UnboundedSender<ScheduledRunRecord>,
     /// Running LAN WebUI HTTP server, if started by the user.
     webui: Option<WebUiServer>,
     /// Channel carrying prompts submitted from the LAN WebUI client.
@@ -1635,6 +1777,37 @@ fn discover_project_context(workspace: &Path) -> ProjectContextSnapshot {
         plugins,
         modes,
     }
+}
+
+fn voice_transcription_profile(settings: &AppSettings) -> Result<Option<&ProviderProfile>, String> {
+    if settings.voice.use_local_whisper {
+        return Ok(settings.active_profile());
+    }
+    let candidate = match settings.voice.provider_profile_id.as_deref() {
+        Some(id) => Some(settings.profiles.iter().find(|profile| profile.id == id)
+            .ok_or_else(|| "The selected transcription provider has been removed. Choose a provider in Settings > Voice.".to_string())?),
+        None => settings.active_profile(),
+    };
+    if candidate.is_some_and(|profile| profile.kind != quench_core::ProviderKind::OpenAi) {
+        return Err(
+            "Choose an OpenAI-compatible transcription provider in Settings > Voice.".to_string(),
+        );
+    }
+    Ok(candidate)
+}
+
+fn eligible_for_auto_archive(
+    meta: &SessionMeta,
+    running: &std::collections::HashSet<SessionId>,
+    now_ms: u64,
+    days: u16,
+) -> bool {
+    matches!(days, 7 | 30 | 90)
+        && !meta.archived
+        && meta.parent_session_id.is_none()
+        && meta.worktree_path.is_none()
+        && !running.contains(&meta.id)
+        && now_ms.saturating_sub(meta.updated_at_ms) >= u64::from(days) * 86_400_000
 }
 
 fn discover_skill_summaries(workspace: &Path) -> Vec<SkillSummary> {
@@ -1866,6 +2039,9 @@ impl Worker {
                 self.query_worktree_diff(session_id).await;
             }
             BridgeCommand::StartVoiceRecording { session_id } => {
+                if self.voice_recorder.is_some() {
+                    return ControlFlow::Continue;
+                }
                 match quench_core::LiveVoiceRecorder::start() {
                     Ok(recorder) => {
                         self.voice_recorder = Some((session_id, recorder));
@@ -1881,6 +2057,13 @@ impl Worker {
                         });
                     }
                 }
+            }
+            BridgeCommand::DiscardVoiceRecording => {
+                drop(self.voice_recorder.take());
+                self.emit(BridgeEvent::VoiceRecordingState {
+                    recording: false,
+                    error: None,
+                });
             }
             BridgeCommand::StopVoiceRecording => {
                 let Some((session_id, recorder)) = self.voice_recorder.take() else {
@@ -1899,26 +2082,34 @@ impl Worker {
                 })
                 .await
                 .unwrap_or_default();
-                let profile =
-                    settings
-                        .active_profile()
-                        .cloned()
-                        .unwrap_or_else(|| ProviderProfile {
-                            id: "active".into(),
-                            name: "Active".into(),
-                            kind: self.base.provider_kind,
-                            api_base: self.base.api_base.clone(),
-                            model: self.base.model.clone(),
-                            api_key: self.base.api_key.clone(),
-                            max_steps: self.base.max_steps,
-                            context_window_tokens: self.base.context_window_tokens,
-                            auto_compact_ratio: self.base.auto_compact_ratio,
-                            headers: self.base.headers.iter().cloned().collect(),
-                            supports_vision: true,
-                            supports_tools: true,
-                            supports_reasoning: false,
-                            available_models: Vec::new(),
+                let profile = match voice_transcription_profile(&settings) {
+                    Ok(profile) => profile,
+                    Err(error) => {
+                        self.emit(BridgeEvent::AudioTranscribed {
+                            session_id,
+                            text: None,
+                            error: Some(error),
                         });
+                        return ControlFlow::Continue;
+                    }
+                }
+                .cloned()
+                .unwrap_or_else(|| ProviderProfile {
+                    id: "active".into(),
+                    name: "Active".into(),
+                    kind: self.base.provider_kind,
+                    api_base: self.base.api_base.clone(),
+                    model: self.base.model.clone(),
+                    api_key: self.base.api_key.clone(),
+                    max_steps: self.base.max_steps,
+                    context_window_tokens: self.base.context_window_tokens,
+                    auto_compact_ratio: self.base.auto_compact_ratio,
+                    headers: self.base.headers.iter().cloned().collect(),
+                    supports_vision: true,
+                    supports_tools: true,
+                    supports_reasoning: false,
+                    available_models: Vec::new(),
+                });
                 let proxy = settings.proxy.clone();
                 let voice_cfg = settings.voice.clone();
                 let events = self.events.clone();
@@ -1988,6 +2179,9 @@ impl Worker {
             } => self.browser_set_bounds(x, y, width, height),
             BridgeCommand::BrowserClose => self.browser_close(),
             BridgeCommand::LoadSettings => self.load_settings().await,
+            BridgeCommand::TestMcpServer { name } => self.test_mcp_server(name),
+            BridgeCommand::StartMcpOAuth { name } => self.start_mcp_oauth(name),
+            BridgeCommand::DisconnectMcpOAuth { name } => self.disconnect_mcp_oauth(name).await,
             BridgeCommand::SaveLayout {
                 reading_width,
                 collapsed_projects,
@@ -2006,6 +2200,14 @@ impl Worker {
                 }
             }
             BridgeCommand::SaveSettings { settings } => self.save_settings(settings).await,
+            BridgeCommand::SaveAgentDefaults {
+                agent_mode,
+                permission_mode,
+                archive_days,
+            } => {
+                self.save_agent_defaults(agent_mode, permission_mode, archive_days)
+                    .await;
+            }
             BridgeCommand::TestConnection { profile } => self.test_connection(profile),
             BridgeCommand::FetchProviderModels { profile } => self.fetch_provider_models(profile),
             BridgeCommand::SetThinkingLevel { session_id, level } => {
@@ -2107,8 +2309,35 @@ impl Worker {
                     .unwrap_or_default();
                 self.emit(BridgeEvent::SkillsLoaded { workspace, skills });
             }
+            BridgeCommand::LoadWorkspaceSkillEdit {
+                workspace,
+                skill_id,
+            } => {
+                let dir = workspace.clone();
+                let id = skill_id.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let root = WorkspaceRoot::new(&dir)?;
+                    let skill = quench_core::load_workspace_skill(&root, &id)?;
+                    let resolved = root.resolve_existing(&skill.path)?;
+                    let body = read_skill_document(&resolved, Some(&root)).ok_or_else(|| {
+                        CoreError::Config("Could not load the editable skill document.".to_owned())
+                    })?;
+                    Ok::<_, CoreError>((skill.name, skill.description, body))
+                })
+                .await;
+                let result = match outcome {
+                    Ok(outcome) => outcome.map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                self.emit(BridgeEvent::WorkspaceSkillEditLoaded {
+                    workspace,
+                    skill_id,
+                    result,
+                });
+            }
             BridgeCommand::SaveWorkspaceSkill {
                 workspace,
+                existing_id,
                 name,
                 description,
                 body,
@@ -2116,7 +2345,11 @@ impl Worker {
                 let dir = workspace.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
                     let root = WorkspaceRoot::new(&dir)?;
-                    let saved = save_workspace_skill(&root, &name, &description, &body)?;
+                    let saved = if let Some(id) = existing_id {
+                        quench_core::edit_workspace_skill(&root, &id, &name, &description, &body)?
+                    } else {
+                        save_workspace_skill(&root, &name, &description, &body)?
+                    };
                     Ok::<_, CoreError>(saved.id)
                 })
                 .await;
@@ -2275,6 +2508,25 @@ impl Worker {
                     modes: snap.modes,
                 });
             }
+            BridgeCommand::OpenProjectInstruction { workspace, path } => {
+                let target = tokio::task::spawn_blocking(move || {
+                    let root = WorkspaceRoot::new(&workspace).ok()?;
+                    let loaded = ProjectInstructions::load(&root);
+                    loaded
+                        .entries()
+                        .iter()
+                        .find(|entry| entry.display == path)
+                        .map(|entry| entry.path.clone())
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(target) = target {
+                    self.open_in_editor(target, None).await;
+                } else {
+                    self.report(None, "The instruction file is no longer in this workspace.");
+                }
+            }
             BridgeCommand::SaveProjectMemory { workspace, content } => {
                 let dir = workspace.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
@@ -2406,28 +2658,23 @@ impl Worker {
                     }),
                 }
             }
-            BridgeCommand::LoadScheduledTasks => {
-                let tasks = self
-                    .scheduled_store
-                    .as_ref()
-                    .and_then(|s| s.load_tasks().ok())
-                    .unwrap_or_default();
-                self.emit(BridgeEvent::ScheduledTasksLoaded { tasks });
-            }
+            BridgeCommand::LoadScheduledTasks => self.load_scheduled_tasks().await,
             BridgeCommand::UpsertScheduledTask { task } => {
-                if let Some(store) = self.scheduled_store.clone()
-                    && let Ok(Ok(tasks)) =
-                        tokio::task::spawn_blocking(move || store.upsert_task(task)).await
-                {
-                    self.emit(BridgeEvent::ScheduledTasksLoaded { tasks });
+                if let Some(store) = self.scheduled_store.clone() {
+                    match tokio::task::spawn_blocking(move || store.upsert_task(task)).await {
+                        Ok(Ok(_)) => self.load_scheduled_tasks().await,
+                        Ok(Err(err)) => self.report(None, err.to_string()),
+                        Err(err) => self.report(None, err.to_string()),
+                    }
                 }
             }
             BridgeCommand::DeleteScheduledTask { id } => {
-                if let Some(store) = self.scheduled_store.clone()
-                    && let Ok(Ok(tasks)) =
-                        tokio::task::spawn_blocking(move || store.delete_task(&id)).await
-                {
-                    self.emit(BridgeEvent::ScheduledTasksLoaded { tasks });
+                if let Some(store) = self.scheduled_store.clone() {
+                    match tokio::task::spawn_blocking(move || store.delete_task(&id)).await {
+                        Ok(Ok(_)) => self.load_scheduled_tasks().await,
+                        Ok(Err(err)) => self.report(None, err.to_string()),
+                        Err(err) => self.report(None, err.to_string()),
+                    }
                 }
             }
             BridgeCommand::RunScheduledTaskNow { id } => {
@@ -2558,27 +2805,36 @@ impl Worker {
                 })
                 .await
                 .unwrap_or_default();
-                let profile =
-                    settings
-                        .active_profile()
-                        .cloned()
-                        .unwrap_or_else(|| ProviderProfile {
-                            id: "active".into(),
-                            name: "Active".into(),
-                            kind: self.base.provider_kind,
-                            api_base: self.base.api_base.clone(),
-                            model: self.base.model.clone(),
-                            api_key: self.base.api_key.clone(),
-                            max_steps: self.base.max_steps,
-                            context_window_tokens: self.base.context_window_tokens,
-                            auto_compact_ratio: self.base.auto_compact_ratio,
-                            headers: self.base.headers.iter().cloned().collect(),
-                            supports_vision: true,
-                            supports_tools: true,
-                            supports_reasoning: false,
-                            available_models: Vec::new(),
+                let profile = match voice_transcription_profile(&settings) {
+                    Ok(profile) => profile,
+                    Err(error) => {
+                        self.emit(BridgeEvent::AudioTranscribed {
+                            session_id,
+                            text: None,
+                            error: Some(error),
                         });
+                        return ControlFlow::Continue;
+                    }
+                }
+                .cloned()
+                .unwrap_or_else(|| ProviderProfile {
+                    id: "active".into(),
+                    name: "Active".into(),
+                    kind: self.base.provider_kind,
+                    api_base: self.base.api_base.clone(),
+                    model: self.base.model.clone(),
+                    api_key: self.base.api_key.clone(),
+                    max_steps: self.base.max_steps,
+                    context_window_tokens: self.base.context_window_tokens,
+                    auto_compact_ratio: self.base.auto_compact_ratio,
+                    headers: self.base.headers.iter().cloned().collect(),
+                    supports_vision: true,
+                    supports_tools: true,
+                    supports_reasoning: false,
+                    available_models: Vec::new(),
+                });
                 let proxy = settings.proxy.clone();
+                let voice_cfg = settings.voice.clone();
                 let events = self.events.clone();
                 tokio::spawn(async move {
                     let filename = path
@@ -2589,8 +2845,14 @@ impl Worker {
                     let read_res = tokio::fs::read(&path).await;
                     match read_res {
                         Ok(bytes) => {
-                            match transcribe_audio_bytes(&profile, Some(&proxy), bytes, &filename)
-                                .await
+                            match quench_core::transcribe_audio_with_config(
+                                &profile,
+                                Some(&proxy),
+                                bytes,
+                                &filename,
+                                &voice_cfg,
+                            )
+                            .await
                             {
                                 Ok(text) => {
                                     let _ = events.send(BridgeEvent::AudioTranscribed {
@@ -2854,43 +3116,31 @@ impl Worker {
                 let events = self.events.clone();
                 tokio::spawn(async move {
                     let cancel = CancellationToken::new();
-                    let cache_dir = quench_core::paths::data_root()
-                        .unwrap_or_else(|_| std::env::temp_dir().join("quench"))
-                        .join("updates");
-                    match download_and_verify_release(
-                        &asset,
-                        &cache_dir,
-                        None,
-                        Some(&proxy),
-                        &cancel,
-                    )
-                    .await
-                    {
-                        Ok(downloaded) => match launch_downloaded_update(&downloaded.file_path) {
-                            Ok(()) => {
-                                let _ = events.send(BridgeEvent::UpdateDownloadFinished {
-                                    ok: true,
-                                    message: format!(
-                                        "Verified SHA-256 ({}...) and launched {}",
-                                        &downloaded.sha256[..downloaded.sha256.len().min(12)],
-                                        downloaded.file_path.display()
-                                    ),
-                                });
-                            }
-                            Err(err) => {
-                                let _ = events.send(BridgeEvent::UpdateDownloadFinished {
-                                    ok: false,
-                                    message: err.to_string(),
-                                });
-                            }
-                        },
-                        Err(err) => {
-                            let _ = events.send(BridgeEvent::UpdateDownloadFinished {
-                                ok: false,
-                                message: err.to_string(),
-                            });
-                        }
+                    let outcome: Result<String, String> = async {
+                        let cache_dir = quench_core::paths::data_root()
+                            .map_err(|err| err.to_string())?
+                            .join("updates");
+                        let downloaded =
+                            download_and_verify_release(&asset, &cache_dir, Some(&proxy), &cancel)
+                                .await
+                                .map_err(|err| err.to_string())?;
+                        tokio::task::spawn_blocking(move || {
+                            launch_downloaded_update(&downloaded).map_err(|err| err.to_string())?;
+                            Ok(format!(
+                                "Verified SHA-256 ({}...) and opened update: {}",
+                                &downloaded.sha256[..12],
+                                downloaded.file_path.display()
+                            ))
+                        })
+                        .await
+                        .map_err(|err| err.to_string())?
                     }
+                    .await;
+                    let ok = outcome.is_ok();
+                    let _ = events.send(BridgeEvent::UpdateDownloadFinished {
+                        ok,
+                        message: outcome.unwrap_or_else(|message| message),
+                    });
                 });
             }
             BridgeCommand::InstallMarketPlugin { entry } => {
@@ -2998,6 +3248,42 @@ impl Worker {
                         feedback: Some((false, err.to_string())),
                     }),
                 }
+            }
+            BridgeCommand::RegisterProjectFolder { path } => {
+                let result = tokio::task::spawn_blocking(move || {
+                    ProjectStore::default_location()?.register_folder(&path)
+                })
+                .await;
+                self.emit(match result {
+                    Ok(Ok(projects)) => BridgeEvent::ProjectsLoaded {
+                        projects,
+                        feedback: Some((true, "Project folder registered".into())),
+                    },
+                    failure => BridgeEvent::ProjectsLoaded {
+                        projects: Vec::new(),
+                        feedback: Some((false, project_store_error(failure))),
+                    },
+                });
+            }
+            BridgeCommand::SetProjectFlags {
+                id,
+                archived,
+                pinned,
+            } => {
+                let result = tokio::task::spawn_blocking(move || {
+                    ProjectStore::default_location()?.set_flags(&id, archived, pinned)
+                })
+                .await;
+                self.emit(match result {
+                    Ok(Ok(projects)) => BridgeEvent::ProjectsLoaded {
+                        projects,
+                        feedback: Some((true, "Project updated".into())),
+                    },
+                    failure => BridgeEvent::ProjectsLoaded {
+                        projects: Vec::new(),
+                        feedback: Some((false, project_store_error(failure))),
+                    },
+                });
             }
             BridgeCommand::DeleteProject { id } => {
                 let id_copy = id.clone();
@@ -3220,9 +3506,9 @@ impl Worker {
                 agent_mode,
                 permission_mode,
             } => {
-                self.base.agent_mode = agent_mode;
-                self.base.permission_mode = permission_mode;
-                if let Some(session) = self.sessions.get(&session_id) {
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.agent_mode = agent_mode;
+                    session.permission_mode = permission_mode;
                     let mut config = self.base.clone();
                     config.workspace = session.workspace.clone();
                     self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
@@ -3326,7 +3612,32 @@ impl Worker {
 
     async fn load_sessions(&mut self) {
         let store = self.store.clone();
-        match store_call(store, |store| store.list_sessions()).await {
+        let days = settings_call(self.settings_store.clone(), |store| {
+            Ok(store
+                .load_settings()?
+                .and_then(|s| s.session_auto_archive_days))
+        })
+        .await
+        .unwrap_or(None);
+        let running: std::collections::HashSet<_> = self.sessions.keys().cloned().collect();
+        let now = now_epoch_ms();
+        match store_call(store, move |store| {
+            let mut sessions = store.list_sessions()?;
+            if let Some(days) = days {
+                for meta in &mut sessions {
+                    if eligible_for_auto_archive(meta, &running, now, days) {
+                        let mut archived = meta.clone();
+                        archived.archived = true;
+                        // Do not change the last-activity timestamp by doing maintenance.
+                        store.save_meta(&archived)?;
+                        *meta = archived;
+                    }
+                }
+            }
+            Ok(sessions)
+        })
+        .await
+        {
             Ok(sessions) => self.emit(BridgeEvent::SessionsLoaded { sessions }),
             Err(error) => self.report(None, error.to_string()),
         }
@@ -3585,7 +3896,16 @@ impl Worker {
         self.probe_git(meta.workspace).await;
     }
 
-    async fn send_agent_command(&mut self, session_id: SessionId, command: UserCommand) {
+    async fn send_agent_command(&mut self, session_id: SessionId, mut command: UserCommand) {
+        // A running automation keeps the explicit settings captured at dispatch.
+        if matches!(&command, UserCommand::UpdateConfig { .. })
+            && self
+                .scheduled_inflight
+                .values()
+                .any(|run| run.session_id.as_deref() == Some(session_id.as_str()))
+        {
+            return;
+        }
         if !self.sessions.contains_key(&session_id) {
             let store = self.store.clone();
             let id = session_id.clone();
@@ -3617,7 +3937,13 @@ impl Worker {
         }
 
         let delivered = match self.sessions.get(&session_id) {
-            Some(session) => session.cmd_tx.send(command).is_ok(),
+            Some(session) => {
+                if let UserCommand::UpdateConfig { config } = &mut command {
+                    config.agent_mode = session.agent_mode;
+                    config.permission_mode = session.permission_mode;
+                }
+                session.cmd_tx.send(command).is_ok()
+            }
             None => false,
         };
         if !delivered {
@@ -3685,6 +4011,17 @@ impl Worker {
         }
         let store = self.store.clone();
         let id = session_id.clone();
+        if let Some(mut run) = self
+            .scheduled_inflight
+            .values()
+            .find(|run| run.session_id.as_deref() == Some(session_id.as_str()))
+            .cloned()
+        {
+            run.duration_ms = now_epoch_ms().saturating_sub(run.started_at_ms);
+            run.status = "interrupted".into();
+            run.summary = "Scheduled session was removed.".into();
+            self.finish_scheduled_run(run).await;
+        }
         match store_call(store, move |store| store.delete_session(&id)).await {
             Ok(()) => self.emit(BridgeEvent::SessionDeleted { session_id }),
             Err(error) => self.report(Some(session_id), error.to_string()),
@@ -3800,8 +4137,17 @@ impl Worker {
         let mut config = self.base.clone();
         config.workspace = meta.workspace.clone();
         config.model = meta.model.clone();
+        self.spawn_session_with_config(meta, records, config, None)
+    }
 
-        let conversation = rebuild_conversation(self.base.system_prompt.clone(), records);
+    fn spawn_session_with_config(
+        &mut self,
+        meta: &SessionMeta,
+        records: &[SessionRecord],
+        config: AgentConfig,
+        scheduled: Option<ScheduledRunRecord>,
+    ) -> Result<(), CoreError> {
+        let conversation = rebuild_conversation(config.system_prompt.clone(), records);
         let persistence = SessionPersistence::new(meta.id.clone(), self.store.clone());
         // Every session gets its own registry (the tool set is per-session state) but the MCP
         // tools inside it are shared `Arc`s, so one server process serves all sessions.
@@ -3836,7 +4182,7 @@ impl Worker {
         tools.register(std::sync::Arc::new(subagent));
         // Top-level sessions also expose the multi-worker Session Orchestrator so the agent
         // can spawn, message, and collect parallel persistent Worker Sessions.
-        if meta.parent_session_id.is_none() {
+        if meta.parent_session_id.is_none() && scheduled.is_none() {
             let orchestrator = std::sync::Arc::new(quench_core::SessionOrchestrator::new(
                 meta.id.clone(),
                 config.clone(),
@@ -3874,6 +4220,8 @@ impl Worker {
                 )));
             }
         }
+        let agent_mode = config.agent_mode;
+        let permission_mode = config.permission_mode;
         let handle = AgentRuntime::spawn_handle_with_session_and_tools(
             config,
             tools,
@@ -3881,11 +4229,13 @@ impl Worker {
             Some(persistence),
         )?;
         let (cmd_tx, event_rx, runtime_task) = handle.into_parts();
-        let relay = self.spawn_relay(meta.id.clone(), event_rx);
+        let relay = self.spawn_relay(meta.id.clone(), event_rx, scheduled);
         self.sessions.insert(
             meta.id.clone(),
             RunningSession {
                 workspace: meta.workspace.clone(),
+                agent_mode,
+                permission_mode,
                 cmd_tx,
                 runtime_task,
                 relay,
@@ -3898,11 +4248,39 @@ impl Worker {
         &self,
         session_id: SessionId,
         mut event_rx: UnboundedReceiver<AgentEvent>,
+        mut scheduled: Option<ScheduledRunRecord>,
     ) -> TaskHandle<()> {
         let events = self.events.clone();
         let store = self.store.clone();
+        let scheduled_done_tx = self.scheduled_done_tx.clone();
         tokio::spawn(async move {
+            let mut turn_error = None;
             while let Some(event) = event_rx.recv().await {
+                if scheduled.is_some() {
+                    let outcome = match &event {
+                        AgentEvent::TurnCompleted { .. } => Some(("completed", String::new())),
+                        AgentEvent::TurnCancelled { .. } => Some(("cancelled", String::new())),
+                        AgentEvent::Error {
+                            turn_id: Some(_),
+                            message,
+                        } => {
+                            turn_error = Some(message.chars().take(400).collect::<String>());
+                            None
+                        }
+                        AgentEvent::StateChanged {
+                            state: quench_core::AgentState::Idle,
+                        } => turn_error.take().map(|message| ("failed", message)),
+                        _ => None,
+                    };
+                    if let Some((status, summary)) = outcome
+                        && let Some(mut run) = scheduled.take()
+                    {
+                        run.status = status.into();
+                        run.summary = summary;
+                        run.duration_ms = now_epoch_ms().saturating_sub(run.started_at_ms);
+                        let _ = scheduled_done_tx.send(run);
+                    }
+                }
                 let refresh = matches!(
                     &event,
                     AgentEvent::UsageUpdated { .. }
@@ -3930,6 +4308,12 @@ impl Worker {
                     break;
                 }
             }
+            if let Some(mut run) = scheduled {
+                run.status = "interrupted".into();
+                run.summary = "Agent session closed before this run finished.".into();
+                run.duration_ms = now_epoch_ms().saturating_sub(run.started_at_ms);
+                let _ = scheduled_done_tx.send(run);
+            }
         })
     }
 
@@ -3954,6 +4338,144 @@ impl Worker {
         });
     }
 
+    fn test_mcp_server(&self, name: String) {
+        let Some(mut config) = self
+            .mcp_configs
+            .iter()
+            .find(|item| item.name == name)
+            .cloned()
+        else {
+            return;
+        };
+        config.disabled = false;
+        let grants = self
+            .mcp_oauth_grants
+            .get(&name)
+            .map_or_else(HashMap::new, |grant| {
+                HashMap::from([(name.clone(), Arc::clone(grant))])
+            });
+        self.emit(BridgeEvent::McpServerTested {
+            name: name.clone(),
+            result: None,
+        });
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let probe = tokio::time::timeout(
+                Duration::from_secs(30),
+                McpToolSet::connect_authenticated(&[config], &grants),
+            )
+            .await;
+            let outcome = match probe {
+                Ok((set, failures)) if failures.is_empty() => Ok(set.len()),
+                Ok((_, failures))
+                    if failures
+                        .iter()
+                        .any(|(_, err)| err.to_string().contains("sign-in required")) =>
+                {
+                    Err("OAuth sign-in is required.".to_owned())
+                }
+                Ok(_) => {
+                    Err("Could not initialize the MCP server or inspect its tools.".to_owned())
+                }
+                Err(_) => Err("MCP connection test timed out.".to_owned()),
+            };
+            let _ = events.send(BridgeEvent::McpServerTested {
+                name,
+                result: Some(outcome),
+            });
+        });
+    }
+
+    fn start_mcp_oauth(&mut self, name: String) {
+        let Some(config) = self
+            .mcp_configs
+            .iter()
+            .find(|item| item.name == name && item.is_http())
+            .cloned()
+        else {
+            return;
+        };
+        if self.mcp_oauth_pending.contains_key(&name) {
+            return;
+        }
+        self.mcp_oauth_seq = self.mcp_oauth_seq.wrapping_add(1);
+        let seq = self.mcp_oauth_seq;
+        let cancel = CancellationToken::new();
+        self.mcp_oauth_pending
+            .insert(name.clone(), (seq, cancel.clone()));
+        self.emit(BridgeEvent::McpOAuthStatus {
+            name: name.clone(),
+            status: McpOAuthStatus::Pending,
+        });
+        let tx = self.mcp_oauth_tx.clone();
+        tokio::spawn(async move {
+            let flow = async {
+                let login = quench_core::McpOAuthLogin::begin(&config)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                open_mcp_oauth_browser(login.authorization_url()).await?;
+                login.finish().await.map_err(|err| err.to_string())
+            };
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                result = flow => { let _ = tx.send((name, seq, result)); }
+            }
+        });
+    }
+
+    async fn finish_mcp_oauth(&mut self, (name, seq, result): McpOAuthResult) {
+        if self
+            .mcp_oauth_pending
+            .get(&name)
+            .map(|(current, _)| *current)
+            != Some(seq)
+        {
+            return;
+        }
+        self.mcp_oauth_pending.remove(&name);
+        let status = match result {
+            Ok(grant) => {
+                if let Some(previous) = self.mcp_oauth_grants.insert(name.clone(), Arc::new(grant))
+                {
+                    previous.revoke();
+                }
+                self.reconnect_mcp_after_oauth().await;
+                McpOAuthStatus::SignedIn
+            }
+            Err(message) => McpOAuthStatus::Failed(message),
+        };
+        self.emit(BridgeEvent::McpOAuthStatus { name, status });
+    }
+
+    fn forget_mcp_oauth(&mut self, name: &str) -> bool {
+        if let Some((_, cancel)) = self.mcp_oauth_pending.remove(name) {
+            cancel.cancel();
+        }
+        let revoked = self
+            .mcp_oauth_grants
+            .remove(name)
+            .map(|grant| grant.revoke())
+            .is_some();
+        self.emit(BridgeEvent::McpOAuthStatus {
+            name: name.to_owned(),
+            status: McpOAuthStatus::Disconnected,
+        });
+        revoked
+    }
+
+    async fn disconnect_mcp_oauth(&mut self, name: String) {
+        if self.forget_mcp_oauth(&name) {
+            self.reconnect_mcp_after_oauth().await;
+        }
+    }
+
+    async fn reconnect_mcp_after_oauth(&mut self) {
+        let configs = self.mcp_configs.clone();
+        let plugins = self.mcp_plugin_configs.clone();
+        self.connected_mcp.clear();
+        self.connect_mcp_servers(&configs, &plugins).await;
+    }
+
     /// Reconnects the MCP servers from settings plus plugin contributions.
     ///
     /// Settings always win a duplicate server name: a plugin must never shadow a server the
@@ -3963,6 +4485,22 @@ impl Worker {
         settings: &[McpServerConfig],
         plugins: &[McpServerConfig],
     ) {
+        let removed: Vec<_> = self
+            .mcp_configs
+            .iter()
+            .filter(|old| {
+                !settings.iter().any(|next| {
+                    next.name == old.name
+                        && next.url == old.url
+                        && next.oauth_client_id == old.oauth_client_id
+                        && next.oauth_enabled == old.oauth_enabled
+                })
+            })
+            .map(|config| config.name.clone())
+            .collect();
+        for name in removed {
+            self.forget_mcp_oauth(&name);
+        }
         self.mcp_configs = settings.to_vec();
         self.mcp_plugin_configs = plugins.to_vec();
         for config in plugins {
@@ -3986,7 +4524,8 @@ impl Worker {
             });
             return;
         }
-        let (set, failures) = McpToolSet::connect(&merged).await;
+        let (set, failures) =
+            McpToolSet::connect_authenticated(&merged, &self.mcp_oauth_grants).await;
         if !set.is_empty() {
             tracing::debug!(tools = set.len(), "MCP tools available to sessions");
         }
@@ -4061,6 +4600,43 @@ impl Worker {
         self.base.agent_mode = settings.agent_mode;
         self.base.permission_mode = settings.permission_mode;
         settings.needs_onboarding()
+    }
+
+    async fn save_agent_defaults(
+        &mut self,
+        agent_mode: Option<AgentMode>,
+        permission_mode: Option<PermissionMode>,
+        archive_days: Option<Option<u16>>,
+    ) {
+        let result = settings_call(self.settings_store.clone(), move |store| {
+            let mut settings = store.load_settings()?.unwrap_or_default();
+            if let Some(agent_mode) = agent_mode {
+                settings.agent_mode = agent_mode;
+            }
+            if let Some(permission_mode) = permission_mode {
+                settings.permission_mode = permission_mode;
+            }
+            if let Some(archive_days) = archive_days {
+                settings.session_auto_archive_days = archive_days;
+            }
+            store.save_settings(&settings)?;
+            Ok(settings)
+        })
+        .await;
+        match result {
+            Ok(settings) => {
+                if agent_mode.is_some() {
+                    self.base.agent_mode = settings.agent_mode;
+                }
+                if permission_mode.is_some() {
+                    self.base.permission_mode = settings.permission_mode;
+                }
+                self.emit(BridgeEvent::AgentDefaultsSaved { settings });
+            }
+            Err(error) => self.emit(BridgeEvent::SettingsSaveFailed {
+                message: error.to_string(),
+            }),
+        }
     }
 
     /// Persists `settings` and hot-switches every running session onto the new profile.
@@ -4270,12 +4846,32 @@ impl Worker {
         }
     }
     async fn handle_webui_chat(&mut self, sub: WebUiChatSubmission) {
-        let target_id = sub
-            .session_id
-            .and_then(|s| SessionId::new(s).ok())
-            .or_else(|| self.sessions.keys().next().cloned());
+        let target_id = match sub.session_id {
+            Some(id) => SessionId::new(id).ok(),
+            None => self.sessions.keys().next().cloned(),
+        };
 
         match sub.action {
+            Some(quench_core::WebUiAction::Upload {
+                workspace,
+                accepted,
+            }) => {
+                let queued = if let Some(id) = target_id {
+                    self.enqueue_webui_upload(id, &workspace, sub.prompt, sub.images)
+                        .await
+                } else {
+                    false
+                };
+                let _ = accepted.send(queued);
+            }
+            Some(quench_core::WebUiAction::PairingChanged) => {
+                if let Some(server) = &self.webui {
+                    self.emit(BridgeEvent::WebUiStatusChanged {
+                        status: Some(server.status()),
+                        error: None,
+                    });
+                }
+            }
             Some(quench_core::WebUiAction::Stop { .. }) => {
                 if let Some(session_id) = target_id {
                     self.send_agent_command(session_id, UserCommand::CancelCurrentTurn)
@@ -4314,9 +4910,6 @@ impl Worker {
             }
             _ => {
                 if let Some(session_id) = target_id {
-                    if !self.sessions.contains_key(&session_id) {
-                        self.open_session(session_id.clone()).await;
-                    }
                     self.send_agent_command(
                         session_id,
                         UserCommand::SendMessage {
@@ -4328,6 +4921,59 @@ impl Worker {
                 }
             }
         }
+    }
+
+    async fn load_scheduled_tasks(&self) {
+        let Some(store) = self.scheduled_store.clone() else {
+            return;
+        };
+        match tokio::task::spawn_blocking(move || {
+            Ok::<_, CoreError>((store.load_tasks()?, store.load_runs(None)?))
+        })
+        .await
+        {
+            Ok(Ok((tasks, runs))) => self.emit(BridgeEvent::ScheduledTasksLoaded { tasks, runs }),
+            Ok(Err(err)) => self.report(None, err.to_string()),
+            Err(err) => self.report(None, err.to_string()),
+        }
+    }
+
+    async fn enqueue_webui_upload(
+        &mut self,
+        session_id: SessionId,
+        workspace: &Path,
+        content: String,
+        images: Vec<String>,
+    ) -> bool {
+        let id = session_id.clone();
+        let Ok(Some(meta)) =
+            store_call(self.store.clone(), move |store| store.load_meta(&id)).await
+        else {
+            return false;
+        };
+        if meta.archived || meta.workspace.as_path() != workspace {
+            return false;
+        }
+        if !self.sessions.contains_key(&session_id) {
+            let id = session_id.clone();
+            let Ok(records) =
+                store_call(self.store.clone(), move |store| store.load_records(&id)).await
+            else {
+                return false;
+            };
+            self.refresh_plugin_mcp(&meta.primary_workspace).await;
+            if let Err(error) = self.spawn_session(&meta, &records) {
+                self.report(Some(session_id), error.to_string());
+                return false;
+            }
+        }
+        self.sessions.get(&session_id).is_some_and(|session| {
+            session.workspace.as_path() == workspace
+                && session
+                    .cmd_tx
+                    .send(UserCommand::SendMessage { content, images })
+                    .is_ok()
+        })
     }
 
     async fn tick_scheduler(&mut self) {
@@ -4346,31 +4992,123 @@ impl Worker {
     }
 
     async fn trigger_scheduled_task(&mut self, task: ScheduledTask) {
-        let now = now_epoch_ms();
-        if let Some(store) = self.scheduled_store.clone() {
-            let id = task.id.clone();
-            if let Ok(Ok(updated)) =
-                tokio::task::spawn_blocking(move || store.mark_run(&id, now, "triggered")).await
-            {
-                self.emit(BridgeEvent::ScheduledTasksLoaded { tasks: updated });
-            }
+        if self.scheduled_inflight.contains_key(&task.id) {
+            return;
         }
-        let title = format!("[Scheduled] {}", task.name);
-        self.create_session(task.workspace.clone(), Some(title), false, None)
-            .await;
-        if let Ok(sessions) = store_call(self.store.clone(), |s| s.list_sessions()).await
-            && let Some(latest) = sessions.first()
+        let session_id = SessionId::generate();
+        let run = ScheduledRunRecord {
+            id: format!("run-{}", session_id.as_str()),
+            task_id: task.id.clone(),
+            task_name: task.name.clone(),
+            started_at_ms: now_epoch_ms(),
+            duration_ms: 0,
+            status: "running".into(),
+            session_id: None,
+            summary: String::new(),
+        };
+        // Fail closed: do not launch if the start could not be recorded.
+        if !self.save_scheduled_run(run.clone()).await {
+            return;
+        }
+        if let Err(err) = self
+            .start_scheduled_session(&task, session_id, run.clone())
+            .await
         {
-            let sid = latest.id.clone();
-            self.open_session(sid.clone()).await;
-            self.send_agent_command(
-                sid,
-                UserCommand::SendMessage {
-                    content: task.prompt,
-                    images: Vec::new(),
-                },
-            )
-            .await;
+            let mut failed = self.scheduled_inflight.remove(&task.id).unwrap_or(run);
+            failed.status = "failed".into();
+            failed.duration_ms = now_epoch_ms().saturating_sub(failed.started_at_ms);
+            failed.summary = err.to_string().chars().take(400).collect();
+            self.save_scheduled_run(failed).await;
+        }
+    }
+
+    async fn start_scheduled_session(
+        &mut self,
+        task: &ScheduledTask,
+        session_id: SessionId,
+        mut run: ScheduledRunRecord,
+    ) -> Result<(), CoreError> {
+        if task.prompt.trim().is_empty() {
+            return Err(CoreError::Config("Scheduled task prompt is empty.".into()));
+        }
+        let workspace = task.workspace.clone();
+        let requested = workspace.clone();
+        tokio::task::spawn_blocking(move || WorkspaceRoot::new(&requested))
+            .await
+            .map_err(|error| CoreError::Config(error.to_string()))?
+            .map_err(|error| CoreError::Config(error.to_string()))?;
+        let config = task.run_config(&self.base);
+        let meta = SessionMeta::new(
+            session_id.clone(),
+            format!("[Scheduled] {}", task.name),
+            workspace,
+            config.model.clone(),
+        );
+        let meta_for_store = meta.clone();
+        store_call(self.store.clone(), move |store| {
+            store.save_meta(&meta_for_store)
+        })
+        .await?;
+        self.emit(BridgeEvent::SessionUpdated { meta: meta.clone() });
+        run.session_id = Some(session_id.as_str().to_owned());
+        self.scheduled_inflight.insert(task.id.clone(), run.clone());
+        if !self.save_scheduled_run(run.clone()).await {
+            return Err(CoreError::Config(
+                "Could not record scheduled session.".into(),
+            ));
+        }
+        self.refresh_plugin_mcp(&meta.primary_workspace).await;
+        self.spawn_session_with_config(&meta, &[], config, Some(run))?;
+        let session = self
+            .sessions
+            .get(&session_id)
+            .ok_or_else(|| CoreError::Session("Scheduled session did not start.".into()))?;
+        session
+            .cmd_tx
+            .send(UserCommand::SendMessage {
+                content: task.prompt.clone(),
+                images: Vec::new(),
+            })
+            .map_err(|_| {
+                CoreError::Session("Scheduled session stopped before receiving the prompt.".into())
+            })?;
+        Ok(())
+    }
+
+    async fn finish_scheduled_run(&mut self, run: ScheduledRunRecord) {
+        if self
+            .scheduled_inflight
+            .get(&run.task_id)
+            .is_some_and(|active| active.id == run.id)
+        {
+            self.scheduled_inflight.remove(&run.task_id);
+            self.save_scheduled_run(run).await;
+        }
+    }
+
+    async fn save_scheduled_run(&self, run: ScheduledRunRecord) -> bool {
+        let Some(store) = self.scheduled_store.clone() else {
+            return false;
+        };
+        let update = tokio::task::spawn_blocking(move || {
+            let tasks = store.save_run_state(run)?;
+            let runs = store.load_runs(None)?;
+            Ok::<_, CoreError>((tasks, runs))
+        })
+        .await;
+        match update {
+            Ok(Ok((tasks, runs))) => {
+                self.emit(BridgeEvent::ScheduledTasksLoaded { tasks, runs });
+                true
+            }
+            Ok(Err(err)) => {
+                self.report(None, err.to_string());
+                false
+            }
+            Err(err) => {
+                self.report(None, err.to_string());
+                false
+            }
         }
     }
 
@@ -4399,6 +5137,16 @@ where
     match tokio::task::spawn_blocking(move || operation(store.as_ref())).await {
         Ok(result) => result,
         Err(error) => Err(CoreError::Session(format!("blocking task failed: {error}"))),
+    }
+}
+
+fn project_store_error(
+    result: Result<Result<Vec<ProjectRecord>, CoreError>, tokio::task::JoinError>,
+) -> String {
+    match result {
+        Ok(Err(err)) => err.to_string(),
+        Err(err) => err.to_string(),
+        Ok(Ok(_)) => "unexpected project store result".to_string(),
     }
 }
 
@@ -4645,6 +5393,57 @@ fn default_editor_candidates(path: &Path, line: Option<u32>) -> Vec<(String, Vec
     ]
 }
 
+#[cfg(windows)]
+async fn open_mcp_oauth_browser(url: &str) -> Result<(), String> {
+    use windows::{
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        core::{PCWSTR, w},
+    };
+    let encoded: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    tokio::task::spawn_blocking(move || {
+        // Launch only the already-validated HTTP(S) authorization URL, with no shell interpolation.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(encoded.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result.0 as isize > 32 {
+            Ok(())
+        } else {
+            Err("Could not open the system browser for MCP OAuth".to_owned())
+        }
+    })
+    .await
+    .map_err(|_| "Could not open the system browser for MCP OAuth".to_owned())?
+}
+
+#[cfg(not(windows))]
+async fn open_mcp_oauth_browser(url: &str) -> Result<(), String> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let result = tokio::process::Command::new(program)
+        .arg(url)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await;
+    if result.is_ok_and(|status| status.success()) {
+        Ok(())
+    } else {
+        Err("Could not open the system browser for MCP OAuth".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -4654,6 +5453,49 @@ mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
+
+    #[test]
+    fn voice_provider_binding_never_silently_falls_back() {
+        let mut settings = settings_with_active_profile();
+        let mut voice = settings.profiles[0].clone();
+        voice.id = "speech".into();
+        settings.profiles.push(voice);
+        assert_eq!(
+            voice_transcription_profile(&settings).unwrap().unwrap().id,
+            "local"
+        );
+
+        settings.voice.provider_profile_id = Some("speech".into());
+        assert_eq!(
+            voice_transcription_profile(&settings).unwrap().unwrap().id,
+            "speech"
+        );
+
+        settings.profiles.pop();
+        assert!(voice_transcription_profile(&settings).is_err());
+        settings.voice.use_local_whisper = true;
+        assert!(voice_transcription_profile(&settings).is_ok());
+    }
+
+    #[test]
+    fn auto_archive_only_includes_expired_idle_top_level_non_worktree_sessions() {
+        let mut meta = SessionMeta::new(SessionId::generate(), "old", ".", "test");
+        let day = 86_400_000;
+        meta.updated_at_ms = day;
+        let now = day * 8;
+        let mut running = std::collections::HashSet::new();
+        assert!(eligible_for_auto_archive(&meta, &running, now, 7));
+        assert!(!eligible_for_auto_archive(&meta, &running, now - 1, 7));
+        assert!(!eligible_for_auto_archive(&meta, &running, now, 0));
+        running.insert(meta.id.clone());
+        assert!(!eligible_for_auto_archive(&meta, &running, now, 7));
+        running.clear();
+        meta.parent_session_id = Some(SessionId::generate());
+        assert!(!eligible_for_auto_archive(&meta, &running, now, 7));
+        meta.parent_session_id = None;
+        meta.worktree_path = Some("worktree".into());
+        assert!(!eligible_for_auto_archive(&meta, &running, now, 7));
+    }
 
     fn test_config(workspace: &Path) -> AgentConfig {
         AgentConfig::new(workspace)
@@ -4707,6 +5549,96 @@ mod tests {
                 Err(TryRecvError::Disconnected) => panic!("bridge event stream closed"),
             }
         }
+    }
+
+    #[test]
+    fn scheduled_task_uses_its_own_session_and_records_runtime_result() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let temp = tempfile::tempdir().unwrap();
+        let scheduled = ScheduledStore::open(temp.path().join("scheduler"));
+        let sessions = Arc::new(FileSessionStore::open(temp.path().join("sessions")).unwrap());
+        let existing = SessionMeta::new(
+            SessionId::generate(),
+            "Keep existing",
+            temp.path().to_owned(),
+            "other",
+        );
+        sessions.save_meta(&existing).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = test_config(temp.path()).with_api_base(format!("http://{addr}/v1"));
+        config.api_key = "test-key".into();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["model"], "scheduled-model");
+            assert!(parsed.to_string().contains("scheduled prompt only"));
+            let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"scheduled response\"}}]}\n\ndata: [DONE]\n\n";
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+        });
+        let task = ScheduledTask {
+            id: "one".into(),
+            name: "Automation".into(),
+            workspace: temp.path().to_owned(),
+            prompt: "scheduled prompt only".into(),
+            interval_minutes: 60,
+            cron: None,
+            model_override: Some("scheduled-model".into()),
+            agent_mode: Some(quench_core::AgentMode::Agent),
+            permission_mode: Some(PermissionMode::Ask),
+            enabled: false,
+            last_run_ms: None,
+            last_status: None,
+        };
+        scheduled.upsert_task(task).unwrap();
+        let (bridge, mut events) = TokioAgentBridge::start_with_scheduler(
+            config,
+            sessions.clone(),
+            Arc::new(MemorySettingsStore::default()),
+            Some(scheduled.clone()),
+        )
+        .unwrap();
+        bridge
+            .send(BridgeCommand::RunScheduledTaskNow { id: "one".into() })
+            .unwrap();
+        let finished = wait_for(&mut events, |event| {
+            matches!(
+                event,
+                BridgeEvent::ScheduledTasksLoaded { runs, .. } if runs.first().is_some_and(|run| run.status == "completed")
+            )
+        });
+        let BridgeEvent::ScheduledTasksLoaded { runs, .. } = finished else {
+            unreachable!()
+        };
+        assert_eq!(runs.len(), 1);
+        let run_session = SessionId::new(runs[0].session_id.clone().unwrap()).unwrap();
+        assert_ne!(run_session, existing.id);
+        assert!(sessions.load_records(&existing.id).unwrap().is_empty());
+        assert_eq!(
+            sessions.load_meta(&run_session).unwrap().unwrap().model,
+            "scheduled-model"
+        );
+        server.join().unwrap();
+        bridge.shutdown();
     }
 
     fn expect_created(events: &mut UnboundedReceiver<BridgeEvent>) -> SessionMeta {

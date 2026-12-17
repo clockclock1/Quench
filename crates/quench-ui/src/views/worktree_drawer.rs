@@ -33,8 +33,28 @@ use crate::state::{
     build_folder_tree,
 };
 use crate::theme::{
-    CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_MONO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
+    CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_MONO_PX, TEXT_SMALL_PX, TEXT_UI_PX,
+    TOP_BAR_HEIGHT, ThemeTokens,
 };
+
+const DRAWER_PADDING: f32 = 14.0;
+const DRAWER_STACK_GAP: f32 = 12.0;
+const DRAWER_TAB_STRIP_HEIGHT: f32 = 30.0;
+const DRAWER_TAB_HEADER_PADDING: f32 = 10.0;
+const DRAWER_TAB_HEADER_HEIGHT: f32 = DRAWER_TAB_STRIP_HEIGHT + DRAWER_TAB_HEADER_PADDING + 1.0;
+const BROWSER_ADDRESS_HEIGHT: f32 = 32.0;
+const BROWSER_CONTROLS_HEIGHT: f32 = 32.0;
+const BROWSER_STACK_GAP: f32 = 8.0;
+/// Insets of the reserved WebView2 content box within the right dock.
+pub(crate) const BROWSER_PANEL_TOP: f32 = TOP_BAR_HEIGHT
+    + DRAWER_PADDING
+    + DRAWER_TAB_HEADER_HEIGHT
+    + DRAWER_STACK_GAP
+    + BROWSER_ADDRESS_HEIGHT
+    + BROWSER_STACK_GAP;
+pub(crate) const BROWSER_PANEL_BOTTOM: f32 =
+    DRAWER_PADDING + BROWSER_CONTROLS_HEIGHT + BROWSER_STACK_GAP;
+pub(crate) const BROWSER_PANEL_SIDE: f32 = DRAWER_PADDING + 1.0;
 
 /// Largest preview body the drawer renders before clamping the text run.
 const PREVIEW_MAX_CHARS: usize = 24_000;
@@ -312,8 +332,10 @@ pub fn render(
         .flex_row()
         .items_center()
         .justify_between()
+        .flex_none()
+        .h(px(DRAWER_TAB_HEADER_HEIGHT))
         .gap(px(4.0))
-        .pb(px(10.0))
+        .pb(px(DRAWER_TAB_HEADER_PADDING))
         .border_b_1()
         .border_color(tokens.border_subtle)
         .child(
@@ -334,7 +356,7 @@ pub fn render(
                     "drawer-tab-review",
                     format_tab(i18n::t(locale, TextKey::ReviewTab), review_count),
                     active_tab == WorkDrawerTab::Review,
-                    !compact_tabs || active_tab == WorkDrawerTab::Review,
+                    !compact_tabs,
                     &actions,
                     tokens,
                 ))
@@ -343,7 +365,7 @@ pub fn render(
                     "drawer-tab-files",
                     format_tab(i18n::t(locale, TextKey::FilesTab), files_count),
                     active_tab == WorkDrawerTab::Files,
-                    !compact_tabs || active_tab == WorkDrawerTab::Files,
+                    !compact_tabs,
                     &actions,
                     tokens,
                 ))
@@ -352,7 +374,7 @@ pub fn render(
                     "drawer-tab-worktree",
                     format_tab(i18n::t(locale, TextKey::WorktreeTab), wt_count),
                     active_tab == WorkDrawerTab::Worktree,
-                    !compact_tabs || active_tab == WorkDrawerTab::Worktree,
+                    !compact_tabs,
                     &actions,
                     tokens,
                 ))
@@ -361,7 +383,7 @@ pub fn render(
                     "drawer-tab-subagents",
                     format_tab(i18n::t(locale, TextKey::SubagentsTab), workers_count),
                     active_tab == WorkDrawerTab::Subagents,
-                    !compact_tabs || active_tab == WorkDrawerTab::Subagents,
+                    !compact_tabs,
                     &actions,
                     tokens,
                 ))
@@ -370,7 +392,7 @@ pub fn render(
                     "drawer-tab-browser",
                     i18n::t(locale, TextKey::BrowserTab).to_string(),
                     active_tab == WorkDrawerTab::Browser,
-                    !compact_tabs || active_tab == WorkDrawerTab::Browser,
+                    !compact_tabs,
                     &actions,
                     tokens,
                 )),
@@ -431,10 +453,10 @@ pub fn render(
         .flex_none()
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(DRAWER_STACK_GAP))
         .w(px(drawer_width))
         .h_full()
-        .p(px(14.0))
+        .p(px(DRAWER_PADDING))
         .border_l_1()
         .border_color(tokens.border_subtle)
         .bg(tokens.sidebar)
@@ -463,6 +485,7 @@ fn drawer_tab_button(
         tokens.text_secondary
     };
     let hover_bg = tokens.hover;
+    let key_actions = actions.clone();
     div()
         .id(id)
         .flex_none()
@@ -475,9 +498,21 @@ fn drawer_tab_button(
         .rounded(px(6.0))
         .bg(bg)
         .hover(move |s| s.bg(hover_bg))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |style| style.bg(hover_bg))
+        .active(move |style| style.opacity(0.76))
         .cursor_pointer()
+        .on_key_down(move |event: &gpui_kit::KeyDownEvent, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                if !selected && let Some(cb) = &key_actions.select_tab {
+                    cb(tab, window, cx);
+                }
+            }
+        })
         .on_click(move |_, window, cx| {
-            if let Some(cb) = &actions_ref.select_tab {
+            if !selected && let Some(cb) = &actions_ref.select_tab {
                 cb(tab, window, cx);
             }
         })
@@ -511,48 +546,32 @@ fn render_browser_tab(
     let reload = actions.clone();
     let go = actions.clone();
     let back = actions.clone();
-    let submit = actions.clone();
     let address_go = address.clone();
 
     div()
         .id("drawer-browser-body")
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(BROWSER_STACK_GAP))
         .w_full()
         .h_full()
         .child(
             div()
                 .id("drawer-browser-address")
+                .flex_none()
+                .h(px(BROWSER_ADDRESS_HEIGHT))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
                 .w_full()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(Input::new(&address))
-                        .on_key_down({
-                            let submit = submit.clone();
-                            move |event: &gpui_kit::KeyDownEvent, window, cx| {
-                                if event.keystroke.key != "enter" {
-                                    return;
-                                }
-                                if let Some(cb) = &submit.browser_navigate {
-                                    let typed = address.read(cx).value().to_string();
-                                    if !typed.trim().is_empty() {
-                                        cb(typed, window, cx);
-                                    }
-                                }
-                            }
-                        }),
-                ),
+                .child(div().flex_1().min_w(px(0.0)).child(Input::new(&address))),
         )
-        .child(div().flex_1().w_full())
+        .child(div().flex_1().min_h(px(0.)).w_full())
         .child(
             div()
+                .flex_none()
+                .h(px(BROWSER_CONTROLS_HEIGHT))
                 .flex()
                 .flex_row()
                 .items_center()

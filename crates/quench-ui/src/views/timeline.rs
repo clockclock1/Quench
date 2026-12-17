@@ -260,6 +260,7 @@ struct TimelineRenderCtx<'a> {
     locale: Locale,
     model_name: &'a str,
     font_scale: FontScale,
+    reply_font_scale: FontScale,
     show_thinking: bool,
     turn_action: &'a TurnFn,
     open_image: &'a CopyFn,
@@ -298,6 +299,7 @@ pub fn render(
     locale: Locale,
     model_name: String,
     font_scale: FontScale,
+    reply_font_scale: FontScale,
     show_thinking: bool,
     snapshot: TimelineItems,
     highlighted: Option<usize>,
@@ -357,6 +359,7 @@ pub fn render(
                         locale,
                         model_name: &model_name,
                         font_scale,
+                        reply_font_scale,
                         show_thinking,
                         toggle: &toggle,
                         toggle_group: &toggle_group,
@@ -388,6 +391,7 @@ pub fn render(
                     locale,
                     model_name: &model_name,
                     font_scale,
+                    reply_font_scale,
                     show_thinking,
                     toggle: &toggle,
                     toggle_group: &toggle_group,
@@ -1316,7 +1320,7 @@ fn render_item(
                 .flex_col()
                 .gap(px(6.0))
                 .w_full()
-                .text_size(px(body_px))
+                .text_size(px(ctx.reply_font_scale.body_px()))
                 .line_height(rems(ASSISTANT_LINE_HEIGHT_REMS))
                 .text_color(text_tone)
                 .children(thinking_card)
@@ -1923,7 +1927,7 @@ fn code_header_width(tokens: &ThemeTokens) -> f32 {
     (column - 2.0 * CONTENT_PX - 16.0).max(120.0)
 }
 
-/// Renders the pulsing live activity row shown at the timeline tail while a turn runs.
+/// Renders the current work phase; waiting for a user or stopping remains visibly still.
 fn render_live_activity(
     live: &LiveActivity,
     block_idx: usize,
@@ -1932,28 +1936,41 @@ fn render_live_activity(
     let locale = ctx.locale;
     let tokens = ctx.tokens;
     let secs = live.elapsed_ms.unwrap_or(0) as u64 / 1_000;
-    let (label, color) = match live.kind {
-        LiveActivityKind::Thinking => (i18n::fmt_thinking_elapsed(locale, secs), tokens.accent),
-        LiveActivityKind::ExecutingTool => (
-            live.active_tool
-                .as_ref()
-                .map(|(tool, summary)| tool_verb_summary(locale, tool, summary))
-                .unwrap_or_else(|| i18n::t(locale, TextKey::ThinkingActive).to_string()),
-            tokens.status_running,
-        ),
-        LiveActivityKind::AwaitingApproval => (
-            i18n::state_label(locale, quench_core::AgentState::AwaitingApproval).to_string(),
-            tokens.status_approval,
-        ),
-        LiveActivityKind::Cancelling => (
-            i18n::state_label(locale, quench_core::AgentState::Cancelling).to_string(),
-            tokens.status_error,
-        ),
+    let label = match live.kind {
+        LiveActivityKind::Thinking => i18n::fmt_thinking_elapsed(locale, secs),
+        LiveActivityKind::ExecutingTool => live
+            .active_tool
+            .as_ref()
+            .map(|(tool, summary)| tool_verb_summary(locale, tool, summary))
+            .unwrap_or_else(|| i18n::t(locale, TextKey::StateExecutingTool).to_string()),
+        LiveActivityKind::AwaitingApproval => {
+            i18n::state_label(locale, quench_core::AgentState::AwaitingApproval).to_string()
+        }
+        LiveActivityKind::Cancelling => {
+            i18n::state_label(locale, quench_core::AgentState::Cancelling).to_string()
+        }
     };
-    let preview = live
-        .reasoning_preview
-        .clone()
-        .map(|text| format!("✦ {text}"));
+    let badge = match live.kind {
+        LiveActivityKind::Thinking => div()
+            .flex_none()
+            .child(Icons::sparkles(12.0, tokens.accent))
+            .with_animation("live-activity-pulse", crate::motion::pulse(), |el, p| {
+                el.opacity(p)
+            })
+            .into_any_element(),
+        LiveActivityKind::ExecutingTool => {
+            Icons::clock(12.0, tokens.status_running).into_any_element()
+        }
+        LiveActivityKind::AwaitingApproval => {
+            Icons::shield(12.0, tokens.status_approval).into_any_element()
+        }
+        LiveActivityKind::Cancelling => Icons::stop(12.0, tokens.text_muted).into_any_element(),
+    };
+    let preview = if ctx.show_thinking {
+        live.reasoning_preview.as_deref()
+    } else {
+        None
+    };
     let row = div()
         .flex()
         .flex_col()
@@ -1966,14 +1983,7 @@ fn render_live_activity(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .child(Icons::sparkles(12.0, color))
-                        .with_animation("live-activity-pulse", crate::motion::pulse(), |el, p| {
-                            el.opacity(p)
-                        }),
-                )
+                .child(badge)
                 .child(
                     Label::new(SharedString::from(label))
                         .id(SharedString::from(format!("live-activity-{block_idx}")))
@@ -1983,7 +1993,7 @@ fn render_live_activity(
         )
         .children(preview.map(|text| {
             div().pl(px(20.0)).w_full().overflow_hidden().child(
-                Label::new(SharedString::from(text))
+                Label::new(SharedString::from(text.to_owned()))
                     .id(SharedString::from(format!("live-reasoning-{block_idx}")))
                     .whitespace_nowrap()
                     .overflow_hidden()

@@ -10,26 +10,35 @@ use std::path::Path;
 ///
 /// Pass `true` when entering an active busy state, `false` when returning to idle.
 pub fn set_keep_awake(active: bool) {
+    set_idle_blockers(active, false);
+}
+
+#[cfg(any(windows, test))]
+fn idle_blocker_flags(system: bool, display: bool) -> u32 {
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+    (ES_CONTINUOUS)
+        | (if system { ES_SYSTEM_REQUIRED } else { 0 })
+        | (if display { ES_DISPLAY_REQUIRED } else { 0 })
+}
+
+/// Updates both independent Windows idle blockers on the UI thread.
+/// Turning either blocker off does not clear the other.
+pub fn set_idle_blockers(system: bool, display: bool) {
     #[cfg(windows)]
     {
-        const ES_CONTINUOUS: u32 = 0x8000_0000;
-        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn SetThreadExecutionState(es_flags: u32) -> u32;
         }
-        let flags = if active {
-            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
-        } else {
-            ES_CONTINUOUS
-        };
         unsafe {
-            let _ = SetThreadExecutionState(flags);
+            let _ = SetThreadExecutionState(idle_blocker_flags(system, display));
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = active;
+        let _ = (system, display);
     }
 }
 
@@ -556,6 +565,14 @@ mod tests {
         assert_eq!(a, single_instance_lock_name(Path::new("C:/Quench/data-a")));
         assert_ne!(a, b);
         assert!(a.starts_with("Local\\QuenchSingleInstance-"));
+    }
+
+    #[test]
+    fn power_flags_are_independent() {
+        assert_eq!(idle_blocker_flags(false, false), 0x8000_0000);
+        assert_eq!(idle_blocker_flags(true, false), 0x8000_0001);
+        assert_eq!(idle_blocker_flags(false, true), 0x8000_0002);
+        assert_eq!(idle_blocker_flags(true, true), 0x8000_0003);
     }
 
     #[test]

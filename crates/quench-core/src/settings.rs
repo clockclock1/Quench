@@ -267,12 +267,48 @@ pub struct AppSettings {
     /// Default tool permission policy (`ask`, `accept-edits`, `auto`).
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    /// Inactive top-level sessions are archived on launch after this many days; `None` is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_auto_archive_days: Option<u16>,
+    /// User-authored text added to the agent prompt across workspaces.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub global_instructions: String,
     /// Default reasoning effort level (`off`, `low`, `medium`, `high`).
     #[serde(default)]
     pub thinking_level: ThinkingLevel,
     /// Whether assistant reasoning / thinking blocks are shown in the timeline (`None` = true).
     #[serde(default)]
     pub show_thinking: Option<bool>,
+    /// Whether completed reasoning blocks collapse automatically (legacy default: true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_collapse_thinking: Option<bool>,
+    /// Whether the composer displays its context usage meter (legacy default: true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_context_usage: Option<bool>,
+    /// Whether Enter sends instead of inserting a newline (legacy default: true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter_to_send: Option<bool>,
+    /// Whether ordinary running status dots appear in the sidebar (legacy default: true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_running_indicators: Option<bool>,
+    /// Whether sidebar session rows display the last update date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_session_timestamps: Option<bool>,
+    /// An optional count badge for running sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_running_badge: Option<bool>,
+    /// First page size for each recent session group (absent uses 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_recent_page_size: Option<u8>,
+    /// Visibility of the Plugins footer shortcut (legacy default: true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_plugins: Option<bool>,
+    /// Visibility of the Import session footer shortcut (legacy default: true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_import: Option<bool>,
+    /// Optional assistant reply scale, separate from the interface text size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_font_scale: Option<String>,
     /// Skill ids explicitly disabled by the user in Settings -> Skills.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_skills: Vec<String>,
@@ -354,6 +390,12 @@ pub struct AppSettings {
     /// Whether to keep the machine awake while an agent turn is actively running.
     #[serde(default = "default_true")]
     pub keep_awake: bool,
+    /// Prevent idle system sleep throughout the life of the Windows desktop app.
+    #[serde(default)]
+    pub keep_awake_while_app_running: bool,
+    /// Independently prevent idle display sleep while the Windows desktop app runs.
+    #[serde(default)]
+    pub prevent_screen_sleep: bool,
 }
 
 impl fmt::Debug for AppSettings {
@@ -394,11 +436,23 @@ impl fmt::Debug for AppSettings {
             .field("ui_font_family", &self.ui_font_family)
             .field("close_to_tray", &self.close_to_tray)
             .field("keep_awake", &self.keep_awake)
+            .field(
+                "keep_awake_while_app_running",
+                &self.keep_awake_while_app_running,
+            )
+            .field("prevent_screen_sleep", &self.prevent_screen_sleep)
             .finish()
     }
 }
 
 impl AppSettings {
+    /// Limits each recent-session page to an accessible, validated size.
+    pub fn recent_session_page_size(&self) -> usize {
+        self.sidebar_recent_page_size
+            .filter(|size| (3..=50).contains(size))
+            .map_or(10, usize::from)
+    }
+
     /// Builds the runtime configuration for `workspace`: the active provider profile with the
     /// app-wide policy (subagent nesting depth, per-tool permissions) layered on top.
     ///
@@ -408,10 +462,19 @@ impl AppSettings {
         let max_depth = self
             .max_subagent_depth
             .unwrap_or(DEFAULT_MAX_SUBAGENT_DEPTH);
-        let config = match self.active_profile() {
+        let mut config = match self.active_profile() {
             Some(profile) => profile.to_agent_config(workspace),
             None => AgentConfig::new(workspace),
         };
+        let text = self.global_instructions.trim();
+        let mut end = text.len().min(crate::instructions::MAX_INSTRUCTION_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end > 0 {
+            config.system_prompt.push_str("\n\n[User Instructions]\n");
+            config.system_prompt.push_str(&text[..end]);
+        }
         config
             .with_max_subagent_depth(max_depth)
             .with_tool_permissions(self.tool_permissions.clone())
@@ -951,6 +1014,54 @@ mod tests {
     }
 
     #[test]
+    fn desktop_preferences_roundtrip_and_read_legacy_defaults() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.enter_to_send.unwrap_or(true));
+        assert!(legacy.auto_collapse_thinking.unwrap_or(true));
+        assert!(!legacy.voice.microphone_enabled);
+        assert_eq!(legacy.recent_session_page_size(), 10);
+
+        let mut preferences = AppSettings {
+            enter_to_send: Some(false),
+            auto_collapse_thinking: Some(false),
+            show_context_usage: Some(false),
+            sidebar_recent_page_size: Some(15),
+            reply_font_scale: Some("comfortable".into()),
+            ..legacy
+        };
+        preferences.voice.microphone_enabled = true;
+        preferences.voice.provider_profile_id = Some("speech".into());
+        let loaded: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&preferences).unwrap()).unwrap();
+        assert_eq!(loaded, preferences);
+        assert_eq!(loaded.recent_session_page_size(), 15);
+        preferences.sidebar_recent_page_size = Some(99);
+        assert_eq!(preferences.recent_session_page_size(), 10);
+    }
+
+    #[tokio::test]
+    async fn misconfigured_local_whisper_does_not_fall_back_to_cloud() {
+        let cfg = crate::voice::VoiceConfig {
+            use_local_whisper: true,
+            ..Default::default()
+        };
+        let result = crate::transcribe_audio_with_config(
+            &profile_with_key("fake"),
+            None,
+            Vec::new(),
+            "clip.wav",
+            &cfg,
+        )
+        .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("audio was not uploaded")
+        );
+    }
+
+    #[test]
     fn mask_api_key_never_reveals_the_body() {
         assert_eq!(mask_api_key(""), "(empty)");
         assert_eq!(mask_api_key("   "), "(empty)");
@@ -1001,6 +1112,28 @@ mod tests {
     }
 
     #[test]
+    fn global_instructions_extend_default_prompt_without_leaking_in_debug() {
+        let mut settings = AppSettings::default();
+        let previous = settings.to_agent_config(".").system_prompt;
+        settings.global_instructions = "Keep changes narrow.".to_owned();
+        let config = settings.to_agent_config(".");
+        assert_eq!(
+            config.system_prompt,
+            format!("{previous}\n\n[User Instructions]\nKeep changes narrow.")
+        );
+        assert!(!format!("{config:?}").contains("Keep changes narrow."));
+        settings.global_instructions = "界".repeat(crate::instructions::MAX_INSTRUCTION_BYTES);
+        let config = settings.to_agent_config(".");
+        let text = config
+            .system_prompt
+            .split_once("[User Instructions]\n")
+            .unwrap()
+            .1;
+        assert!(text.len() <= crate::instructions::MAX_INSTRUCTION_BYTES);
+        assert!(text.ends_with('界'));
+    }
+
+    #[test]
     fn file_settings_store_roundtrips_atomically() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = FileSettingsStore::open(dir.path());
@@ -1018,12 +1151,15 @@ mod tests {
             project_order: vec!["work/b".into(), "work/a".into()],
             agent_mode: AgentMode::Plan,
             permission_mode: PermissionMode::AcceptEdits,
+            session_auto_archive_days: Some(30),
+            global_instructions: "Prefer small, focused changes.".to_owned(),
             thinking_level: ThinkingLevel::Medium,
             show_thinking: Some(true),
             disabled_skills: vec!["local/draft".to_string()],
             disabled_plugins: vec!["unused-plugin".to_string()],
             proxy: crate::config::NetworkProxyConfig {
                 enabled: false,
+                direct: false,
                 url: "http://127.0.0.1:7890".to_string(),
                 no_proxy: "localhost,127.0.0.1".to_string(),
             },
@@ -1071,6 +1207,9 @@ mod tests {
             ui_font_family: None,
             close_to_tray: false,
             keep_awake: true,
+            keep_awake_while_app_running: false,
+            prevent_screen_sleep: false,
+            ..AppSettings::default()
         };
         store.save_settings(&settings).expect("save");
         assert!(store.path().exists());

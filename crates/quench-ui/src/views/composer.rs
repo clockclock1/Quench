@@ -14,10 +14,11 @@
 use std::rc::Rc;
 
 use gpui_kit::AnimationExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
@@ -64,6 +65,15 @@ pub fn enter_intent(text: &str, secondary: bool, ime_composing: bool) -> Compose
     }
 }
 
+fn enter_sends(enter_to_send: bool, modified_enter: bool, shift: bool) -> bool {
+    !shift
+        && (if enter_to_send {
+            !modified_enter
+        } else {
+            modified_enter
+        })
+}
+
 /// Primary button label: Stop while the agent is busy, otherwise Send.
 pub fn primary_label(busy: bool) -> &'static str {
     if busy { "Stop" } else { "Send" }
@@ -75,6 +85,15 @@ pub fn dynamic_textarea_height(text: &str) -> f32 {
     let extra_newline = usize::from(text.ends_with('\n'));
     let total_lines = (lines + extra_newline).max(2);
     ((total_lines as f32) * 22.0).clamp(44.0, 180.0)
+}
+
+/// Text, file references and image bytes are each valid message payloads.
+pub(crate) fn has_composer_payload(text: &str, files: &[String], image_count: usize) -> bool {
+    !text.trim().is_empty() || !files.is_empty() || image_count > 0
+}
+
+fn queue_rows_max_height(viewport_height: f32) -> f32 {
+    (viewport_height * 0.22).clamp(64.0, 152.0)
 }
 
 /// Localized label for an [`AgentMode`].
@@ -147,7 +166,11 @@ pub fn subscribe(
                     gpui_kit::EntityInputHandler::marked_text_range(state, window, cx).is_some()
                 });
                 let text = state.read(cx).value().to_string();
-                let blocked_mod = *secondary || *shift;
+                let blocked_mod = !enter_sends(
+                    this.workbench().settings.enter_to_send.unwrap_or(true),
+                    *secondary,
+                    *shift,
+                );
                 let has_attachments = !this.workbench().active_attachments().is_empty()
                     || this.pending_image_count() > 0;
                 let intent = if !blocked_mod
@@ -292,6 +315,7 @@ pub struct ComposerProps<'a> {
     /// and model chips then collapse to icons so nothing is clipped.
     pub compact_toolbar: bool,
     /// True while live microphone voice recording is active.
+    pub voice_enabled: bool,
     pub voice_recording: bool,
 }
 
@@ -375,7 +399,7 @@ fn render_capsule(
         busy,
         focused,
         centered_welcome,
-        viewport_height: _,
+        viewport_height,
         workspace_name,
         workspace_full_path,
         model_name,
@@ -401,11 +425,12 @@ fn render_capsule(
         retrying,
         completion_dismissed,
         compact_toolbar,
+        voice_enabled,
         voice_recording,
     } = props;
 
     let actions = Rc::new(actions);
-    let has_payload = !draft_text.trim().is_empty() || !attachments.is_empty() || image_count > 0;
+    let has_payload = has_composer_payload(draft_text, attachments, image_count);
     let textarea_h = dynamic_textarea_height(draft_text);
     let any_picker_open =
         model_menu_open || mode_menu_open || permission_menu_open || thinking_menu_open;
@@ -427,7 +452,7 @@ fn render_capsule(
 
     // ── Queued prompts strip above popovers/capsule ──────────────────────
     let queued_strip = (!queued_prompts.is_empty()).then(|| {
-        let mut strip = div()
+        let strip = div()
             .id("composer-queued-strip")
             .flex()
             .flex_col()
@@ -458,6 +483,14 @@ fn render_capsule(
                     ),
             );
 
+        let mut rows = div()
+            .id("composer-queued-rows")
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .max_h(px(queue_rows_max_height(viewport_height)))
+            .overflow_y_scroll();
+
         for (idx, item) in queued_prompts.iter().enumerate() {
             let item_id = item.id;
             let mut summary = if item.text.trim().is_empty() {
@@ -474,9 +507,10 @@ fn render_capsule(
             let send_ref = actions.clone();
             let edit_ref = actions.clone();
             let remove_ref = actions.clone();
-            strip = strip.child(
+            rows = rows.child(
                 div()
                     .id(SharedString::from(format!("queued-row-{item_id}")))
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -509,6 +543,8 @@ fn render_capsule(
                                     .icon(Icons::arrow_up(11.0, tokens.text_secondary))
                                     .xsmall()
                                     .ghost()
+                                    .tab_stop(true)
+                                    .accessibility_label(t(locale, TextKey::MoveQueuedUpTip))
                                     .tooltip(t(locale, TextKey::MoveQueuedUpTip))
                                     .on_click(move |_, window, cx| {
                                         if let Some(cb) = &promote_ref.promote_queued {
@@ -521,6 +557,8 @@ fn render_capsule(
                                     .icon(Icons::arrow_down(11.0, tokens.text_secondary))
                                     .xsmall()
                                     .ghost()
+                                    .tab_stop(true)
+                                    .accessibility_label(t(locale, TextKey::MoveQueuedDownTip))
                                     .tooltip(t(locale, TextKey::MoveQueuedDownTip))
                                     .on_click(move |_, window, cx| {
                                         if let Some(cb) = &demote_ref.demote_queued {
@@ -533,6 +571,8 @@ fn render_capsule(
                                     .icon(Icons::send(11.0, tokens.accent))
                                     .xsmall()
                                     .ghost()
+                                    .tab_stop(true)
+                                    .accessibility_label(t(locale, TextKey::SendQueuedNowTip))
                                     .tooltip(t(locale, TextKey::SendQueuedNowTip))
                                     .on_click(move |_, window, cx| {
                                         if let Some(cb) = &send_ref.send_queued_now {
@@ -545,7 +585,17 @@ fn render_capsule(
                                     .icon(Icons::pencil(11.0, tokens.text_secondary))
                                     .xsmall()
                                     .ghost()
-                                    .tooltip(t(locale, TextKey::EditQueuedTip))
+                                    .tab_stop(!has_payload)
+                                    .disabled(has_payload)
+                                    .accessibility_label(t(locale, TextKey::EditQueuedTip))
+                                    .tooltip(t(
+                                        locale,
+                                        if has_payload {
+                                            TextKey::EditQueuedDraftNotEmpty
+                                        } else {
+                                            TextKey::EditQueuedTip
+                                        },
+                                    ))
                                     .on_click(move |_, window, cx| {
                                         if let Some(cb) = &edit_ref.edit_queued {
                                             cb(item_id, window, cx);
@@ -557,6 +607,8 @@ fn render_capsule(
                                     .icon(Icons::close(11.0, tokens.text_muted))
                                     .xsmall()
                                     .ghost()
+                                    .tab_stop(true)
+                                    .accessibility_label(t(locale, TextKey::RemoveQueuedTip))
                                     .tooltip(t(locale, TextKey::RemoveQueuedTip))
                                     .on_click(move |_, window, cx| {
                                         if let Some(cb) = &remove_ref.remove_queued {
@@ -568,10 +620,10 @@ fn render_capsule(
             );
         }
 
-        strip
+        strip.child(rows)
     });
 
-    // ── Anchored popovers above shell ────────────────────────────────────
+    // Anchored popovers above shell ────────────────────────────────────
     let slash_popover = (!slash_matches.is_empty()).then(|| {
         let rows = slash_matches.len();
         let highlighted = slash_selected.min(rows - 1);
@@ -1295,7 +1347,8 @@ fn render_capsule(
             .w(px(SEND_BUTTON_SIZE))
             .h(px(SEND_BUTTON_SIZE))
             .tooltip(t(locale, TextKey::StopTip))
-            .accessibility_label("Stop")
+            .tab_stop(true)
+            .accessibility_label(t(locale, TextKey::StopTip))
             .on_click(move |_, window, cx| call(&stop_actions.stop, window, cx));
 
         let mut group = div().flex().flex_row().items_center().gap(px(4.0));
@@ -1309,7 +1362,8 @@ fn render_capsule(
                     .w(px(SEND_BUTTON_SIZE))
                     .h(px(SEND_BUTTON_SIZE))
                     .tooltip(t(locale, TextKey::QueuePromptTip))
-                    .accessibility_label("Queue")
+                    .tab_stop(true)
+                    .accessibility_label(t(locale, TextKey::QueuePromptTip))
                     .on_click(move |_, window, cx| call(&queue_actions.primary, window, cx)),
             );
         }
@@ -1324,20 +1378,18 @@ fn render_capsule(
             .h(px(SEND_BUTTON_SIZE))
             .tooltip(t(locale, TextKey::SendTip))
             .tab_stop(true)
-            .accessibility_label("Send")
+            .accessibility_label(t(locale, TextKey::SendTip))
             .on_click(move |_, window, cx| call(&actions_ref.primary, window, cx))
             .into_any_element()
     } else {
-        div()
-            .id("send-idle")
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(SEND_BUTTON_SIZE))
-            .rounded_full()
-            .bg(tokens.accent.opacity(0.32))
-            .child(Icons::send(14.0, tokens.accent_fg.opacity(0.65)))
+        Button::new("send-idle")
+            .primary()
+            .disabled(true)
+            .icon(Icons::send(14.0, tokens.accent_fg))
+            .rounded(px(SEND_BUTTON_SIZE / 2.0))
+            .w(px(SEND_BUTTON_SIZE))
+            .h(px(SEND_BUTTON_SIZE))
+            .accessibility_label(t(locale, TextKey::SendTip))
             .into_any_element()
     };
 
@@ -1594,6 +1646,11 @@ fn render_capsule(
                                 let actions_ref = actions.clone();
                                 Button::new("composer-mode-picker")
                                     .tab_stop(true)
+                                    .accessibility_label(SharedString::from(format!(
+                                        "{}: {}",
+                                        t(locale, TextKey::ModeLabel),
+                                        agent_mode_label(locale, agent_mode)
+                                    )))
                                     .small()
                                     .ghost()
                                     .h(px(26.0))
@@ -1632,6 +1689,12 @@ fn render_capsule(
                                 let show_chip_chevron = !compact_toolbar;
                                 let actions_ref = actions.clone();
                                 Button::new("composer-permission-picker")
+                                    .tab_stop(true)
+                                    .accessibility_label(SharedString::from(format!(
+                                        "{}: {}",
+                                        t(locale, TextKey::PermissionLabel),
+                                        permission_mode_label(locale, effective_perm)
+                                    )))
                                     .small()
                                     .ghost()
                                     .h(px(26.0))
@@ -1676,6 +1739,12 @@ fn render_capsule(
                                     tokens.accent
                                 };
                                 Button::new("composer-thinking-picker")
+                                    .tab_stop(true)
+                                    .accessibility_label(SharedString::from(format!(
+                                        "{}: {}",
+                                        t(locale, TextKey::ThinkingLabel),
+                                        thinking_level_label(locale, thinking_level)
+                                    )))
                                     .small()
                                     .ghost()
                                     .h(px(26.0))
@@ -1712,6 +1781,11 @@ fn render_capsule(
                                 let pill_px = if compact_toolbar { 5.0 } else { 7.0 };
                                 let actions_ref = actions.clone();
                                 Button::new("composer-switch-workspace")
+                                    .tab_stop(true)
+                                    .accessibility_label(SharedString::from(format!(
+                                        "{} ({workspace_name})",
+                                        t(locale, TextKey::SwitchWorkspaceTip)
+                                    )))
                                     .small()
                                     .ghost()
                                     .h(px(26.0))
@@ -1809,64 +1883,66 @@ fn render_capsule(
                                             .child(Icons::chevron_down(11.0, tokens.text_muted)),
                                     )
                             })
-                            .child({
-                                let actions_ref = actions.clone();
-                                let mut mic_btn = Button::new("composer-voice-mic")
-                                    .tab_stop(true)
-                                    .small()
-                                    .ghost()
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(ITEM_RADIUS))
-                                    .tooltip(t(
-                                        locale,
-                                        if voice_recording {
-                                            TextKey::VoiceRecordStopTip
-                                        } else {
-                                            TextKey::VoiceRecordStartTip
-                                        },
-                                    ))
-                                    .accessibility_label("Voice input")
-                                    .on_click(move |_, window, cx| {
-                                        call(&actions_ref.toggle_voice, window, cx)
-                                    });
-                                if voice_recording {
-                                    mic_btn = mic_btn
-                                        .icon(Icons::mic_off(13.0, tokens.status_error))
-                                        .bg(tokens.status_error.opacity(0.16))
-                                        .border_1()
-                                        .border_color(tokens.status_error.opacity(0.55));
-                                } else {
-                                    mic_btn = mic_btn.icon(Icons::mic(13.0, tokens.text_secondary));
-                                }
-                                if voice_recording {
-                                    div()
-                                        .flex_none()
-                                        .child(mic_btn)
-                                        .with_animation(
-                                            "composer-mic-pulse",
-                                            crate::motion::pulse(),
-                                            |el, p| el.opacity(p),
-                                        )
-                                        .into_any_element()
-                                } else {
-                                    div().flex_none().child(mic_btn).into_any_element()
-                                }
+                            .when(voice_enabled || voice_recording, |bar| {
+                                bar.child({
+                                    let actions_ref = actions.clone();
+                                    let mut mic_btn = Button::new("composer-voice-mic")
+                                        .tab_stop(true)
+                                        .small()
+                                        .ghost()
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(ITEM_RADIUS))
+                                        .tooltip(t(
+                                            locale,
+                                            if voice_recording {
+                                                TextKey::VoiceRecordStopTip
+                                            } else {
+                                                TextKey::VoiceRecordStartTip
+                                            },
+                                        ))
+                                        .accessibility_label(t(
+                                            locale,
+                                            if voice_recording {
+                                                TextKey::VoiceRecordStopTip
+                                            } else {
+                                                TextKey::VoiceRecordStartTip
+                                            },
+                                        ))
+                                        .on_click(move |_, window, cx| {
+                                            call(&actions_ref.toggle_voice, window, cx)
+                                        });
+                                    if voice_recording {
+                                        mic_btn = mic_btn
+                                            .icon(Icons::mic_off(13.0, tokens.status_error))
+                                            .bg(tokens.status_error.opacity(0.16))
+                                            .border_1()
+                                            .border_color(tokens.status_error.opacity(0.55));
+                                    } else {
+                                        mic_btn =
+                                            mic_btn.icon(Icons::mic(13.0, tokens.text_secondary));
+                                    }
+                                    if voice_recording {
+                                        div()
+                                            .flex_none()
+                                            .child(mic_btn)
+                                            .with_animation(
+                                                "composer-mic-pulse",
+                                                crate::motion::pulse(),
+                                                |el, p| el.opacity(p),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div().flex_none().child(mic_btn).into_any_element()
+                                    }
+                                })
                             })
                             .child(
                                 div()
                                     .id("send-interaction")
                                     .flex_none()
                                     .active(|s| s.opacity(0.75))
-                                    .child(right_actions)
-                                    .with_animation(
-                                        (
-                                            "composer-submit",
-                                            (busy as usize) * 2 + has_payload as usize,
-                                        ),
-                                        crate::motion::enter(crate::motion::FAST_MS),
-                                        |el, p| el.opacity(crate::motion::lerp(0.65, 1., p)),
-                                    ),
+                                    .child(right_actions),
                             ),
                     ),
             );
@@ -1954,7 +2030,8 @@ fn render_capsule(
                                         "composer-menu-in",
                                         crate::motion::surface_in(),
                                         |el, p| {
-                                            el.opacity(p).bottom(px(8. * p)).mx(px(3. * (1. - p)))
+                                            el.opacity(p)
+                                                .bottom(px(8. - crate::motion::slide_up(p, 4.)))
                                         },
                                     ),
                             )
@@ -1994,11 +2071,35 @@ mod tests {
     }
 
     #[test]
+    fn payload_gate_covers_whitespace_files_and_images() {
+        assert!(!has_composer_payload("  \n", &[], 0));
+        assert!(has_composer_payload("text", &[], 0));
+        assert!(has_composer_payload("", &["notes.md".into()], 0));
+        assert!(has_composer_payload("", &[], 1));
+    }
+
+    #[test]
+    fn queue_keeps_transcript_space_on_small_and_large_windows() {
+        assert_eq!(queue_rows_max_height(220.0), 64.0);
+        assert_eq!(queue_rows_max_height(400.0), 88.0);
+        assert_eq!(queue_rows_max_height(1080.0), 152.0);
+    }
+
+    #[test]
     fn plain_enter_sends_trimmed_text() {
         assert_eq!(
             enter_intent("  hello world \n", false, false),
             ComposerIntent::Send("hello world".to_string())
         );
+    }
+
+    #[test]
+    fn disabled_enter_to_send_preserves_newline_and_accepts_platform_submit_chord() {
+        assert!(!enter_sends(false, false, false));
+        assert!(enter_sends(false, true, false));
+        assert!(!enter_sends(false, true, true));
+        assert!(enter_sends(true, false, false));
+        assert!(!enter_sends(true, true, false));
     }
 
     #[test]

@@ -259,6 +259,29 @@ fn default_true() -> bool {
 }
 
 impl ScheduledTask {
+    /// Uses the scheduled workspace and overrides without escalating approval in Goal mode.
+    pub fn run_config(&self, base: &crate::AgentConfig) -> crate::AgentConfig {
+        let mut config = base.clone();
+        config.workspace = self.workspace.clone();
+        config.goal_auto_approve = false;
+        if let Some(model) = self
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            config.model = model.to_owned();
+        }
+        if let Some(mode) = self.agent_mode {
+            config.agent_mode = mode;
+            config.custom_mode = None;
+        }
+        if let Some(permission) = self.permission_mode {
+            config.permission_mode = permission;
+        }
+        config
+    }
+
     /// Returns `true` when this task is enabled and due to fire at `now_ms`.
     ///
     /// When [`Self::cron`] is configured, evaluates the cron schedule so the task triggers
@@ -438,6 +461,40 @@ impl ScheduledStore {
         Ok(tasks)
     }
 
+    /// Persists a run transition and updates its task's latest outcome.
+    ///
+    /// Callers serialize these updates with task edits and other run transitions.
+    pub fn save_run_state(
+        &self,
+        record: ScheduledRunRecord,
+    ) -> Result<Vec<ScheduledTask>, CoreError> {
+        let mut tasks = self.load_tasks()?;
+        if let Some(task) = tasks.iter_mut().find(|task| task.id == record.task_id)
+            && task
+                .last_run_ms
+                .is_none_or(|latest| latest <= record.started_at_ms)
+        {
+            task.last_run_ms = Some(record.started_at_ms);
+            task.last_status = Some(record.status.clone());
+        }
+        self.record_run(record)?;
+        self.save_tasks(&tasks)?;
+        Ok(tasks)
+    }
+
+    /// Finalizes runs left open after an unexpected app exit. They are never replayed.
+    pub fn interrupt_pending_runs(&self, now_ms: u64) -> Result<(), CoreError> {
+        for mut record in self.load_runs(None)? {
+            if record.status == "running" {
+                record.status = "interrupted".into();
+                record.duration_ms = now_ms.saturating_sub(record.started_at_ms);
+                record.summary = "App closed before this run finished.".into();
+                self.save_run_state(record)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Loads persisted execution history (newest first), optionally filtered to one `task_id`.
     pub fn load_runs(&self, task_id: Option<&str>) -> Result<Vec<ScheduledRunRecord>, CoreError> {
         let raw = match std::fs::read_to_string(&self.runs_path) {
@@ -466,13 +523,15 @@ impl ScheduledStore {
         Ok(runs)
     }
 
-    /// Appends one run history entry (retaining at most [`MAX_RUN_HISTORY`] newest runs).
+    /// Inserts or updates a run by ID, retaining at most [`MAX_RUN_HISTORY`] entries.
     pub fn record_run(
         &self,
         record: ScheduledRunRecord,
     ) -> Result<Vec<ScheduledRunRecord>, CoreError> {
         let mut runs = self.load_runs(None)?;
+        runs.retain(|run| run.id != record.id);
         runs.insert(0, record);
+        runs.sort_by_key(|run| std::cmp::Reverse(run.started_at_ms));
         runs.truncate(MAX_RUN_HISTORY);
         atomic_write_json(&self.runs_path, &runs, "scheduled runs")?;
         Ok(runs)
@@ -550,6 +609,14 @@ mod tests {
             last_status: None,
         };
         assert!(task.is_due(1_000));
+        let base = crate::AgentConfig::new("other-workspace");
+        let config = task.run_config(&base);
+        assert_eq!(config.workspace, dir.path());
+        assert_eq!(config.model, "deepseek-chat");
+        assert_eq!(config.agent_mode, AgentMode::Goal);
+        assert_eq!(config.permission_mode, PermissionMode::Auto);
+        assert!(!config.goal_auto_approve);
+        assert!(base.goal_auto_approve);
         let tasks = store.upsert_task(task).unwrap();
         assert_eq!(tasks.len(), 1);
 
@@ -560,6 +627,38 @@ mod tests {
         let runs = store.load_runs(Some("nightly-tests")).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].status, "queued");
+
+        let mut run = ScheduledRunRecord {
+            id: "automated-run".into(),
+            task_id: "nightly-tests".into(),
+            task_name: "Nightly Tests".into(),
+            started_at_ms: 20_000,
+            duration_ms: 0,
+            status: "running".into(),
+            session_id: Some("session-for-automation".into()),
+            summary: String::new(),
+        };
+        store.save_run_state(run.clone()).unwrap();
+        run.status = "completed".into();
+        run.duration_ms = 3_000;
+        store.save_run_state(run.clone()).unwrap();
+        let runs = store.load_runs(Some("nightly-tests")).unwrap();
+        assert_eq!(runs.len(), 2, "completion replaces only the matching run");
+        assert_eq!(runs[0], run);
+        assert_eq!(
+            store.load_tasks().unwrap()[0].last_status.as_deref(),
+            Some("completed")
+        );
+
+        run.id = "interrupted-run".into();
+        run.started_at_ms = 50_000;
+        run.status = "running".into();
+        store.save_run_state(run).unwrap();
+        store.interrupt_pending_runs(51_000).unwrap();
+        let runs = store.load_runs(None).unwrap();
+        assert_eq!(runs[0].status, "interrupted");
+        assert_eq!(runs[0].duration_ms, 1_000);
+        assert_eq!(runs[1].status, "completed");
 
         let after_del = store.delete_task("nightly-tests").unwrap();
         assert!(after_del.is_empty());

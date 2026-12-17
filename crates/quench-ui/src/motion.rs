@@ -31,10 +31,8 @@ pub const SURFACE_ENTER_SCALE: f32 = 0.98;
 
 /// Builds a one-shot animation id for a surface that can re-enter.
 ///
-/// GPUI keys an animation by element id and replays it whenever start time is not
-/// already recorded for that key. A stable id therefore replays a fade on every
-/// repaint, while a constant-per-toggle id plays it once. `epoch` is expected to be
-/// bumped by whatever toggles the surface visible.
+/// GPUI keeps the start time with the element id. Keep the id stable during one
+/// presentation and increment `epoch` only when a new entrance should play.
 pub fn scoped_id(name: &'static str, epoch: u64) -> ElementId {
     ElementId::Name(format!("{name}-{epoch}").into())
 }
@@ -101,6 +99,10 @@ pub(crate) fn pulse() -> Animation {
         .with_easing(|p| 0.72 + 0.28 * (p * std::f32::consts::TAU).cos())
 }
 
+const MIN_CHAT_WIDTH: f32 = 444.;
+const MIN_SIDEBAR_WIDTH: f32 = 240.;
+const MIN_DRAWER_WIDTH: f32 = 300.;
+
 /// Allocated widths with a minimum usable chat column. Overlays do not consume
 /// space and are used only where even a single dock cannot fit.
 #[derive(Clone, Copy, Debug, Default)]
@@ -112,15 +114,17 @@ pub(crate) struct Layout {
 }
 impl Layout {
     pub fn fit(width: f32, left: f32, right: f32) -> Self {
-        let room = (width - 444.).max(0.);
+        let room = (width - MIN_CHAT_WIDTH).max(0.);
         let mut left = left.min(width);
         let mut right = right.min(width);
-        if left > 0. && right > 0. && room < 540. {
+        if left > 0. && right > 0. && room < MIN_SIDEBAR_WIDTH + MIN_DRAWER_WIDTH {
             left = 0.;
         }
-        let overlay = (right > 0. && room < 300.) || (left > 0. && room < 240.);
+        let overlay =
+            (right > 0. && room < MIN_DRAWER_WIDTH) || (left > 0. && room < MIN_SIDEBAR_WIDTH);
         if !overlay {
-            right = right.min((room - if left > 0. { 240. } else { 0. }).max(0.));
+            let left_reserve = if left > 0. { MIN_SIDEBAR_WIDTH } else { 0. };
+            right = right.min((room - left_reserve).max(0.));
             left = left.min((room - right).max(0.));
         }
         Self {
@@ -130,6 +134,22 @@ impl Layout {
             width,
         }
     }
+    /// Computes the visible frame from the sampled dock widths, not their targets.
+    pub fn with_sampled_widths(self, left: f32, right: f32) -> Self {
+        let available = (self.width - MIN_CHAT_WIDTH).max(0.);
+        let combined = left + right;
+        let scale = if !self.overlay && combined > available {
+            available / combined
+        } else {
+            1.
+        };
+        Self {
+            left: left * scale,
+            right: right * scale,
+            ..self
+        }
+    }
+
     pub fn center(self) -> f32 {
         if self.overlay {
             self.width / 2.
@@ -146,6 +166,30 @@ impl Layout {
     }
 }
 
+/// Converts the visible dock content rectangle from GPUI logical pixels to the
+/// parent HWND's physical pixels, using the same rounded edges at fractional DPI.
+pub(crate) fn browser_host_rect(
+    viewport_width: f32,
+    viewport_height: f32,
+    panel_width: f32,
+    insets: [f32; 3],
+    scale: f32,
+) -> Option<[i32; 4]> {
+    let [top, side, bottom] = insets;
+    if !(panel_width > side * 2.
+        && panel_width <= viewport_width
+        && top + bottom < viewport_height
+        && scale > 0.)
+    {
+        return None;
+    }
+    let x = ((viewport_width - panel_width + side) * scale).round() as i32;
+    let y = (top * scale).round() as i32;
+    let width = ((viewport_width - side) * scale).round() as i32 - x;
+    let height = ((viewport_height - bottom) * scale).round() as i32 - y;
+    (width > 0 && height > 0).then_some([x, y, width, height])
+}
+
 /// The panel stays mounted until its allocation reaches zero. Reversing a
 /// toggle starts at the current allocation, even before the last frame.
 #[derive(Default)]
@@ -154,39 +198,66 @@ pub(crate) struct Dock {
     target: f32,
     from: f32,
     start: Option<std::time::Instant>,
+    fade_width: f32,
 }
 impl Dock {
     pub fn sample(&mut self, target: f32, now: std::time::Instant, snap: bool) -> f32 {
-        if snap || (target != self.target && target > 0. && self.target > 0.) {
+        if snap {
             self.width = target;
+            self.target = target;
+            self.fade_width = 0.;
             self.start = None;
-        } else if self.target != target {
-            self.start = Some(now);
-            self.from = self.width;
+            return target;
         }
-        self.target = target;
+        // Sample the outgoing transition at this exact timestamp, even when
+        // render skipped a frame just before a quick second click.
         if let Some(start) = self.start {
-            let ms = if target > 0. { NORMAL_MS } else { FAST_MS };
-            let t = now.duration_since(start).as_secs_f32() * 1000. / ms as f32;
+            let t = now.saturating_duration_since(start).as_secs_f32() * 1000. / NORMAL_MS as f32;
             if t >= 1. {
-                self.width = target;
+                self.width = self.target;
                 self.start = None;
             } else {
-                self.width = lerp(
-                    self.from,
-                    target,
-                    if target > 0. {
-                        ease_out()(t)
-                    } else {
-                        ease_in()(t)
-                    },
-                );
+                // The same progress for either edge keeps the combined dock
+                // allocation inside the budget when one opens as the other closes.
+                let progress = t * t * (3. - 2. * t);
+                self.width = lerp(self.from, self.target, progress);
             }
+        }
+        if self.target != target {
+            self.fade_width = if self.target == 0. || target == 0. {
+                self.target.max(target)
+            } else {
+                0.
+            };
+            self.from = self.width;
+            self.target = target;
+            self.start = (self.width != target).then_some(now);
         }
         self.width
     }
+
     pub fn moving(&self) -> bool {
         self.start.is_some()
+    }
+
+    /// Stable width for the content under the moving clip, even on exit.
+    pub fn content_width(&self) -> f32 {
+        if self.target > 0. {
+            self.target
+        } else {
+            self.fade_width
+        }
+    }
+
+    /// Visible fraction during opening/closing, without fading a resize.
+    pub fn fraction(&self) -> f32 {
+        if self.fade_width > 0. {
+            (self.width / self.fade_width).clamp(0., 1.)
+        } else if self.width > 0. {
+            1.
+        } else {
+            0.
+        }
     }
 }
 
@@ -212,11 +283,73 @@ mod tests {
         let partial = dock.sample(274., half, false);
         assert!(partial > 0. && partial < 274.);
         assert_eq!(dock.sample(0., half, false), partial);
-        let end = half + Duration::from_millis(FAST_MS);
+        let end = half + Duration::from_millis(NORMAL_MS);
         assert_eq!(dock.sample(0., end, false), 0.);
         assert!(!dock.moving());
         assert_eq!(dock.sample(274., end, true), 274.);
         assert!(!dock.moving());
+    }
+
+    #[test]
+    fn swapping_docks_keeps_the_actual_chat_column_and_reaches_the_target() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let before = super::Layout::fit(876., 274., 0.);
+        let after = super::Layout::fit(876., 274., 360.);
+        let mut left = super::Dock::default();
+        let mut right = super::Dock::default();
+        left.sample(before.left, now, true);
+        right.sample(before.right, now, true);
+        for elapsed in [0, 16, 48, 112, 160, NORMAL_MS] {
+            let at = now + Duration::from_millis(elapsed);
+            let l = left.sample(after.left, at, false);
+            let r = right.sample(after.right, at, false);
+            assert!(l + r <= 876. - 444.);
+            let frame = after.with_sampled_widths(l, r);
+            assert!(frame.column() >= 444.);
+            assert_eq!(frame.center(), (876. + l - r) * 0.5);
+        }
+        assert_eq!(left.width, 0.);
+        assert_eq!(right.width, 360.);
+        assert!(!left.moving() && !right.moving());
+    }
+
+    #[test]
+    fn dock_retargets_at_current_time_and_reduced_motion_stops_in_place() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut dock = super::Dock::default();
+        dock.sample(360., now, false);
+        let half = now + Duration::from_millis(NORMAL_MS / 2);
+        // No sample of the still-opening target at the halfway timestamp.
+        assert_eq!(dock.sample(0., half, false), 180.);
+        assert_eq!(dock.fraction(), 0.5);
+        assert_eq!(dock.content_width(), 360.);
+        let later = half + Duration::from_millis(NORMAL_MS / 4);
+        assert!(dock.sample(0., later, false) < 180.);
+        assert!(dock.fraction() < 0.5);
+        assert_eq!(dock.sample(360., later, true), 360.);
+        assert_eq!(dock.fraction(), 1.);
+        assert!(!dock.moving());
+        assert_eq!(dock.sample(0., later, true), 0.);
+        assert_eq!(dock.fraction(), 0.);
+        assert!(!dock.moving());
+    }
+
+    #[test]
+    fn browser_host_fits_the_panel_on_fractional_dpi() {
+        assert_eq!(
+            super::browser_host_rect(1000., 760., 360., [147., 15., 54.], 1.25),
+            Some([819, 184, 412, 699])
+        );
+        assert_eq!(
+            super::browser_host_rect(640., 760., 0., [147., 15., 54.], 1.),
+            None
+        );
+        assert_eq!(
+            super::browser_host_rect(640., 200., 360., [147., 15., 54.], 1.),
+            None
+        );
     }
 
     #[test]

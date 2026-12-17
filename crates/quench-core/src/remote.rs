@@ -15,6 +15,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::error::CoreError;
+
 /// Maximum bytes read from a remote file over SSH (512 KiB).
 pub const REMOTE_READ_MAX_BYTES: usize = 512 * 1024;
 /// Default remote command timeout.
@@ -54,6 +56,29 @@ impl RemoteHost {
         } else {
             format!("{user}@{host}")
         }
+    }
+
+    /// Validates a saved SSH destination before contacting it.
+    pub fn validate_destination(&self) -> Result<(), CoreError> {
+        let host = self.host.trim();
+        let user = self.user.trim();
+        let ip = host.trim_start_matches('[').trim_end_matches(']');
+        let valid = !host.is_empty()
+            && !host.starts_with('-')
+            && (ip.parse::<std::net::IpAddr>().is_ok()
+                || host
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)))
+            && !user.starts_with('-')
+            && user
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+        if !valid || self.port == 0 {
+            return Err(CoreError::Config(
+                "invalid SSH hostname, username, or port".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Effective workspace directory on the remote host (defaults to `.`).
@@ -180,20 +205,21 @@ fn build_ssh_cmd(host: &RemoteHost) -> Command {
         .arg("ConnectTimeout=8")
         .arg("-p")
         .arg(host.port.max(1).to_string())
+        .arg("--")
         .arg(host.destination());
     cmd
 }
 
 /// Tests non-interactive SSH connectivity to `host` with a 6-second hard timeout.
 pub async fn probe_remote_host(host: &RemoteHost) -> RemoteProbeResult {
-    let dest = host.destination();
-    if dest.is_empty() {
+    if let Err(error) = host.validate_destination() {
         return RemoteProbeResult {
             host_id: host.id.clone(),
             ok: false,
-            message: "host address is empty".to_string(),
+            message: error.to_string(),
         };
     }
+    let dest = host.destination();
     let mut cmd = Command::new("ssh");
     cmd.kill_on_drop(true)
         .arg("-o")
@@ -202,6 +228,7 @@ pub async fn probe_remote_host(host: &RemoteHost) -> RemoteProbeResult {
         .arg("ConnectTimeout=5")
         .arg("-p")
         .arg(host.port.max(1).to_string())
+        .arg("--")
         .arg(&dest)
         .arg("echo quench-ssh-ok && pwd");
 

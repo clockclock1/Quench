@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-17
+
+Reworked desktop settings and controls, plus safer updates, LAN pairing, and MCP management.
+
+- Align the interiors of Settings pages with PI-Desktop grouping; make palette results match specific controls as well as whole destinations.
+- Persist Appearance, Conversation, Voice, and shortcut preferences, including actual composer behavior, sidebar pagination, and explicit transcription routing.
+- Separate defaults for new agent sessions and add reversible project actions, MCP connection verification, and real editing for agent configuration.
+- Organize proxy routing, LAN, storage, power, sync, SSH, and update controls by task without replacing Quench's native backends.
+- Reorganize Settings around the four PI-Desktop groups, with separate pages for Conversation, Voice, Instructions, Cloud Sync, Remote Hosts, and Info. Keep Quench-specific tools discoverable.
+- Restore composer focus when leaving Settings and keep drafts and attachments intact when editing queued prompts. Keep long queues scrollable and expose compact controls to keyboard and screen readers.
+- Smooth dock reversals and keep WebView2 within its drawer, without covering browser controls or settings overlays. Respect reduced motion and make approval, cancellation, and tool status visually distinct.
+- Add optional scored agent exercises for atomic inventory batches and the CLI's input, output, and exit-code contract.
+- Verify downloaded installers against the GitHub release SHA-256 or published manifest and check the cached artifact again before launch.
+- Apply scheduled model, mode and permission overrides to the exact run session and show the linked outcome in Automation history.
+- Pair the LAN companion with a scannable QR code and deliver supported file attachments to the selected session.
+- Add browser-based OAuth for remote HTTP MCP servers. Login is tied to the current app run; open a new session to use the authenticated tools.
+
 ## [0.5.0] - 2026-12-15
 
 Session isolation, recoverable desktop workflows, native multi-architecture installers (`x86_64` & `arm64`), and arch-aware auto-updates.

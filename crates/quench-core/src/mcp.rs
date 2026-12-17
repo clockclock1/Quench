@@ -14,7 +14,11 @@
 
 use std::sync::Arc;
 
-use quench_tools::{McpServerConfig, Tool, ToolError, ToolRegistry, connect_all};
+use quench_tools::{
+    McpServerConfig, Tool, ToolError, ToolRegistry, mcp::connect_all_authenticated,
+};
+
+pub use quench_tools::mcp_oauth::{McpOAuthGrant, McpOAuthLogin};
 
 /// The MCP tools of one app instance, reusable across sessions.
 ///
@@ -66,10 +70,18 @@ impl McpToolSet {
     /// Returns the set plus one `(server, error)` pair per server that failed to start or
     /// hand shake. An empty `configs` list is a cheap no-op.
     pub async fn connect(configs: &[McpServerConfig]) -> (Self, Vec<(String, ToolError)>) {
+        Self::connect_authenticated(configs, &std::collections::HashMap::new()).await
+    }
+
+    /// Connects configured servers using volatile OAuth grants supplied by the app.
+    pub async fn connect_authenticated(
+        configs: &[McpServerConfig],
+        oauth: &std::collections::HashMap<String, Arc<McpOAuthGrant>>,
+    ) -> (Self, Vec<(String, ToolError)>) {
         if configs.is_empty() {
             return (Self::default(), Vec::new());
         }
-        let (_servers, tools, failures) = connect_all(configs).await;
+        let (_servers, tools, failures) = connect_all_authenticated(configs, oauth).await;
         for (server, error) in &failures {
             tracing::warn!(%server, %error, "MCP server did not connect");
         }

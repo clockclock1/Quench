@@ -846,10 +846,54 @@ pub fn save_workspace_skill(
     description: &str,
     body: &str,
 ) -> Result<PluginSkill, ToolError> {
+    write_workspace_skill(workspace, None, name, description, body)
+}
+
+/// Edits an existing app-managed skill without changing its model-facing ID or its path.
+pub fn edit_workspace_skill(
+    workspace: &WorkspaceRoot,
+    id: &str,
+    name: &str,
+    description: &str,
+    body: &str,
+) -> Result<PluginSkill, ToolError> {
+    let skill = load_workspace_skill(workspace, id)?;
+    let slug = skill
+        .id
+        .rsplit('/')
+        .next()
+        .ok_or_else(|| ToolError::InvalidInput("Invalid skill ID".into()))?;
+    write_workspace_skill(workspace, Some(slug), name, description, body)
+}
+
+/// Resolves a single app-managed skill in the selected workspace; plugin and global
+/// contributions remain read-only here.
+pub fn load_workspace_skill(workspace: &WorkspaceRoot, id: &str) -> Result<PluginSkill, ToolError> {
+    let plugins = PluginSet::load(Some(workspace));
+    let skill = plugins
+        .plugins()
+        .iter()
+        .filter(|plugin| {
+            plugin.source == PluginSource::Workspace && plugin.name == LOCAL_SKILLS_PLUGIN
+        })
+        .flat_map(|plugin| plugin.skills.iter())
+        .find(|skill| skill.id == id)
+        .ok_or_else(|| ToolError::InvalidInput("Unknown or non-editable workspace skill".into()))?;
+    workspace.resolve_existing(&skill.path)?;
+    Ok(skill.clone())
+}
+
+fn write_workspace_skill(
+    workspace: &WorkspaceRoot,
+    existing_slug: Option<&str>,
+    name: &str,
+    description: &str,
+    body: &str,
+) -> Result<PluginSkill, ToolError> {
     let trimmed_name = name.trim();
-    if trimmed_name.is_empty() {
+    if trimmed_name.is_empty() || trimmed_name.contains(['\n', '\r']) {
         return Err(ToolError::InvalidInput(
-            "skill name must not be empty".to_string(),
+            "skill name must be a nonempty single line".to_string(),
         ));
     }
     let slug: String = trimmed_name
@@ -870,6 +914,16 @@ pub fn save_workspace_skill(
         slug
     };
 
+    let slug = existing_slug.unwrap_or(&slug);
+    if slug.is_empty()
+        || !slug.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+    {
+        return Err(ToolError::InvalidInput(
+            "Invalid app-managed skill ID".into(),
+        ));
+    }
     let rel_skill = format!("skills/{slug}.md");
     let skill_rel_ws = format!(".quench/{PLUGINS_SUBDIR}/{LOCAL_SKILLS_PLUGIN}/{rel_skill}");
     let manifest_rel_ws =
@@ -886,6 +940,11 @@ pub fn save_workspace_skill(
         "---\nname: {trimmed_name}\ndescription: {desc_line}\n---\n\n{}\n",
         body.trim()
     );
+    if content.len() > MAX_SKILL_BYTES {
+        return Err(ToolError::InvalidInput(format!(
+            "Skill exceeds the {MAX_SKILL_BYTES}-byte limit"
+        )));
+    }
     std::fs::write(&skill_path, content.as_bytes())
         .map_err(|err| ToolError::io(&skill_path, err))?;
 
@@ -1487,6 +1546,33 @@ mod tests {
         assert_eq!(servers[0].1.name, "own");
         assert_eq!(servers[1].1.name, "shared");
         assert_eq!(servers[1].1.command, "alpha-cmd");
+    }
+
+    #[test]
+    fn workspace_skill_edit_keeps_id_path_and_full_document() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot::new(temp.path()).unwrap();
+        let body = format!(
+            "{}\nFinal requirement",
+            "Line with instructions\n".repeat(20)
+        );
+        let saved = save_workspace_skill(&root, "Original Name", "before", &body).unwrap();
+        let loaded = load_workspace_skill(&root, &saved.id).unwrap();
+        assert_eq!(
+            read_skill_document(&loaded.path, Some(&root)).as_deref(),
+            Some(body.as_str())
+        );
+        let updated =
+            edit_workspace_skill(&root, &saved.id, "Changed title", "after", &body).unwrap();
+        assert_eq!(saved.id, updated.id);
+        assert_eq!(saved.path, updated.path);
+        let reopened = load_workspace_skill(&root, &updated.id).unwrap();
+        assert_eq!(reopened.name, "Changed title");
+        assert_eq!(
+            read_skill_document(&reopened.path, Some(&root)).as_deref(),
+            Some(body.as_str())
+        );
+        assert!(load_workspace_skill(&root, "other-plugin/skill").is_err());
     }
 
     #[test]

@@ -14,17 +14,18 @@ directories.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 httpdate.workspace = true
+qrcode.workspace = true
 quench-tools.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 similar.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

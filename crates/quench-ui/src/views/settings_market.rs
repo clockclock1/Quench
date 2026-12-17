@@ -5,10 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, InteractiveElement as _, IntoElement, ParentElement, SharedString, Styled, Window, div,
     img, px,
@@ -434,42 +435,114 @@ pub fn render_skill_marketplace(
         .child(rows)
 }
 
-/// Renders the Projects Manager + Git Clone card (`ProjectStore` + `clone_git_repository`).
+fn matching_projects<'a>(projects: &'a [ProjectRecord], query: &str) -> Vec<&'a ProjectRecord> {
+    let query = query.trim().to_lowercase();
+    let mut matches: Vec<_> = projects
+        .iter()
+        .filter(|project| {
+            query.is_empty()
+                || project.name.to_lowercase().contains(&query)
+                || project
+                    .path
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains(&query)
+        })
+        .collect();
+    matches.sort_by_key(|project| {
+        (
+            project.archived,
+            !project.pinned,
+            std::cmp::Reverse(project.updated_at_ms),
+        )
+    });
+    matches
+}
+
+/// Renders the project archive and native folder/Git actions.
 pub fn render_projects_manager(
     locale: Locale,
     projects: &[ProjectRecord],
+    query: &str,
     feedback: Option<&(bool, String)>,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let zh = is_zh(locale);
+    let add = actions.clone();
+    let visible = matching_projects(projects, query);
     let mut card = settings_card(tokens)
         .child(
-            Label::new(SharedString::from(if zh {
-                format!("工作区项目与 Git 克隆 ({})", projects.len())
+            Label::new(if zh {
+                "项目档案"
             } else {
-                format!("Projects & Git Clone ({})", projects.len())
-            }))
+                "Project archive"
+            })
             .id("proj-mgr-heading")
             .text_size(px(TEXT_UI_PX))
             .text_color(tokens.text_primary),
         )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .w_full()
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .child(Input::new(&inputs.project_query)),
+                )
+                .child(
+                    Button::new("proj-add-folder")
+                        .label(if zh {
+                            "添加本地文件夹"
+                        } else {
+                            "Add local folder"
+                        })
+                        .small()
+                        .outline()
+                        .on_click(move |_, window, cx| call(&add.add_project_folder, window, cx)),
+                ),
+        )
         .children(status_banner("proj-mgr-fb", feedback, tokens));
 
-    if projects.is_empty() {
+    if visible.is_empty() {
         card = card.child(
             Label::new(if zh {
-                "尚未注册项目。可在下方直接输入本地路径或克隆 Git 仓库。"
+                if projects.is_empty() {
+                    "尚无项目。可添加文件夹或从 Git 克隆。"
+                } else {
+                    "没有符合搜索的项目。"
+                }
+            } else if projects.is_empty() {
+                "No projects yet. Add a folder or clone a Git repository."
             } else {
-                "No registered projects yet. Add a local folder or clone a Git repository below."
+                "No matching projects."
             })
             .id("proj-mgr-empty")
             .text_size(px(TEXT_SMALL_PX))
             .text_color(tokens.text_muted),
         );
     } else {
-        for (idx, project) in projects.iter().enumerate() {
+        let mut archive_heading_shown = false;
+        for (idx, project) in visible.into_iter().enumerate() {
+            if project.archived && !archive_heading_shown {
+                archive_heading_shown = true;
+                card = card.child(
+                    Label::new(if zh { "已归档" } else { "Archived" })
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_muted),
+                );
+            }
+            let pin_action = actions.clone();
+            let pin_id = project.id.clone();
+            let pinned = project.pinned;
+            let archive_action = actions.clone();
+            let archive_id = project.id.clone();
+            let archived = project.archived;
             let del_id = project.id.clone();
             let a_del = actions.clone();
             let open_path = project.path.to_string_lossy().into_owned();
@@ -520,6 +593,7 @@ pub fn render_projects_manager(
                             .child(
                                 Button::new(SharedString::from(format!("proj-open-{idx}")))
                                     .label(if zh { "打开" } else { "Open" })
+                                    .disabled(archived)
                                     .xsmall()
                                     .outline()
                                     .on_click(move |_, window, cx| {
@@ -529,7 +603,50 @@ pub fn render_projects_manager(
                                     }),
                             )
                             .child(
+                                Button::new(SharedString::from(format!("proj-pin-{idx}")))
+                                    .label(match (zh, pinned) {
+                                        (true, true) => "取消置顶",
+                                        (true, false) => "置顶",
+                                        (false, true) => "Unpin",
+                                        (false, false) => "Pin",
+                                    })
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &pin_action.set_project_flags {
+                                            cb(pin_id.clone(), None, Some(!pinned), window, cx);
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("proj-archive-{idx}")))
+                                    .label(match (zh, archived) {
+                                        (true, true) => "恢复",
+                                        (true, false) => "归档",
+                                        (false, true) => "Restore",
+                                        (false, false) => "Archive",
+                                    })
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &archive_action.set_project_flags {
+                                            cb(
+                                                archive_id.clone(),
+                                                Some(!archived),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                            )
+                            .child(
                                 Button::new(SharedString::from(format!("proj-del-{idx}")))
+                                    .tooltip(if zh {
+                                        "只移除登记，不删除文件"
+                                    } else {
+                                        "Remove from registry without deleting files"
+                                    })
                                     .icon(Icons::trash(11.0, tokens.status_error))
                                     .xsmall()
                                     .ghost()
@@ -546,6 +663,15 @@ pub fn render_projects_manager(
 
     let a_clone = actions.clone();
     card.child(
+        Label::new(if zh {
+            "从 Git 克隆"
+        } else {
+            "Clone from Git"
+        })
+        .text_size(px(TEXT_UI_PX))
+        .text_color(tokens.text_primary),
+    )
+    .child(
         div()
             .flex()
             .flex_row()
@@ -754,11 +880,10 @@ pub fn render_external_sessions_and_export(
         .child(export_card)
 }
 
-/// Renders S3/R2 Cloud Sync (`S3SyncConfig`) and Data Directory Relocation (`relocate_data_directory`).
-pub fn render_s3_and_relocate(
+/// Renders encrypted S3/R2 Cloud Sync.
+pub fn render_cloud_sync(
     locale: Locale,
     s3_feedback: Option<&(bool, String)>,
-    relocate_feedback: Option<&(bool, String)>,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
@@ -766,19 +891,26 @@ pub fn render_s3_and_relocate(
     let zh = is_zh(locale);
     let a_push = actions.clone();
     let a_pull = actions.clone();
-    let a_reloc = actions.clone();
 
-    let s3_card = settings_card(tokens)
+    settings_card(tokens)
         .child(
             Label::new(if zh {
-                "S3 / Cloudflare R2 加密云同步"
+                "S3 / Cloudflare R2 连接"
             } else {
-                "S3 / Cloudflare R2 Encrypted Cloud Sync"
+                "S3 / Cloudflare R2 connection"
             })
             .id("s3-sync-heading")
             .text_size(px(TEXT_UI_PX))
             .text_color(tokens.text_primary),
         )
+        .child(Label::new(if zh {
+            "手动上传或恢复一份加密设置备份，不同步源代码或会话。恢复会替换本机匹配的设置；没有后台同步。"
+        } else {
+            "Manually upload or restore an encrypted settings backup. No source files or conversations are shared. Restore applies the saved settings locally; there is no background sync."
+        })
+            .text_size(px(TEXT_SMALL_PX))
+            .text_color(tokens.text_muted))
+        .children(status_banner("s3-sync-fb", s3_feedback, tokens))
         .child(
             div()
                 .flex()
@@ -827,7 +959,6 @@ pub fn render_s3_and_relocate(
                         .child(Input::new(&inputs.s3_secret_key).mask_toggle()),
                 ),
         )
-        .children(status_banner("s3-sync-fb", s3_feedback, tokens))
         .child(
             div()
                 .flex()
@@ -837,9 +968,9 @@ pub fn render_s3_and_relocate(
                 .child(
                     Button::new("s3-pull-btn")
                         .label(if zh {
-                            "从云端拉取"
+                            "恢复云端备份"
                         } else {
-                            "Pull from S3"
+                            "Restore from S3"
                         })
                         .small()
                         .outline()
@@ -848,22 +979,37 @@ pub fn render_s3_and_relocate(
                 .child(
                     Button::new("s3-push-btn")
                         .label(if zh {
-                            "加密推送到云端"
+                            "上传加密备份"
                         } else {
-                            "Push to S3"
+                            "Upload encrypted backup"
                         })
                         .small()
                         .primary()
                         .on_click(move |_, window, cx| call(&a_push.s3_sync_push, window, cx)),
                 ),
-        );
+        )
+}
 
-    let reloc_card = settings_card(tokens)
+/// Renders the local installation's data directory relocation controls.
+pub fn render_data_relocation(
+    locale: Locale,
+    relocate_feedback: Option<&(bool, String)>,
+    destination: Option<&std::path::Path>,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let zh = is_zh(locale);
+    let a_reloc = actions.clone();
+    let choose = actions.clone();
+    let confirm = actions.clone();
+    let cancel = actions.clone();
+    settings_card(tokens)
         .child(
             Label::new(if zh {
-                "数据目录迁移"
+                "复制应用数据"
             } else {
-                "Relocate Data Directory"
+                "Copy application data"
             })
             .id("reloc-heading")
             .text_size(px(TEXT_UI_PX))
@@ -886,8 +1032,21 @@ pub fn render_s3_and_relocate(
                     tokens,
                 ))
                 .child(
+                    Button::new("reloc-choose-btn")
+                        .label(if zh {
+                            "选择目录…"
+                        } else {
+                            "Choose folder…"
+                        })
+                        .small()
+                        .outline()
+                        .on_click(move |_, window, cx| {
+                            call(&choose.choose_relocate_dir, window, cx)
+                        }),
+                )
+                .child(
                     Button::new("reloc-run-btn")
-                        .label(if zh { "迁移数据" } else { "Relocate" })
+                        .label(if zh { "下一步" } else { "Continue" })
                         .small()
                         .outline()
                         .on_click(move |_, window, cx| {
@@ -895,15 +1054,53 @@ pub fn render_s3_and_relocate(
                         }),
                 ),
         )
-        .children(status_banner("reloc-fb", relocate_feedback, tokens));
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(14.0))
-        .w_full()
-        .child(s3_card)
-        .child(reloc_card)
+        .children(destination.map(|path| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .w_full()
+                .child(
+                    Label::new(if zh {
+                        format!("复制到 {}。源目录和当前数据位置保持不变。", path.display())
+                    } else {
+                        format!(
+                            "Copy into {}. The source and active data location stay unchanged.",
+                            path.display()
+                        )
+                    })
+                    .id("reloc-confirm-destination"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("reloc-cancel")
+                                .label(if zh { "取消" } else { "Cancel" })
+                                .small()
+                                .outline()
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &cancel.confirm_relocate_dir {
+                                        cb(false, window, cx);
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("reloc-confirm")
+                                .label(if zh { "确认复制" } else { "Copy data" })
+                                .small()
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &confirm.confirm_relocate_dir {
+                                        cb(true, window, cx);
+                                    }
+                                }),
+                        ),
+                )
+        }))
+        .children(status_banner("reloc-fb", relocate_feedback, tokens))
 }
 
 /// Renders the WebUI pairing QR badge SVG + 6-digit pairing code + paired devices table.
@@ -913,8 +1110,9 @@ pub fn render_webui_qr_and_devices(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let zh = is_zh(locale);
-    let svg = render_pairing_badge_svg(&status.url);
-    let qr_img = gpui_image_from_mime_bytes("image/svg+xml", svg.into_bytes());
+    let pairing_link = format!("{}#code={}", status.url, status.pairing_code);
+    let qr_img = render_pairing_badge_svg(&pairing_link)
+        .and_then(|svg| gpui_image_from_mime_bytes("image/svg+xml", svg.into_bytes()));
 
     let mut devices = div().flex().flex_col().gap(px(4.0)).flex_1().min_w(px(0.0));
     devices = devices.child(
@@ -962,12 +1160,9 @@ pub fn render_webui_qr_and_devices(
         .children(qr_img.map(|handle| {
             div()
                 .flex_none()
-                .w(px(92.0))
-                .h(px(92.0))
-                .p(px(4.0))
-                .rounded(px(ITEM_RADIUS))
-                .bg(tokens.text_primary)
-                .child(img(handle).w(px(84.0)).h(px(84.0)))
+                .w(px(144.0))
+                .h(px(144.0))
+                .child(img(handle).w(px(144.0)).h(px(144.0)))
         }))
         .child(devices)
 }
@@ -982,30 +1177,49 @@ pub fn render_update_installer(
 ) -> impl IntoElement {
     let zh = is_zh(locale);
     let asset = release
+        .filter(|rel| rel.has_update)
         .and_then(|rel| pick_platform_asset(&rel.assets, std::env::consts::OS))
         .cloned();
+    let missing_checksum = asset
+        .as_ref()
+        .is_some_and(|item| !item.has_checksum_source());
     let a_dl = actions.clone();
     div()
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .children(asset.map(|target| {
-            let name = target.name.clone();
-            Button::new("settings-download-update")
-                .icon(Icons::download(12.0, tokens.accent_fg))
-                .label(SharedString::from(if zh {
-                    format!("下载校验并安装 ({name})")
+        .children(
+            asset
+                .filter(|item| item.has_checksum_source())
+                .map(|target| {
+                    let name = target.name.clone();
+                    Button::new("settings-download-update")
+                        .icon(Icons::download(12.0, tokens.accent_fg))
+                        .label(SharedString::from(if zh {
+                            format!("下载校验并安装 ({name})")
+                        } else {
+                            format!("Download, Verify & Install ({name})")
+                        }))
+                        .xsmall()
+                        .primary()
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &a_dl.download_install_update {
+                                cb(target.clone(), window, cx);
+                            }
+                        })
+                }),
+        )
+        .when(missing_checksum, |this| {
+            this.child(
+                Label::new(if zh {
+                    "此更新未提供可用的 SHA-256 校验信息，请查看 GitHub 发布页。"
                 } else {
-                    format!("Download, Verify & Install ({name})")
-                }))
-                .xsmall()
-                .primary()
-                .on_click(move |_, window, cx| {
-                    if let Some(cb) = &a_dl.download_install_update {
-                        cb(target.clone(), window, cx);
-                    }
+                    "This update has no usable SHA-256 checksum. See the GitHub release page."
                 })
-        }))
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(tokens.text_muted),
+            )
+        })
         .children(status_banner("settings-dl-update-fb", feedback, tokens))
 }
 

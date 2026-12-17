@@ -682,7 +682,8 @@ impl TurnRunner {
                         metadata: None,
                     });
                 }
-                let auto_exec = self.config.agent_mode == AgentMode::Goal
+                let auto_exec = (self.config.goal_auto_approve
+                    && self.config.agent_mode == AgentMode::Goal)
                     || self.config.permission_mode == PermissionMode::Auto
                     || forced_allow
                     || self
@@ -718,7 +719,8 @@ impl TurnRunner {
                         metadata: None,
                     });
                 }
-                let auto_edit = self.config.agent_mode == AgentMode::Goal
+                let auto_edit = (self.config.goal_auto_approve
+                    && self.config.agent_mode == AgentMode::Goal)
                     || forced_allow
                     || matches!(
                         self.config.permission_mode,

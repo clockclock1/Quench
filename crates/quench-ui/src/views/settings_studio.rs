@@ -725,7 +725,63 @@ pub fn render_ai_tab(
         ));
     }
 
-    let defaults_card = settings_card(tokens)
+    let mut permission_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
+    for (mode, key) in [
+        (quench_core::PermissionMode::Ask, TextKey::PermAsk),
+        (
+            quench_core::PermissionMode::AcceptEdits,
+            TextKey::PermAcceptEdits,
+        ),
+        (quench_core::PermissionMode::Auto, TextKey::PermAuto),
+    ] {
+        let a = actions.clone();
+        permission_chips = permission_chips.child(tool_choice_chip(
+            SharedString::from(format!("studio-ai-permission-{mode:?}")),
+            SharedString::from(t(locale, key)),
+            settings.permission_mode == mode,
+            tokens,
+            move |window, cx| {
+                if let Some(cb) = &a.set_default_permission_mode {
+                    cb(mode, window, cx);
+                }
+            },
+        ));
+    }
+
+    let mut archive_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
+    for days in [None, Some(7), Some(30), Some(90)] {
+        let a = actions.clone();
+        let label = days.map_or_else(
+            || t(locale, TextKey::ThinkingOff).to_owned(),
+            |days| match locale {
+                Locale::ZhCn | Locale::ZhTw => format!("{days} 天"),
+                _ => format!("{days}d"),
+            },
+        );
+        archive_chips = archive_chips.child(tool_choice_chip(
+            SharedString::from(format!("studio-ai-archive-{days:?}")),
+            SharedString::from(label),
+            settings.session_auto_archive_days == days,
+            tokens,
+            move |window, cx| {
+                if let Some(cb) = &a.set_session_archive_days {
+                    cb(days, window, cx);
+                }
+            },
+        ));
+    }
+
+    let defaults_card = actions
+        .focus
+        .mark(
+            settings_card(tokens),
+            &[
+                TextKey::DefaultAgentModeLabel,
+                TextKey::PermissionLabel,
+                TextKey::SessionAutoArchiveLabel,
+            ],
+            tokens,
+        )
         .child(
             Label::new(t(locale, TextKey::AiAgentDefaultsTitle))
                 .id("studio-ai-defaults-heading")
@@ -747,6 +803,15 @@ pub fn render_ai_tab(
                 )
                 .child(mode_chips),
         )
+        .child(super::settings::settings_row(
+            t(locale, TextKey::PermissionLabel),
+            Some(SharedString::from(t(
+                locale,
+                TextKey::AgentDefaultPermissionHelp,
+            ))),
+            permission_chips,
+            tokens,
+        ))
         .child(
             div()
                 .flex()
@@ -761,7 +826,16 @@ pub fn render_ai_tab(
                         .text_color(tokens.text_secondary),
                 )
                 .child(think_chips),
-        );
+        )
+        .child(super::settings::settings_row(
+            t(locale, TextKey::SessionAutoArchiveLabel),
+            Some(SharedString::from(t(
+                locale,
+                TextKey::SessionAutoArchiveHelp,
+            ))),
+            archive_chips,
+            tokens,
+        ));
 
     // 2. Web Search Backend (`WebSearchBackend`)
     let current_backend = match &settings.web_search_backend {
@@ -935,11 +1009,29 @@ pub fn render_ai_tab(
             ),
         );
 
-    // 5. Voice & Local Whisper (`VoiceConfig`)
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w_full()
+        .child(defaults_card)
+        .child(web_search_card)
+        .child(tool_budget_card)
+        .child(image_gen_card)
+}
+
+/// Renders speech-to-text model and optional local Whisper controls.
+pub fn render_voice(
+    locale: Locale,
+    settings: &AppSettings,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
     let use_local = settings.voice.use_local_whisper;
     let a_whisper = actions.clone();
     let save_voice = actions.clone();
-    let voice_card = settings_card(tokens)
+    settings_card(tokens)
         .child(
             div()
                 .flex()
@@ -1017,18 +1109,7 @@ pub fn render_ai_tab(
                     .primary()
                     .on_click(move |_, window, cx| call(&save_voice.save_ai_settings, window, cx)),
             ),
-        );
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(14.0))
-        .w_full()
-        .child(defaults_card)
-        .child(web_search_card)
-        .child(tool_budget_card)
-        .child(image_gen_card)
-        .child(voice_card)
+        )
 }
 
 /// Renders `close_to_tray` and `keep_awake` desktop toggle cards for `SettingsTab::Appearance`.

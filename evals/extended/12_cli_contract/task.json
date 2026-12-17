@@ -1,0 +1,10 @@
+{
+  "id": "12_cli_contract",
+  "title": "Make a text CLI obey its command-line and I/O contract",
+  "category": "cli_contract",
+  "weight": 10,
+  "verify": {
+    "command": "cargo test --offline --quiet",
+    "timeout_secs": 120
+  }
+}
