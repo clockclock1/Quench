@@ -153,12 +153,15 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $env:PATH = "$dotnetTools;$env:PATH"
           }
+          $msiIcon = Join-Path $dist "msi-icons\QuenchIcon.exe"
+          & "packaging\windows\build-msi-icon.ps1" -Architecture "${{ matrix.wix_arch }}" -Output $msiIcon
           $msiPath = Join-Path $dist "quench-$tag-$target.msi"
           wix build `
             -arch "${{ matrix.wix_arch }}" `
             -pdbtype none `
             -d "Version=$numVer" `
             -d "StageDir=$stage" `
+            -d "IconExe=$msiIcon" `
             -o "$msiPath" `
             "packaging\windows\quench.wxs"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

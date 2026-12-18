@@ -9,6 +9,8 @@
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Icon Id="QuenchIcon.exe" SourceFile="$(var.IconExe)" />
+    <Property Id="ARPPRODUCTICON" Value="QuenchIcon.exe" />
 
     <Feature Id="MainFeature" Title="Quench Desktop &amp; CLI" Level="1">
       <ComponentGroupRef Id="AppFiles" />
@@ -30,7 +32,9 @@
             Name="Quench"
             Description="Native Rust Desktop Coding Agent"
             WorkingDirectory="INSTALLFOLDER"
-            Advertise="yes" />
+            Advertise="yes"
+            Icon="QuenchIcon.exe"
+            IconIndex="0" />
         </File>
       </Component>
 

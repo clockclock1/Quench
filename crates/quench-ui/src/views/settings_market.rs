@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, InteractiveElement as _, IntoElement, ParentElement, SharedString, Styled, Window, div,
@@ -435,7 +435,11 @@ pub fn render_skill_marketplace(
         .child(rows)
 }
 
-fn matching_projects<'a>(projects: &'a [ProjectRecord], query: &str) -> Vec<&'a ProjectRecord> {
+fn matching_projects<'a>(
+    projects: &'a [ProjectRecord],
+    query: &str,
+    by_name: bool,
+) -> Vec<&'a ProjectRecord> {
     let query = query.trim().to_lowercase();
     let mut matches: Vec<_> = projects
         .iter()
@@ -449,83 +453,120 @@ fn matching_projects<'a>(projects: &'a [ProjectRecord], query: &str) -> Vec<&'a 
                     .contains(&query)
         })
         .collect();
-    matches.sort_by_key(|project| {
-        (
-            project.archived,
-            !project.pinned,
-            std::cmp::Reverse(project.updated_at_ms),
-        )
-    });
+    if by_name {
+        matches.sort_by_cached_key(|project| (project.archived, project.name.to_lowercase()));
+    } else {
+        matches.sort_by_key(|project| {
+            (
+                project.archived,
+                !project.pinned,
+                std::cmp::Reverse(project.updated_at_ms),
+            )
+        });
+    }
     matches
 }
 
 /// Renders the project archive and native folder/Git actions.
+#[allow(clippy::too_many_arguments)]
 pub fn render_projects_manager(
     locale: Locale,
     projects: &[ProjectRecord],
     query: &str,
+    by_name: bool,
+    add_open: bool,
     feedback: Option<&(bool, String)>,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let zh = is_zh(locale);
-    let add = actions.clone();
-    let visible = matching_projects(projects, query);
-    let mut card = settings_card(tokens)
-        .child(
-            Label::new(if zh {
-                "项目档案"
-            } else {
-                "Project archive"
-            })
-            .id("proj-mgr-heading")
-            .text_size(px(TEXT_UI_PX))
-            .text_color(tokens.text_primary),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .w_full()
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .flex_1()
-                        .child(Input::new(&inputs.project_query)),
-                )
-                .child(
-                    Button::new("proj-add-folder")
-                        .label(if zh {
-                            "添加本地文件夹"
-                        } else {
-                            "Add local folder"
-                        })
-                        .small()
-                        .outline()
-                        .on_click(move |_, window, cx| call(&add.add_project_folder, window, cx)),
+    let visible = matching_projects(projects, query, by_name);
+    let sort = div()
+        .flex()
+        .items_center()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded_full()
+        .bg(tokens.tile)
+        .children(
+            [
+                (
+                    false,
+                    "proj-sort-recent",
+                    if zh { "最近" } else { "Recent" },
                 ),
-        )
-        .children(status_banner("proj-mgr-fb", feedback, tokens));
-
-    if visible.is_empty() {
-        card = card.child(
-            Label::new(if zh {
-                if projects.is_empty() {
-                    "尚无项目。可添加文件夹或从 Git 克隆。"
-                } else {
-                    "没有符合搜索的项目。"
-                }
-            } else if projects.is_empty() {
-                "No projects yet. Add a folder or clone a Git repository."
-            } else {
-                "No matching projects."
-            })
-            .id("proj-mgr-empty")
-            .text_size(px(TEXT_SMALL_PX))
-            .text_color(tokens.text_muted),
+                (true, "proj-sort-name", if zh { "名称" } else { "Name" }),
+            ]
+            .into_iter()
+            .map(|(value, id, label)| {
+                let actions = actions.clone();
+                Button::new(id)
+                    .label(label)
+                    .xsmall()
+                    .ghost()
+                    .rounded_full()
+                    .selected(value == by_name)
+                    .toggled(value == by_name)
+                    .on_click(move |_, window, cx| {
+                        if let Some(sort) = &actions.sort_projects_by_name {
+                            sort(value, window, cx);
+                        }
+                    })
+            }),
         );
+    let toolbar = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.))
+        .w_full()
+        .child(sort)
+        .child(super::settings::catalog_search(
+            &inputs.project_query,
+            tokens,
+        ))
+        .child(div().flex_1())
+        .child(super::settings::catalog_form_button(
+            "proj-add-toggle",
+            TextKey::CatalogAddProject,
+            add_open,
+            locale,
+            actions,
+            tokens,
+        ));
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .w_full()
+        .child(toolbar)
+        .children(status_banner("proj-mgr-fb", feedback, tokens));
+    if visible.is_empty() {
+        card = card.child(super::settings::catalog_empty(
+            Icons::folder(16., tokens.text_muted),
+            if projects.is_empty() {
+                if zh {
+                    "暂无项目"
+                } else {
+                    "No projects yet"
+                }
+            } else {
+                t(locale, TextKey::NoMatchingResults)
+            },
+            (projects.is_empty() && !add_open).then(|| {
+                super::settings::catalog_form_button(
+                    "proj-add-empty",
+                    TextKey::CatalogAddProject,
+                    false,
+                    locale,
+                    actions,
+                    tokens,
+                )
+                .into_any_element()
+            }),
+            tokens,
+        ));
     } else {
         let mut archive_heading_shown = false;
         for (idx, project) in visible.into_iter().enumerate() {
@@ -662,51 +703,68 @@ pub fn render_projects_manager(
     }
 
     let a_clone = actions.clone();
-    card.child(
-        Label::new(if zh {
-            "从 Git 克隆"
-        } else {
-            "Clone from Git"
-        })
-        .text_size(px(TEXT_UI_PX))
-        .text_color(tokens.text_primary),
-    )
-    .child(
-        div()
-            .flex()
-            .flex_row()
-            .gap(px(10.0))
-            .child(field(
-                "project_clone_url",
-                if zh { "Git 仓库地址" } else { "Git URL" },
-                &inputs.project_clone_url,
-                tokens,
-            ))
-            .child(field(
-                "project_clone_dest",
-                if zh {
-                    "本地目标目录"
-                } else {
-                    "Destination folder"
-                },
-                &inputs.project_clone_dest,
-                tokens,
-            )),
-    )
-    .child(
-        div().flex().justify_end().child(
-            Button::new("proj-clone-btn")
-                .icon(Icons::branch_plus(12.0, tokens.accent_fg))
-                .label(if zh {
-                    "克隆并添加项目"
-                } else {
-                    "Clone & Register"
-                })
-                .small()
-                .primary()
-                .on_click(move |_, window, cx| call(&a_clone.clone_project_repo, window, cx)),
-        ),
-    )
+    let add = actions.clone();
+    let add_form = settings_card(tokens)
+        .child(
+            div().flex().justify_end().child(
+                Button::new("proj-add-folder")
+                    .icon(Icons::folder(13., tokens.text_secondary))
+                    .label(if zh {
+                        "添加本地文件夹"
+                    } else {
+                        "Add local folder"
+                    })
+                    .small()
+                    .outline()
+                    .on_click(move |_, window, cx| call(&add.add_project_folder, window, cx)),
+            ),
+        )
+        .child(
+            Label::new(if zh {
+                "从 Git 克隆"
+            } else {
+                "Clone from Git"
+            })
+            .text_size(px(TEXT_UI_PX))
+            .text_color(tokens.text_primary),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(field(
+                    "project_clone_url",
+                    if zh { "Git 仓库地址" } else { "Git URL" },
+                    &inputs.project_clone_url,
+                    tokens,
+                ))
+                .child(field(
+                    "project_clone_dest",
+                    if zh {
+                        "本地目标目录"
+                    } else {
+                        "Destination folder"
+                    },
+                    &inputs.project_clone_dest,
+                    tokens,
+                )),
+        )
+        .child(
+            div().flex().justify_end().child(
+                Button::new("proj-clone-btn")
+                    .icon(Icons::branch_plus(12.0, tokens.accent_fg))
+                    .label(if zh {
+                        "克隆并添加项目"
+                    } else {
+                        "Clone & Register"
+                    })
+                    .small()
+                    .primary()
+                    .on_click(move |_, window, cx| call(&a_clone.clone_project_repo, window, cx)),
+            ),
+        );
+    card.children(add_open.then_some(add_form))
 }
 
 /// Renders External Sessions Auto-Discovery (`discover_external_sessions`) + Markdown Export.

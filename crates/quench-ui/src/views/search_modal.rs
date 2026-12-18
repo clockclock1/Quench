@@ -9,11 +9,8 @@ use std::rc::Rc;
 use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::state::{PaletteTarget as Target, SettingsTab, WorkbenchState};
-use crate::theme::{
-    CARD_RADIUS, ITEM_RADIUS, MODAL_RADIUS, TEXT_MICRO_PX, TEXT_UI_PX, ThemeTokens,
-};
+use crate::theme::{ITEM_RADIUS, MODAL_RADIUS, TEXT_MICRO_PX, TEXT_UI_PX, ThemeTokens};
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::{AnimationExt as _, ScrollHandle};
@@ -23,7 +20,7 @@ use gpui_kit::{
 };
 
 struct Row {
-    section: TextKey,
+    section: Option<TextKey>,
     title: String,
     detail: String,
     target: Target,
@@ -37,7 +34,8 @@ fn rows(state: &WorkbenchState) -> Vec<Row> {
         WorkbenchState::filter_commands_for_locale(locale, query, state.worktree_available)
             .into_iter()
             .map(|cmd| Row {
-                section: CommandsSection,
+                section: (cmd.action != crate::state::CommandAction::NewChat || !query.is_empty())
+                    .then_some(CommandsSection),
                 title: cmd.label.into(),
                 detail: cmd.shortcut.into(),
                 target: Target::Command(cmd.action),
@@ -48,7 +46,7 @@ fn rows(state: &WorkbenchState) -> Vec<Row> {
         let exact = t_matches_exact(query);
         let tabs = matching_settings_destinations(query, locale);
         let add_tab = |tab: SettingsTab| Row {
-            section: Settings,
+            section: Some(Settings),
             title: t(locale, tab.text_key()).into(),
             detail: t(locale, tab.group().text_key()).into(),
             target: Target::Setting(tab, tab.text_key()),
@@ -72,7 +70,7 @@ fn rows(state: &WorkbenchState) -> Vec<Row> {
                 continue;
             }
             rows.push(Row {
-                section: Settings,
+                section: Some(Settings),
                 title: t(locale, key).into(),
                 detail: t(locale, tab.text_key()).into(),
                 target: Target::Setting(tab, key),
@@ -88,7 +86,7 @@ fn rows(state: &WorkbenchState) -> Vec<Row> {
     for path in &state.file_hits {
         let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
         rows.push(Row {
-            section: FilesSection,
+            section: Some(FilesSection),
             title: file.into(),
             detail: dir.into(),
             target: Target::File(path.clone()),
@@ -107,7 +105,7 @@ fn rows(state: &WorkbenchState) -> Vec<Row> {
             tags.push(t(locale, ArchivedBadge))
         }
         rows.push(Row {
-            section: ConversationsSection,
+            section: Some(ConversationsSection),
             title: i18n::session_title(locale, &meta.title).to_string(),
             detail: tags.join(" · "),
             target: Target::Session(meta.id.clone()),
@@ -117,7 +115,7 @@ fn rows(state: &WorkbenchState) -> Vec<Row> {
     for hit in state.transcript_hits.iter().take(6) {
         if let Some(rec_idx) = hit.record_index {
             rows.push(Row {
-                section: TranscriptMatchesSection,
+                section: Some(TranscriptMatchesSection),
                 title: hit.snippet.clone(),
                 detail: i18n::session_title(locale, &hit.title).to_string(),
                 target: Target::TranscriptHit(hit.id.clone(), rec_idx),
@@ -136,13 +134,30 @@ const SETTING_FIELDS: &[(SettingsTab, &[TextKey])] = &[
             ThemePaletteSection,
             LanguageSection,
             FontSizeSection,
+            SettingsInterfaceTextSize,
             SettingsInterfaceFont,
+            SettingsReplyFontFamily,
+            SettingsCodeFontFamily,
             SettingsReplySize,
             SettingsPromptTextSize,
             SettingsSidebarRecentCount,
             SettingsSidebarRunningBadge,
             SettingsSidebarIndicators,
             SettingsSidebarTimestamps,
+            SettingsSidebarModules,
+            ImportSession,
+            SettingsSidebarModuleNewTask,
+            SettingsSidebarModuleScheduled,
+            SettingsSidebarModulePluginMarket,
+            SettingsSidebarModulePinned,
+            SettingsSidebarModuleRecent,
+            SettingsSidebarModuleRecentSort,
+            SettingsSidebarModuleRecentNew,
+            SettingsSidebarModuleProjects,
+            SettingsSidebarModuleProjectsAdd,
+            SettingsSidebarModuleProjectNew,
+            SettingsSidebarModuleVersion,
+            SettingsSidebarModuleReset,
         ],
     ),
     (
@@ -151,6 +166,10 @@ const SETTING_FIELDS: &[(SettingsTab, &[TextKey])] = &[
             ShowThinkingLabel,
             SettingsAutoCollapseThinking,
             SettingsContextUsage,
+            SettingsContextDisplay,
+            SettingsTranscriptDisplay,
+            #[cfg(windows)]
+            SettingsTranscriptLinkTarget,
             SettingsEnterToSend,
         ],
     ),
@@ -320,16 +339,22 @@ pub(crate) fn render(
     scroll: &ScrollHandle,
     actions: SearchModalActions,
     tokens: &ThemeTokens,
+    viewport_height: f32,
 ) -> impl IntoElement {
     let locale = workbench.locale;
+    let top = viewport_height * 0.16;
+    let surface = if tokens.mode == crate::UiThemeMode::PiDark {
+        gpui_kit::rgb(0x262626).into()
+    } else {
+        tokens.surface
+    };
     let list = rows(workbench);
     let active = selected(&list, workbench.selection.as_ref());
     let mut body = div()
         .id("search-modal-list")
         .flex()
         .flex_col()
-        .gap(px(4.0))
-        .max_h(px(360.0))
+        .max_h(px((viewport_height - top - 66.).clamp(100., 298.)))
         .overflow_y_scroll()
         .track_scroll(scroll);
     let mut last = None;
@@ -342,9 +367,11 @@ pub(crate) fn render(
         );
     }
     for (index, row) in list.into_iter().enumerate() {
-        if last != Some(row.section) {
-            body = body.child(section_label(index, t(locale, row.section), tokens));
-            last = Some(row.section);
+        if last != row.section {
+            if let Some(section) = row.section {
+                body = body.child(section_label(index, t(locale, section), tokens));
+            }
+            last = row.section;
         }
         let fg = if row.enabled {
             tokens.text_primary
@@ -352,7 +379,8 @@ pub(crate) fn render(
             tokens.text_muted
         };
         let icon = match row.target {
-            Target::Command(_) => Icons::command(13., fg),
+            Target::Command(crate::state::CommandAction::NewChat) => Icons::plus(13., fg),
+            Target::Command(_) => Icons::settings_2(13., fg),
             Target::Setting(..) => Icons::settings(13., fg),
             Target::File(_) => Icons::file(13., fg),
             Target::Session(_) => Icons::folder(13., fg),
@@ -364,7 +392,7 @@ pub(crate) fn render(
             .flex_none()
             .items_center()
             .gap(px(8.))
-            .h(px(32.))
+            .h(px(34.))
             .px(px(10.))
             .rounded(px(ITEM_RADIUS))
             .text_color(fg)
@@ -390,7 +418,7 @@ pub(crate) fn render(
                     .child(row.detail),
             );
         if active == Some(index) {
-            item = item.bg(tokens.tile_deep);
+            item = item.bg(tokens.active);
         }
         if row.enabled {
             let activate = actions.activate.clone();
@@ -409,7 +437,6 @@ pub(crate) fn render(
         body = body.child(item);
     }
     let close_scrim = actions.close.clone();
-    let close_btn = actions.close.clone();
 
     div()
         .id("search-modal-overlay")
@@ -418,7 +445,8 @@ pub(crate) fn render(
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(96.0))
+        .pt(px(top))
+        .px(px(16.))
         .bg(tokens.scrim)
         .on_click(move |_, window, cx| {
             if let Some(cb) = &close_scrim {
@@ -430,11 +458,12 @@ pub(crate) fn render(
                 .id("search-modal")
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
-                .w(px(560.0))
-                .p(px(14.0))
+                .w_full()
+                .max_w(px(620.))
+                .p(px(6.))
                 .rounded(px(MODAL_RADIUS))
-                .bg(tokens.surface)
+                .bg(surface)
+                .shadow(tokens.shadow_popover())
                 .border_1()
                 .border_color(tokens.border)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -445,28 +474,14 @@ pub(crate) fn render(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .pb(px(8.0))
-                        .border_b_1()
-                        .border_color(tokens.border)
+                        .h(px(42.))
+                        .px(px(10.))
                         .child(Icons::search(14.0, tokens.text_secondary))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .child(Input::new(&search_input)),
-                        )
-                        .child(
-                            Button::new("search-close")
-                                .icon(Icons::close(13.0, tokens.text_secondary))
-                                .small()
-                                .ghost()
-                                .rounded(px(CARD_RADIUS))
-                                .tooltip("Close (Esc)")
-                                .on_click(move |_, window, cx| {
-                                    if let Some(cb) = &close_btn {
-                                        cb(window, cx);
-                                    }
-                                }),
+                                .child(Input::new(&search_input).appearance(false).small()),
                         ),
                 )
                 .child(body)
@@ -477,7 +492,7 @@ pub(crate) fn render(
 }
 
 fn section_label(key: usize, title: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
-    div().px(px(10.0)).pt(px(6.0)).pb(px(2.0)).child(
+    div().flex_none().px(px(10.0)).pt(px(7.)).pb(px(4.)).child(
         Label::new(title)
             .id(SharedString::from(format!("search-sec-{key}")))
             .text_size(px(TEXT_MICRO_PX))
@@ -489,6 +504,26 @@ fn section_label(key: usize, title: &'static str, tokens: &ThemeTokens) -> impl 
 mod tests {
     use super::*;
     use crate::{bridge::BridgeEvent, state::CommandAction};
+
+    #[test]
+    fn empty_palette_has_an_ungrouped_new_chat_action_without_a_duplicate() {
+        let state = WorkbenchState::new("project", "model");
+        let list = rows(&state);
+        assert!(matches!(
+            list.first(),
+            Some(Row {
+                section: None,
+                target: Target::Command(CommandAction::NewChat),
+                ..
+            })
+        ));
+        assert_eq!(
+            list.iter()
+                .filter(|row| row.target == Target::Command(CommandAction::NewChat))
+                .count(),
+            1,
+        );
+    }
 
     #[test]
     fn exact_setting_match_precedes_its_broad_page_hit() {

@@ -8,7 +8,7 @@
 //!
 //! User overrides are persisted as `AppSettings::keybindings` (command id → keystroke).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui_kit::{Action, Keystroke};
 
@@ -24,29 +24,29 @@ pub type ShortcutContext = Option<&'static str>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortcutGroup {
     /// Commands that act on the running turn.
-    Session,
+    Agent,
     /// Commands that move around the app shell.
     Navigation,
-    /// Composer-only key handling.
-    Composer,
+    /// Commands that change the current desktop window.
+    Window,
 }
 
 impl ShortcutGroup {
     /// The localized heading of the group.
     pub fn label_key(self) -> TextKey {
         match self {
-            Self::Session => TextKey::ShortcutsGroupSession,
+            Self::Agent => TextKey::ShortcutsGroupSession,
             Self::Navigation => TextKey::ShortcutsGroupNavigation,
-            Self::Composer => TextKey::ShortcutsGroupComposer,
+            Self::Window => TextKey::ShortcutsGroupComposer,
         }
     }
 }
 
 /// Every group, in display order.
 pub const SHORTCUT_GROUPS: [ShortcutGroup; 3] = [
-    ShortcutGroup::Session,
     ShortcutGroup::Navigation,
-    ShortcutGroup::Composer,
+    ShortcutGroup::Agent,
+    ShortcutGroup::Window,
 ];
 
 /// One rebindable command.
@@ -67,12 +67,12 @@ pub struct Shortcut {
 /// Every rebindable command.
 ///
 /// The order is the display order inside a group.
-pub const SHORTCUTS: [Shortcut; 8] = [
+pub const SHORTCUTS: [Shortcut; 9] = [
     Shortcut {
         id: "cancel_turn",
         default_keystroke: "escape",
         label_key: TextKey::ShortcutStop,
-        group: ShortcutGroup::Session,
+        group: ShortcutGroup::Agent,
         context: None,
     },
     Shortcut {
@@ -121,8 +121,19 @@ pub const SHORTCUTS: [Shortcut; 8] = [
         id: "attach_image",
         default_keystroke: "ctrl-shift-a",
         label_key: TextKey::ShortcutAttachImage,
-        group: ShortcutGroup::Composer,
+        group: ShortcutGroup::Agent,
         context: Some(COMPOSER_CONTEXT),
+    },
+    Shortcut {
+        id: "toggle_fullscreen",
+        default_keystroke: if cfg!(target_os = "macos") {
+            "ctrl-cmd-f"
+        } else {
+            "f11"
+        },
+        label_key: TextKey::ShortcutFullscreen,
+        group: ShortcutGroup::Window,
+        context: None,
     },
 ];
 
@@ -151,17 +162,19 @@ pub fn effective_keystroke(shortcut: &Shortcut, overrides: &BTreeMap<String, Str
         .unwrap_or_else(|| shortcut.default_keystroke.to_string())
 }
 
-/// Every effective keystroke, keyed by command id.
-pub fn effective_keystrokes(overrides: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    SHORTCUTS
-        .iter()
-        .map(|shortcut| {
-            (
-                shortcut.id.to_string(),
-                effective_keystroke(shortcut, overrides),
-            )
-        })
-        .collect()
+/// Escape remains an emergency stop even when an additional Stop binding is set.
+pub const EMERGENCY_STOP_ID: &str = "cancel_turn";
+
+/// Returns no binding when the user explicitly unbound a non-emergency command.
+pub fn configured_keystroke(
+    shortcut: &Shortcut,
+    overrides: &BTreeMap<String, String>,
+    unbound: &BTreeSet<String>,
+) -> Option<String> {
+    if shortcut.id != EMERGENCY_STOP_ID && unbound.contains(shortcut.id) {
+        return None;
+    }
+    Some(effective_keystroke(shortcut, overrides))
 }
 
 /// A rejected rebind.
@@ -169,6 +182,8 @@ pub fn effective_keystrokes(overrides: &BTreeMap<String, String>) -> BTreeMap<St
 pub enum ShortcutError {
     /// The pressed key is not usable as a shortcut (a lone modifier, a dead key, …).
     InvalidKey,
+    /// An application or platform editing chord must remain available.
+    Reserved,
     /// Another command already owns the combination.
     Conflict {
         /// The command that already owns it.
@@ -176,6 +191,7 @@ pub enum ShortcutError {
     },
 }
 
+#[cfg(test)]
 /// Decides whether `overrides` can be extended with `id → keystroke`.
 ///
 /// Returns the normalized keystroke on success so the caller stores exactly what the keymap
@@ -185,20 +201,66 @@ pub fn validate_binding(
     keystroke: &str,
     overrides: &BTreeMap<String, String>,
 ) -> Result<Option<String>, ShortcutError> {
+    validate_binding_with_unbound(id, keystroke, overrides, &BTreeSet::new())
+}
+
+pub fn validate_binding_with_unbound(
+    id: &str,
+    keystroke: &str,
+    overrides: &BTreeMap<String, String>,
+    unbound: &BTreeSet<String>,
+) -> Result<Option<String>, ShortcutError> {
     let normalized = normalize_keystroke(keystroke);
     if normalized.is_empty() {
         return Ok(None);
     }
-    if !is_bindable(&normalized) {
+    if is_reserved(&normalized, id) {
+        return Err(ShortcutError::Reserved);
+    }
+    if !is_bindable(&normalized)
+        || (!normalized.contains('-')
+            && normalized != "escape"
+            && !normalized
+                .strip_prefix('f')
+                .and_then(|n| n.parse::<u8>().ok())
+                .is_some_and(|n| (1..=12).contains(&n)))
+    {
         return Err(ShortcutError::InvalidKey);
     }
     for other in SHORTCUTS.iter().filter(|other| other.id != id) {
-        let existing = effective_keystroke(other, overrides);
-        if keystrokes_collide(&existing, &normalized) && contexts_overlap(other, id) {
+        if configured_keystroke(other, overrides, unbound)
+            .is_some_and(|existing| keystrokes_collide(&existing, &normalized))
+            && contexts_overlap(other, id)
+        {
             return Err(ShortcutError::Conflict { id: other.id });
         }
     }
     Ok(Some(normalized))
+}
+
+fn is_reserved(binding: &str, id: &str) -> bool {
+    if matches!(binding, "escape" | "esc") {
+        return id != EMERGENCY_STOP_ID;
+    }
+    let (primary, key) = if cfg!(target_os = "macos") {
+        // Normalization puts the platform modifier last.
+        let Some(index) = binding.rfind("cmd-") else {
+            return false;
+        };
+        let mut key = binding[..index].to_owned();
+        key.push_str(&binding[index + 4..]);
+        (true, key)
+    } else {
+        (
+            binding.starts_with("ctrl-"),
+            binding.strip_prefix("ctrl-").unwrap_or(binding).to_owned(),
+        )
+    };
+    primary
+        && (matches!(
+            key.as_str(),
+            "a" | "c" | "v" | "x" | "z" | "shift-z" | "r" | "enter" | "return"
+        ) || (cfg!(target_os = "macos") && matches!(key.as_str(), "q" | "h" | "w")))
 }
 
 /// Two commands only collide when their key-contexts can be active at the same time.
@@ -221,7 +283,11 @@ pub fn normalize_keystroke(keystroke: &str) -> String {
         .split(['-', '+'])
         .map(str::trim)
         .filter(|part| !part.is_empty())
-        .map(|part| part.to_ascii_lowercase())
+        .map(|part| match part.to_ascii_lowercase().as_str() {
+            "control" => "ctrl".to_string(),
+            "esc" => "escape".to_string(),
+            part => part.to_string(),
+        })
         .collect::<Vec<_>>();
     let (modifiers, keys): (Vec<String>, Vec<String>) = parts
         .drain(..)
@@ -446,6 +512,59 @@ mod tests {
         assert_eq!(
             normalize_keystroke("Ctrl-Alt-Sequence"),
             "ctrl-alt-sequence"
+        );
+    }
+
+    #[test]
+    fn unbound_is_not_a_default_and_releases_its_chord() {
+        let mut overrides = no_overrides();
+        overrides.insert("new_chat".into(), "ctrl-shift-n".into());
+        let unbound = BTreeSet::from(["new_chat".into(), EMERGENCY_STOP_ID.into()]);
+        let new_chat = shortcut_by_id("new_chat").unwrap();
+        assert_eq!(configured_keystroke(new_chat, &overrides, &unbound), None);
+        assert_eq!(
+            configured_keystroke(new_chat, &overrides, &BTreeSet::new()).as_deref(),
+            Some("ctrl-shift-n")
+        );
+        assert_eq!(
+            validate_binding_with_unbound("toggle_search", "ctrl-shift-n", &overrides, &unbound),
+            Ok(Some("ctrl-shift-n".to_string()))
+        );
+        assert_eq!(
+            configured_keystroke(
+                shortcut_by_id(EMERGENCY_STOP_ID).unwrap(),
+                &overrides,
+                &unbound
+            )
+            .as_deref(),
+            Some("escape")
+        );
+    }
+
+    #[test]
+    fn reserved_editing_and_emergency_chords_are_not_assignable() {
+        let primary = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        for key in ["c", "v", "z", "shift-z", "enter"] {
+            assert_eq!(
+                validate_binding("new_chat", &format!("{primary}-{key}"), &no_overrides()),
+                Err(ShortcutError::Reserved)
+            );
+        }
+        assert_eq!(
+            validate_binding("new_chat", "esc", &no_overrides()),
+            Err(ShortcutError::Reserved)
+        );
+        assert_eq!(
+            validate_binding("new_chat", "m", &no_overrides()),
+            Err(ShortcutError::InvalidKey)
+        );
+        assert_eq!(
+            validate_binding(EMERGENCY_STOP_ID, "escape", &no_overrides()),
+            Ok(Some("escape".into()))
         );
     }
 

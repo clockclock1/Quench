@@ -188,6 +188,8 @@ pub fn render(
                 .small()
                 .ghost()
                 .tooltip(t(locale, TextKey::ToggleSidebarTip))
+                .accessibility_label(t(locale, TextKey::ToggleSidebarTip))
+                .tab_stop(true)
                 .on_click(move |_, window, cx| on_toggle_sidebar(window, cx)),
         )
         .child(
@@ -199,7 +201,7 @@ pub fn render(
                 .child(Icons::brand(14.0, tokens.accent))
                 .child(
                     Label::new("Quench")
-                        .text_size(px(TEXT_UI_PX))
+                        .text_size(tokens.ui_text(TEXT_UI_PX))
                         .text_color(tokens.text_primary),
                 ),
         );
@@ -217,7 +219,7 @@ pub fn render(
         .pl(px(12.0))
         .pr(px(6.0))
         .bg(if show_sidebar_seam {
-            tokens.sidebar
+            tokens.workbench_rail()
         } else {
             tokens.canvas
         })
@@ -249,7 +251,7 @@ pub fn render(
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .text_size(px(TEXT_UI_PX))
+                        .text_size(tokens.ui_text(TEXT_UI_PX))
                         .text_color(tokens.text_primary),
                 )
         }))
@@ -284,7 +286,7 @@ pub fn render(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(TEXT_SMALL_PX))
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
                         .text_color(tokens.text_primary),
                 )
         }));
@@ -309,6 +311,7 @@ pub fn render(
                 .ghost()
                 .rounded(px(ITEM_RADIUS))
                 .tooltip(t(locale, TextKey::PlansTitle))
+                .accessibility_label(t(locale, TextKey::PlansTitle))
                 .on_click(move |_, window, cx| on_open_plans(window, cx)),
         )
         .child(
@@ -318,6 +321,7 @@ pub fn render(
                 .ghost()
                 .rounded(px(ITEM_RADIUS))
                 .tooltip(t(locale, TextKey::SearchCommandsTip))
+                .accessibility_label(t(locale, TextKey::SearchCommandsTip))
                 .on_click(move |_, window, cx| on_open_search(window, cx)),
         )
         .child(
@@ -335,6 +339,7 @@ pub fn render(
                         .ghost()
                         .rounded(px(ITEM_RADIUS))
                         .tooltip(t(locale, TextKey::ToggleDrawerTip))
+                        .accessibility_label(t(locale, TextKey::ToggleDrawerTip))
                         .on_click(move |_, window, cx| on_toggle_drawer(window, cx)),
                 ),
         );

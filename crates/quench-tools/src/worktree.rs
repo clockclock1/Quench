@@ -136,7 +136,15 @@ where
             acc
         });
 
-    let output = Command::new("git")
+    let mut child = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // The desktop runs this captured, non-interactive probe during launch.
+        // A GUI-subsystem parent otherwise gives Git its own visible console.
+        child.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = child
         .arg("-C")
         .arg(cwd)
         .args(&args)

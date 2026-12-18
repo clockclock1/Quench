@@ -351,12 +351,28 @@ mod win_tray {
         pub fn LoadIconW(h_instance: isize, lp_icon_name: *const u16) -> isize;
     }
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+
     pub fn build_data(hwnd: isize, uid: u32, tooltip: &str) -> NotifyIconDataW {
         let mut tip = [0u16; 128];
         for (idx, unit) in OsStr::new(tooltip).encode_wide().take(127).enumerate() {
             tip[idx] = unit;
         }
-        let h_icon = unsafe { LoadIconW(0, IDI_APPLICATION as *const u16) };
+        // Match the executable icon used by Explorer, shortcuts, and the GPUI window.
+        // LoadIconW returns a shared system-owned handle; do not destroy it.
+        let h_icon = unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            // MAKEINTRESOURCEW(1): this pointer-shaped resource identifier is never dereferenced.
+            let icon = LoadIconW(module, std::ptr::without_provenance(1));
+            if icon == 0 {
+                LoadIconW(0, IDI_APPLICATION as *const u16)
+            } else {
+                icon
+            }
+        };
         NotifyIconDataW {
             cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
             hwnd,

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-18
+
+- Use a compact mode menu, a right workspace launcher, a stand-alone scheduled-tasks page, and list-first model, skill, MCP, subagent and project settings.
+
+- Add independent interface and reply zoom controls, real transcript display choices, shortcut unbinding and scoped resets, and separate mode and prompt editors.
+
+- Unify the Windows composer model and reasoning picker, add searchable real model sources, and dock the composer at the bottom.
+- Organize the sidebar around pinned, recent and project sessions, with persistent sorting and accessible project/session operations.
+- Group thinking and tool activity without hiding approvals or final answers, and show real outcomes in collapsed tool rows.
+- Refine settings layout, sidebar preferences, separate reply and code fonts, and context meter defaults without resetting existing profiles.
+
+- Match the Windows display language in the interactive EXE installer, including Simplified and Traditional Chinese and ten other translations. Keep English as the fallback.
+- Add the Quench app icon to the Windows installer, desktop app and installed shortcuts.
+- Start Quench on Windows without a separate console window; desktop diagnostics remain available in the local log, and the CLI stays a console application.
+
 ## [0.6.3] - 2026-12-18
 
 - Preserve Back and Forward in the embedded Windows browser when an approved Agent link click changes pages before the user interacts with the page.

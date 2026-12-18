@@ -1,4 +1,4 @@
-; Inno Setup 6 installer script for Quench (x86_64 and ARM64).
+﻿; Inno Setup 6 installer script for Quench (x86_64 and ARM64).
 ; Invoked by .github/workflows/release.yml with:
 ;   iscc /DMyAppVersion=0.4.0 /DMyAppTag=v0.4.0 /DMyAppArch=x64compatible /DMyArchSuffix=x86_64 /DMyStageDir=... /DMyOutputDir=... packaging\windows\quench.iss
 
@@ -44,14 +44,46 @@ WizardStyle=modern
 ArchitecturesAllowed={#MyAppArch}
 ArchitecturesInstallIn64BitMode={#MyAppArch}
 ChangesEnvironment=yes
+LanguageDetectionMethod=uilanguage
+UsePreviousLanguage=no
+ShowLanguageDialog=auto
+SetupIconFile=quench.ico
 UninstallDisplayIcon={app}\quench-ui.exe
 
 [Languages]
+; First entry is the safe fallback for unsupported Windows display languages.
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "zhcn"; MessagesFile: "lang\ChineseSimplified.isl"
+Name: "zhtw"; MessagesFile: "lang\ChineseTraditional.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
+Name: "german"; MessagesFile: "compiler:Languages\German.isl"
+Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "portuguese"; MessagesFile: "compiler:Languages\Portuguese.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "dutch"; MessagesFile: "compiler:Languages\Dutch.isl"
+
+[CustomMessages]
+english.AddToPath=Add Quench CLI (quench.exe) to PATH
+zhcn.AddToPath=将 Quench 命令行工具（quench.exe）添加到 PATH
+zhtw.AddToPath=將 Quench 命令列工具（quench.exe）加入 PATH
+japanese.AddToPath=Quench CLI（quench.exe）を PATH に追加する
+korean.AddToPath=Quench CLI(quench.exe)를 PATH에 추가
+german.AddToPath=Quench CLI (quench.exe) zu PATH hinzufügen
+french.AddToPath=Ajouter Quench CLI (quench.exe) au PATH
+spanish.AddToPath=Añadir Quench CLI (quench.exe) a PATH
+italian.AddToPath=Aggiungi Quench CLI (quench.exe) a PATH
+brazilianportuguese.AddToPath=Adicionar a CLI do Quench (quench.exe) ao PATH
+portuguese.AddToPath=Adicionar a CLI do Quench (quench.exe) ao PATH
+russian.AddToPath=Добавить Quench CLI (quench.exe) в PATH
+dutch.AddToPath=Quench CLI (quench.exe) toevoegen aan PATH
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "addtopath"; Description: "Add Quench CLI (quench.exe) to PATH"; GroupDescription: "Additional tasks:"
+Name: "addtopath"; Description: "{cm:AddToPath}"
 
 [Files]
 Source: "{#MyStageDir}\quench-ui.exe"; DestDir: "{app}"; Flags: ignoreversion

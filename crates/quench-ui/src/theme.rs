@@ -10,8 +10,8 @@ use std::sync::Arc;
 use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{
-    App, BoxShadow, FontWeight, HighlightStyle, Hsla, Overflow, StyleRefinement, Styled as _,
-    point, px, rems, rgb,
+    App, BoxShadow, FontWeight, HighlightStyle, Hsla, Overflow, Pixels, StyleRefinement,
+    Styled as _, point, px, rems, rgb,
 };
 use quench_core::AgentState;
 
@@ -26,7 +26,7 @@ pub const SIDEBAR_WIDTH_MIN: f32 = 240.0;
 /// Widest expanded sidebar (`SIDEBAR_WIDTH_MAX` in `sidebar-preferences.ts`).
 pub const SIDEBAR_WIDTH_MAX: f32 = 520.0;
 /// Right Worktree & Files inspector drawer width.
-pub const DRAWER_WIDTH: f32 = 360.0;
+pub const DRAWER_WIDTH: f32 = 310.0;
 /// Minimal 40px integrated split title bar height.
 pub const TOP_BAR_HEIGHT: f32 = 40.0;
 /// Centered reading column width used by the timeline, inline approvals and composer.
@@ -146,6 +146,43 @@ impl FontScale {
             Self::Compact => 11.5,
             Self::Default => TEXT_MONO_PX,
             Self::Comfortable => 13.5,
+        }
+    }
+}
+
+/// Independent interface and transcript sizes while preserving explicit legacy
+/// transcript preferences. Fresh prompts and replies share the reply ramp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppearanceTypography {
+    pub interface: f32,
+    pub reply: f32,
+    pub prompt: f32,
+}
+
+impl AppearanceTypography {
+    pub fn from_settings(settings: &quench_core::AppSettings) -> Self {
+        let interface = settings
+            .ui_font_scale
+            .map_or(1., quench_core::settings::normalize_type_scale);
+        let legacy_factor = |value: Option<&str>| {
+            value.and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
+                "compact" | "default" | "comfortable" => {
+                    Some(FontScale::from_setting(Some(value)).body_px() / TEXT_BODY_PX)
+                }
+                _ => None,
+            })
+        };
+        let prompt_legacy = legacy_factor(settings.font_scale.as_deref());
+        let reply = settings
+            .reply_font_scale_factor
+            .map(quench_core::settings::normalize_type_scale)
+            .or_else(|| legacy_factor(settings.reply_font_scale.as_deref()))
+            .or(prompt_legacy)
+            .unwrap_or(interface);
+        Self {
+            interface,
+            reply,
+            prompt: prompt_legacy.unwrap_or(reply),
         }
     }
 }
@@ -318,6 +355,8 @@ pub struct ThemeTokens {
     pub reading_width: f32,
     /// Available space for the current composer.
     pub column_width: f32,
+    /// Independent semantic text ramp. Does not scale the window or control geometry.
+    pub ui_font_scale: f32,
     pub mode: UiThemeMode,
     pub hex: PaletteHex,
     pub canvas: Hsla,
@@ -373,6 +412,7 @@ impl ThemeTokens {
             hex,
             reading_width: CONTENT_MAX_WIDTH,
             column_width: CONTENT_MAX_WIDTH,
+            ui_font_scale: 1.,
             canvas: rgb(hex.canvas).into(),
             sidebar: rgb(hex.sidebar).into(),
             surface: rgb(hex.surface).into(),
@@ -408,6 +448,21 @@ impl ThemeTokens {
             tile_deep: text_primary.opacity(if dark { 0.10 } else { 0.09 }),
             border_subtle: text_primary.opacity(if dark { 0.07 } else { 0.08 }),
         }
+    }
+
+    /// The main navigation rail is black in PI Dark; keep the separate
+    /// modal navigation tone and other palettes unchanged.
+    pub fn workbench_rail(&self) -> Hsla {
+        if self.mode == UiThemeMode::PiDark {
+            rgb(0x000000).into()
+        } else {
+            self.sidebar
+        }
+    }
+
+    /// Semantic interface typography, separate from reply/code sizing.
+    pub fn ui_text(&self, size: f32) -> Pixels {
+        px(size * self.ui_font_scale)
     }
 
     /// Soft elevated drop shadow for the floating composer capsule (PI-Desktop `--ds-shadow-composer`).
@@ -645,6 +700,14 @@ pub fn text_view_style(tokens: &ThemeTokens, gpui_theme: &Theme) -> TextViewStyl
     }
 }
 
+/// Applies the interface scale to GPUI components that use native rem text.
+pub fn apply_native_type_scale(scale: f32, cx: &mut App) {
+    let size = px(16. * quench_core::settings::normalize_type_scale(scale));
+    if Theme::global(cx).font_size != size {
+        Theme::update(cx, |theme| theme.font_size = size);
+    }
+}
+
 /// Synchronizes `mode` onto `gpui-kit`'s global `Theme` and Base layer (`TextView`, inputs, scrollbars).
 pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
     let target_mode = if mode.is_dark() {
@@ -748,6 +811,67 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn appearance_typography_preserves_old_axes_and_inherits_for_fresh_profiles() {
+        use quench_core::AppSettings;
+        let fresh = AppearanceTypography::from_settings(&AppSettings::default());
+        assert_eq!(
+            fresh,
+            AppearanceTypography {
+                interface: 1.,
+                reply: 1.,
+                prompt: 1.
+            }
+        );
+
+        let mut settings = AppSettings {
+            ui_font_scale: Some(1.125),
+            ..AppSettings::default()
+        };
+        let inherited = AppearanceTypography::from_settings(&settings);
+        assert_eq!(
+            inherited,
+            AppearanceTypography {
+                interface: 1.125,
+                reply: 1.125,
+                prompt: 1.125
+            }
+        );
+
+        settings.reply_font_scale_factor = Some(1.25);
+        let split = AppearanceTypography::from_settings(&settings);
+        assert_eq!(
+            split,
+            AppearanceTypography {
+                interface: 1.125,
+                reply: 1.25,
+                prompt: 1.25
+            }
+        );
+
+        settings.font_scale = Some("compact".into());
+        settings.reply_font_scale = Some("comfortable".into());
+        settings.reply_font_scale_factor = None;
+        let migrated = AppearanceTypography::from_settings(&settings);
+        assert_eq!(migrated.interface, 1.125);
+        assert_eq!(migrated.prompt * TEXT_BODY_PX, 13.);
+        assert_eq!(migrated.reply * TEXT_BODY_PX, 15.);
+
+        settings.reply_font_scale = None;
+        assert_eq!(
+            AppearanceTypography::from_settings(&settings).reply * TEXT_BODY_PX,
+            13.
+        );
+        settings.reply_font_scale_factor = Some(1.25);
+        let override_reply = AppearanceTypography::from_settings(&settings);
+        assert_eq!(override_reply.reply, 1.25);
+        assert_eq!(override_reply.prompt * TEXT_BODY_PX, 13.);
+
+        let mut tokens = ThemeTokens::for_mode(UiThemeMode::PiDark);
+        tokens.ui_font_scale = split.interface;
+        assert_eq!(tokens.ui_text(TEXT_UI_PX), px(TEXT_UI_PX * 1.125));
+    }
+
     use super::*;
 
     #[test]

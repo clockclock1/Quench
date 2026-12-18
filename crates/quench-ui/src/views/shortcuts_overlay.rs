@@ -16,7 +16,9 @@ use gpui_kit::{
 
 use crate::i18n::{TextKey, t};
 use crate::icons::Icons;
-use crate::shortcuts::{SHORTCUT_GROUPS, effective_keystroke, pretty_keystroke, shortcuts_in};
+use crate::shortcuts::{
+    EMERGENCY_STOP_ID, SHORTCUT_GROUPS, configured_keystroke, pretty_keystroke, shortcuts_in,
+};
 use crate::state::WorkbenchState;
 use crate::theme::{
     CARD_RADIUS, ITEM_RADIUS, MODAL_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
@@ -45,7 +47,20 @@ pub fn render(
     for group in SHORTCUT_GROUPS {
         let mut rows = div().flex().flex_col().gap(px(2.0));
         for shortcut in shortcuts_in(group) {
-            let keystroke = effective_keystroke(shortcut, &workbench.settings.keybindings);
+            let settings = &workbench.settings;
+            let keystroke = configured_keystroke(
+                shortcut,
+                &settings.keybindings,
+                &settings.unbound_keybindings,
+            )
+            .map(|key| {
+                if shortcut.id == EMERGENCY_STOP_ID && key != "escape" {
+                    format!("Esc / {}", pretty_keystroke(&key))
+                } else {
+                    pretty_keystroke(&key)
+                }
+            })
+            .unwrap_or_else(|| t(locale, TextKey::ShortcutUnbound).to_string());
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("shortcut-row-{}", shortcut.id)))
@@ -71,7 +86,7 @@ pub fn render(
                                     .border_1()
                                     .border_color(tokens.border)
                                     .child(
-                                        Label::new(pretty_keystroke(&keystroke))
+                                        Label::new(keystroke)
                                             .id(SharedString::from(format!(
                                                 "shortcut-keys-{}",
                                                 shortcut.id

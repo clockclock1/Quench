@@ -199,6 +199,25 @@ impl ProjectStore {
         Ok(all)
     }
 
+    /// Changes only the display name, preserving the project's stable identity.
+    pub fn rename(&self, id: &str, name: &str) -> Result<Vec<ProjectRecord>, CoreError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || name.chars().any(char::is_control) || trimmed.chars().count() > 120
+        {
+            return Err(CoreError::Config(
+                "Project name must contain 1–120 characters and no control characters".into(),
+            ));
+        }
+        let mut all = self.load_all()?;
+        let record = all
+            .iter_mut()
+            .find(|project| project.id == id)
+            .ok_or_else(|| CoreError::Config("project no longer exists".into()))?;
+        record.name = trimmed.to_owned();
+        self.save_all(&all)?;
+        Ok(all)
+    }
+
     /// Removes a project entry from the registry (never deletes files on disk).
     pub fn delete(&self, id: &str) -> Result<Vec<ProjectRecord>, CoreError> {
         let mut all = self.load_all()?;
@@ -322,5 +341,46 @@ mod tests {
         assert!(validate_git_clone_url("git@github.com:clockclock1/Quench.git").is_ok());
         assert!(validate_git_clone_url("--upload-pack=evil").is_err());
         assert!(validate_git_clone_url("ftp://example.com/repo").is_err());
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn rename_preserves_project_identity_and_rejects_invalid_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::open(tmp.path());
+        let path = tmp.path().join("project");
+        let mut project = ProjectRecord::new("stable-id", "Original", path.clone());
+        project.pinned = true;
+        project.archived = true;
+        project.git_url = Some("https://example.invalid/fixture".into());
+        store.upsert(project).unwrap();
+        let before = store.load_all().unwrap().pop().unwrap();
+        for invalid in ["  ", "bad\nname", "\0bad"] {
+            assert!(store.rename("stable-id", invalid).is_err());
+        }
+        assert!(store.rename("unknown", "Other").is_err());
+        let original = std::fs::read(&store.path).unwrap();
+        assert_eq!(store.load_all().unwrap()[0].name, "Original");
+        let staging = store.path.with_extension("json.tmp");
+        std::fs::create_dir(&staging).unwrap();
+        assert!(store.rename("stable-id", "Cannot write").is_err());
+        assert_eq!(std::fs::read(&store.path).unwrap(), original);
+        std::fs::remove_dir(&staging).unwrap();
+        store.rename("stable-id", "  Renamed  ").unwrap();
+        let after = ProjectStore::open(tmp.path())
+            .load_all()
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(after.name, "Renamed");
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.path, path);
+        assert_eq!((after.archived, after.pinned), (true, true));
+        assert_eq!(after.git_url, before.git_url);
+        assert_eq!(after.updated_at_ms, before.updated_at_ms);
     }
 }

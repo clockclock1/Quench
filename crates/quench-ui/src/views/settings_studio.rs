@@ -7,10 +7,11 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::{
     App, InteractiveElement as _, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement as _, Styled, Window, div, px,
@@ -52,6 +53,7 @@ pub fn render_providers_studio_header_and_cards(
     settings: &AppSettings,
     editing_profile_id: Option<&str>,
     provider_editor_open: bool,
+    show_presets: bool,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -350,57 +352,63 @@ pub fn render_providers_studio_header_and_cards(
         );
     }
 
-    let services_card = settings_card(tokens)
+    let add_service = super::settings::catalog_form_button(
+        "studio-add-service",
+        TextKey::AddService,
+        show_presets,
+        locale,
+        actions,
+        tokens,
+    );
+    let services = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
         .child(
             div()
                 .flex()
-                .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(8.))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            Label::new(t(locale, TextKey::AiServicesTitle))
-                                .id("studio-ai-services-heading")
-                                .text_size(px(TEXT_UI_PX))
-                                .text_color(tokens.text_primary),
-                        )
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(PILL_RADIUS))
-                                .bg(tokens.surface_deep)
-                                .child(
-                                    Label::new(SharedString::from(total.to_string()))
-                                        .id("studio-ai-services-count")
-                                        .text_size(px(TEXT_MICRO_PX))
-                                        .text_color(tokens.text_muted),
-                                ),
-                        ),
+                        .text_size(px(TEXT_UI_PX))
+                        .text_color(tokens.text_primary)
+                        .child(t(locale, TextKey::AiServicesTitle)),
                 )
-                .child(
-                    Label::new(t(locale, TextKey::AddService))
-                        .id("studio-add-service-hint")
-                        .text_size(px(TEXT_MICRO_PX))
-                        .text_color(tokens.text_muted),
-                ),
+                .child(add_service),
         )
-        .child(service_rows)
-        .child(presets);
-
+        .children(show_presets.then_some(presets))
+        .children((total == 0).then(|| {
+            super::settings::catalog_empty(
+                Icons::layers(16., tokens.text_muted),
+                match locale {
+                    Locale::ZhCn => "还没有 AI 服务",
+                    Locale::ZhTw => "還沒有 AI 服務",
+                    _ => "No AI services yet",
+                },
+                (!show_presets).then(|| {
+                    super::settings::catalog_form_button(
+                        "studio-add-service-empty",
+                        TextKey::AddService,
+                        false,
+                        locale,
+                        actions,
+                        tokens,
+                    )
+                    .into_any_element()
+                }),
+                tokens,
+            )
+        }))
+        .children((total != 0).then_some(service_rows));
     div()
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(14.))
         .w_full()
-        .child(default_card)
-        .child(services_card)
+        .child(services)
+        .children(active_profile.is_some().then_some(default_card))
 }
 
 /// Renders profile capabilities, ModelTuningConfig, ProviderTlsConfig, and VendorAccounts cards.
@@ -675,7 +683,125 @@ pub fn render_provider_advanced_and_accounts(
         .child(vendor_card)
 }
 
-/// Renders the dedicated `AI & Capabilities` tab (`SettingsTab::Ai`).
+type BehaviorAction<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
+
+fn behavior_menu<T: Copy + Eq + 'static>(
+    id: &'static str,
+    caption: &'static str,
+    current: T,
+    options: Vec<(T, SharedString)>,
+    action: Option<BehaviorAction<T>>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let value = options
+        .iter()
+        .find(|(value, _)| *value == current)
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| SharedString::from(caption));
+    Button::new(id)
+        .small()
+        .ghost()
+        .tab_stop(true)
+        .accessibility_label(SharedString::from(format!("{caption}: {value}")))
+        .h(px(32.))
+        .px(px(11.))
+        .rounded(px(PILL_RADIUS))
+        .bg(tokens.tile_deep)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .min_w(px(0.))
+                .gap(px(7.))
+                .child(div().overflow_hidden().text_ellipsis().child(value))
+                .child(Icons::chevron_down(11., tokens.text_muted)),
+        )
+        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
+            for (value, label) in &options {
+                let value = *value;
+                let action = action.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .checked(value == current)
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &action {
+                                cb(value, window, cx);
+                            }
+                        }),
+                );
+            }
+            menu
+        })
+}
+
+fn behavior_mode_control(
+    current: AgentMode,
+    options: Vec<(AgentMode, SharedString)>,
+    action: Option<BehaviorAction<AgentMode>>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let mut track = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .rounded(px(PILL_RADIUS))
+        .bg(tokens.tile_deep)
+        .p(px(1.));
+    for (mode, label) in options {
+        let select = action.clone();
+        track = track.child(
+            Button::new(SharedString::from(format!(
+                "studio-ai-default-mode-{mode:?}"
+            )))
+            .small()
+            .ghost()
+            .tab_stop(true)
+            .selected(mode == current)
+            .label(label)
+            .h(px(30.))
+            .px(px(12.))
+            .rounded(px(PILL_RADIUS))
+            .bg(if mode == current {
+                tokens.hover
+            } else {
+                tokens.tile_deep
+            })
+            .on_click(move |_, window, cx| {
+                if let Some(cb) = &select {
+                    cb(mode, window, cx);
+                }
+            }),
+        );
+    }
+    track
+}
+
+fn behavior_heading(
+    id: &'static str,
+    title: &'static str,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    Label::new(title)
+        .id(id)
+        .text_size(px(TEXT_UI_PX))
+        .text_color(tokens.text_primary)
+}
+
+fn behavior_section_labels(locale: Locale) -> (&'static str, &'static str, &'static str) {
+    match locale {
+        Locale::En => ("Session defaults", "Sessions", "Quench defaults"),
+        Locale::ZhCn => ("会话默认值", "会话", "Quench 默认项"),
+        Locale::ZhTw => ("工作階段預設值", "工作階段", "Quench 預設項目"),
+        Locale::Ja => ("セッションの既定値", "セッション", "Quench の既定値"),
+        Locale::Ko => ("세션 기본값", "세션", "Quench 기본값"),
+        Locale::De => ("Sitzungsstandards", "Sitzungen", "Quench-Standards"),
+        Locale::Es => ("Valores de sesión", "Sesiones", "Valores de Quench"),
+        Locale::Fr => ("Paramètres de session", "Sessions", "Paramètres de Quench"),
+        Locale::PtBr => ("Padrões de sessão", "Sessões", "Padrões do Quench"),
+    }
+}
+
+/// Renders the Behavior destination without changing agent execution semantics.
 pub fn render_ai_tab(
     locale: Locale,
     settings: &AppSettings,
@@ -683,157 +809,163 @@ pub fn render_ai_tab(
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    // 1. Default Agent Mode + Thinking Level
-    let mut mode_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
-    for (mode, key) in [
+    use super::settings::settings_row;
+    use quench_core::PermissionMode;
+
+    let (session_defaults, sessions, quench_defaults) = behavior_section_labels(locale);
+    let mode_label = t(locale, TextKey::DefaultAgentModeLabel);
+    let permission_label = t(locale, TextKey::PermissionLabel);
+    let archive_label = t(locale, TextKey::SessionAutoArchiveLabel);
+    let default_thinking_label = t(locale, TextKey::DefaultThinkingLabel);
+
+    let modes = [
         (AgentMode::Agent, TextKey::ModeAgent),
         (AgentMode::Plan, TextKey::ModePlan),
         (AgentMode::Goal, TextKey::ModeGoal),
-    ] {
-        let a = actions.clone();
-        mode_chips = mode_chips.child(tool_choice_chip(
-            SharedString::from(format!("studio-ai-mode-{mode:?}")),
-            SharedString::from(t(locale, key)),
-            settings.agent_mode == mode,
-            tokens,
-            move |window, cx| {
-                if let Some(cb) = &a.set_default_agent_mode {
-                    cb(mode, window, cx);
-                }
-            },
-        ));
-    }
-
-    let mut think_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
-    for (level, key) in [
+    ]
+    .map(|(mode, key)| (mode, SharedString::from(t(locale, key))))
+    .to_vec();
+    let permissions = [
+        (PermissionMode::Ask, TextKey::PermAsk),
+        (PermissionMode::AcceptEdits, TextKey::PermAcceptEdits),
+        (PermissionMode::Auto, TextKey::PermAuto),
+    ]
+    .map(|(mode, key)| (mode, SharedString::from(t(locale, key))))
+    .to_vec();
+    let thinking = [
         (ThinkingLevel::Off, TextKey::ThinkingOff),
         (ThinkingLevel::Low, TextKey::ThinkingLow),
         (ThinkingLevel::Medium, TextKey::ThinkingMedium),
         (ThinkingLevel::High, TextKey::ThinkingHigh),
-    ] {
-        let a = actions.clone();
-        think_chips = think_chips.child(tool_choice_chip(
-            SharedString::from(format!("studio-ai-think-{level:?}")),
-            SharedString::from(t(locale, key)),
-            settings.thinking_level == level,
-            tokens,
-            move |window, cx| {
-                if let Some(cb) = &a.set_default_thinking_level {
-                    cb(level, window, cx);
-                }
-            },
-        ));
-    }
+    ]
+    .map(|(level, key)| (level, SharedString::from(t(locale, key))))
+    .to_vec();
+    // A saved 90-day value stays readable until explicitly changed.
+    let archive = [None, Some(7), Some(14), Some(30)]
+        .into_iter()
+        .chain((settings.session_auto_archive_days == Some(90)).then_some(Some(90)))
+        .map(|days| {
+            let label = days.map_or_else(
+                || t(locale, TextKey::ThinkingOff).to_owned(),
+                |days| match locale {
+                    Locale::ZhCn | Locale::ZhTw => format!("{days} 天"),
+                    _ => format!("{days}d"),
+                },
+            );
+            (days, SharedString::from(label))
+        })
+        .collect();
 
-    let mut permission_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
-    for (mode, key) in [
-        (quench_core::PermissionMode::Ask, TextKey::PermAsk),
-        (
-            quench_core::PermissionMode::AcceptEdits,
-            TextKey::PermAcceptEdits,
-        ),
-        (quench_core::PermissionMode::Auto, TextKey::PermAuto),
-    ] {
-        let a = actions.clone();
-        permission_chips = permission_chips.child(tool_choice_chip(
-            SharedString::from(format!("studio-ai-permission-{mode:?}")),
-            SharedString::from(t(locale, key)),
-            settings.permission_mode == mode,
-            tokens,
-            move |window, cx| {
-                if let Some(cb) = &a.set_default_permission_mode {
-                    cb(mode, window, cx);
-                }
-            },
-        ));
-    }
-
-    let mut archive_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
-    for days in [None, Some(7), Some(30), Some(90)] {
-        let a = actions.clone();
-        let label = days.map_or_else(
-            || t(locale, TextKey::ThinkingOff).to_owned(),
-            |days| match locale {
-                Locale::ZhCn | Locale::ZhTw => format!("{days} 天"),
-                _ => format!("{days}d"),
-            },
-        );
-        archive_chips = archive_chips.child(tool_choice_chip(
-            SharedString::from(format!("studio-ai-archive-{days:?}")),
-            SharedString::from(label),
-            settings.session_auto_archive_days == days,
-            tokens,
-            move |window, cx| {
-                if let Some(cb) = &a.set_session_archive_days {
-                    cb(days, window, cx);
-                }
-            },
-        ));
-    }
-
-    let defaults_card = actions
-        .focus
-        .mark(
-            settings_card(tokens),
-            &[
-                TextKey::DefaultAgentModeLabel,
-                TextKey::PermissionLabel,
-                TextKey::SessionAutoArchiveLabel,
-            ],
-            tokens,
-        )
-        .child(
-            Label::new(t(locale, TextKey::AiAgentDefaultsTitle))
-                .id("studio-ai-defaults-heading")
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    Label::new(t(locale, TextKey::DefaultAgentModeLabel))
-                        .id("studio-ai-mode-lbl")
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_secondary),
-                )
-                .child(mode_chips),
-        )
-        .child(super::settings::settings_row(
-            t(locale, TextKey::PermissionLabel),
-            Some(SharedString::from(t(
-                locale,
-                TextKey::AgentDefaultPermissionHelp,
-            ))),
-            permission_chips,
+    let defaults_card = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(behavior_heading(
+            "studio-ai-defaults-heading",
+            session_defaults,
             tokens,
         ))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    Label::new(t(locale, TextKey::DefaultThinkingLabel))
-                        .id("studio-ai-think-lbl")
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_secondary),
-                )
-                .child(think_chips),
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_secondary)
+                .pb(px(6.))
+                .child(match locale {
+                    Locale::ZhCn => "每个新对话的起始设置。",
+                    Locale::ZhTw => "每個新對話的起始設定。",
+                    _ => "Starting settings for each new conversation.",
+                }),
         )
-        .child(super::settings::settings_row(
-            t(locale, TextKey::SessionAutoArchiveLabel),
-            Some(SharedString::from(t(
-                locale,
-                TextKey::SessionAutoArchiveHelp,
-            ))),
-            archive_chips,
+        .child(actions.focus.mark(
+            settings_row(
+                mode_label,
+                None,
+                behavior_mode_control(
+                    settings.agent_mode,
+                    modes,
+                    actions.set_default_agent_mode.clone(),
+                    tokens,
+                ),
+                tokens,
+            ),
+            &[TextKey::DefaultAgentModeLabel],
+            tokens,
+        ))
+        .child(actions.focus.mark(
+            settings_row(
+                permission_label,
+                Some(SharedString::from(t(
+                    locale,
+                    TextKey::AgentDefaultPermissionHelp,
+                ))),
+                behavior_menu(
+                    "studio-ai-default-permission",
+                    permission_label,
+                    settings.permission_mode,
+                    permissions,
+                    actions.set_default_permission_mode.clone(),
+                    tokens,
+                ),
+                tokens,
+            ),
+            &[TextKey::PermissionLabel],
+            tokens,
+        ));
+
+    let sessions_card = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(behavior_heading(
+            "studio-ai-sessions-heading",
+            sessions,
+            tokens,
+        ))
+        .child(actions.focus.mark(
+            settings_row(
+                archive_label,
+                Some(SharedString::from(t(
+                    locale,
+                    TextKey::SessionAutoArchiveHelp,
+                ))),
+                behavior_menu(
+                    "studio-ai-auto-archive",
+                    archive_label,
+                    settings.session_auto_archive_days,
+                    archive,
+                    actions.set_session_archive_days.clone(),
+                    tokens,
+                ),
+                tokens,
+            ),
+            &[TextKey::SessionAutoArchiveLabel],
+            tokens,
+        ));
+
+    let quench_settings_card = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(behavior_heading(
+            "studio-ai-quench-heading",
+            quench_defaults,
+            tokens,
+        ))
+        .child(actions.focus.mark(
+            settings_row(
+                default_thinking_label,
+                None,
+                behavior_menu(
+                    "studio-ai-default-reasoning",
+                    default_thinking_label,
+                    settings.thinking_level,
+                    thinking,
+                    actions.set_default_thinking_level.clone(),
+                    tokens,
+                ),
+                tokens,
+            ),
+            &[TextKey::DefaultThinkingLabel],
             tokens,
         ));
 
@@ -1015,6 +1147,8 @@ pub fn render_ai_tab(
         .gap(px(14.0))
         .w_full()
         .child(defaults_card)
+        .child(sessions_card)
+        .child(quench_settings_card)
         .child(web_search_card)
         .child(tool_budget_card)
         .child(image_gen_card)

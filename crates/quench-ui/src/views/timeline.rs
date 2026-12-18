@@ -6,8 +6,8 @@
 //!   `Copied` toggle;
 //! - Tool calls render as compact 28px single-line step rows spaced 2px apart with a subtle left
 //!   guide line (`Read`, `Edit`, `Write`, `Search`, `Run`), optional `Open in Editor`, duration,
-//!   expandable scrollable details, and an embedded 12-line live mini-terminal while `run_command`
-//!   is running;
+//!   expandable scrollable details with streamed and final results while `run_command`
+//!   is open;
 //! - Compaction checkpoints render as centered hairline dividers;
 //! - Smart sticky bottom preserves user scroll position and surfaces `↓ Scroll to bottom`.
 
@@ -15,7 +15,7 @@ use crate::bridge::TurnAction;
 use gpui_kit::AnimationExt as _;
 use gpui_kit::StyledImage as _;
 use gpui_kit::prelude::FluentBuilder as _;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -33,16 +33,15 @@ use gpui_kit::{
 use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
 use crate::state::{
-    FileTouchKind, ItemId, LiveActivity, LiveActivityKind, NoticeLevel, THINKING_PREVIEW_CHARS,
-    TimelineBlock, TimelineItem, TimelineItems, ToolCardStatus, is_final_answer,
-    is_intermediate_assistant, single_line_preview, subagent_workers, tail_lines,
-    turn_modified_files,
+    FileTouchKind, LiveActivity, LiveActivityKind, NoticeLevel, ProcessDisclosure, TimelineBlock,
+    TimelineItem, TimelineItems, ToolCardStatus, TurnOutcome, TurnPresentation, is_final_answer,
+    is_intermediate_assistant, subagent_workers, thinking_excerpt, turn_modified_files,
 };
 use crate::theme::{
-    ASSISTANT_LINE_HEIGHT_REMS, CARD_RADIUS, CONTENT_PX, FontScale, ITEM_RADIUS, MESSAGE_GAP,
-    MONO_LINE_HEIGHT_REMS, PILL_RADIUS, STEP_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX,
-    TOOL_CONSOLE_MAX_HEIGHT, TOOL_DRAWER_MAX_HEIGHT, TOOL_ROW_HEIGHT, TOOL_STACK_GAP, ThemeTokens,
-    USER_BUBBLE_RADIUS, text_view_style,
+    ASSISTANT_LINE_HEIGHT_REMS, AppearanceTypography, CARD_RADIUS, CONTENT_PX, FontScale,
+    ITEM_RADIUS, MESSAGE_GAP, MONO_LINE_HEIGHT_REMS, PILL_RADIUS, STEP_RADIUS, TEXT_BODY_PX,
+    TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, TOOL_CONSOLE_MAX_HEIGHT, TOOL_DRAWER_MAX_HEIGHT,
+    TOOL_ROW_HEIGHT, TOOL_STACK_GAP, ThemeTokens, USER_BUBBLE_RADIUS, text_view_style,
 };
 use crate::views::status_color;
 
@@ -249,9 +248,10 @@ pub fn card_header_text(
 
 type TurnFn = std::rc::Rc<dyn Fn(usize, TurnAction, &mut App)>;
 type ToggleFn = std::rc::Rc<dyn Fn(usize, &mut Window, &mut App)>;
-type ToggleGroupFn = std::rc::Rc<dyn Fn(ItemId, bool, bool, &mut Window, &mut App)>;
+type ToggleGroupFn = std::rc::Rc<dyn Fn(ProcessDisclosure, bool, &mut App)>;
 type CopyFn = std::rc::Rc<dyn Fn(String, &mut App)>;
 type OpenFn = std::rc::Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
+type OpenLinkFn = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
 type CodeCopyFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 type CodePreviewFn = Arc<dyn Fn(String, String, &mut Window, &mut App) + Send + Sync>;
 type InspectSubagentFn = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
@@ -260,7 +260,9 @@ struct TimelineRenderCtx<'a> {
     locale: Locale,
     model_name: &'a str,
     font_scale: FontScale,
-    reply_font_scale: FontScale,
+    typography: AppearanceTypography,
+    reply_font_family: Option<&'a str>,
+    code_font_family: Option<&'a str>,
     show_thinking: bool,
     turn_action: &'a TurnFn,
     open_image: &'a CopyFn,
@@ -274,22 +276,44 @@ struct TimelineRenderCtx<'a> {
     on_inspect_subagent: &'a InspectSubagentFn,
     copied_code_key: Option<&'a str>,
     snapshot: &'a [TimelineItem],
-    context_ratio: f32,
-    expanded_groups: &'a HashSet<ItemId>,
-    collapsed_groups: &'a HashSet<ItemId>,
+    context_readout: Option<(f32, bool)>,
+    disclosures: &'a HashMap<ProcessDisclosure, bool>,
+    reveal: Option<usize>,
+    auto_collapse_thinking: bool,
+    command_first: bool,
+    open_embedded_link: Option<&'a OpenLinkFn>,
+    process_running: bool,
+    embedded_assistant: bool,
+    content_width: f32,
     tokens: &'a ThemeTokens,
     gpui_theme: &'a Theme,
 }
 
 impl TimelineRenderCtx<'_> {
-    fn is_group_expanded(&self, first_id: ItemId, any_running: bool, any_failed: bool) -> bool {
-        if self.expanded_groups.contains(&first_id) {
-            return true;
-        }
-        if self.collapsed_groups.contains(&first_id) {
-            return false;
-        }
-        any_running || any_failed
+    fn disclosure_open(&self, key: ProcessDisclosure, automatic: bool) -> bool {
+        self.disclosures.get(&key).copied().unwrap_or(automatic)
+    }
+
+    fn route_message_links(&self, view: TextView) -> TextView {
+        let Some(open) = self.open_embedded_link.cloned() else {
+            return view;
+        };
+        view.link(|link, _| {
+            quench_core::browser::explicit_web_link(&link.url).map(|_| link.clone())
+        })
+        .on_link_click(move |url, event, window, cx| {
+            let activated = match event {
+                gpui_kit::ClickEvent::Mouse(click) => matches!(
+                    click.up.button,
+                    gpui_kit::MouseButton::Left | gpui_kit::MouseButton::Middle
+                ),
+                gpui_kit::ClickEvent::Keyboard(_) => true,
+                gpui_kit::ClickEvent::Touch(click) => !click.long_press,
+            };
+            if activated && let Some(url) = quench_core::browser::explicit_web_link(url) {
+                open(url, window, cx);
+            }
+        })
     }
 }
 
@@ -299,21 +323,30 @@ pub fn render(
     locale: Locale,
     model_name: String,
     font_scale: FontScale,
-    reply_font_scale: FontScale,
+    typography: AppearanceTypography,
+    reply_font_family: Option<String>,
+    code_font_family: Option<String>,
     show_thinking: bool,
     snapshot: TimelineItems,
     highlighted: Option<usize>,
     state: Entity<MessageScrollerState>,
     copied_code_key: Option<String>,
-    expanded_groups: HashSet<ItemId>,
-    collapsed_groups: HashSet<ItemId>,
+    disclosures: HashMap<ProcessDisclosure, bool>,
+    reveal: Option<usize>,
+    auto_collapse_thinking: bool,
+    command_first: bool,
+    embed_transcript_links: bool,
+    open_embedded_link: impl Fn(String, &mut Window, &mut App) + Send + Sync + 'static,
+    turn_presentation: Arc<HashMap<quench_core::TurnId, TurnPresentation>>,
+    turn_elapsed_ms: Option<u128>,
+    width: f32,
     busy: bool,
-    context_ratio: f32,
+    context_readout: Option<(f32, bool)>,
     live: Option<LiveActivity>,
     on_image: impl Fn(String, &mut App) + 'static,
     on_turn: impl Fn(usize, TurnAction, &mut App) + 'static,
     on_toggle: impl Fn(usize, &mut Window, &mut App) + 'static,
-    on_toggle_group: impl Fn(ItemId, bool, bool, &mut Window, &mut App) + 'static,
+    on_toggle_group: impl Fn(ProcessDisclosure, bool, &mut App) + 'static,
     on_copy: impl Fn(String, &mut App) + 'static,
     on_code_copied: impl Fn(String, &mut App) + Send + Sync + 'static,
     on_preview_code: impl Fn(String, String, &mut Window, &mut App) + Send + Sync + 'static,
@@ -323,9 +356,27 @@ pub fn render(
     gpui_theme: &Theme,
 ) -> impl IntoElement {
     let open_image: CopyFn = std::rc::Rc::new(on_image);
+    let open_embedded_link =
+        embed_transcript_links.then(|| Arc::new(open_embedded_link) as OpenLinkFn);
     let blocks = snapshot.blocks();
     let block_count = blocks.len();
     let live_block = live.as_ref().map(|_| block_count);
+    // The current user message bounds a live turn. An earlier crashed turn must
+    // not light up while the next user request waits for its first model delta.
+    let live_turn = snapshot
+        .blocks()
+        .iter()
+        .rev()
+        .find_map(|block| match block {
+            TimelineBlock::AssistantTurn { turn_id, .. } => Some(Some(*turn_id)),
+            TimelineBlock::Single(i)
+                if matches!(snapshot.get(*i), Some(TimelineItem::UserMessage { .. })) =>
+            {
+                Some(None)
+            }
+            _ => None,
+        })
+        .flatten();
     let turn_action: TurnFn = std::rc::Rc::new(on_turn);
     let turns = turn_positions(&snapshot, blocks);
     let nav = turn_rail(&turns, &snapshot, state.clone(), tokens);
@@ -359,7 +410,9 @@ pub fn render(
                         locale,
                         model_name: &model_name,
                         font_scale,
-                        reply_font_scale,
+                        typography,
+                        reply_font_family: reply_font_family.as_deref(),
+                        code_font_family: code_font_family.as_deref(),
                         show_thinking,
                         toggle: &toggle,
                         toggle_group: &toggle_group,
@@ -370,9 +423,15 @@ pub fn render(
                         on_inspect_subagent: &inspect_subagent,
                         copied_code_key: copied_code_key.as_deref(),
                         snapshot: &snapshot,
-                        context_ratio,
-                        expanded_groups: &expanded_groups,
-                        collapsed_groups: &collapsed_groups,
+                        context_readout,
+                        disclosures: &disclosures,
+                        reveal,
+                        auto_collapse_thinking,
+                        command_first,
+                        open_embedded_link: open_embedded_link.as_ref(),
+                        process_running: false,
+                        embedded_assistant: false,
+                        content_width: width.min(tokens.reading_width) - 2.0 * CONTENT_PX,
                         tokens: &tokens,
                         gpui_theme: &gpui_theme,
                     };
@@ -391,7 +450,9 @@ pub fn render(
                     locale,
                     model_name: &model_name,
                     font_scale,
-                    reply_font_scale,
+                    typography,
+                    reply_font_family: reply_font_family.as_deref(),
+                    code_font_family: code_font_family.as_deref(),
                     show_thinking,
                     toggle: &toggle,
                     toggle_group: &toggle_group,
@@ -401,12 +462,18 @@ pub fn render(
                     on_preview_code: &preview_code,
                     on_inspect_subagent: &inspect_subagent,
                     copied_code_key: copied_code_key.as_deref(),
-                    expanded_groups: &expanded_groups,
-                    collapsed_groups: &collapsed_groups,
+                    disclosures: &disclosures,
+                    reveal,
+                    auto_collapse_thinking,
+                    command_first,
+                    open_embedded_link: open_embedded_link.as_ref(),
+                    process_running: false,
+                    embedded_assistant: false,
+                    content_width: width.min(tokens.reading_width) - 2.0 * CONTENT_PX,
                     tokens: &tokens,
                     gpui_theme: &gpui_theme,
                     snapshot: &snapshot,
-                    context_ratio,
+                    context_readout,
                 };
                 let row = match block {
                     TimelineBlock::Single(item_idx) => {
@@ -415,8 +482,19 @@ pub fn render(
                         };
                         render_item(item, *item_idx, &ctx, window, cx)
                     }
-                    TimelineBlock::ActivityGroup { indices, first_id } => {
-                        render_activity_group(&snapshot, indices, *first_id, block_idx, &ctx)
+                    TimelineBlock::AssistantTurn { indices, turn_id } => {
+                        let known = turn_presentation.get(turn_id).copied().unwrap_or_default();
+                        let active = busy && live_turn == Some(*turn_id) && known.outcome.is_none();
+                        render_assistant_turn(
+                            indices.clone(),
+                            *turn_id,
+                            known,
+                            active,
+                            turn_elapsed_ms,
+                            ctx,
+                            window,
+                            cx,
+                        )
                     }
                 };
                 if highlighted == Some(block_idx) {
@@ -551,168 +629,581 @@ fn turn_button(
     )
 }
 
-/// Renders one or more consecutive tool calls as a tight PI-Desktop `ProcessActivityGroup`,
-/// plus a compact `TurnChangesCard` when files were modified.
-fn render_activity_group(
-    snapshot: &[TimelineItem],
-    indices: &[usize],
-    first_id: ItemId,
-    block_idx: usize,
-    ctx: &TimelineRenderCtx<'_>,
+#[allow(clippy::too_many_arguments)]
+fn render_assistant_turn(
+    indices: std::ops::Range<usize>,
+    turn_id: quench_core::TurnId,
+    known: TurnPresentation,
+    active: bool,
+    elapsed: Option<u128>,
+    mut ctx: TimelineRenderCtx<'_>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> gpui_kit::AnyElement {
-    let locale = ctx.locale;
-    let tokens = ctx.tokens;
-    let count = indices.len();
-    let mut any_running = false;
-    let mut any_failed = false;
-    let mut total_ms: u128 = 0;
-    let mut has_duration = false;
-    let mut preview_parts: Vec<String> = Vec::new();
-
-    for &idx in indices {
-        if let Some(TimelineItem::ToolCallCard {
-            tool_name,
-            summary,
-            status,
-            duration_ms,
-            ..
-        }) = snapshot.get(idx)
-        {
-            if matches!(
-                status,
-                ToolCardStatus::Running | ToolCardStatus::PendingApproval
-            ) {
-                any_running = true;
-            }
-            if *status == ToolCardStatus::Failed {
-                any_failed = true;
-            }
-            if let Some(ms) = duration_ms {
-                total_ms = total_ms.saturating_add(*ms);
-                has_duration = true;
-            }
-            if preview_parts.len() < 3 {
-                preview_parts.push(tool_verb_summary(locale, tool_name, summary));
-            }
-        }
-    }
-
-    let mut stack = div().flex().flex_col().gap(px(4.0)).w_full();
-
-    if count == 1 {
-        let item_idx = indices[0];
-        if let Some(item) = snapshot.get(item_idx) {
-            stack = stack.child(render_tool_step(item, item_idx, ctx));
-        }
-    } else {
-        let open = ctx.is_group_expanded(first_id, any_running, any_failed);
-        let toggle_group = ctx.toggle_group.clone();
-        let hover_bg = tokens.tile_hover;
-        let header_icon = if any_running {
-            Icons::clock(13.0, tokens.status_running)
-        } else if any_failed {
-            Icons::alert(13.0, tokens.status_error)
-        } else {
-            Icons::sparkles(13.0, tokens.text_secondary)
-        };
-        let header_summary = i18n::fmt_activity_group_summary(locale, count, any_running);
-        let preview_line = preview_parts.join(" · ");
-        let total_dur = if has_duration && !any_running {
-            format_duration(Some(total_ms))
-        } else {
-            String::new()
-        };
-
-        let header = div()
-            .id(SharedString::from(format!("activity-group-{first_id}")))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .w_full()
-            .h(px(30.0))
-            .px(px(10.0))
-            .rounded(px(ITEM_RADIUS))
-            .bg(tokens.tile)
-            .hover(move |s| s.bg(hover_bg))
-            .cursor_pointer()
-            .on_click(move |_, window, cx| {
-                toggle_group(first_id, any_running, any_failed, window, cx)
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(7.0))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .child(header_icon)
-                    .child(
-                        Label::new(SharedString::from(header_summary))
-                            .id(SharedString::from(format!("activity-summary-{first_id}")))
-                            .whitespace_nowrap()
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_primary),
-                    )
-                    .children((!open && !preview_line.is_empty()).then(|| {
-                        div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                            Label::new(SharedString::from(format!("· {preview_line}")))
-                                .id(SharedString::from(format!("activity-preview-{first_id}")))
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(tokens.text_muted),
-                        )
-                    })),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .children((!total_dur.is_empty()).then(|| {
-                        Label::new(SharedString::from(total_dur))
-                            .id(SharedString::from(format!("activity-dur-{first_id}")))
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.text_muted)
-                    }))
-                    .child(caret(open, tokens.text_muted)),
-            );
-
-        stack = stack.child(header);
-
-        if open {
-            let mut body = div()
-                .flex()
-                .flex_col()
-                .gap(px(TOOL_STACK_GAP))
-                .w_full()
-                .ml(px(10.0))
-                .pl(px(12.0))
-                .py(px(2.0))
-                .border_l_1()
-                .border_color(tokens.border_subtle);
-            for &idx in indices {
-                if let Some(item) = snapshot.get(idx) {
-                    body = body.child(render_tool_step(item, idx, ctx));
+    let first = indices.start;
+    let reveal_turn = ctx.reveal.is_some_and(|row| indices.contains(&row));
+    let tail = indices.end.saturating_sub(1);
+    let final_index = matches!(ctx.snapshot.get(tail),
+        Some(TimelineItem::AssistantMessage { text, .. }) if !text.trim().is_empty()
+    )
+    .then_some(tail);
+    let thinking_now = active
+        && matches!(ctx.snapshot.get(tail),
+            Some(TimelineItem::AssistantMessage { text, reasoning, streaming: true, .. })
+                if text.trim().is_empty() && !reasoning.trim().is_empty()
+        );
+    let mut parts: Vec<Vec<ProcessPart>> = Vec::new();
+    let mut batch: Vec<ProcessPart> = Vec::new();
+    let mut count = 0;
+    let mut pending = false;
+    let mut approval = false;
+    for i in indices {
+        match &ctx.snapshot[i] {
+            TimelineItem::AssistantMessage {
+                text, reasoning, ..
+            } => {
+                if !reasoning.trim().is_empty() && (ctx.show_thinking || thinking_now && i == tail)
+                {
+                    if batch.first().is_some_and(|p| p.is_delegation(ctx.snapshot)) {
+                        parts.push(std::mem::take(&mut batch));
+                    }
+                    batch.push(ProcessPart::Thinking(i));
+                }
+                if Some(i) != final_index && !text.trim().is_empty() {
+                    if !batch.is_empty() {
+                        parts.push(std::mem::take(&mut batch));
+                    }
+                    parts.push(vec![ProcessPart::Narration(i)]);
                 }
             }
-            stack = stack.child(body.with_animation(
-                "activity-in",
-                crate::motion::surface_in(),
-                |el, p| el.opacity(p),
-            ));
+            TimelineItem::ToolCallCard {
+                tool_name, status, ..
+            } => {
+                append_process_tool(
+                    &mut parts,
+                    &mut batch,
+                    ctx.snapshot,
+                    i,
+                    tool_name,
+                    ctx.command_first,
+                );
+                count += 1;
+                pending |= status.is_pending();
+                approval |= *status == ToolCardStatus::PendingApproval;
+            }
+            _ => {}
+        }
+    }
+    if !batch.is_empty() {
+        parts.push(batch);
+    }
+
+    let mut stack = div().w_full().flex().flex_col().gap(px(6.0));
+    ctx.embedded_assistant = true;
+    ctx.process_running = active;
+    if !parts.is_empty() {
+        let key = ProcessDisclosure::Turn(turn_id);
+        let open = reveal_turn || ctx.disclosure_open(key, active);
+        let (label, color) = match known.outcome {
+            Some(TurnOutcome::Failed) => (ProcessLabel::Failed, ctx.tokens.status_error),
+            Some(TurnOutcome::Stopped) => (ProcessLabel::Stopped, ctx.tokens.text_muted),
+            _ if active && approval => (ProcessLabel::Approval, ctx.tokens.status_approval),
+            _ if thinking_now => (ProcessLabel::Thinking, ctx.tokens.status_running),
+            _ if active => (ProcessLabel::Running, ctx.tokens.status_running),
+            _ if pending || (known.outcome.is_none() && final_index.is_none()) => {
+                (ProcessLabel::Unsettled, ctx.tokens.status_approval)
+            }
+            _ => (ProcessLabel::Completed, ctx.tokens.text_secondary),
+        };
+        let duration = format_duration(if active { elapsed } else { known.elapsed_ms });
+        let mut title = label.text(ctx.locale).to_string();
+        if count > 0 {
+            title.push_str(" · ");
+            title.push_str(&process_tool_count(ctx.locale, count));
+        }
+        if !duration.is_empty() {
+            title.push_str(" · ");
+            title.push_str(&duration);
+        }
+        stack = stack.child(process_header(
+            ctx.tokens,
+            format!("turn-process-{turn_id}"),
+            title,
+            color,
+            open,
+            key,
+            ctx.toggle_group.clone(),
+        ));
+        if open {
+            let mut body = process_indented(ctx.tokens);
+            for part in parts {
+                if let [ProcessPart::Narration(i)] = part.as_slice() {
+                    body = body.child(render_item(&ctx.snapshot[*i], *i, &ctx, window, cx));
+                } else {
+                    let owns_tail = active
+                        && part.last().is_some_and(|p| p.index() == tail)
+                        && final_index.is_none();
+                    body = body.child(render_activity_group(
+                        &part,
+                        owns_tail,
+                        thinking_now.then_some(tail),
+                        &ctx,
+                        window,
+                    ));
+                }
+            }
+            stack = stack.child(body);
+        }
+    }
+    if let Some(i) = final_index {
+        stack = stack.child(render_item(&ctx.snapshot[i], i, &ctx, window, cx));
+    }
+    centered_row(ctx.tokens, first, px(5.0), px(5.0), stack).into_any_element()
+}
+
+#[derive(Clone, Copy)]
+enum ProcessPart {
+    Thinking(usize),
+    Tool(usize),
+    Narration(usize),
+}
+
+fn append_process_tool(
+    parts: &mut Vec<Vec<ProcessPart>>,
+    batch: &mut Vec<ProcessPart>,
+    items: &[TimelineItem],
+    index: usize,
+    name: &str,
+    command_first: bool,
+) {
+    // Match the recorded built-in operation exactly; similarly named MCP tools are ordinary activity.
+    let standalone = command_first && name == "run_command";
+    let delegation = crate::state::is_subagent_tool(name);
+    if !batch.is_empty() && (standalone || batch[0].is_delegation(items) != delegation) {
+        parts.push(std::mem::take(batch));
+    }
+    if standalone {
+        parts.push(vec![ProcessPart::Tool(index)]);
+    } else {
+        batch.push(ProcessPart::Tool(index));
+    }
+}
+
+impl ProcessPart {
+    fn index(self) -> usize {
+        match self {
+            Self::Thinking(i) | Self::Tool(i) | Self::Narration(i) => i,
         }
     }
 
+    fn is_delegation(self, items: &[TimelineItem]) -> bool {
+        matches!(self, Self::Tool(i) if matches!(&items[i],
+            TimelineItem::ToolCallCard { tool_name, .. } if crate::state::is_subagent_tool(tool_name)))
+    }
+}
+
+fn process_indented(tokens: &ThemeTokens) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(TOOL_STACK_GAP))
+        .w_full()
+        .pl(px(11.0))
+        .ml(px(8.0))
+        .border_l_1()
+        .border_color(tokens.border_subtle)
+}
+
+fn process_header(
+    tokens: &ThemeTokens,
+    id: String,
+    title: String,
+    color: gpui_kit::Hsla,
+    open: bool,
+    key: ProcessDisclosure,
+    toggle: ToggleGroupFn,
+) -> impl IntoElement {
+    Button::new(SharedString::from(id))
+        .ghost()
+        .small()
+        .icon(if open {
+            Icons::chevron_down(13.0, color)
+        } else {
+            Icons::chevron_right(13.0, color)
+        })
+        .label(SharedString::from(title))
+        .toggled(open)
+        .text_color(color)
+        .bg(tokens.tile.opacity(0.42))
+        .on_click(move |_, _, cx| toggle(key, !open, cx))
+}
+
+enum ProcessLabel {
+    Thinking,
+    Approval,
+    Running,
+    Failed,
+    Completed,
+    Stopped,
+    Unsettled,
+    Denied,
+}
+
+impl ProcessLabel {
+    fn text(self, locale: Locale) -> &'static str {
+        use ProcessLabel::*;
+        let labels = match self {
+            Thinking => return i18n::t(locale, TextKey::ThinkingDoneLabel),
+            Approval => return i18n::t(locale, TextKey::StateAwaitingApproval),
+            Running => return i18n::t(locale, TextKey::StatusRunning),
+            Failed => return i18n::t(locale, TextKey::StatusError),
+            Completed => [
+                "Completed",
+                "已完成",
+                "已完成",
+                "完了",
+                "완료됨",
+                "Abgeschlossen",
+                "Completado",
+                "Terminé",
+                "Concluído",
+            ],
+            Stopped => [
+                "Stopped",
+                "已停止",
+                "已停止",
+                "停止",
+                "중지됨",
+                "Angehalten",
+                "Detenido",
+                "Arrêté",
+                "Interrompido",
+            ],
+            Unsettled => [
+                "Outcome unknown",
+                "结果未知",
+                "結果未知",
+                "結果不明",
+                "결과 알 수 없음",
+                "Ergebnis unbekannt",
+                "Resultado desconocido",
+                "Résultat inconnu",
+                "Resultado desconhecido",
+            ],
+            Denied => [
+                "Denied",
+                "已拒绝",
+                "已拒絕",
+                "拒否",
+                "거부됨",
+                "Abgelehnt",
+                "Denegado",
+                "Refusé",
+                "Negado",
+            ],
+        };
+        labels[locale as usize]
+    }
+}
+
+fn process_tool_count(locale: Locale, count: usize) -> String {
+    let label = match locale {
+        Locale::En if count == 1 => "tool call",
+        Locale::En => "tool calls",
+        Locale::ZhCn => "次工具调用",
+        Locale::ZhTw => "次工具呼叫",
+        Locale::Ja => "件のツール呼び出し",
+        Locale::Ko => "회의 도구 호출",
+        Locale::De => "Werkzeugaufrufe",
+        Locale::Es => "llamadas de herramienta",
+        Locale::Fr => "appels d’outils",
+        Locale::PtBr => "chamadas de ferramenta",
+    };
+    format!("{count} {label}")
+}
+
+fn tool_state_label(locale: Locale, status: ToolCardStatus) -> &'static str {
+    match status {
+        ToolCardStatus::PendingApproval => ProcessLabel::Approval,
+        ToolCardStatus::Running => ProcessLabel::Running,
+        ToolCardStatus::Succeeded => ProcessLabel::Completed,
+        ToolCardStatus::Failed => ProcessLabel::Failed,
+        ToolCardStatus::Rejected => ProcessLabel::Denied,
+        ToolCardStatus::Cancelled => ProcessLabel::Stopped,
+    }
+    .text(locale)
+}
+
+fn command_exit_code(tool_name: &str, output: &str) -> Option<i64> {
+    if tool_name != "run_command" {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(output) {
+        return value.get("exit_code")?.as_i64();
+    }
+    output
+        .trim_end()
+        .lines()
+        .next_back()?
+        .trim()
+        .strip_prefix("[exit status: ")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
+}
+
+fn fit_excerpt(text: &str, mut fits: impl FnMut(&str) -> bool) -> String {
+    let candidate = thinking_excerpt(text, 320);
+    if fits(&candidate) {
+        return candidate;
+    }
+    let content = candidate.trim_start_matches('…');
+    let offsets: Vec<_> = content.char_indices().map(|(index, _)| index).collect();
+    if offsets.is_empty() || !fits("…") {
+        return String::new();
+    }
+    let mut lo = 0;
+    let mut hi = offsets.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(&format!("…{}", &content[offsets[mid]..])) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    offsets.get(lo).map_or_else(
+        || "…".to_owned(),
+        |offset| format!("…{}", &content[*offset..]),
+    )
+}
+
+fn render_thinking_row(
+    item: &TimelineItem,
+    index: usize,
+    active: bool,
+    ctx: &TimelineRenderCtx<'_>,
+    window: &Window,
+) -> gpui_kit::AnyElement {
+    let TimelineItem::AssistantMessage { id, reasoning, .. } = item else {
+        return div().into_any_element();
+    };
+    let id = *id;
+    let tokens = ctx.tokens;
+    let key = ProcessDisclosure::Thinking(id);
+    let open = ctx.show_thinking
+        && (ctx.reveal == Some(index)
+            || ctx.disclosure_open(key, active || !ctx.auto_collapse_thinking));
+    let color = if active {
+        tokens.status_running
+    } else {
+        tokens.text_secondary
+    };
+    let title = i18n::t(
+        ctx.locale,
+        if active {
+            TextKey::ThinkingActive
+        } else {
+            TextKey::ThinkingDoneLabel
+        },
+    );
+    let mut row = div().w_full().flex().flex_row().items_center().gap(px(7.0));
+    if ctx.show_thinking {
+        row = row.child(process_header(
+            tokens,
+            format!("thinking-header-{id}"),
+            title.to_string(),
+            color,
+            open,
+            key,
+            ctx.toggle_group.clone(),
+        ));
+    } else if active {
+        // "Show thinking" controls access to the body, not the live status prefix.
+        // Unlike PI's compact mode, keep this status text-only for Quench's existing hide preference.
+        row = row.child(Icons::sparkles(13.0, color)).child(
+            Label::new(title)
+                .id(SharedString::from(format!("thinking-status-{id}")))
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(color),
+        );
+    }
+    if ctx.show_thinking && !open {
+        let text_style = window.text_style();
+        let font = text_style.font();
+        let measure = |value: &str| -> f32 {
+            if value.is_empty() {
+                return 0.0;
+            }
+            let run = gpui_kit::TextRun {
+                len: value.len(),
+                font: font.clone(),
+                color: tokens.text_muted,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            f32::from(
+                window
+                    .text_system()
+                    .shape_line(
+                        SharedString::from(value.to_owned()),
+                        px(TEXT_SMALL_PX),
+                        &[run],
+                        None,
+                    )
+                    .width,
+            )
+        };
+        // Subtract both disclosure rails and the button chrome from the reading column.
+        let available = (ctx.content_width - 108.0 - measure(title)).max(0.0);
+        let excerpt = fit_excerpt(reasoning, |value| measure(value) <= available);
+        if !excerpt.is_empty() {
+            row = row.child(
+                Label::new(SharedString::from(excerpt))
+                    .id(SharedString::from(format!("thinking-excerpt-{id}")))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.text_muted)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis(),
+            );
+        }
+    }
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(row)
+        .children(open.then(|| {
+            process_indented(tokens)
+                .id(SharedString::from(format!("thinking-body-{id}")))
+                .max_h(px(240.0))
+                .overflow_y_scroll()
+                .child(
+                    TextView::markdown(
+                        ElementId::Name(format!("thinking-md-{id}").into()),
+                        clamp_for_display(reasoning, ctx.locale),
+                    )
+                    .style(text_view_style(tokens, ctx.gpui_theme))
+                    .selectable(true)
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.text_secondary),
+                )
+        }))
+        .into_any_element()
+}
+
+fn render_activity_group(
+    parts: &[ProcessPart],
+    owns_tail: bool,
+    active_thinking: Option<usize>,
+    ctx: &TimelineRenderCtx<'_>,
+    window: &Window,
+) -> gpui_kit::AnyElement {
+    let snapshot = ctx.snapshot;
+    let locale = ctx.locale;
+    let tokens = ctx.tokens;
+    let first_id = snapshot[parts[0].index()].id();
+    let indices: Vec<_> = parts
+        .iter()
+        .filter_map(|part| {
+            if let ProcessPart::Tool(i) = part {
+                Some(*i)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let any_running = ctx.process_running && indices.iter().any(|&i|
+        matches!(&snapshot[i], TimelineItem::ToolCallCard { status, .. } if status.is_pending()));
+    let mut stack = div().flex().flex_col().gap(px(4.0)).w_full();
+    let key = ProcessDisclosure::Activity(first_id);
+    let grouped = parts.len() > 1;
+    let open = !grouped
+        || ctx
+            .reveal
+            .is_some_and(|row| parts.iter().any(|p| p.index() == row))
+        || ctx.disclosure_open(key, owns_tail || any_running);
+    if grouped {
+        let mut buckets: Vec<(&'static str, usize)> = Vec::new();
+        for &i in &indices {
+            if let TimelineItem::ToolCallCard {
+                tool_name, summary, ..
+            } = &snapshot[i]
+            {
+                let (label, _) = tool_verb_and_target(locale, tool_name, summary);
+                if let Some((_, n)) = buckets.iter_mut().find(|(l, _)| *l == label) {
+                    *n += 1;
+                } else {
+                    buckets.push((label, 1));
+                }
+            }
+        }
+        let mut title = buckets
+            .iter()
+            .take(3)
+            .map(|(label, n)| format!("{label} ×{n}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if title.is_empty() {
+            title = ProcessLabel::Thinking.text(locale).to_string();
+        }
+        let thinking = parts.len() - indices.len();
+        if !indices.is_empty() && thinking > 0 {
+            title.push_str(&format!(
+                " · {} ×{}",
+                ProcessLabel::Thinking.text(locale),
+                thinking
+            ));
+        }
+        if !indices.is_empty() {
+            title.push_str(&format!(" · {}", process_tool_count(locale, indices.len())));
+        }
+        stack = stack.child(process_header(
+            tokens,
+            format!("activity-group-{first_id}"),
+            title,
+            if any_running {
+                tokens.status_running
+            } else {
+                tokens.text_secondary
+            },
+            open,
+            key,
+            ctx.toggle_group.clone(),
+        ));
+    }
+    if !open {
+        return stack.into_any_element();
+    }
+    let mut body = if grouped {
+        process_indented(tokens)
+    } else {
+        div().w_full().flex().flex_col().gap(px(TOOL_STACK_GAP))
+    };
+    for part in parts {
+        match *part {
+            ProcessPart::Thinking(i) => {
+                body = body.child(render_thinking_row(
+                    &snapshot[i],
+                    i,
+                    active_thinking == Some(i),
+                    ctx,
+                    window,
+                ))
+            }
+            ProcessPart::Tool(i) => body = body.child(render_tool_step(&snapshot[i], i, ctx)),
+            ProcessPart::Narration(_) => {}
+        }
+    }
+    stack = stack.child(body);
+
     // Inline subagent topology: one row per worker so fan-out is visible in the flow.
-    let workers = subagent_workers(snapshot, indices);
+    let workers = subagent_workers(snapshot, &indices);
     if !workers.is_empty() {
         let worker_count = workers.len();
         let mut rows = div().flex().flex_col().gap(px(4.0)).w_full();
@@ -827,7 +1318,7 @@ fn render_activity_group(
 
     // TurnChangesCard: the files a completed tool group touched, one chip per path.
     if !any_running {
-        let modified = turn_modified_files(snapshot, indices);
+        let modified = turn_modified_files(snapshot, &indices);
         if !modified.is_empty() {
             let touched = modified.len();
             let mut chips = div()
@@ -929,7 +1420,7 @@ fn render_activity_group(
         }
     }
 
-    centered_row(tokens, block_idx, px(6.0), px(6.0), stack).into_any_element()
+    stack.into_any_element()
 }
 
 /// Dispatches one non-tool timeline row to its specialised renderer.
@@ -951,7 +1442,7 @@ fn render_item(
         });
     };
     let locale = ctx.locale;
-    let body_px = ctx.font_scale.body_px();
+    let body_px = TEXT_BODY_PX * ctx.typography.prompt;
     let toggle = ctx.toggle.clone();
     let copy = ctx.copy.clone();
     let on_code_copied = ctx.on_code_copied.clone();
@@ -1033,15 +1524,19 @@ fn render_item(
                     el.child(
                         div()
                             .text_size(px(body_px))
-                            .line_height(rems(ASSISTANT_LINE_HEIGHT_REMS))
+                            .line_height(px(16.
+                                * ASSISTANT_LINE_HEIGHT_REMS
+                                * ctx.typography.prompt))
                             .text_color(tokens.text_primary)
                             .child(
-                                TextView::markdown(
-                                    ElementId::Name(format!("user-{id}").into()),
-                                    text,
-                                )
-                                .style(rich_style)
-                                .selectable(true),
+                                ctx.route_message_links(
+                                    TextView::markdown(
+                                        ElementId::Name(format!("user-{id}").into()),
+                                        text,
+                                    )
+                                    .style(rich_style)
+                                    .selectable(true),
+                                ),
                             ),
                     )
                 });
@@ -1101,8 +1596,6 @@ fn render_item(
         TimelineItem::AssistantMessage {
             id,
             text,
-            reasoning,
-            reasoning_expanded,
             streaming,
             elapsed_ms,
             turn_tokens,
@@ -1125,147 +1618,74 @@ fn render_item(
                 text_primary
             };
 
-            let thinking_card = (ctx.show_thinking && !reasoning.trim().is_empty()).then(|| {
-                let is_actively_thinking = streaming && text.is_empty();
-                let expanded = reasoning_expanded;
-                let toggle_reasoning = toggle.clone();
-                let hover_bg = tokens.tile_hover;
-                let reasoning_text = clamp_for_display(&reasoning, locale);
-                let header_label = if is_actively_thinking {
-                    i18n::t(locale, TextKey::ThinkingActive)
-                } else {
-                    i18n::t(locale, TextKey::ThinkingDoneLabel)
-                };
-                let icon = if is_actively_thinking {
-                    div()
-                        .child(Icons::sparkles(12.0, accent))
-                        .with_animation("thinking-pulse", crate::motion::pulse(), |el, p| {
-                            el.opacity(p)
-                        })
-                        .into_any_element()
-                } else {
-                    Icons::sparkles(12.0, text_muted).into_any_element()
-                };
-                let preview = single_line_preview(&reasoning, THINKING_PREVIEW_CHARS);
-                let mut block = div().flex().flex_col().gap(px(4.0)).w_full().child(
-                    div()
-                        .id(SharedString::from(format!("thinking-header-{id}")))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .h(px(24.0))
-                        .rounded(px(ITEM_RADIUS))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(move |_, window, cx| toggle_reasoning(index, window, cx))
-                        .child(icon)
-                        .child(
-                            Label::new(header_label)
-                                .id(SharedString::from(format!("thinking-lbl-{id}")))
-                                .flex_none()
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(if is_actively_thinking {
-                                    text_primary
-                                } else {
-                                    text_secondary
-                                }),
-                        )
-                        .child(
-                            Label::new(SharedString::from(format!("· {preview}")))
-                                .id(SharedString::from(format!("thinking-preview-{id}")))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(text_muted),
-                        )
-                        .child(caret(expanded, text_muted)),
-                );
-                if expanded {
-                    block = block.child(
-                        div()
-                            .id(SharedString::from(format!("thinking-body-{id}")))
-                            .max_h(px(240.0))
-                            .overflow_y_scroll()
-                            .ml(px(6.0))
-                            .mb(px(4.0))
-                            .pl(px(10.0))
-                            .border_l_2()
-                            .border_color(border)
-                            .child(
-                                TextView::markdown(
-                                    ElementId::Name(format!("thinking-md-{id}").into()),
-                                    reasoning_text,
-                                )
-                                .style(rich_style.clone())
-                                .selectable(true)
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(text_secondary),
-                            ),
-                    );
-                }
-                block
-            });
-
             let code_header_w = code_header_width(tokens);
             let code_header_bg = tokens.tile;
             let on_preview_code = ctx.on_preview_code.clone();
-            let mut view = TextView::markdown(
-                ElementId::Name(format!("assistant-{id}").into()),
-                text.clone(),
-            )
-            .style(rich_style)
-            .selectable(true)
-            .code_block_actions(move |code_block, _window, _cx| {
-                let lang = code_block
-                    .lang()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| SharedString::from("code"));
-                let lang_lower = lang.trim().to_ascii_lowercase();
-                let is_previewable = matches!(
-                    lang_lower.as_str(),
-                    "mermaid" | "html" | "svg" | "latex" | "math"
-                );
-                let snippet = code_block.code().to_string();
-                let preview_src = snippet.clone();
-                let preview_cb = on_preview_code.clone();
-                let block_key = format!("code-{id}-{}", snippet.len());
-                let is_copied = copied_code_key.as_deref() == Some(block_key.as_str());
-                let notify_copy = on_code_copied.clone();
-
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .w(px(code_header_w))
-                    .h(px(CODE_HEADER_HEIGHT))
-                    .px(px(8.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(code_header_bg)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        Label::new(lang)
-                            .id(SharedString::from(format!("code-lang-{block_key}")))
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(text_muted),
+            let mut view = ctx
+                .route_message_links(
+                    TextView::markdown(
+                        ElementId::Name(format!("assistant-{id}").into()),
+                        text.clone(),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .children(is_previewable.then(|| {
-                                let key_preview = block_key.clone();
-                                let preview_lang = lang_lower.clone();
-                                Button::new(SharedString::from(format!("preview-{key_preview}")))
+                    .style({
+                        let mut style = rich_style;
+                        if let Some(family) = ctx.code_font_family {
+                            style.code_block.text.font_family =
+                                Some(SharedString::from(family.to_owned()));
+                        }
+                        style
+                    })
+                    .selectable(true),
+                )
+                .code_block_actions(move |code_block, _window, _cx| {
+                    let lang = code_block
+                        .lang()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| SharedString::from("code"));
+                    let lang_lower = lang.trim().to_ascii_lowercase();
+                    let is_previewable = matches!(
+                        lang_lower.as_str(),
+                        "mermaid" | "html" | "svg" | "latex" | "math"
+                    );
+                    let snippet = code_block.code().to_string();
+                    let preview_src = snippet.clone();
+                    let preview_cb = on_preview_code.clone();
+                    let block_key = format!("code-{id}-{}", snippet.len());
+                    let is_copied = copied_code_key.as_deref() == Some(block_key.as_str());
+                    let notify_copy = on_code_copied.clone();
+
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .w(px(code_header_w))
+                        .h(px(CODE_HEADER_HEIGHT))
+                        .px(px(8.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(code_header_bg)
+                        .border_1()
+                        .border_color(border)
+                        .child(
+                            Label::new(lang)
+                                .id(SharedString::from(format!("code-lang-{block_key}")))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(text_muted),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(is_previewable.then(|| {
+                                    let key_preview = block_key.clone();
+                                    let preview_lang = lang_lower.clone();
+                                    Button::new(SharedString::from(format!(
+                                        "preview-{key_preview}"
+                                    )))
                                     .icon(Icons::globe(11.0, accent))
                                     .label(if preview_lang == "mermaid" {
                                         i18n::t(locale, TextKey::PreviewMermaid)
@@ -1275,39 +1695,45 @@ fn render_item(
                                     .small()
                                     .ghost()
                                     .text_color(accent)
-                                    .on_click(move |_, window, cx| {
-                                        preview_cb(
-                                            preview_lang.clone(),
-                                            preview_src.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })
-                            }))
-                            .child(
-                                Button::new(SharedString::from(format!("copy-{block_key}")))
-                                    .icon(if is_copied {
-                                        Icons::check(11.0, status_ok)
-                                    } else {
-                                        Icons::copy(11.0, text_secondary)
-                                    })
-                                    .label(if is_copied {
-                                        i18n::t(locale, TextKey::Copied)
-                                    } else {
-                                        i18n::t(locale, TextKey::Copy)
-                                    })
-                                    .small()
-                                    .ghost()
-                                    .text_color(if is_copied { status_ok } else { text_secondary })
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            snippet.clone(),
-                                        ));
-                                        notify_copy(block_key.clone(), cx);
-                                    }),
-                            ),
-                    )
-            });
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            preview_cb(
+                                                preview_lang.clone(),
+                                                preview_src.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )
+                                }))
+                                .child(
+                                    Button::new(SharedString::from(format!("copy-{block_key}")))
+                                        .icon(if is_copied {
+                                            Icons::check(11.0, status_ok)
+                                        } else {
+                                            Icons::copy(11.0, text_secondary)
+                                        })
+                                        .label(if is_copied {
+                                            i18n::t(locale, TextKey::Copied)
+                                        } else {
+                                            i18n::t(locale, TextKey::Copy)
+                                        })
+                                        .small()
+                                        .ghost()
+                                        .text_color(if is_copied {
+                                            status_ok
+                                        } else {
+                                            text_secondary
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                snippet.clone(),
+                                            ));
+                                            notify_copy(block_key.clone(), cx);
+                                        }),
+                                ),
+                        )
+                });
 
             if streaming {
                 view = view.stream_fade(true);
@@ -1320,10 +1746,12 @@ fn render_item(
                 .flex_col()
                 .gap(px(6.0))
                 .w_full()
-                .text_size(px(ctx.reply_font_scale.body_px()))
-                .line_height(rems(ASSISTANT_LINE_HEIGHT_REMS))
+                .when_some(ctx.reply_font_family, |body, family| {
+                    body.font_family(SharedString::from(family.to_owned()))
+                })
+                .text_size(px(TEXT_BODY_PX * ctx.typography.reply))
+                .line_height(px(16. * ASSISTANT_LINE_HEIGHT_REMS * ctx.typography.reply))
                 .text_color(text_tone)
-                .children(thinking_card)
                 .children((!text.is_empty() || !streaming).then_some(view));
 
             if streaming {
@@ -1337,7 +1765,6 @@ fn render_item(
             } else if final_answer {
                 let turn_capsule =
                     format_turn_stats_with_cost(ctx.model_name, elapsed_ms, turn_tokens);
-                let context_pct = (ctx.context_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
                 let model_capsule = (!ctx.model_name.trim().is_empty()).then(|| {
                     Label::new(SharedString::from(ctx.model_name.to_string()))
                         .id(SharedString::from(format!("turn-model-{index}")))
@@ -1350,16 +1777,26 @@ fn render_item(
                         .text_size(px(TEXT_MICRO_PX))
                         .text_color(text_secondary)
                 });
-                let context_pill = (ctx.context_ratio > 0.0).then(|| {
-                    Label::new(SharedString::from(i18n::fmt_context_usage(
-                        locale,
-                        context_pct,
-                    )))
-                    .id(SharedString::from(format!("turn-context-{index}")))
-                    .flex_none()
-                    .text_size(px(TEXT_MICRO_PX))
-                    .text_color(text_muted)
-                });
+                let context_pill = ctx.context_readout.filter(|(ratio, _)| *ratio > 0.0).map(
+                    |(ratio, remaining)| {
+                        let used = ratio.clamp(0.0, 1.0);
+                        let shown = if remaining { 1.0 - used } else { used };
+                        let suffix = if remaining {
+                            TextKey::ContextRemainingSuffix
+                        } else {
+                            TextKey::ContextUsedSuffix
+                        };
+                        Label::new(SharedString::from(format!(
+                            "{} {}",
+                            i18n::fmt_context_usage(locale, (shown * 100.0).round() as u32),
+                            i18n::t(locale, suffix)
+                        )))
+                        .id(SharedString::from(format!("turn-context-{index}")))
+                        .flex_none()
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(text_muted)
+                    },
+                );
                 let actions = div()
                     .flex()
                     .flex_row()
@@ -1425,14 +1862,18 @@ fn render_item(
                 );
             }
 
-            centered_row(
-                tokens,
-                index,
-                px(MESSAGE_GAP / 2.0),
-                px(MESSAGE_GAP / 2.0),
-                body,
-            )
-            .into_any_element()
+            if ctx.embedded_assistant {
+                body.into_any_element()
+            } else {
+                centered_row(
+                    tokens,
+                    index,
+                    px(MESSAGE_GAP / 2.0),
+                    px(MESSAGE_GAP / 2.0),
+                    body,
+                )
+                .into_any_element()
+            }
         }
         TimelineItem::SystemNotice { id, level, text } => {
             let color = match level {
@@ -1572,7 +2013,31 @@ fn render_tool_step(
     let rich_style = text_view_style(tokens, ctx.gpui_theme);
 
     let (verb, target) = tool_verb_and_target(locale, &tool_name, &summary);
+    let stale = !ctx.process_running && status.is_pending();
+    let exit = command_exit_code(&tool_name, &output);
+    let shown = if status == ToolCardStatus::Succeeded && exit.is_some_and(|code| code != 0) {
+        ToolCardStatus::Failed
+    } else {
+        status
+    };
+    let display_status = if stale {
+        ProcessLabel::Unsettled.text(locale)
+    } else {
+        tool_state_label(locale, shown)
+    };
+    let color = if stale {
+        tokens.text_muted
+    } else {
+        status_color(shown, tokens)
+    };
     let duration = format_duration(duration_ms);
+    let copy_command = (tool_name == "run_command")
+        .then(|| {
+            serde_json::from_str::<serde_json::Value>(&arguments_pretty)
+                .ok()
+                .and_then(|args| args.get("command")?.as_str().map(str::to_owned))
+        })
+        .flatten();
     let open_target = file_path.clone().map(|path| (path, line));
     let card_id = call_id.clone();
     let hover_bg = tokens.tile_hover;
@@ -1603,9 +2068,15 @@ fn render_tool_step(
         })
         .cursor_pointer()
         .hover(move |style| style.bg(hover_bg))
-        .on_click(move |_, window, cx| toggle(index, window, cx))
         .child(
-            div()
+            Button::new(SharedString::from(format!("tool-toggle-{card_id}")))
+                .ghost()
+                .small()
+                .toggled(expanded)
+                .accessibility_label(SharedString::from(format!(
+                    "{verb}: {target}, {display_status}"
+                )))
+                .on_click(move |_, window, cx| toggle(index, window, cx))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1615,7 +2086,11 @@ fn render_tool_step(
                 .child(if is_subagent {
                     Icons::bot(14.0, tokens.accent).into_any_element()
                 } else {
-                    tool_status_icon(status, tokens).into_any_element()
+                    if stale {
+                        Icons::alert(14.0, tokens.text_muted).into_any_element()
+                    } else {
+                        tool_status_icon(shown, tokens).into_any_element()
+                    }
                 })
                 .child(
                     Label::new(verb)
@@ -1669,6 +2144,27 @@ fn render_tool_step(
                         .tooltip(i18n::t(locale, TextKey::OpenInEditor))
                         .on_click(move |_, window, cx| open(path.clone(), line, window, cx))
                 }))
+                .children(copy_command.map(|cmd| {
+                    let copy = ctx.copy.clone();
+                    Button::new(SharedString::from(format!("copy-command-{card_id}")))
+                        .icon(Icons::copy(11.0, tokens.text_secondary))
+                        .tooltip(i18n::t(locale, TextKey::Copy))
+                        .xsmall()
+                        .ghost()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            copy(cmd.clone(), cx);
+                        })
+                }))
+                .child(
+                    Label::new(SharedString::from(match exit {
+                        Some(code) if code != 0 => format!("{display_status} ({code})"),
+                        _ => display_status.to_string(),
+                    }))
+                    .id(SharedString::from(format!("tool-state-{card_id}")))
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(color),
+                )
                 .children((!duration.is_empty()).then(|| {
                     Label::new(SharedString::from(duration))
                         .id(SharedString::from(format!("tool-dur-{card_id}")))
@@ -1678,60 +2174,12 @@ fn render_tool_step(
                 .child(caret(expanded, tokens.text_muted)),
         );
 
-    let live_terminal = status == ToolCardStatus::Running
-        && tool_name == "run_command"
-        && !command_output.is_empty()
-        && !expanded;
-
     let mut container = div()
         .flex()
         .flex_col()
         .gap(px(4.0))
         .w_full()
         .child(step_bar);
-
-    if live_terminal {
-        let live_tail = tail_lines(&command_output, 12);
-        container = container.child(
-            div()
-                .ml(px(18.0))
-                .p(px(10.0))
-                .rounded(px(ITEM_RADIUS))
-                .bg(tokens.surface_deep)
-                .border_1()
-                .border_color(tokens.border_subtle)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .pb(px(4.0))
-                        .child(Icons::terminal(12.0, tokens.accent))
-                        .child(
-                            Label::new(SharedString::from(i18n::t(
-                                locale,
-                                TextKey::LiveOutputLabel,
-                            )))
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.text_muted),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(mono_px))
-                        .line_height(rems(MONO_LINE_HEIGHT_REMS))
-                        .child(
-                            TextView::markdown(
-                                ElementId::Name(format!("live-term-{call_id}").into()),
-                                format!("```text\n{live_tail}\n```"),
-                            )
-                            .style(rich_style.clone())
-                            .selectable(true),
-                        ),
-                ),
-        );
-    }
 
     if expanded {
         let source = if arguments_pretty.trim().is_empty() {
@@ -1759,7 +2207,7 @@ fn render_tool_step(
             .border_color(drawer_border)
             .text_size(px(mono_px))
             .line_height(rems(MONO_LINE_HEIGHT_REMS))
-            .child(
+            .children((tool_name != "run_command").then(|| {
                 div()
                     .flex()
                     .flex_col()
@@ -1777,8 +2225,8 @@ fn render_tool_step(
                         )
                         .style(rich_style.clone())
                         .selectable(true),
-                    ),
-            );
+                    )
+            }));
 
         let streamed = clamp_for_display(console_text(&command_output, &output), locale);
         if !streamed.trim().is_empty() {
@@ -2008,6 +2456,82 @@ fn render_live_activity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_first_isolates_only_recorded_commands_in_original_order() {
+        fn split(command_first: bool) -> Vec<Vec<usize>> {
+            let mut groups = Vec::new();
+            let mut batch = Vec::new();
+            let items = [
+                "read_file",
+                "run_command",
+                "mcp_lab_run_command",
+                "run_command",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, tool_name)| TimelineItem::ToolCallCard {
+                id: i as _,
+                turn_id: 1,
+                call_id: i.to_string(),
+                tool_name: tool_name.into(),
+                summary: String::new(),
+                file_path: None,
+                line: None,
+                arguments_pretty: String::new(),
+                status: ToolCardStatus::Running,
+                expanded: false,
+                duration_ms: None,
+                output: String::new(),
+                command_output: String::new(),
+                command_output_truncated: false,
+                started_at: None,
+            })
+            .collect::<Vec<_>>();
+            for (i, item) in items.iter().enumerate() {
+                let TimelineItem::ToolCallCard { tool_name, .. } = item else {
+                    unreachable!()
+                };
+                append_process_tool(&mut groups, &mut batch, &items, i, tool_name, command_first);
+            }
+            if !batch.is_empty() {
+                groups.push(batch);
+            }
+            groups
+                .into_iter()
+                .map(|g| g.into_iter().map(ProcessPart::index).collect())
+                .collect()
+        }
+        assert_eq!(split(false), vec![vec![0, 1, 2, 3]]);
+        assert_eq!(split(true), vec![vec![0], vec![1], vec![2], vec![3]]);
+    }
+
+    #[test]
+    fn thought_excerpt_fits_from_the_tail_without_splitting_utf8() {
+        assert_eq!(
+            fit_excerpt("old words 現在", |s| s.chars().count() <= 4),
+            "… 現在"
+        );
+        assert_eq!(fit_excerpt("  useful\t tail\n", |_| true), "useful tail");
+        assert_eq!(fit_excerpt("word", |_| false), "");
+    }
+
+    #[test]
+    fn command_result_uses_only_explicit_terminal_exit_metadata() {
+        assert_eq!(
+            command_exit_code("run_command", "fixture text\n[exit status: 7]"),
+            Some(7)
+        );
+        assert_eq!(
+            command_exit_code("run_command", "{\"exit_code\":3}"),
+            Some(3)
+        );
+        assert_eq!(command_exit_code("read_file", "[exit status: 9]"), None);
+        assert_eq!(
+            command_exit_code("run_command", "[exit status: 3]\nother line"),
+            None
+        );
+    }
 
     #[test]
     fn clamp_keeps_short_payloads_untouched() {

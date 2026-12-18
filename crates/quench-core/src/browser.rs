@@ -148,6 +148,23 @@ pub fn normalize_browser_address(raw: &str) -> Result<String, BrowserAddressErro
     }
 }
 
+/// Validate an explicitly linked web URL without converting relative links,
+/// local paths, browser schemes, or embedded credentials into navigation.
+pub fn explicit_web_link(raw: &str) -> Option<String> {
+    if raw.len() > MAX_BROWSER_ADDRESS_CHARS || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let (scheme, _) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let url = reqwest::Url::parse(raw).ok()?;
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    Some(url.into())
+}
+
 /// Returns the URL scheme (`https`, `file`, …) when `text` opens with one.
 ///
 /// Two shapes are deliberately *not* schemes:
@@ -277,6 +294,32 @@ pub fn browser_host_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicked_web_links_are_explicit_and_credential_free() {
+        assert_eq!(
+            explicit_web_link("https://example.test/a#b").as_deref(),
+            Some("https://example.test/a#b")
+        );
+        assert_eq!(
+            explicit_web_link("http://127.0.0.1:3456/").as_deref(),
+            Some("http://127.0.0.1:3456/")
+        );
+        for address in [
+            "README.md",
+            "//example.test",
+            "about:blank",
+            "file:///tmp/report",
+            "javascript:alert(1)",
+            "https://user:secret@example.test/",
+            "https://a.test/\n",
+        ] {
+            assert!(
+                explicit_web_link(address).is_none(),
+                "unexpected web link: {address:?}"
+            );
+        }
+    }
 
     #[test]
     fn bare_hosts_get_https() {

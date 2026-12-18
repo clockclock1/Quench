@@ -559,6 +559,12 @@ pub struct AppState {
     /// Conversation timeline in display order.
     pub items: TimelineItems,
     record_rows: HashMap<usize, usize>,
+    /// A choice is scoped to this session; missing means automatic.
+    pub process_disclosures: HashMap<ProcessDisclosure, bool>,
+    /// Active reveal set by the transcript search; reset by a new manual fold.
+    pub process_search_reveal: Option<usize>,
+    /// Recorded duration and terminal status independent of current runtime activity.
+    pub turn_presentation: std::sync::Arc<HashMap<TurnId, TurnPresentation>>,
     /// Approval the kernel is currently blocked on, if any.
     pub pending_approval: Option<ApprovalRequest>,
     /// Branch of the isolated worktree backing this session, when it has one.
@@ -617,6 +623,9 @@ impl AppState {
             completion_tokens: 0,
             items: TimelineItems::default(),
             record_rows: HashMap::new(),
+            process_disclosures: HashMap::new(),
+            process_search_reveal: None,
+            turn_presentation: Default::default(),
             pending_approval: None,
             worktree_branch: None,
             worktree_diff: None,
@@ -633,6 +642,14 @@ impl AppState {
             turn_started_at: None,
             turn_latest_usage: None,
             next_id: 1,
+        }
+    }
+
+    /// Changes only the selected session's disclosure choice.
+    pub fn set_process_disclosure(&mut self, key: ProcessDisclosure, open: bool) {
+        self.process_disclosures.insert(key, open);
+        if !open {
+            self.process_search_reveal = None;
         }
     }
 
@@ -720,9 +737,23 @@ impl AppState {
         // Usage records are only replayed when the metadata carries no counters, so the two
         // sources are never summed twice.
         let replay_usage = meta.prompt_tokens == 0 && meta.completion_tokens == 0;
+        let mut turn_times: HashMap<TurnId, (u64, u64)> = HashMap::new();
+        let mut call_times: HashMap<String, u64> = HashMap::new();
 
         for (record_index, record) in records.iter().enumerate() {
             let before = state.items.len();
+            let timestamp = record.timestamp_ms();
+            if timestamp != 0
+                && let Some(turn_id) = record.turn_id()
+            {
+                turn_times
+                    .entry(turn_id)
+                    .and_modify(|times| {
+                        times.0 = times.0.min(timestamp);
+                        times.1 = times.1.max(timestamp);
+                    })
+                    .or_insert((timestamp, timestamp));
+            }
             match record {
                 SessionRecord::UserMessage {
                     content, images, ..
@@ -744,18 +775,9 @@ impl AppState {
                     ..
                 } => {
                     let reasoning = reasoning_content.clone().unwrap_or_default();
-                    if content.trim().is_empty() {
-                        if !reasoning.trim().is_empty()
-                            && let Some(TimelineItem::AssistantMessage {
-                                turn_id: prev_turn,
-                                reasoning: prev_reasoning,
-                                ..
-                            }) = state.items.last_mut()
-                            && *prev_turn == *turn_id
-                            && prev_reasoning.is_empty()
-                        {
-                            *prev_reasoning = reasoning;
-                        }
+                    // A provider may persist a reasoning-only step just before a tool.
+                    // Keep its own source row so tools and later answer do not move it.
+                    if content.trim().is_empty() && reasoning.trim().is_empty() {
                         continue;
                     }
                     let id = state.alloc_id();
@@ -777,6 +799,9 @@ impl AppState {
                     arguments,
                     ..
                 } => {
+                    if timestamp != 0 {
+                        call_times.insert(call_id.clone(), timestamp);
+                    }
                     let (file_path, line) = match extract_file_target(tool_name, arguments) {
                         Some((path, line)) => (Some(path), line),
                         None => (None, None),
@@ -826,10 +851,16 @@ impl AppState {
                         && let TimelineItem::ToolCallCard {
                             status: card_status,
                             output: card_output,
+                            duration_ms,
                             ..
                         } = &mut state.items[index]
                     {
-                        *card_status = status;
+                        if *card_status != ToolCardStatus::Rejected {
+                            *card_status = status;
+                        }
+                        *duration_ms = call_times.remove(call_id).and_then(|start| {
+                            (timestamp != 0).then(|| u128::from(timestamp.saturating_sub(start)))
+                        });
                         card_output.clone_from(output);
                         state.record_rows.insert(record_index, index);
                     }
@@ -845,6 +876,10 @@ impl AppState {
                     }
                 }
                 SessionRecord::TurnCancelled { turn_id, .. } => {
+                    std::sync::Arc::make_mut(&mut state.turn_presentation)
+                        .entry(*turn_id)
+                        .or_default()
+                        .outcome = Some(TurnOutcome::Stopped);
                     for item in state.items.iter_mut() {
                         if let TimelineItem::ToolCallCard {
                             turn_id: card_turn,
@@ -881,6 +916,12 @@ impl AppState {
                     turn_id, message, ..
                 } => {
                     state.has_error = true;
+                    if let Some(turn_id) = turn_id {
+                        std::sync::Arc::make_mut(&mut state.turn_presentation)
+                            .entry(*turn_id)
+                            .or_default()
+                            .outcome = Some(TurnOutcome::Failed);
+                    }
                     let text = match turn_id {
                         Some(turn_id) => {
                             crate::i18n::fmt_turn_error(state.locale, *turn_id, message)
@@ -894,44 +935,68 @@ impl AppState {
                 state.record_rows.insert(record_index, before);
             }
         }
+        for (turn_id, (start, end)) in turn_times {
+            if start != end {
+                std::sync::Arc::make_mut(&mut state.turn_presentation)
+                    .entry(turn_id)
+                    .or_default()
+                    .elapsed_ms = Some(u128::from(end - start));
+            }
+        }
         state
     }
 
-    pub(crate) fn transcript_block(&self, record: usize) -> Option<usize> {
-        self.block_containing(self.record_rows.get(&record)?)
+    #[cfg(test)]
+    fn transcript_block(&self, record: usize) -> Option<usize> {
+        self.block_containing(&self.transcript_row(record)?)
+    }
+
+    pub(crate) fn transcript_row(&self, record: usize) -> Option<usize> {
+        self.record_rows.get(&record).copied()
+    }
+
+    pub(crate) fn reveal_transcript_row(&mut self, row: usize) -> Option<usize> {
+        let block = self.block_containing(&row)?;
+        self.process_search_reveal = Some(row);
+        if let Some(TimelineItem::ToolCallCard { expanded, .. }) = self.items.get_mut(row) {
+            *expanded = true;
+        }
+        Some(block)
     }
 
     // Live turns have not been replayed from JSONL yet. Match the search excerpt
     // without reloading the runtime and discarding deltas or a pending approval.
-    pub(crate) fn live_snippet_block(&self, snippet: &str) -> Option<usize> {
+    pub(crate) fn live_snippet_row(&self, snippet: &str) -> Option<usize> {
         let needle = snippet.trim_matches('…').trim();
         if needle.is_empty() {
             return None;
         }
-        let row = self.items.iter().rposition(|item| {
-            let text = match item {
-                TimelineItem::UserMessage { text, .. }
-                | TimelineItem::AssistantMessage { text, .. }
-                | TimelineItem::SystemNotice { text, .. } => text,
-                TimelineItem::ToolCallCard { output, .. } => output,
-                TimelineItem::ContextCompacted {
-                    summary_preview, ..
-                } => summary_preview,
-            };
+        let matches = |text: &str| {
             text.contains(needle)
                 || text
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ")
                     .contains(needle)
-        })?;
-        self.block_containing(&row)
+        };
+        self.items.iter().rposition(|item| match item {
+            TimelineItem::UserMessage { text, .. } | TimelineItem::SystemNotice { text, .. } => {
+                matches(text)
+            }
+            TimelineItem::AssistantMessage {
+                text, reasoning, ..
+            } => matches(text) || matches(reasoning),
+            TimelineItem::ToolCallCard { output, .. } => matches(output),
+            TimelineItem::ContextCompacted {
+                summary_preview, ..
+            } => matches(summary_preview),
+        })
     }
 
     fn block_containing(&self, row: &usize) -> Option<usize> {
         self.items.blocks().iter().position(|block| match block {
             TimelineBlock::Single(i) => i == row,
-            TimelineBlock::ActivityGroup { indices, .. } => indices.contains(row),
+            TimelineBlock::AssistantTurn { indices, .. } => indices.contains(row),
         })
     }
     /// Total tokens reported so far.
@@ -1227,11 +1292,13 @@ impl AppState {
                     ..
                 } = &mut self.items[index]
                 {
-                    *status = if is_error {
-                        ToolCardStatus::Failed
-                    } else {
-                        ToolCardStatus::Succeeded
-                    };
+                    if *status != ToolCardStatus::Rejected {
+                        *status = if is_error {
+                            ToolCardStatus::Failed
+                        } else {
+                            ToolCardStatus::Succeeded
+                        };
+                    }
                     *card_output = output;
                     *duration_ms = started_at
                         .take()
@@ -1257,6 +1324,13 @@ impl AppState {
             } => {
                 self.retry_status = None;
                 let elapsed = self.turn_started_at.take().map(|s| s.elapsed().as_millis());
+                std::sync::Arc::make_mut(&mut self.turn_presentation).insert(
+                    turn_id,
+                    TurnPresentation {
+                        outcome: Some(TurnOutcome::Completed),
+                        elapsed_ms: elapsed,
+                    },
+                );
                 let usage_snap = self.turn_latest_usage.take();
                 let mut effect = ReduceEffect::NONE;
                 let has_streaming = matches!(
@@ -1299,6 +1373,13 @@ impl AppState {
             }
             AgentEvent::TurnCancelled { turn_id } => {
                 self.retry_status = None;
+                std::sync::Arc::make_mut(&mut self.turn_presentation).insert(
+                    turn_id,
+                    TurnPresentation {
+                        outcome: Some(TurnOutcome::Stopped),
+                        elapsed_ms: self.turn_started_at.take().map(|s| s.elapsed().as_millis()),
+                    },
+                );
                 let mut effect = ReduceEffect::NONE;
                 if self.seal_streaming() {
                     effect = ReduceEffect::UPDATED;
@@ -1332,6 +1413,16 @@ impl AppState {
             }
             AgentEvent::Error { turn_id, message } => {
                 self.retry_status = None;
+                if let Some(turn_id) = turn_id {
+                    let elapsed_ms = self.active_turn_elapsed_ms();
+                    std::sync::Arc::make_mut(&mut self.turn_presentation).insert(
+                        turn_id,
+                        TurnPresentation {
+                            outcome: Some(TurnOutcome::Failed),
+                            elapsed_ms,
+                        },
+                    );
+                }
                 self.has_error = true;
                 let mut effect = ReduceEffect::NONE;
                 if self.seal_streaming() {
@@ -1795,34 +1886,59 @@ impl UiThemeMode {
     }
 }
 
-/// Visual timeline row grouping consecutive tool calls into a PI-Desktop `ProcessActivityGroup`.
+/// Scoped UI identities. A manual open/closed state never rewrites event data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProcessDisclosure {
+    Turn(TurnId),
+    Activity(ItemId),
+    Thinking(ItemId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    Failed,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnPresentation {
+    pub outcome: Option<TurnOutcome>,
+    pub elapsed_ms: Option<u128>,
+}
+
+/// Consecutive assistant and tool records with the same turn share one scroller row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimelineBlock {
-    /// A single non-tool timeline item (`UserMessage`, `AssistantMessage`, `SystemNotice`, `ContextCompacted`).
     Single(usize),
-    /// One or more consecutive `ToolCallCard` items rendered together as a compact activity group.
-    ActivityGroup {
-        /// Indices into `AppState::items`.
-        indices: Vec<usize>,
-        /// Stable id of the first tool card in the group.
-        first_id: ItemId,
+    AssistantTurn {
+        indices: std::ops::Range<usize>,
+        turn_id: TurnId,
     },
 }
 
-/// Groups consecutive `ToolCallCard` entries into [`TimelineBlock::ActivityGroup`] blocks.
+fn process_turn(item: &TimelineItem) -> Option<TurnId> {
+    match item {
+        TimelineItem::AssistantMessage { turn_id, .. }
+        | TimelineItem::ToolCallCard { turn_id, .. } => Some(*turn_id),
+        _ => None,
+    }
+}
+
+/// Build layout boundaries from immutable record identity, not streaming text/status.
 pub fn group_timeline_blocks(items: &[TimelineItem]) -> Vec<TimelineBlock> {
     let mut blocks = Vec::new();
     let mut i = 0;
     while i < items.len() {
-        if let TimelineItem::ToolCallCard { id, .. } = &items[i] {
-            let first_id = *id;
-            let mut indices = vec![i];
+        if let Some(turn_id) = process_turn(&items[i]) {
             let mut j = i + 1;
-            while j < items.len() && matches!(&items[j], TimelineItem::ToolCallCard { .. }) {
-                indices.push(j);
+            while j < items.len() && process_turn(&items[j]) == Some(turn_id) {
                 j += 1;
             }
-            blocks.push(TimelineBlock::ActivityGroup { indices, first_id });
+            blocks.push(TimelineBlock::AssistantTurn {
+                indices: i..j,
+                turn_id,
+            });
             i = j;
         } else {
             blocks.push(TimelineBlock::Single(i));
@@ -1830,6 +1946,16 @@ pub fn group_timeline_blocks(items: &[TimelineItem]) -> Vec<TimelineBlock> {
         }
     }
     blocks
+}
+
+/// Keep the newest suffix rather than the stale beginning of a streaming thought.
+pub fn thinking_excerpt(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((offset, ch)) = collapsed.char_indices().rev().nth(max_chars) {
+        format!("…{}", &collapsed[offset + ch.len_utf8()..])
+    } else {
+        collapsed
+    }
 }
 
 /// Collects deduplicated files edited or written inside a specific tool-call slice (`TurnChangesCard`).
@@ -2039,6 +2165,30 @@ pub fn live_activity(state: &AppState) -> Option<LiveActivity> {
         active_tool,
         elapsed_ms: state.active_turn_elapsed_ms(),
     })
+}
+
+/// Only add a standalone status row while the turn has no process content to own it.
+pub fn visible_live_activity(state: &AppState) -> Option<LiveActivity> {
+    let activity = live_activity(state)?;
+    if activity.kind == LiveActivityKind::Cancelling {
+        return Some(activity);
+    }
+    let process_visible = state
+        .items
+        .iter()
+        .rev()
+        .take_while(|item| !matches!(item, TimelineItem::UserMessage { .. }))
+        .any(|item| match item {
+            TimelineItem::ToolCallCard { .. } => true,
+            TimelineItem::AssistantMessage {
+                text,
+                reasoning,
+                streaming,
+                ..
+            } => !text.trim().is_empty() || (*streaming && !reasoning.trim().is_empty()),
+            _ => false,
+        });
+    (!process_visible).then_some(activity)
 }
 
 /// One worker row inside the inline subagent topology card.
@@ -2570,8 +2720,10 @@ pub fn matching_settings_tabs(query: &str, locale: Locale) -> Vec<SettingsTab> {
 /// Active tab inside the collapsible right Work Panel drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkDrawerTab {
-    /// Uncommitted Git changes & inline unified diff + revert (works in any Git repo).
+    /// Workspace panel launcher; opening it does not scan files or Git.
     #[default]
+    Home,
+    /// Uncommitted Git changes & inline unified diff + revert (works in any Git repo).
     Review,
     /// Git worktree diff stats, strategy selector and merge controls.
     Worktree,
@@ -2587,6 +2739,7 @@ impl WorkDrawerTab {
     /// Segmented tab label inside the right drawer.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Home => "Workspace",
             Self::Review => "Review",
             Self::Worktree => "Worktree",
             Self::Files => "Files",
@@ -3200,6 +3353,7 @@ pub struct WorkbenchState {
     pub settings: AppSettings,
     /// Whether the settings panel is on screen.
     pub settings_open: bool,
+    pub scheduled_page_open: bool,
     /// Whether the settings panel shows the first-run onboarding flow.
     pub settings_onboarding: bool,
     /// Profile the settings panel is editing.
@@ -3331,6 +3485,11 @@ pub struct WorkbenchState {
     pub sidebar_filter: String,
     pub(crate) sidebar_recent_pages: std::collections::BTreeMap<PathBuf, usize>,
     /// Dynamic left sidebar width in logical pixels (drag-resizable).
+    pub(crate) sidebar_menu_place: Option<String>,
+    pub(crate) sidebar_global_pages: usize,
+    pub(crate) sidebar_recents_folded: bool,
+    pub(crate) sidebar_sort_menu: bool,
+    pub(crate) sidebar_project_menu: Option<PathBuf>,
     pub sidebar_width: f32,
     /// Dynamic right work drawer width in logical pixels (drag-resizable).
     pub drawer_width: f32,
@@ -3347,8 +3506,6 @@ pub struct WorkbenchState {
     pub search_selected: usize,
     /// Active reasoning effort level (`Off` / `Low` / `Medium` / `High`).
     pub thinking_level: ThinkingLevel,
-    /// Whether the composer's Thinking level popover is open.
-    pub thinking_menu_open: bool,
     /// Whether assistant thinking blocks are shown in the timeline.
     pub show_thinking: bool,
     /// Selected option labels per question index for the active `AskToolCard`.
@@ -3512,6 +3669,7 @@ impl WorkbenchState {
             browser_can_go_forward: false,
             settings: AppSettings::default(),
             settings_open: false,
+            scheduled_page_open: false,
             settings_onboarding: false,
             editing_profile_id: None,
             connection_test: ConnectionTestState::Idle,
@@ -3573,6 +3731,11 @@ impl WorkbenchState {
             completion_dismissed: false,
             sidebar_filter: String::new(),
             sidebar_recent_pages: Default::default(),
+            sidebar_menu_place: None,
+            sidebar_global_pages: 1,
+            sidebar_recents_folded: false,
+            sidebar_sort_menu: false,
+            sidebar_project_menu: None,
             sidebar_width: crate::theme::SIDEBAR_WIDTH,
             drawer_width: crate::theme::DRAWER_WIDTH,
             session_menu: None,
@@ -3583,7 +3746,6 @@ impl WorkbenchState {
             model_selected: 0,
             search_selected: 0,
             thinking_level: ThinkingLevel::default(),
-            thinking_menu_open: false,
             show_thinking: true,
             ask_selections: BTreeMap::new(),
             ask_form_call_id: None,
@@ -3663,18 +3825,10 @@ impl WorkbenchState {
         }
     }
 
-    /// Toggles the composer's Thinking effort popover (`Off` / `Low` / `Medium` / `High`).
-    pub fn toggle_thinking_menu(&mut self) {
-        let next = !self.thinking_menu_open;
-        self.close_all_composer_popovers();
-        self.thinking_menu_open = next;
-    }
-
     /// Selects a new reasoning effort level and emits [`BridgeCommand::SetThinkingLevel`].
     pub fn set_thinking_level(&mut self, level: ThinkingLevel) -> Option<BridgeCommand> {
         self.thinking_level = level;
         self.settings.thinking_level = level;
-        self.thinking_menu_open = false;
         let session_id = self.active_session_id.clone()?;
         Some(BridgeCommand::SetThinkingLevel { session_id, level })
     }
@@ -3895,11 +4049,10 @@ impl WorkbenchState {
         }
     }
 
-    /// Closes every composer-anchored popover (mode, permission, thinking, model, context inspector).
+    /// Closes every composer-anchored popover (mode, permission, model/reasoning, context inspector).
     pub fn close_all_composer_popovers(&mut self) {
         self.mode_menu_open = false;
         self.permission_menu_open = false;
-        self.thinking_menu_open = false;
         self.model_menu_open = false;
         self.context_inspector_open = false;
     }
@@ -4357,7 +4510,10 @@ impl WorkbenchState {
         let needle = self.sidebar_filter.trim().to_ascii_lowercase();
         let active = self.active_session_id.as_ref();
         let matches = |meta: &&SessionMeta| -> bool {
-            if meta.archived && Some(&meta.id) != active {
+            if meta.archived
+                && !self.settings.sidebar_show_archived.unwrap_or(false)
+                && Some(&meta.id) != active
+            {
                 return false;
             }
             if needle.is_empty() {
@@ -4419,6 +4575,7 @@ impl WorkbenchState {
                 .projects
                 .iter()
                 .any(|project| project.archived && project.path == group.workspace)
+                || self.settings.sidebar_show_archived.unwrap_or(false)
                 || group
                     .sessions
                     .iter()
@@ -7466,7 +7623,7 @@ mod workbench_tests {
         assert_eq!(state.prompt_tokens, 120);
         assert_eq!(state.completion_tokens, 45);
         assert!(state.has_error);
-        assert_eq!(state.items.len(), 8);
+        assert_eq!(state.items.len(), 9);
 
         let cards: Vec<&TimelineItem> = state
             .items
@@ -7518,8 +7675,10 @@ mod workbench_tests {
             .iter()
             .filter(|item| item.as_assistant().is_some())
             .collect();
-        // The empty assistant message (reasoning only) is not rendered as a row.
-        assert_eq!(assistants.len(), 1);
+        // Keep the reasoning-only row for the process disclosure.
+        assert_eq!(assistants.len(), 2);
+        assert!(assistants.iter().any(|item| matches!(item,
+            TimelineItem::AssistantMessage { text, reasoning, .. } if text.is_empty() && !reasoning.is_empty())));
         assert_eq!(
             assistants[0].as_assistant(),
             Some((&1_u64, "On it.", false))
@@ -8149,16 +8308,16 @@ mod workbench_tests {
             },
         ];
         let blocks = group_timeline_blocks(&items);
-        assert_eq!(blocks.len(), 3);
-        assert_eq!(blocks[0], TimelineBlock::Single(0));
         assert_eq!(
-            blocks[1],
-            TimelineBlock::ActivityGroup {
-                indices: vec![1, 2],
-                first_id: 2,
-            }
+            blocks,
+            vec![
+                TimelineBlock::Single(0),
+                TimelineBlock::AssistantTurn {
+                    indices: 1..4,
+                    turn_id: 1
+                },
+            ]
         );
-        assert_eq!(blocks[2], TimelineBlock::Single(3));
 
         let modified = turn_modified_files(&items, &[1, 2]);
         assert_eq!(modified.len(), 1);
@@ -8600,6 +8759,21 @@ mod workbench_tests {
         let ids: Vec<&str> = recents.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["sess-alpha", "sess-beta"]);
         assert_eq!(workbench.archived_session_count(), 1);
+    }
+
+    #[test]
+    fn drawer_opens_to_launcher_and_preserves_the_selected_panel_on_toggle() {
+        let mut workbench = WorkbenchState::new("project", "model");
+        assert!(!workbench.drawer_open);
+        assert_eq!(workbench.drawer_width, 310.);
+        workbench.toggle_drawer();
+        assert_eq!(workbench.drawer_tab, WorkDrawerTab::Home);
+        assert!(!workbench.worktree_panel_open);
+        assert!(!workbench.browser_panel_visible());
+        workbench.set_drawer_tab(WorkDrawerTab::Files);
+        workbench.toggle_drawer();
+        workbench.toggle_drawer();
+        assert_eq!(workbench.drawer_tab, WorkDrawerTab::Files);
     }
 
     #[test]
@@ -9139,7 +9313,7 @@ mod plan_panel_tests {
         }
         state.items.push(assistant_row(512, 1, "live", true));
         let previous = state.items.clone();
-        assert_eq!(previous.blocks().len(), 2);
+        assert_eq!(previous.blocks().len(), 1);
         for _ in 0..100 {
             let snapshot = state.items.clone();
             assert!(std::ptr::eq(previous.as_slice(), snapshot.as_slice()));
@@ -9150,7 +9324,7 @@ mod plan_panel_tests {
             delta: " update".into(),
         });
         assert!(std::ptr::eq(previous.blocks(), state.items.blocks()));
-        assert_eq!(state.live_snippet_block("live update"), Some(1));
+        assert_eq!(state.live_snippet_row("live update"), Some(512));
         assert!(
             matches!(previous.last(),Some(TimelineItem::AssistantMessage{text,..}) if text=="live")
         );
@@ -9339,6 +9513,121 @@ mod plan_panel_tests {
         // A non-subagent group yields no topology rows at all.
         items.truncate(1);
         assert!(subagent_workers(&items, &[0]).is_empty());
+    }
+
+    #[test]
+    fn nested_process_disclosures_are_manual_and_session_scoped() {
+        let mut left = AppState::new("one", "qa");
+        let right = AppState::new("two", "qa");
+        let turn = ProcessDisclosure::Turn(1);
+        let group = ProcessDisclosure::Activity(1);
+        let thought = ProcessDisclosure::Thinking(1);
+        left.set_process_disclosure(group, true);
+        left.set_process_disclosure(thought, false);
+        left.set_process_disclosure(turn, false);
+        assert_eq!(left.process_disclosures.get(&group), Some(&true));
+        assert_eq!(left.process_disclosures.get(&thought), Some(&false));
+        assert_eq!(left.process_disclosures.get(&turn), Some(&false));
+        assert!(right.process_disclosures.is_empty());
+    }
+
+    #[test]
+    fn replay_keeps_reasoning_only_steps_and_denial_after_tool_result() {
+        let records = [
+            SessionRecord::UserMessage {
+                timestamp_ms: 1_000,
+                turn_id: 1,
+                content: "start".into(),
+                images: vec![],
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 1_050,
+                turn_id: 1,
+                content: String::new(),
+                reasoning_content: Some("public thought".into()),
+                tool_calls: vec![],
+            },
+            SessionRecord::ToolCallRequested {
+                timestamp_ms: 1_100,
+                turn_id: 1,
+                call_id: "q".into(),
+                tool_name: "run_command".into(),
+                arguments: serde_json::json!({"command":"echo fixture"}),
+            },
+            SessionRecord::ApprovalResolved {
+                timestamp_ms: 1_200,
+                turn_id: 1,
+                call_id: "q".into(),
+                tool_name: "run_command".into(),
+                decision: ApprovalDecision::Reject { reason: None },
+            },
+            SessionRecord::ToolCallFinished {
+                timestamp_ms: 1_220,
+                turn_id: 1,
+                call_id: "q".into(),
+                tool_name: "run_command".into(),
+                output: "denied".into(),
+                is_error: true,
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 1_500,
+                turn_id: 1,
+                content: "terminal answer".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+        ];
+        let fixture = SessionMeta::new(
+            SessionId::new("qa").unwrap(),
+            "test",
+            "workspace",
+            "qa-model",
+        );
+        let mut state = AppState::from_meta_and_records(&fixture, &records);
+        assert!(
+            matches!(&state.items[1], TimelineItem::AssistantMessage { reasoning, text, .. }
+            if reasoning == "public thought" && text.is_empty())
+        );
+        assert_eq!(
+            state.items.blocks()[1],
+            TimelineBlock::AssistantTurn {
+                indices: 1..4,
+                turn_id: 1
+            }
+        );
+        assert_eq!(state.turn_presentation[&1].elapsed_ms, Some(500));
+        assert_eq!(state.transcript_row(4), Some(2));
+        assert_eq!(state.reveal_transcript_row(2), Some(1));
+        assert!(matches!(
+            &state.items[2],
+            TimelineItem::ToolCallCard {
+                status: ToolCardStatus::Rejected,
+                expanded: true,
+                duration_ms: Some(120),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cached_turn_boundary_does_not_jump_when_reasoning_gets_answer_deltas() {
+        let mut state = AppState::new("workspace", "model");
+        state.submit_user_message("prompt").unwrap();
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+        assert!(visible_live_activity(&state).is_some());
+        state.apply_event(AgentEvent::ReasoningDelta {
+            turn_id: 1,
+            delta: "a thought".into(),
+        });
+        assert!(visible_live_activity(&state).is_none());
+        let prior = state.items.blocks().to_vec();
+        state.apply_event(AgentEvent::TextDelta {
+            turn_id: 1,
+            delta: "first words".into(),
+        });
+        assert_eq!(state.items.blocks(), prior);
     }
 
     #[test]

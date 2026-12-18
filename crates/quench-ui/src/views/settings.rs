@@ -9,18 +9,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use gpui_kit::AnimationExt as _;
+use gpui_kit::base::slider::{
+    Slider, SliderEvent, SliderIndicator, SliderState, SliderThumb, SliderTrack, SliderValue,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, AppContext as _, Context, DismissEvent, Entity, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement, SharedString, StatefulInteractiveElement as _, Styled,
-    WeakEntity, Window, div, px,
+    App, AppContext as _, Context, DismissEvent, Entity, FocusHandle, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement, RenderOnce, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div, px, rgb,
 };
+use quench_core::settings::SidebarModule;
 use quench_core::{
     AgentMode, AppSettings, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS,
     DEFAULT_MAX_STEPS, DiscoveredExternalSession, MarketplaceCatalog, McpMarketEntry,
@@ -37,33 +41,42 @@ use crate::i18n::{
     fmt_follow_system, t,
 };
 use crate::icons::Icons;
-use crate::shortcuts::{SHORTCUT_GROUPS, effective_keystroke, pretty_keystroke, shortcuts_in};
+use crate::shortcuts::{
+    EMERGENCY_STOP_ID, SHORTCUT_GROUPS, configured_keystroke, pretty_keystroke, shortcuts_in,
+};
 use crate::state::{ConnectionTestState, SettingsGroup, SettingsTab, UiThemeMode};
 use crate::theme::{
-    CARD_RADIUS, FontScale, ITEM_RADIUS, PILL_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX,
-    TOP_BAR_HEIGHT, ThemeTokens,
+    AppearanceTypography, CARD_RADIUS, FontScale, ITEM_RADIUS, PILL_RADIUS, TEXT_MICRO_PX,
+    TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
 };
 
 /// Width of the settings rail at the regular breakpoint.
 pub const SETTINGS_NAV_WIDTH: f32 = 275.0;
 /// Height of one settings rail row.
-pub const SETTINGS_ROW_HEIGHT: f32 = 32.0;
+pub const SETTINGS_ROW_HEIGHT: f32 = 31.0;
 /// Interior padding of the settings content column.
 pub const SETTINGS_CONTENT_PAD_TOP: f32 = 28.0;
 /// See SETTINGS_CONTENT_PAD_TOP.
-pub const SETTINGS_CONTENT_PAD_RIGHT: f32 = 48.0;
+pub const SETTINGS_CONTENT_PAD_RIGHT: f32 = 54.0;
 /// See SETTINGS_CONTENT_PAD_TOP.
 pub const SETTINGS_CONTENT_PAD_BOTTOM: f32 = 48.0;
 /// See SETTINGS_CONTENT_PAD_TOP.
 pub const SETTINGS_CONTENT_PAD_LEFT: f32 = 40.0;
 /// Section heading size inside the content pane.
-pub const SETTINGS_TITLE_PX: f32 = 22.0;
+pub const SETTINGS_TITLE_PX: f32 = 28.0;
 /// Maximum settings dialog width.
 pub const SETTINGS_MAX_WIDTH: f32 = 1080.0;
 /// Maximum settings dialog height.
 pub const SETTINGS_MAX_HEIGHT: f32 = 760.0;
 /// Corner radius of the settings dialog.
 pub const SETTINGS_RADIUS: f32 = 16.0;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ModeEditorTab {
+    #[default]
+    Mode,
+    Prompt,
+}
 
 /// Compact read-only snapshot for the Projects, Plugins, Modes, and Network & Sync settings tabs.
 pub struct ExtendedSettingsView<'a> {
@@ -73,6 +86,7 @@ pub struct ExtendedSettingsView<'a> {
     pub modes: &'a [ModeDefinition],
     pub active_custom_mode_id: Option<&'a str>,
     pub new_mode_read_only: bool,
+    pub mode_editor_tab: ModeEditorTab,
     pub mode_feedback: Option<&'a (bool, String)>,
     pub mcp_editor_id: Option<&'a str>,
     pub mcp_test_status: &'a HashMap<String, Option<Result<usize, String>>>,
@@ -93,6 +107,10 @@ pub struct ExtendedSettingsView<'a> {
     pub plugin_consents: &'a BTreeMap<String, BTreeSet<PluginConsentScope>>,
     pub projects: &'a [ProjectRecord],
     pub project_query: &'a str,
+    pub catalog_queries: &'a [String; 3],
+    pub catalog_editor: Option<SettingsTab>,
+    pub catalog_market: Option<SettingsTab>,
+    pub projects_sort_by_name: bool,
     pub project_feedback: Option<&'a (bool, String)>,
     pub discovered_external_sessions: &'a [DiscoveredExternalSession],
     pub external_scan_done: bool,
@@ -153,9 +171,10 @@ impl AppearancePicker {
 struct AppearancePickers {
     theme: AppearancePicker,
     language: AppearancePicker,
-    font: AppearancePicker,
-    reply_font_scale: AppearancePicker,
     ui_font_family: AppearancePicker,
+    reply_font_family: AppearancePicker,
+    prompt_message_size: AppearancePicker,
+    code_font_family: AppearancePicker,
     voice_provider: AppearancePicker,
     sidebar_count: AppearancePicker,
 }
@@ -163,6 +182,8 @@ struct AppearancePickers {
 /// Input entities bound by the Settings modal.
 pub struct SettingsInputs {
     appearance_pickers: AppearancePickers,
+    ui_scale_slider: Entity<AppearanceScaleSlider>,
+    reply_scale_slider: Entity<AppearanceScaleSlider>,
     installed_fonts: Rc<[String]>,
     /// Provider display name.
     pub name: Entity<InputState>,
@@ -296,6 +317,7 @@ pub struct SettingsInputs {
     pub project_clone_url: Entity<InputState>,
     /// Search within the project archive, independent of Settings navigation search.
     pub project_query: Entity<InputState>,
+    pub catalog_query: [Entity<InputState>; 3],
     /// Projects tab: local destination folder for git clone.
     pub project_clone_dest: Entity<InputState>,
     /// Network tab: S3/R2 endpoint URL.
@@ -321,8 +343,7 @@ impl SettingsInputs {
         [
             &pickers.theme,
             &pickers.language,
-            &pickers.font,
-            &pickers.reply_font_scale,
+            &pickers.prompt_message_size,
             &pickers.ui_font_family,
             &pickers.voice_provider,
             &pickers.sidebar_count,
@@ -364,6 +385,8 @@ impl SettingsInputs {
     pub fn new(locale: Locale, window: &mut Window, cx: &mut App) -> Self {
         Self {
             appearance_pickers: AppearancePickers::default(),
+            ui_scale_slider: cx.new(|cx| AppearanceScaleSlider::new(window, cx)),
+            reply_scale_slider: cx.new(|cx| AppearanceScaleSlider::new(window, cx)),
             installed_fonts: Rc::from(cx.text_system().all_font_names().into_boxed_slice()),
             name: cx.new(|cx| InputState::new(window, cx)),
             api_base: cx.new(|cx| InputState::new(window, cx)),
@@ -479,6 +502,12 @@ impl SettingsInputs {
                 .new(|cx| InputState::new(window, cx).placeholder("ggml-base.bin")),
             external_grant_path: cx
                 .new(|cx| InputState::new(window, cx).placeholder("D:/shared-lib")),
+            catalog_query: [
+                TextKey::CatalogSearchSkills,
+                TextKey::CatalogSearchMcp,
+                TextKey::CatalogSearchSubagents,
+            ]
+            .map(|key| cx.new(|cx| InputState::new(window, cx).placeholder(t(locale, key)))),
             project_query: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(if locale == Locale::ZhCn {
                     "搜索项目…"
@@ -834,6 +863,7 @@ type TabHandler = Rc<dyn Fn(SettingsTab, &mut Window, &mut App)>;
 type ThemeHandler = Rc<dyn Fn(UiThemeMode, &mut Window, &mut App)>;
 type LanguageHandler = Rc<dyn Fn(LanguageSetting, &mut Window, &mut App)>;
 type FontScaleHandler = Rc<dyn Fn(FontScale, &mut Window, &mut App)>;
+type NumericFontScaleHandler = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 type BoolHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type ToolPermissionHandler = Rc<dyn Fn(&str, ToolPermission, &mut Window, &mut App)>;
 type DepthHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -903,10 +933,13 @@ pub(crate) enum Preference {
     EnterToSend,
     AutoCollapseThinking,
     ContextUsage,
+    ContextRemaining,
+    TranscriptCommandFirst,
+    TranscriptEmbeddedLinks,
     SidebarRunningIndicators,
     SidebarSessionTimestamps,
     SidebarRunningBadge,
-    SidebarPlugins,
+    SidebarModule(SidebarModule),
     SidebarImport,
     Microphone,
 }
@@ -915,12 +948,20 @@ pub(crate) enum Preference {
 #[derive(Clone, Default)]
 pub struct SettingsActions {
     pub(crate) focus: SettingsFocus,
+    pub toggle_catalog_editor: Option<Handler>,
+    pub toggle_catalog_market: Option<Handler>,
+    pub sort_projects_by_name: Option<BoolHandler>,
     pub(crate) set_preference: Option<PreferenceHandler>,
     pub(crate) set_sidebar_page_size: Option<PageSizeHandler>,
     pub(crate) reset_shortcuts: Option<Handler>,
+    pub(crate) reset_sidebar_modules: Option<Handler>,
     pub(crate) set_voice_provider: Option<ProfileHandler>,
     pub(crate) set_ui_font: Option<ProfileHandler>,
-    pub(crate) set_reply_font_scale: Option<FontScaleHandler>,
+    pub(crate) set_reply_font_family: Option<ProfileHandler>,
+    pub(crate) set_code_font_family: Option<ProfileHandler>,
+    pub(crate) set_ui_type_scale: Option<NumericFontScaleHandler>,
+    pub(crate) set_reply_type_scale: Option<NumericFontScaleHandler>,
+    pub(crate) inherit_prompt_scale: Option<Handler>,
     pub(crate) save_error: Option<String>,
     pub(crate) toggle_advanced: Option<Handler>,
     /// Closes the modal.
@@ -1001,6 +1042,8 @@ pub struct SettingsActions {
     pub refresh_project_context: Option<Handler>,
     /// Toggles the read-only flag in the new-mode form.
     pub toggle_new_mode_read_only: Option<Handler>,
+    pub mode_editor_metadata: Option<Handler>,
+    pub mode_editor_prompt: Option<Handler>,
     /// Saves a new workspace custom mode from the Modes tab form.
     pub save_workspace_mode: Option<Handler>,
     /// Opens a project mode in the form without changing its identity.
@@ -1061,6 +1104,8 @@ pub struct SettingsActions {
     pub record_shortcut: Option<ShortcutHandler>,
     /// Stores (or with `None` clears) the recorded keystroke of one shortcut command.
     pub set_shortcut: Option<ShortcutRecordHandler>,
+    /// Explicitly unbinds one non-emergency shortcut without restoring its default.
+    pub unbind_shortcut: Option<ShortcutHandler>,
     /// Toggles the provider profile editor card in Providers Studio.
     pub toggle_provider_editor: Option<Handler>,
     /// Sets the given profile id as the active default profile immediately.
@@ -1206,9 +1251,111 @@ fn experimental_badge(locale: Locale, tokens: &ThemeTokens) -> impl IntoElement 
         .rounded(px(PILL_RADIUS))
         .px(px(6.))
         .text_size(px(TEXT_MICRO_PX))
-        .text_color(tokens.accent)
-        .bg(tokens.accent.opacity(0.11))
+        .text_color(if tokens.mode == UiThemeMode::PiDark {
+            tokens.status_approval
+        } else {
+            tokens.accent
+        })
+        .bg(if tokens.mode == UiThemeMode::PiDark {
+            tokens.status_approval.opacity(0.17)
+        } else {
+            tokens.accent.opacity(0.11)
+        })
         .child(t(locale, TextKey::SettingsExperimental))
+}
+
+/// The reference settings pages pair a mode title with a concise explanation.
+fn settings_description(locale: Locale, tab: SettingsTab) -> Option<&'static str> {
+    let (zh, en) = match tab {
+        SettingsTab::Appearance => (
+            "主题、语言、字体，以及对话周围的界面元素。",
+            "Theme, language, fonts, and the interface around your conversation.",
+        ),
+        SettingsTab::Conversation => (
+            "转录如何呈现，以及输入框如何处理你输入的内容。",
+            "How the transcript looks and how the input box handles what you type.",
+        ),
+        SettingsTab::Shortcuts => (
+            "查看并自定义键盘快捷键。",
+            "View and customize keyboard shortcuts.",
+        ),
+        SettingsTab::Voice => (
+            "设置麦克风、语音转录和语音服务。",
+            "Configure the microphone, transcription, and speech providers.",
+        ),
+        SettingsTab::Ai => (
+            "配置新会话与工具的默认行为。",
+            "Set defaults for new conversations and tools.",
+        ),
+        SettingsTab::Providers => (
+            "管理提供商、模型和连接。",
+            "Manage providers, models, and connections.",
+        ),
+        SettingsTab::Instructions => (
+            "设置适用于项目与新会话的指令。",
+            "Set instructions for workspaces and new conversations.",
+        ),
+        SettingsTab::Skills => (
+            "管理智能体可用的技能。",
+            "Manage skills available to the agent.",
+        ),
+        SettingsTab::Mcp => ("连接并管理 MCP 服务器。", "Connect and manage MCP servers."),
+        SettingsTab::Subagents => (
+            "管理可在会话中调用的子智能体。",
+            "Manage subagents available to conversations.",
+        ),
+        SettingsTab::Modes => (
+            "定义智能体工作模式和权限。",
+            "Define agent modes and permissions.",
+        ),
+        SettingsTab::Projects => (
+            "添加、整理和归档本地项目。",
+            "Add, organize, and archive local projects.",
+        ),
+        SettingsTab::Network => (
+            "管理网络、存储、电源和通知。",
+            "Manage network, storage, power, and notifications.",
+        ),
+        SettingsTab::CloudSync => (
+            "备份与还原加密的应用设置。",
+            "Back up and restore your encrypted app settings.",
+        ),
+        SettingsTab::RemoteHosts => (
+            "配置通过 SSH 连接的远程工作区。",
+            "Configure remote workspaces over SSH.",
+        ),
+        SettingsTab::Info => (
+            "查看应用版本、更新和反馈入口。",
+            "View the application version, updates, and feedback links.",
+        ),
+        SettingsTab::Plugins => ("管理 Quench 插件。", "Manage Quench plugins."),
+        SettingsTab::Automation => ("查看和管理计划运行。", "View and manage scheduled runs."),
+        SettingsTab::Import => (
+            "导入或导出 Quench 会话。",
+            "Import or export Quench sessions.",
+        ),
+        SettingsTab::Editor => (
+            "设置打开项目文件的编辑器。",
+            "Choose the editor used to open project files.",
+        ),
+    };
+    match locale {
+        Locale::ZhCn => Some(zh),
+        Locale::En => Some(en),
+        _ => None,
+    }
+}
+
+fn settings_tone(tokens: &ThemeTokens, pi_dark: u32, fallback: Hsla) -> Hsla {
+    if tokens.mode == UiThemeMode::PiDark {
+        rgb(pi_dark).into()
+    } else {
+        fallback
+    }
+}
+
+fn settings_section() -> gpui_kit::Div {
+    div().flex().flex_col().gap(px(6.)).w_full()
 }
 
 fn dialog_size(width: f32, height: f32) -> (f32, f32, f32) {
@@ -1216,7 +1363,7 @@ fn dialog_size(width: f32, height: f32) -> (f32, f32, f32) {
     let margins = if compact { 24. } else { 48. };
     (
         (width - margins).clamp(0., SETTINGS_MAX_WIDTH),
-        (height - TOP_BAR_HEIGHT - margins).clamp(0., SETTINGS_MAX_HEIGHT),
+        (height - 48.).clamp(0., SETTINGS_MAX_HEIGHT),
         if compact { 200. } else { SETTINGS_NAV_WIDTH },
     )
 }
@@ -1291,23 +1438,40 @@ pub fn render(
         super::search_modal::matching_settings_destinations(extended.settings_search, locale);
     let (modal_width, modal_height, rail_width) = dialog_size(viewport_width, viewport_height);
     let compact = viewport_width < 760.;
+    let left_pad = if compact {
+        20.
+    } else {
+        SETTINGS_CONTENT_PAD_LEFT
+    };
+    let right_pad = if compact {
+        24.
+    } else {
+        SETTINGS_CONTENT_PAD_RIGHT
+    };
+    let rail_width = rail_width.min((modal_width - 180.).max(100.));
+    let rail_fill = settings_tone(tokens, 0x000000, tokens.sidebar);
+    // Keep shared row helpers responsive to this Settings content column,
+    // without changing the workbench/composer width.
+    let mut pane_tokens = (*tokens).clone();
+    pane_tokens.column_width = (modal_width - rail_width - left_pad - right_pad).max(0.);
+    let tokens = &pane_tokens;
     let mut nav = div()
         .id("settings-nav-scroll")
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(13.0))
         .w_full()
         .flex_1()
         .min_h(px(0.0))
         .overflow_y_scroll()
-        .pt(px(14.))
+        .pt(px(11.))
         .px(px(10.))
         .pb(px(24.));
     if matched_tabs.is_empty() {
         nav = nav.child(
             div()
                 .px(px(10.))
-                .text_size(px(TEXT_SMALL_PX))
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(tokens.text_muted)
                 .child(t(locale, TextKey::NoMatchingResults)),
         );
@@ -1321,24 +1485,25 @@ pub fn render(
         if group_tabs.is_empty() {
             continue;
         }
-        let mut section = div().flex().flex_col().gap(px(2.0)).w_full().child(
+        let mut section = div().flex().flex_col().w_full().child(
             Label::new(t(locale, group.text_key()))
                 .id(SharedString::from(format!("settings-grp-{group:?}")))
-                .px(px(12.0))
-                .pb(px(4.0))
-                .text_size(px(TEXT_MICRO_PX))
+                .px(px(10.0))
+                .pb(px(6.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(tokens.text_muted),
         );
         for tab in group_tabs {
             let selected = tab == active_tab;
             let actions_ref = actions.clone();
             let bg = if selected {
-                tokens.accent.opacity(0.13)
+                settings_tone(tokens, 0x353535, tokens.accent.opacity(0.13))
             } else {
-                tokens.sidebar
+                rail_fill
             };
             let fg = if selected {
-                tokens.accent
+                tokens.text_primary
             } else {
                 tokens.text_secondary
             };
@@ -1363,19 +1528,20 @@ pub fn render(
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(tab_icon(tab, 16., fg))
+                            .child(tab_icon(tab, 14., fg))
                             .child(
                                 Label::new(tab_label(locale, tab))
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .id(SharedString::from(format!("settings-tab-lbl-{tab:?}")))
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .text_size(px(TEXT_UI_PX))
+                                    .text_size(tokens.ui_text(TEXT_UI_PX))
                                     .text_color(fg),
                             )
                             .children(
-                                (experimental(tab) && viewport_width >= 760.)
-                                    .then(|| experimental_badge(locale, tokens)),
+                                experimental(tab).then(|| experimental_badge(locale, tokens)),
                             ),
                     ),
             );
@@ -1383,12 +1549,26 @@ pub fn render(
         nav = nav.child(section);
     }
 
+    let catalog_page = matches!(
+        active_tab,
+        SettingsTab::Providers
+            | SettingsTab::Mcp
+            | SettingsTab::Skills
+            | SettingsTab::Subagents
+            | SettingsTab::Projects
+    );
+    let provider_editor_visible =
+        provider_editor_visible(onboarding, extended.provider_editor_open, actions.focus.key);
     let section_title = if onboarding && active_tab == SettingsTab::Providers {
         title
     } else {
-        tab_label(locale, active_tab)
+        match active_tab {
+            SettingsTab::Providers => t(locale, TextKey::SettingsModelsHeading),
+            SettingsTab::Mcp => t(locale, TextKey::SettingsMcpHeading),
+            SettingsTab::Projects => t(locale, TextKey::SettingsProjectsHeading),
+            _ => tab_label(locale, active_tab),
+        }
     };
-
     let (connection_text, connection_color) = connection_line(locale, connection, tokens);
     let body = match active_tab {
         SettingsTab::Providers => render_providers_tab(
@@ -1397,6 +1577,7 @@ pub fn render(
             editing_profile_id,
             onboarding,
             extended.provider_editor_open,
+            extended.catalog_editor == Some(SettingsTab::Providers),
             fetching_models,
             fetched_models_error,
             context_window_tokens,
@@ -1419,21 +1600,29 @@ pub fn render(
                 mcp_oauth_status,
                 extended.mcp_editor_id,
                 extended.mcp_test_status,
+                &extended.catalog_queries[1],
+                extended.catalog_market == Some(SettingsTab::Mcp),
+                extended.catalog_editor == Some(SettingsTab::Mcp)
+                    || actions.focus.key == Some(TextKey::McpCommandOrUrlLabel),
                 mcp_raw_json_open || actions.focus.key == Some(TextKey::McpServersLabel),
                 external_import_feedback,
                 inputs,
                 &actions,
                 tokens,
             ))
-            .child(crate::views::settings_market::render_mcp_marketplace(
-                locale,
-                settings,
-                extended.marketplace_catalog,
-                extended.market_search,
-                extended.market_feedback,
-                &actions,
-                tokens,
-            ))
+            .children(
+                (extended.catalog_market == Some(SettingsTab::Mcp)).then(|| {
+                    crate::views::settings_market::render_mcp_marketplace(
+                        locale,
+                        settings,
+                        extended.marketplace_catalog,
+                        &extended.catalog_queries[1],
+                        extended.market_feedback,
+                        &actions,
+                        tokens,
+                    )
+                }),
+            )
             .into_any_element(),
         SettingsTab::Skills => div()
             .flex()
@@ -1445,18 +1634,25 @@ pub fn render(
                 settings,
                 discovered_skills,
                 skill_save_feedback,
+                &extended.catalog_queries[0],
+                extended.catalog_market == Some(SettingsTab::Skills),
+                extended.catalog_editor == Some(SettingsTab::Skills),
                 inputs,
                 &actions,
                 tokens,
             ))
-            .child(crate::views::settings_market::render_skill_marketplace(
-                locale,
-                extended.marketplace_catalog,
-                extended.market_search,
-                extended.market_feedback,
-                &actions,
-                tokens,
-            ))
+            .children(
+                (extended.catalog_market == Some(SettingsTab::Skills)).then(|| {
+                    crate::views::settings_market::render_skill_marketplace(
+                        locale,
+                        extended.marketplace_catalog,
+                        &extended.catalog_queries[0],
+                        extended.market_feedback,
+                        &actions,
+                        tokens,
+                    )
+                }),
+            )
             .into_any_element(),
         SettingsTab::Subagents => div()
             .flex()
@@ -1464,7 +1660,17 @@ pub fn render(
             .gap(px(14.))
             .w_full()
             .child(render_subagents_tab(
-                locale, settings, inputs, &actions, tokens,
+                locale,
+                settings,
+                &extended.catalog_queries[2],
+                extended.catalog_editor == Some(SettingsTab::Subagents)
+                    || matches!(
+                        actions.focus.key,
+                        Some(TextKey::SubagentModelLabel | TextKey::SubagentFallbackLabel)
+                    ),
+                inputs,
+                &actions,
+                tokens,
             ))
             .child(render_subagent_depth(
                 locale,
@@ -1479,6 +1685,8 @@ pub fn render(
             locale,
             extended.projects,
             extended.project_query,
+            extended.projects_sort_by_name,
+            extended.catalog_editor == Some(SettingsTab::Projects),
             extended.project_feedback,
             inputs,
             &actions,
@@ -1522,6 +1730,7 @@ pub fn render(
             extended.modes,
             extended.active_custom_mode_id,
             extended.new_mode_read_only,
+            extended.mode_editor_tab,
             extended.mode_feedback,
             inputs,
             &actions,
@@ -1647,7 +1856,7 @@ pub fn render(
             locale,
             extended.scheduled_tasks,
             extended.scheduled_runs,
-            inputs,
+            Some(inputs),
             &actions,
             tokens,
         )
@@ -1739,20 +1948,20 @@ pub fn render(
                 .flex()
                 .flex_col()
                 .flex_none()
-                .w(px(rail_width.min((modal_width - 180.).max(100.))))
+                .w(px(rail_width))
                 .h_full()
-                .bg(tokens.sidebar)
+                .bg(rail_fill)
                 .child(
-                    div().px(px(14.)).pt(px(12.)).pb(px(6.)).child(
+                    div().px(px(12.)).pt(px(14.)).pb(px(6.)).child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(2.))
                             .h(px(32.))
                             .px(px(10.))
                             .rounded(px(PILL_RADIUS))
-                            .bg(tokens.tile)
+                            .bg(settings_tone(tokens, 0x212121, tokens.tile))
                             .child(Icons::search(14., tokens.text_muted))
                             .child(
                                 div().flex_1().min_w(px(0.)).child(
@@ -1785,21 +1994,13 @@ pub fn render(
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .overflow_y_scroll()
-                        .pl(px(if compact {
-                            20.
+                        .pl(px(left_pad))
+                        .pr(px(if catalog_page && !compact {
+                            right_pad - 6.
                         } else {
-                            SETTINGS_CONTENT_PAD_LEFT
+                            right_pad
                         }))
-                        .pr(px(if compact {
-                            20.
-                        } else {
-                            SETTINGS_CONTENT_PAD_RIGHT
-                        }))
-                        .pt(px(if compact {
-                            24.
-                        } else {
-                            SETTINGS_CONTENT_PAD_TOP
-                        }))
+                        .pt(px(SETTINGS_CONTENT_PAD_TOP))
                         .pb(px(if compact {
                             32.
                         } else {
@@ -1809,14 +2010,14 @@ pub fn render(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(22.))
+                                .gap(px(27.))
                                 .w_full()
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap(px(14.))
-                                        .pr(px(30.))
+                                        .min_h(px(if catalog_page { 38. } else { 54. }))
                                         .child(
                                             div()
                                                 .flex_none()
@@ -1824,18 +2025,53 @@ pub fn render(
                                                 .items_center()
                                                 .justify_center()
                                                 .size(px(38.))
-                                                .rounded(px(12.))
-                                                .bg(tokens.accent.opacity(0.12))
-                                                .child(tab_icon(active_tab, 20., tokens.accent)),
+                                                .rounded(px(13.))
+                                                .bg(settings_tone(
+                                                    tokens,
+                                                    0x3C3C3C,
+                                                    tokens.accent.opacity(0.12),
+                                                ))
+                                                .child(tab_icon(
+                                                    active_tab,
+                                                    15.,
+                                                    tokens.text_primary,
+                                                )),
                                         )
                                         .child(
-                                            Label::new(section_title)
-                                                .id("settings-section-title")
-                                                .whitespace_nowrap()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .text_size(px(SETTINGS_TITLE_PX))
-                                                .text_color(tokens.text_primary),
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .child(
+                                                    Label::new(section_title)
+                                                        .id("settings-section-title")
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .line_height(tokens.ui_text(34.))
+                                                        .text_size(
+                                                            tokens.ui_text(SETTINGS_TITLE_PX),
+                                                        )
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(tokens.text_primary),
+                                                )
+                                                .children(
+                                                    (!onboarding && !catalog_page)
+                                                        .then(|| {
+                                                            settings_description(locale, active_tab)
+                                                        })
+                                                        .flatten()
+                                                        .map(|description| {
+                                                            Label::new(description)
+                                                                .id("settings-section-description")
+                                                                .line_height(tokens.ui_text(18.))
+                                                                .text_size(
+                                                                    tokens.ui_text(TEXT_SMALL_PX),
+                                                                )
+                                                                .text_color(tokens.text_secondary)
+                                                        }),
+                                                ),
                                         )
                                         .children(
                                             experimental(active_tab)
@@ -1858,99 +2094,103 @@ pub fn render(
                         .py(px(8.))
                         .bg(tokens.status_error.opacity(0.10))
                         .text_color(tokens.status_error)
-                        .text_size(px(TEXT_SMALL_PX))
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
                         .child(error)
                 }))
-                .children((active_tab == SettingsTab::Providers).then(|| {
-                    let can_delete = settings.profiles.len() > 1 && editing_profile_id.is_some();
-                    div()
-                        .flex_none()
-                        .flex()
-                        .justify_center()
-                        .w_full()
-                        .py(px(12.0))
-                        .px(px(if viewport_width < 720. {
-                            12.
-                        } else {
-                            SETTINGS_CONTENT_PAD_LEFT
-                        }))
-                        .border_t_1()
-                        .border_color(tokens.border_subtle)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .w_full()
-                                .max_w(px(760.0))
-                                .children((!connection_text.is_empty()).then(|| {
-                                    div()
-                                        .id("connection-status-scroll")
-                                        .max_h(px(52.))
-                                        .overflow_y_scroll()
-                                        .child(
-                                            Label::new(SharedString::from(connection_text))
-                                                .id("settings-connection-status")
-                                                .text_size(px(TEXT_SMALL_PX))
-                                                .text_color(connection_color),
-                                        )
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .justify_end()
-                                        .gap(px(8.0))
-                                        .child({
-                                            let actions = actions.clone();
-                                            Button::new("settings-test")
-                                                .label(t(locale, TextKey::TestConnection))
-                                                .small()
-                                                .outline()
-                                                .on_click(move |_, window, cx| {
-                                                    call(&actions.test, window, cx)
-                                                })
-                                        })
-                                        .children(can_delete.then(|| {
-                                            let actions = actions.clone();
-                                            Button::new("settings-delete")
-                                                .label(t(locale, TextKey::Delete))
-                                                .small()
-                                                .ghost()
-                                                .on_click(move |_, window, cx| {
-                                                    call(&actions.delete_profile, window, cx)
-                                                })
-                                        }))
-                                        .child({
-                                            let actions = actions.clone();
-                                            Button::new("settings-activate")
-                                                .label(t(locale, TextKey::UseThisProfile))
-                                                .small()
-                                                .outline()
-                                                .on_click(move |_, window, cx| {
-                                                    call(&actions.activate, window, cx)
-                                                })
-                                        })
-                                        .child({
-                                            let actions = actions.clone();
-                                            Button::new("settings-save")
-                                                .label(t(locale, TextKey::SaveAndApply))
-                                                .small()
-                                                .primary()
-                                                .on_click(move |_, window, cx| {
-                                                    call(&actions.save, window, cx)
-                                                })
-                                        }),
-                                ),
-                        )
-                })),
+                .children(
+                    (active_tab == SettingsTab::Providers && provider_editor_visible).then(|| {
+                        let can_delete =
+                            settings.profiles.len() > 1 && editing_profile_id.is_some();
+                        div()
+                            .flex_none()
+                            .flex()
+                            .justify_center()
+                            .w_full()
+                            .py(px(12.0))
+                            .px(px(if viewport_width < 720. {
+                                12.
+                            } else {
+                                SETTINGS_CONTENT_PAD_LEFT
+                            }))
+                            .border_t_1()
+                            .border_color(tokens.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .w_full()
+                                    .max_w(px(760.0))
+                                    .children((!connection_text.is_empty()).then(|| {
+                                        div()
+                                            .id("connection-status-scroll")
+                                            .max_h(px(52.))
+                                            .overflow_y_scroll()
+                                            .child(
+                                                Label::new(SharedString::from(connection_text))
+                                                    .id("settings-connection-status")
+                                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                                    .text_color(connection_color),
+                                            )
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .justify_end()
+                                            .gap(px(8.0))
+                                            .child({
+                                                let actions = actions.clone();
+                                                Button::new("settings-test")
+                                                    .label(t(locale, TextKey::TestConnection))
+                                                    .small()
+                                                    .outline()
+                                                    .on_click(move |_, window, cx| {
+                                                        call(&actions.test, window, cx)
+                                                    })
+                                            })
+                                            .children(can_delete.then(|| {
+                                                let actions = actions.clone();
+                                                Button::new("settings-delete")
+                                                    .label(t(locale, TextKey::Delete))
+                                                    .small()
+                                                    .ghost()
+                                                    .on_click(move |_, window, cx| {
+                                                        call(&actions.delete_profile, window, cx)
+                                                    })
+                                            }))
+                                            .child({
+                                                let actions = actions.clone();
+                                                Button::new("settings-activate")
+                                                    .label(t(locale, TextKey::UseThisProfile))
+                                                    .small()
+                                                    .outline()
+                                                    .on_click(move |_, window, cx| {
+                                                        call(&actions.activate, window, cx)
+                                                    })
+                                            })
+                                            .child({
+                                                let actions = actions.clone();
+                                                Button::new("settings-save")
+                                                    .label(t(locale, TextKey::SaveAndApply))
+                                                    .small()
+                                                    .primary()
+                                                    .on_click(move |_, window, cx| {
+                                                        call(&actions.save, window, cx)
+                                                    })
+                                            }),
+                                    ),
+                            )
+                    }),
+                ),
         )
         .child(
-            div().absolute().top(px(12.)).right(px(12.)).child(
+            div().absolute().top(px(12.)).right(px(16.)).child(
                 Button::new("settings-close")
-                    .icon(Icons::close(14., tokens.text_secondary))
+                    .icon(Icons::close(12., tokens.text_secondary))
                     .small()
+                    .size(px(24.))
                     .ghost()
                     .tab_stop(true)
                     .accessibility_label(t(locale, TextKey::CloseSettings))
@@ -1962,7 +2202,7 @@ pub fn render(
     div()
         .id("settings-overlay")
         .absolute()
-        .top(px(TOP_BAR_HEIGHT))
+        .top_0()
         .left_0()
         .right_0()
         .bottom_0()
@@ -1975,6 +2215,14 @@ pub fn render(
         .child(modal)
 }
 
+fn provider_editor_visible(
+    onboarding: bool,
+    explicitly_open: bool,
+    focus: Option<TextKey>,
+) -> bool {
+    onboarding || explicitly_open || focus.is_some_and(|key| key != TextKey::SettingsModels)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_providers_tab(
     locale: Locale,
@@ -1982,6 +2230,7 @@ fn render_providers_tab(
     editing_profile_id: Option<&str>,
     onboarding: bool,
     provider_editor_open: bool,
+    show_presets: bool,
     fetching_models: bool,
     fetched_models_error: Option<&str>,
     context_window_tokens: u32,
@@ -2021,7 +2270,7 @@ fn render_providers_tab(
     }
 
     let compact_percent = (auto_compact_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let show_editor = provider_editor_open || onboarding || settings.profiles.len() <= 1;
+    let show_editor = provider_editor_visible(onboarding, provider_editor_open, actions.focus.key);
 
     div()
         .flex()
@@ -2034,6 +2283,7 @@ fn render_providers_tab(
                 settings,
                 editing_profile_id,
                 show_editor,
+                show_presets,
                 actions,
                 tokens,
             ),
@@ -2211,7 +2461,7 @@ fn render_providers_tab(
                         ),
                 )
         }))
-        .child(
+        .children(show_editor.then(|| {
             crate::views::settings_studio::render_provider_advanced_and_accounts(
                 locale,
                 settings,
@@ -2219,8 +2469,8 @@ fn render_providers_tab(
                 inputs,
                 actions,
                 tokens,
-            ),
-        )
+            )
+        }))
         .children(onboarding.then(|| {
             let actions = actions.clone();
             Button::new("toggle-provider-advanced")
@@ -2234,7 +2484,7 @@ fn render_providers_tab(
                 .label(t(locale, TextKey::SectionAdvanced))
                 .on_click(move |_, window, cx| call(&actions.toggle_advanced, window, cx))
         }))
-        .children(expanded.then(|| {
+        .children((show_editor && expanded).then(|| {
             div()
                 .flex()
                 .flex_col()
@@ -2319,6 +2569,111 @@ fn render_providers_tab(
         }))
 }
 
+pub(super) fn catalog_search(input: &Entity<InputState>, tokens: &ThemeTokens) -> impl IntoElement {
+    div()
+        .h(px(32.))
+        .flex()
+        .flex_1()
+        .min_w(px(0.))
+        .max_w(px(320.))
+        .items_center()
+        .gap(px(6.))
+        .px(px(12.))
+        .rounded_full()
+        .bg(settings_tone(tokens, 0x242424, tokens.tile))
+        .child(Icons::search(13., tokens.text_muted))
+        .child(
+            div()
+                .min_w(px(0.))
+                .flex_1()
+                .child(Input::new(input).small().appearance(false)),
+        )
+}
+
+pub(super) fn catalog_empty(
+    icon: gpui_kit::component::Icon,
+    message: &'static str,
+    action: Option<gpui_kit::AnyElement>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_h(px(182.))
+        .items_center()
+        .justify_center()
+        .gap(px(9.))
+        .px(px(12.))
+        .py(px(20.))
+        .rounded(px(16.))
+        .bg(settings_tone(tokens, 0x202020, tokens.tile))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(34.))
+                .rounded(px(12.))
+                .bg(tokens.tile_deep)
+                .child(icon),
+        )
+        .child(
+            div()
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted)
+                .child(message),
+        )
+        .children(action)
+}
+
+fn catalog_match(query: &str, fields: &[&str]) -> bool {
+    fields
+        .iter()
+        .any(|field| field.to_lowercase().contains(query))
+}
+
+pub(super) fn catalog_form_button(
+    id: &'static str,
+    label: TextKey,
+    open: bool,
+    locale: Locale,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> Button {
+    let actions = actions.clone();
+    Button::new(id)
+        .label(t(locale, if open { TextKey::PromptCancel } else { label }))
+        .icon(if open {
+            Icons::close(12., tokens.accent_fg)
+        } else {
+            Icons::plus(12., tokens.accent_fg)
+        })
+        .small()
+        .h(px(32.))
+        .primary()
+        .on_click(move |_, window, cx| call(&actions.toggle_catalog_editor, window, cx))
+}
+
+fn catalog_market_button(
+    id: &'static str,
+    market_open: bool,
+    locale: Locale,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> Button {
+    let actions = actions.clone();
+    Button::new(id)
+        .label(t(locale, TextKey::CatalogMarketplace))
+        .icon(Icons::puzzle(12., tokens.text_secondary))
+        .small()
+        .h(px(32.))
+        .ghost()
+        .selected(market_open)
+        .toggled(market_open)
+        .on_click(move |_, window, cx| call(&actions.toggle_catalog_market, window, cx))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_mcp_tab(
     locale: Locale,
@@ -2328,12 +2683,45 @@ fn render_mcp_tab(
     oauth_status: &std::collections::HashMap<String, crate::bridge::McpOAuthStatus>,
     editing_id: Option<&str>,
     test_status: &HashMap<String, Option<Result<usize, String>>>,
+    query: &str,
+    market_open: bool,
+    editor_open: bool,
     raw_json_open: bool,
     import_feedback: Option<&str>,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let query = query.trim().to_lowercase();
+    let matches = |server: &quench_core::McpServerConfig| {
+        catalog_match(&query, &[&server.name, &server.command])
+    };
+    let matched_count = settings
+        .mcp_servers
+        .iter()
+        .filter(|item| matches(item))
+        .count();
+    let toolbar = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(catalog_search(&inputs.catalog_query[1], tokens))
+        .child(div().flex_1())
+        .child(catalog_market_button(
+            "mcp-toggle-market",
+            market_open,
+            locale,
+            actions,
+            tokens,
+        ))
+        .child(catalog_form_button(
+            "mcp-toggle-editor",
+            TextKey::AddMcpServer,
+            editor_open,
+            locale,
+            actions,
+            tokens,
+        ));
     let mut server_list = settings_card(tokens).child(
         div()
             .flex()
@@ -2363,15 +2751,37 @@ fn render_mcp_tab(
             ),
     );
 
-    if settings.mcp_servers.is_empty() {
-        server_list = server_list.child(
-            Label::new(t(locale, TextKey::McpEmptyState))
-                .id("mcp-empty-label")
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_muted),
-        );
+    if matched_count == 0 {
+        server_list = server_list.child(catalog_empty(
+            Icons::layers(16., tokens.text_muted),
+            t(
+                locale,
+                if settings.mcp_servers.is_empty() {
+                    TextKey::McpEmptyState
+                } else {
+                    TextKey::NoMatchingResults
+                },
+            ),
+            (settings.mcp_servers.is_empty() && !editor_open).then(|| {
+                catalog_form_button(
+                    "mcp-toggle-editor-empty",
+                    TextKey::AddMcpServer,
+                    false,
+                    locale,
+                    actions,
+                    tokens,
+                )
+                .into_any_element()
+            }),
+            tokens,
+        ));
     } else {
-        for (idx, server) in settings.mcp_servers.iter().enumerate() {
+        for (idx, server) in settings
+            .mcp_servers
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matches(item))
+        {
             let name = server.name.clone();
             let transport_badge = if server.url.is_some() {
                 "HTTP"
@@ -2717,21 +3127,52 @@ fn render_mcp_tab(
         .flex_col()
         .gap(px(14.0))
         .w_full()
+        .child(toolbar)
         .child(server_list)
-        .child(add_card)
+        .children((editor_open || editing_id.is_some()).then_some(add_card))
         .child(raw_section)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_skills_tab(
     locale: Locale,
     settings: &AppSettings,
     skills: &[SkillSummary],
     feedback: Option<&(bool, String)>,
+    query: &str,
+    market_open: bool,
+    editor_open: bool,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let refresh_actions = actions.clone();
+    let query = query.trim().to_lowercase();
+    let matches = |skill: &SkillSummary| {
+        catalog_match(&query, &[&skill.name, &skill.description, &skill.plugin])
+    };
+    let matched_count = skills.iter().filter(|item| matches(item)).count();
+    let toolbar = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(catalog_search(&inputs.catalog_query[0], tokens))
+        .child(div().flex_1())
+        .child(catalog_market_button(
+            "skills-toggle-market",
+            market_open,
+            locale,
+            actions,
+            tokens,
+        ))
+        .child(catalog_form_button(
+            "skills-toggle-editor",
+            TextKey::CreateSkillTitle,
+            editor_open,
+            locale,
+            actions,
+            tokens,
+        ));
     let mut catalog = settings_card(tokens).child(
         div()
             .flex()
@@ -2761,15 +3202,32 @@ fn render_skills_tab(
             ),
     );
 
-    if skills.is_empty() {
-        catalog = catalog.child(
-            Label::new(t(locale, TextKey::SkillsEmptyState))
-                .id("skills-empty-label")
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_muted),
-        );
+    if matched_count == 0 {
+        catalog = catalog.child(catalog_empty(
+            Icons::book_open(16., tokens.text_muted),
+            t(
+                locale,
+                if skills.is_empty() {
+                    TextKey::SkillsEmptyState
+                } else {
+                    TextKey::NoMatchingResults
+                },
+            ),
+            (skills.is_empty() && !editor_open).then(|| {
+                catalog_form_button(
+                    "skills-toggle-editor-empty",
+                    TextKey::CreateSkillTitle,
+                    false,
+                    locale,
+                    actions,
+                    tokens,
+                )
+                .into_any_element()
+            }),
+            tokens,
+        ));
     } else {
-        for (idx, skill) in skills.iter().enumerate() {
+        for (idx, skill) in skills.iter().enumerate().filter(|(_, item)| matches(item)) {
             let enabled = !settings.disabled_skills.iter().any(|id| id == &skill.id);
             let toggle_actions = actions.clone();
             let toggle_id = skill.id.clone();
@@ -2959,17 +3417,53 @@ fn render_skills_tab(
         .flex_col()
         .gap(px(14.0))
         .w_full()
+        .child(toolbar)
         .child(catalog)
-        .child(create_card)
+        .children(
+            (!editor_open)
+                .then_some(feedback)
+                .flatten()
+                .map(|(_, message)| {
+                    div()
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary)
+                        .child(message.clone())
+                }),
+        )
+        .children(editor_open.then_some(create_card))
 }
 
 fn render_subagents_tab(
     locale: Locale,
     settings: &AppSettings,
+    query: &str,
+    editor_open: bool,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let query = query.trim().to_lowercase();
+    let matches =
+        |sub: &quench_core::CustomSubagent| catalog_match(&query, &[&sub.name, &sub.description]);
+    let matched_count = settings
+        .custom_subagents
+        .iter()
+        .filter(|item| matches(item))
+        .count();
+    let toolbar = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(catalog_search(&inputs.catalog_query[2], tokens))
+        .child(catalog_form_button(
+            "subagents-toggle-editor",
+            TextKey::CatalogNewSubagent,
+            editor_open,
+            locale,
+            actions,
+            tokens,
+        ));
     let mut list_card = settings_card(tokens).child(
         Label::new(SharedString::from(format!(
             "{} ({})",
@@ -2980,15 +3474,37 @@ fn render_subagents_tab(
         .text_size(px(TEXT_UI_PX))
         .text_color(tokens.text_primary),
     );
-    if settings.custom_subagents.is_empty() {
-        list_card = list_card.child(
-            Label::new(t(locale, TextKey::SubagentEmptyState))
-                .id("subagents-empty")
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_muted),
-        );
+    if matched_count == 0 {
+        list_card = list_card.child(catalog_empty(
+            Icons::bot(16., tokens.text_muted),
+            t(
+                locale,
+                if settings.custom_subagents.is_empty() {
+                    TextKey::SubagentEmptyState
+                } else {
+                    TextKey::NoMatchingResults
+                },
+            ),
+            (settings.custom_subagents.is_empty() && !editor_open).then(|| {
+                catalog_form_button(
+                    "subagents-toggle-editor-empty",
+                    TextKey::CatalogNewSubagent,
+                    false,
+                    locale,
+                    actions,
+                    tokens,
+                )
+                .into_any_element()
+            }),
+            tokens,
+        ));
     } else {
-        for (idx, sub) in settings.custom_subagents.iter().enumerate() {
+        for (idx, sub) in settings
+            .custom_subagents
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matches(item))
+        {
             let del_actions = actions.clone();
             let del_id = sub.id.clone();
             let edit_id = sub.id.clone();
@@ -3142,8 +3658,9 @@ fn render_subagents_tab(
         .flex_col()
         .gap(px(14.0))
         .w_full()
+        .child(toolbar)
         .child(list_card)
-        .child(create_card)
+        .children((editor_open).then_some(create_card))
 }
 
 fn render_projects_tab(
@@ -3422,11 +3939,14 @@ fn render_modes_tab(
     modes: &[ModeDefinition],
     active_custom_mode_id: Option<&str>,
     new_mode_read_only: bool,
+    editor_tab: ModeEditorTab,
     feedback: Option<&(bool, String)>,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    use gpui_kit::component::Selectable as _;
+
     let mut list_card = settings_card(tokens).child(
         Label::new(SharedString::from(format!(
             "{} ({})",
@@ -3445,72 +3965,87 @@ fn render_modes_tab(
                 .text_color(tokens.text_muted),
         );
     } else {
-        for (idx, mode) in modes.iter().enumerate() {
-            let is_active = active_custom_mode_id == Some(mode.id.as_str());
-            let act_actions = actions.clone();
-            let act_id = mode.id.clone();
-            let del_actions = actions.clone();
-            let del_id = mode.id.clone();
-            let edit_id = mode.id.clone();
-            let copy_id = mode.id.clone();
-            let edit_actions = actions.clone();
-            let copy_actions = actions.clone();
-            let meta = format!(
-                "{}{}{}",
-                mode.source.as_str(),
-                if mode.read_only { " · read-only" } else { "" },
-                mode.max_steps
-                    .map(|s| format!(" · {s} steps"))
-                    .unwrap_or_default()
-            );
-            list_card = list_card.child(
-                div()
-                    .id(SharedString::from(format!("mode-row-{idx}")))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .p(px(10.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.surface_deep)
-                    .border_1()
-                    .border_color(if is_active {
-                        tokens.accent
-                    } else {
-                        tokens.border_subtle
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(Icons::compass(13.0, tokens.accent))
-                                    .child(
-                                        Label::new(SharedString::from(mode.name.clone()))
-                                            .id(SharedString::from(format!("mode-name-{idx}")))
-                                            .text_size(px(TEXT_UI_PX))
-                                            .text_color(tokens.text_primary),
-                                    )
-                                    .child(
-                                        Label::new(SharedString::from(meta))
-                                            .text_size(px(TEXT_MICRO_PX))
-                                            .text_color(tokens.text_muted),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        Button::new(SharedString::from(format!("mode-use-{idx}")))
+        for (source, title) in [
+            (ModeSource::Workspace, TextKey::ModeGroupWorkspace),
+            (ModeSource::User, TextKey::ModeGroupUser),
+            (ModeSource::Plugin, TextKey::ModeGroupPlugin),
+        ] {
+            if !modes.iter().any(|mode| mode.source == source) {
+                continue;
+            }
+            list_card = list_card.child(settings_heading(locale, title, tokens));
+            for (idx, mode) in modes
+                .iter()
+                .enumerate()
+                .filter(|(_, mode)| mode.source == source)
+            {
+                let is_active = active_custom_mode_id == Some(mode.id.as_str());
+                let act_actions = actions.clone();
+                let act_id = mode.id.clone();
+                let del_actions = actions.clone();
+                let del_id = mode.id.clone();
+                let edit_id = mode.id.clone();
+                let copy_id = mode.id.clone();
+                let edit_actions = actions.clone();
+                let copy_actions = actions.clone();
+                let meta = format!(
+                    "{}{}{}",
+                    mode.source.as_str(),
+                    if mode.read_only { " · read-only" } else { "" },
+                    mode.max_steps
+                        .map(|s| format!(" · {s} steps"))
+                        .unwrap_or_default()
+                );
+                list_card = list_card.child(
+                    div()
+                        .id(SharedString::from(format!("mode-row-{idx}")))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .p(px(10.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(tokens.surface_deep)
+                        .border_1()
+                        .border_color(if is_active {
+                            tokens.accent
+                        } else {
+                            tokens.border_subtle
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(Icons::compass(13.0, tokens.accent))
+                                        .child(
+                                            Label::new(SharedString::from(mode.name.clone()))
+                                                .id(SharedString::from(format!("mode-name-{idx}")))
+                                                .text_size(px(TEXT_UI_PX))
+                                                .text_color(tokens.text_primary),
+                                        )
+                                        .child(
+                                            Label::new(SharedString::from(meta))
+                                                .text_size(px(TEXT_MICRO_PX))
+                                                .text_color(tokens.text_muted),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "mode-use-{idx}"
+                                            )))
                                             .label(if is_active {
                                                 t(locale, TextKey::ActiveBadge)
                                             } else {
@@ -3524,21 +4059,28 @@ fn render_modes_tab(
                                                     cb(act_id.clone(), window, cx);
                                                 }
                                             }),
-                                    )
-                                    .children((mode.source == ModeSource::Workspace).then(|| {
-                                        Button::new(SharedString::from(format!("mode-edit-{idx}")))
-                                            .label(t(locale, TextKey::EditLabel))
-                                            .xsmall()
-                                            .ghost()
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(cb) = &edit_actions.edit_workspace_mode
-                                                {
-                                                    cb(edit_id.clone(), window, cx);
-                                                }
-                                            })
-                                    }))
-                                    .child(
-                                        Button::new(SharedString::from(format!("mode-copy-{idx}")))
+                                        )
+                                        .children((mode.source == ModeSource::Workspace).then(
+                                            || {
+                                                Button::new(SharedString::from(format!(
+                                                    "mode-edit-{idx}"
+                                                )))
+                                                .label(t(locale, TextKey::EditLabel))
+                                                .xsmall()
+                                                .ghost()
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(cb) =
+                                                        &edit_actions.edit_workspace_mode
+                                                    {
+                                                        cb(edit_id.clone(), window, cx);
+                                                    }
+                                                })
+                                            },
+                                        ))
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "mode-copy-{idx}"
+                                            )))
                                             .label(match locale {
                                                 Locale::ZhCn | Locale::ZhTw => "复制为新模式",
                                                 _ => "Duplicate",
@@ -3552,27 +4094,33 @@ fn render_modes_tab(
                                                     cb(copy_id.clone(), window, cx);
                                                 }
                                             }),
-                                    )
-                                    .children((mode.source == ModeSource::Workspace).then(|| {
-                                        Button::new(SharedString::from(format!("mode-del-{idx}")))
-                                            .icon(Icons::trash(11.0, tokens.status_error))
-                                            .xsmall()
-                                            .ghost()
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(cb) = &del_actions.delete_workspace_mode
-                                                {
-                                                    cb(del_id.clone(), window, cx);
-                                                }
-                                            })
-                                    })),
-                            ),
-                    )
-                    .children((!mode.description.is_empty()).then(|| {
-                        Label::new(SharedString::from(mode.description.clone()))
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_secondary)
-                    })),
-            );
+                                        )
+                                        .children((mode.source == ModeSource::Workspace).then(
+                                            || {
+                                                Button::new(SharedString::from(format!(
+                                                    "mode-del-{idx}"
+                                                )))
+                                                .icon(Icons::trash(11.0, tokens.status_error))
+                                                .xsmall()
+                                                .ghost()
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(cb) =
+                                                        &del_actions.delete_workspace_mode
+                                                    {
+                                                        cb(del_id.clone(), window, cx);
+                                                    }
+                                                })
+                                            },
+                                        )),
+                                ),
+                        )
+                        .children((!mode.description.is_empty()).then(|| {
+                            Label::new(SharedString::from(mode.description.clone()))
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary)
+                        })),
+                );
+            }
         }
     }
 
@@ -3585,74 +4133,115 @@ fn render_modes_tab(
                 .text_size(px(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
         )
-        .child(
+        .child({
+            let metadata = actions.mode_editor_metadata.clone();
+            let prompt = actions.mode_editor_prompt.clone();
             div()
                 .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(field(
-                    "mode_new_name",
-                    t(locale, TextKey::DisplayName),
-                    &inputs.mode_name,
-                    tokens,
-                ))
-                .child(field(
-                    "mode_new_desc",
-                    t(locale, TextKey::SkillDescLabel),
-                    &inputs.mode_desc,
-                    tokens,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(field(
-                    "mode_new_steps",
-                    t(locale, TextKey::MaxStepsLabel),
-                    &inputs.mode_steps,
-                    tokens,
-                ))
-                .child(field(
-                    "mode_new_tools",
-                    t(locale, TextKey::ModeToolsLabel),
-                    &inputs.mode_tools,
-                    tokens,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
                 .items_center()
-                .justify_between()
+                .gap(px(6.0))
                 .child(
-                    Label::new(t(locale, TextKey::ModeReadOnlyLabel))
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_secondary),
+                    Button::new("mode-tab-metadata")
+                        .label(t(locale, TextKey::ModeEditorMetadata))
+                        .small()
+                        .ghost()
+                        .tab_stop(true)
+                        .selected(editor_tab == ModeEditorTab::Mode)
+                        .on_click(move |_, window, cx| call(&metadata, window, cx)),
                 )
                 .child(
-                    Button::new("mode-toggle-ro")
-                        .label(if new_mode_read_only {
-                            t(locale, TextKey::EnabledLabel)
-                        } else {
-                            t(locale, TextKey::DisabledLabel)
-                        })
-                        .xsmall()
-                        .outline()
+                    Button::new("mode-tab-prompt")
+                        .label(t(locale, TextKey::ModeEditorPrompt))
+                        .small()
+                        .ghost()
+                        .tab_stop(true)
+                        .selected(editor_tab == ModeEditorTab::Prompt)
+                        .on_click(move |_, window, cx| call(&prompt, window, cx)),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("mode-save-btn")
+                        .label(t(locale, TextKey::SaveMode))
+                        .small()
+                        .primary()
+                        .tab_stop(true)
                         .on_click(move |_, window, cx| {
-                            call(&ro_actions.toggle_new_mode_read_only, window, cx)
+                            call(&save_actions.save_workspace_mode, window, cx)
                         }),
-                ),
-        )
-        .child(textarea_field(
-            "mode_new_body",
-            t(locale, TextKey::SkillBodyLabel),
-            &inputs.mode_body,
-            90.0,
-            tokens,
-        ))
+                )
+        })
+        .when(editor_tab == ModeEditorTab::Mode, |card| {
+            card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .child(field(
+                        "mode_new_name",
+                        t(locale, TextKey::DisplayName),
+                        &inputs.mode_name,
+                        tokens,
+                    ))
+                    .child(field(
+                        "mode_new_desc",
+                        t(locale, TextKey::SkillDescLabel),
+                        &inputs.mode_desc,
+                        tokens,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .child(field(
+                        "mode_new_steps",
+                        t(locale, TextKey::MaxStepsLabel),
+                        &inputs.mode_steps,
+                        tokens,
+                    ))
+                    .child(field(
+                        "mode_new_tools",
+                        t(locale, TextKey::ModeToolsLabel),
+                        &inputs.mode_tools,
+                        tokens,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Label::new(t(locale, TextKey::ModeReadOnlyLabel))
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_secondary),
+                    )
+                    .child(
+                        Button::new("mode-toggle-ro")
+                            .label(if new_mode_read_only {
+                                t(locale, TextKey::EnabledLabel)
+                            } else {
+                                t(locale, TextKey::DisabledLabel)
+                            })
+                            .xsmall()
+                            .outline()
+                            .on_click(move |_, window, cx| {
+                                call(&ro_actions.toggle_new_mode_read_only, window, cx)
+                            }),
+                    ),
+            )
+        })
+        .when(editor_tab == ModeEditorTab::Prompt, |card| {
+            card.child(textarea_field(
+                "mode_new_body",
+                t(locale, TextKey::ModeEditorPrompt),
+                &inputs.mode_body,
+                160.0,
+                tokens,
+            ))
+        })
         .children(feedback.map(|(ok, msg)| {
             Label::new(SharedString::from(msg.clone()))
                 .id("mode-save-feedback")
@@ -3662,24 +4251,70 @@ fn render_modes_tab(
                 } else {
                     tokens.status_error
                 })
-        }))
-        .child(
-            div().flex().flex_row().justify_end().child(
-                Button::new("mode-save-btn")
-                    .label(t(locale, TextKey::SaveMode))
-                    .small()
-                    .primary()
-                    .on_click(move |_, window, cx| {
-                        call(&save_actions.save_workspace_mode, window, cx)
-                    }),
-            ),
-        );
+        }));
 
     div()
         .flex()
         .flex_col()
         .gap(px(14.0))
         .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    Label::new(t(locale, TextKey::ModeGroupBuiltIn))
+                        .id("mode-built-in-group-title")
+                        .text_size(px(TEXT_UI_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(CARD_RADIUS))
+                        .bg(tokens.surface)
+                        .children(quench_core::DEFAULT_MODES.iter().map(
+                            |(id, name, description)| {
+                                let (name, description) = match *id {
+                                    "agent" => (
+                                        t(locale, TextKey::ModeAgent),
+                                        t(locale, TextKey::ModeAgentDesc),
+                                    ),
+                                    "plan" => (
+                                        t(locale, TextKey::ModePlan),
+                                        t(locale, TextKey::ModePlanDesc),
+                                    ),
+                                    "goal" => (
+                                        t(locale, TextKey::ModeGoal),
+                                        t(locale, TextKey::ModeGoalDesc),
+                                    ),
+                                    _ => (*name, *description),
+                                };
+                                div()
+                                    .id(SharedString::from(format!("mode-built-in-{id}")))
+                                    .flex()
+                                    .items_center()
+                                    .min_h(px(34.0))
+                                    .px(px(12.0))
+                                    .gap(px(10.0))
+                                    .child(
+                                        Label::new(name)
+                                            .id("mode-name")
+                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_color(tokens.text_primary),
+                                    )
+                                    .child(
+                                        Label::new(description)
+                                            .id("mode-summary")
+                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_color(tokens.text_muted),
+                                    )
+                            },
+                        )),
+                ),
+        )
         .child(list_card)
         .child(create_card)
 }
@@ -3885,7 +4520,7 @@ fn render_scheduled_tasks(
     locale: Locale,
     scheduled_tasks: &[ScheduledTask],
     scheduled_runs: &[quench_core::ScheduledRunRecord],
-    inputs: &SettingsInputs,
+    inputs: Option<&SettingsInputs>,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -3966,6 +4601,8 @@ fn render_scheduled_tasks(
                                     .child(
                                         Button::new(SharedString::from(format!("sched-del-{idx}")))
                                             .icon(Icons::trash(11.0, tokens.status_error))
+                                            .accessibility_label(t(locale, TextKey::Delete))
+                                            .tooltip(t(locale, TextKey::Delete))
                                             .xsmall()
                                             .ghost()
                                             .on_click(move |_, window, cx| {
@@ -3985,86 +4622,10 @@ fn render_scheduled_tasks(
             );
         }
     }
-    let add_sched_actions = actions.clone();
-    sched_card = sched_card
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(field(
-                    "sched_new_name",
-                    t(locale, TextKey::DisplayName),
-                    &inputs.sched_name,
-                    tokens,
-                ))
-                .child(field(
-                    "sched_new_interval",
-                    t(locale, TextKey::IntervalMinutesLabel),
-                    &inputs.sched_interval,
-                    tokens,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_end()
-                .gap(px(10.0))
-                .child(field(
-                    "sched_new_prompt",
-                    t(locale, TextKey::TaskPromptLabel),
-                    &inputs.sched_prompt,
-                    tokens,
-                ))
-                .child(
-                    Button::new("sched-add-btn")
-                        .label(t(locale, TextKey::AddScheduledTask))
-                        .small()
-                        .primary()
-                        .on_click(move |_, window, cx| {
-                            call(&add_sched_actions.add_scheduled_task, window, cx)
-                        }),
-                ),
-        );
-
     let chinese = matches!(locale, Locale::ZhCn | Locale::ZhTw);
-    sched_card = sched_card.child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(field(
-                "sched_model",
-                if chinese {
-                    "模型（留空继承）"
-                } else {
-                    "Model (blank to inherit)"
-                },
-                &inputs.sched_model,
-                tokens,
-            ))
-            .child(field(
-                "sched_mode",
-                if chinese {
-                    "模式（留空继承）"
-                } else {
-                    "Mode (blank to inherit)"
-                },
-                &inputs.sched_mode,
-                tokens,
-            ))
-            .child(field(
-                "sched_permission",
-                if chinese {
-                    "审批权限（留空继承）"
-                } else {
-                    "Permission (blank to inherit)"
-                },
-                &inputs.sched_permission,
-                tokens,
-            )),
-    );
+    if let Some(inputs) = inputs {
+        sched_card = sched_card.child(scheduled_task_form(locale, inputs, actions, tokens));
+    }
     if !scheduled_runs.is_empty() {
         sched_card = sched_card.child(
             Label::new(if chinese {
@@ -4121,6 +4682,257 @@ fn render_scheduled_tasks(
     }
 
     sched_card
+}
+
+fn scheduled_task_form(
+    locale: Locale,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let add_sched_actions = actions.clone();
+    let form = settings_card(tokens)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(field(
+                    "sched_new_name",
+                    t(locale, TextKey::DisplayName),
+                    &inputs.sched_name,
+                    tokens,
+                ))
+                .child(field(
+                    "sched_new_interval",
+                    t(locale, TextKey::IntervalMinutesLabel),
+                    &inputs.sched_interval,
+                    tokens,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(px(10.0))
+                .child(field(
+                    "sched_new_prompt",
+                    t(locale, TextKey::TaskPromptLabel),
+                    &inputs.sched_prompt,
+                    tokens,
+                ))
+                .child(
+                    Button::new("sched-add-btn")
+                        .label(t(locale, TextKey::AddScheduledTask))
+                        .small()
+                        .primary()
+                        .on_click(move |_, window, cx| {
+                            call(&add_sched_actions.add_scheduled_task, window, cx)
+                        }),
+                ),
+        );
+
+    let chinese = matches!(locale, Locale::ZhCn | Locale::ZhTw);
+    form.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(field(
+                "sched_model",
+                if chinese {
+                    "模型（留空继承）"
+                } else {
+                    "Model (blank to inherit)"
+                },
+                &inputs.sched_model,
+                tokens,
+            ))
+            .child(field(
+                "sched_mode",
+                if chinese {
+                    "模式（留空继承）"
+                } else {
+                    "Mode (blank to inherit)"
+                },
+                &inputs.sched_mode,
+                tokens,
+            ))
+            .child(field(
+                "sched_permission",
+                if chinese {
+                    "审批权限（留空继承）"
+                } else {
+                    "Permission (blank to inherit)"
+                },
+                &inputs.sched_permission,
+                tokens,
+            )),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_scheduled_page(
+    locale: Locale,
+    tasks: &[ScheduledTask],
+    runs: &[quench_core::ScheduledRunRecord],
+    create_open: bool,
+    error: Option<&str>,
+    toggle: Handler,
+    inputs: &SettingsInputs,
+    actions: SettingsActions,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let actions = Rc::new(actions);
+    let description = match locale {
+        Locale::ZhCn => "应用运行时，按计划自动执行 Agent 任务。",
+        Locale::ZhTw => "應用程式執行時，按排程自動執行 Agent 任務。",
+        _ => "Runs scheduled agent tasks while the app is open.",
+    };
+    let create = toggle.clone();
+    div()
+        .id("scheduled-page")
+        .relative()
+        .size_full()
+        .child(
+            div()
+                .id("scheduled-page-body")
+                .size_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .pl(px(28.))
+                .pr(px(33.))
+                .pt(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(tokens.ui_text(28.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(t(locale, TextKey::ScheduledPageTitle)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                        .text_color(tokens.text_muted)
+                                        .child(description),
+                                ),
+                        )
+                        .child(
+                            Button::new("scheduled-page-create")
+                                .label(t(locale, TextKey::ScheduledPageCreate))
+                                .small()
+                                .primary()
+                                .on_click(move |_, window, cx| create(window, cx)),
+                        ),
+                )
+                .children((tasks.is_empty() && runs.is_empty()).then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(7.))
+                        .min_h(px(209.))
+                        .w_full()
+                        .rounded(px(18.))
+                        .bg(settings_tone(tokens, 0x202020, tokens.tile))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(44.))
+                                .rounded_full()
+                                .mb(px(5.))
+                                .bg(tokens.tile)
+                                .child(Icons::clock(19., tokens.text_muted)),
+                        )
+                        .child(
+                            Label::new(t(locale, TextKey::ScheduledPageEmpty))
+                                .id("schedule-empty-label")
+                                .text_size(tokens.ui_text(TEXT_UI_PX))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            div()
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.text_muted)
+                                .child(description),
+                        )
+                }))
+                .children(
+                    (!tasks.is_empty() || !runs.is_empty()).then(|| {
+                        render_scheduled_tasks(locale, tasks, runs, None, &actions, tokens)
+                    }),
+                ),
+        )
+        .children(create_open.then(|| {
+            let close = toggle.clone();
+            let dismiss = toggle.clone();
+            div()
+                .id("scheduled-create-overlay")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(16.))
+                .bg(tokens.scrim)
+                .on_click(move |_, window, cx| dismiss(window, cx))
+                .child(
+                    div()
+                        .id("scheduled-create-sheet")
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .w_full()
+                        .max_w(px(570.))
+                        .p(px(14.))
+                        .rounded(px(16.))
+                        .bg(tokens.surface)
+                        .shadow(tokens.shadow_popover())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(tokens.ui_text(18.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(t(locale, TextKey::ScheduledPageCreate)),
+                                )
+                                .child(
+                                    Button::new("scheduled-create-close")
+                                        .icon(Icons::close(14., tokens.text_secondary))
+                                        .small()
+                                        .ghost()
+                                        .accessibility_label(t(locale, TextKey::PromptCancel))
+                                        .on_click(move |_, window, cx| close(window, cx)),
+                                ),
+                        )
+                        .children(error.map(|message| {
+                            div()
+                                .text_color(tokens.status_error)
+                                .child(message.to_owned())
+                        }))
+                        .child(scheduled_task_form(locale, inputs, &actions, tokens)),
+                )
+        }))
 }
 
 fn render_lan_webui(
@@ -4413,12 +5225,29 @@ fn appearance_control(
     let selected = selected.into();
     Button::new(id)
         .small()
-        .outline()
+        .ghost()
         .tab_stop(true)
         .accessibility_label(SharedString::from(format!("{caption}: {selected}")))
-        .label(selected)
-        .icon(Icons::chevron_down(12., tokens.text_muted))
+        .h(px(32.))
+        .px(px(11.))
         .rounded(px(PILL_RADIUS))
+        .bg(settings_tone(tokens, 0x272727, tokens.tile_deep))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .min_w(px(0.))
+                .gap(px(7.))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(selected),
+                )
+                .child(Icons::chevron_down(11., tokens.text_muted)),
+        )
 }
 
 fn interface_row(
@@ -4426,22 +5255,231 @@ fn interface_row(
     control: impl IntoElement,
     tokens: &ThemeTokens,
 ) -> gpui_kit::Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.))
-        .p(px(10.))
-        .rounded(px(14.))
-        .bg(tokens.surface_deep)
-        .child(
-            div()
-                .min_w(px(0.))
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary)
-                .child(label),
-        )
-        .child(control)
+    settings_row(label, None, control, tokens)
+}
+
+fn type_scale_preset_label(locale: Locale, index: usize) -> &'static str {
+    match locale {
+        Locale::ZhCn | Locale::ZhTw => ["中杯", "大杯", "超大杯", "超超大杯"][index],
+        _ => [
+            t(locale, TextKey::FontCompact),
+            t(locale, TextKey::FontDefault),
+            t(locale, TextKey::FontComfortable),
+            "XL",
+        ][index],
+    }
+}
+
+fn legacy_font_size_label(locale: Locale, scale: FontScale) -> &'static str {
+    t(
+        locale,
+        match scale {
+            FontScale::Compact => TextKey::FontCompact,
+            FontScale::Default => TextKey::FontDefault,
+            FontScale::Comfortable => TextKey::FontComfortable,
+        },
+    )
+}
+
+/// Settings-owned native slider state; persistence keeps using the existing
+/// handlers for each setting. The control never changes the UI-wide font.
+struct AppearanceScaleSlider {
+    slider: Entity<SliderState>,
+    focus: FocusHandle,
+    persisted_scale: Option<f32>,
+    action: Option<NumericFontScaleHandler>,
+    _subscription: Subscription,
+}
+
+impl AppearanceScaleSlider {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(quench_core::settings::TYPE_SCALE_MIN)
+                .max(quench_core::settings::TYPE_SCALE_MAX)
+                .step(quench_core::settings::TYPE_SCALE_STEP)
+        });
+        let subscription = cx.subscribe_in(
+            &slider,
+            window,
+            |this: &mut Self, _, event: &SliderEvent, window, cx| {
+                if let SliderEvent::Release(SliderValue::Single(value)) = event
+                    && value.is_finite()
+                    && let Some(callback) = &this.action
+                {
+                    callback(
+                        quench_core::settings::normalize_type_scale(*value),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+        Self {
+            slider,
+            focus: cx.focus_handle(),
+            persisted_scale: None,
+            action: None,
+            _subscription: subscription,
+        }
+    }
+}
+
+#[derive(IntoElement)]
+struct FontScaleControl {
+    id: &'static str,
+    caption: &'static str,
+    locale: Locale,
+    selected: f32,
+    state: Entity<AppearanceScaleSlider>,
+    action: Option<NumericFontScaleHandler>,
+    tokens: ThemeTokens,
+}
+
+impl RenderOnce for FontScaleControl {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            caption,
+            locale,
+            selected,
+            state,
+            action,
+            tokens,
+        } = self;
+        let (slider, focus) = state.update(cx, |state, cx| {
+            state.action = action.clone();
+            if state.persisted_scale != Some(selected) {
+                state.persisted_scale = Some(selected);
+                state
+                    .slider
+                    .update(cx, |slider, cx| slider.set_value(selected, window, cx));
+            }
+            (state.slider.clone(), state.focus.clone())
+        });
+
+        let position = gpui_kit::relative(slider.read(cx).percentage().end);
+        let segment_track = settings_tone(&tokens, 0x2C2C2C, tokens.tile_deep);
+        let selected_chip = settings_tone(&tokens, 0x222222, tokens.surface);
+        let muted = tokens.text_secondary;
+        let presets = div()
+            .w_full()
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .p(px(2.))
+            .rounded(px(PILL_RADIUS))
+            .bg(segment_track)
+            .children(
+                quench_core::settings::TYPE_SCALE_PRESETS
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, scale)| {
+                        let active = (scale - selected).abs() < 0.0001;
+                        let label = type_scale_preset_label(locale, index);
+                        let callback = action.clone();
+                        Button::new(SharedString::from(format!("{id}-{index}")))
+                            .ghost()
+                            .xsmall()
+                            .tab_stop(true)
+                            .h(px(26.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .px(px(3.))
+                            .rounded(px(PILL_RADIUS))
+                            .bg(if active { selected_chip } else { segment_track })
+                            .accessibility_label(SharedString::from(format!("{caption}：{label}")))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                    .text_color(if active { tokens.text_primary } else { muted })
+                                    .child(label),
+                            )
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &callback {
+                                    cb(scale, window, cx);
+                                }
+                            })
+                    }),
+            );
+
+        div()
+            .w(px(
+                (210. * tokens.ui_font_scale.max(1.)).min((tokens.column_width - 32.).max(80.))
+            ))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(presets)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(20.))
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(
+                            Slider::new(&slider)
+                                .horizontal()
+                                .track_focus(&focus)
+                                .accessibility_label(caption)
+                                .w_full()
+                                .child(
+                                    SliderTrack::new(&slider)
+                                        .axis(gpui_kit::Axis::Horizontal)
+                                        .relative()
+                                        .w_full()
+                                        .h(px(20.))
+                                        .child(
+                                            SliderIndicator::new(&slider)
+                                                .absolute()
+                                                .left(px(7.))
+                                                .right(px(7.))
+                                                .top(px(7.))
+                                                .h(px(6.))
+                                                .rounded(px(PILL_RADIUS))
+                                                .bg(segment_track)
+                                                .border_1()
+                                                .border_color(tokens.border_focus)
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .left_0()
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .w(position)
+                                                        .rounded(px(PILL_RADIUS))
+                                                        .bg(tokens.text_primary),
+                                                )
+                                                .child(
+                                                    SliderThumb::new(&slider)
+                                                        .absolute()
+                                                        .left(position)
+                                                        .top(px(-5.))
+                                                        .ml(px(-7.))
+                                                        .size(px(14.))
+                                                        .rounded(px(PILL_RADIUS))
+                                                        .bg(tokens.text_primary),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(32. * tokens.ui_font_scale.max(1.)))
+                            .text_right()
+                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                            .text_color(muted)
+                            .child(format!("{}%", (selected * 100.).round() as u32)),
+                    ),
+            )
+    }
 }
 
 fn render_appearance_tab(
@@ -4522,117 +5560,120 @@ fn render_appearance_tab(
         },
     );
 
-    let font_action = actions.set_font_scale.clone();
-    let font_caption = t(locale, TextKey::SettingsPromptTextSize);
-    let font_key = |scale| match scale {
-        FontScale::Compact => TextKey::FontCompact,
-        FontScale::Default => TextKey::FontDefault,
-        FontScale::Comfortable => TextKey::FontComfortable,
+    let scale = AppearanceTypography::from_settings(settings);
+    let ui_caption = t(locale, TextKey::SettingsInterfaceTextSize);
+    let ui_control = FontScaleControl {
+        id: "settings-ui-size",
+        caption: ui_caption,
+        locale,
+        selected: scale.interface,
+        state: inputs.ui_scale_slider.clone(),
+        action: actions.set_ui_type_scale.clone(),
+        tokens: tokens.clone(),
     };
-    let font_value = move |scale: FontScale, locale| {
-        let percent = (scale.body_px() / FontScale::Default.body_px() * 100.).round();
-        format!("{} ({percent:.0}%)", t(locale, font_key(scale)))
-    };
-    let font = pickers.font.attach(
-        appearance_control(
-            "settings-font-select",
-            font_caption,
-            font_value(font_scale, locale),
-            tokens,
-        ),
-        move |mut menu, _, _| {
-            for scale in [
-                FontScale::Compact,
-                FontScale::Default,
-                FontScale::Comfortable,
-            ] {
-                let callback = font_action.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(font_value(scale, locale))
-                        .checked(font_scale == scale)
-                        .on_click(move |_, window, cx| {
-                            if let Some(cb) = &callback {
-                                cb(scale, window, cx);
-                            }
-                        }),
-                );
-            }
-            menu
-        },
-    );
-
-    let reply_size = FontScale::from_setting(
-        settings
-            .reply_font_scale
-            .as_deref()
-            .or(settings.font_scale.as_deref()),
-    );
     let reply_caption = t(locale, TextKey::SettingsReplySize);
-    let reply_action = actions.set_reply_font_scale.clone();
-    let reply = pickers.reply_font_scale.attach(
+    let reply = FontScaleControl {
+        id: "settings-reply-size",
+        caption: reply_caption,
+        locale,
+        selected: scale.reply,
+        state: inputs.reply_scale_slider.clone(),
+        action: actions.set_reply_type_scale.clone(),
+        tokens: tokens.clone(),
+    };
+    // Keep the old independent Quench prompt setting, rather than silently
+    // migrating its value into a global interface change.
+    let prompt_caption = t(locale, TextKey::SettingsPromptTextSize);
+    let prompt_inherit = match locale {
+        Locale::ZhCn => "跟随回复字号",
+        Locale::ZhTw => "跟隨回覆字級",
+        _ => "Follow reply size",
+    };
+    let prompt_explicit = settings.font_scale.is_some();
+    let set_prompt = actions.set_font_scale.clone();
+    let clear_prompt = actions.inherit_prompt_scale.clone();
+    let prompt_picker = pickers.prompt_message_size.attach(
         appearance_control(
-            "settings-reply-size",
-            reply_caption,
-            font_value(reply_size, locale),
-            tokens,
-        ),
-        move |mut menu, _, _| {
-            for scale in [
-                FontScale::Compact,
-                FontScale::Default,
-                FontScale::Comfortable,
-            ] {
-                let callback = reply_action.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(font_value(scale, locale))
-                        .checked(reply_size == scale)
-                        .on_click(move |_, window, cx| {
-                            if let Some(cb) = &callback {
-                                cb(scale, window, cx);
-                            }
-                        }),
-                );
-            }
-            menu
-        },
-    );
-    let font_family_caption = t(locale, TextKey::SettingsInterfaceFont);
-    let default_font = t(locale, TextKey::FontDefault);
-    let current_family = settings.ui_font_family.clone().unwrap_or_default();
-    let fonts = inputs.installed_fonts.clone();
-    let select_family = actions.set_ui_font.clone();
-    let family_picker = pickers.ui_font_family.attach(
-        appearance_control(
-            "settings-ui-font-family",
-            font_family_caption,
-            if current_family.is_empty() {
-                default_font.to_string()
+            "settings-legacy-prompt-size",
+            prompt_caption,
+            if prompt_explicit {
+                legacy_font_size_label(locale, font_scale)
             } else {
-                current_family.clone()
+                prompt_inherit
             },
             tokens,
         ),
-        move |mut menu, _, _| {
-            for family in std::iter::once("").chain(fonts.iter().map(String::as_str)) {
-                let selected = family.to_owned();
-                let cb = select_family.clone();
+        move |menu, _, _| {
+            let clear_prompt = clear_prompt.clone();
+            let mut menu = menu.item(
+                PopupMenuItem::new(prompt_inherit)
+                    .checked(!prompt_explicit)
+                    .on_click(move |_, window, cx| call(&clear_prompt, window, cx)),
+            );
+            for choice in [
+                FontScale::Compact,
+                FontScale::Default,
+                FontScale::Comfortable,
+            ] {
+                let change = set_prompt.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(if family.is_empty() {
-                        default_font.to_owned()
-                    } else {
-                        selected.clone()
-                    })
-                    .checked(current_family == selected)
-                    .on_click(move |_, window, cx| {
-                        if let Some(cb) = &cb {
-                            cb(selected.clone(), window, cx);
-                        }
-                    }),
+                    PopupMenuItem::new(legacy_font_size_label(locale, choice))
+                        .checked(prompt_explicit && choice == font_scale)
+                        .on_click(move |_, window, cx| {
+                            if let Some(callback) = &change {
+                                callback(choice, window, cx);
+                            }
+                        }),
                 );
             }
             menu
         },
     );
+    let family_picker = |picker: &AppearancePicker,
+                         id,
+                         label,
+                         selected: Option<String>,
+                         action: Option<ProfileHandler>| {
+        let caption = t(locale, label);
+        let default_font = t(locale, TextKey::FontDefault);
+        let selected = selected.unwrap_or_default();
+        let fonts = inputs.installed_fonts.clone();
+        let control = picker.attach(
+            appearance_control(
+                id,
+                caption,
+                if selected.is_empty() {
+                    default_font.to_owned()
+                } else {
+                    selected.clone()
+                },
+                tokens,
+            ),
+            move |mut menu, _, _| {
+                for family in std::iter::once("").chain(fonts.iter().map(String::as_str)) {
+                    let value = family.to_owned();
+                    let cb = action.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(if family.is_empty() {
+                            default_font.to_owned()
+                        } else {
+                            value.clone()
+                        })
+                        .checked(selected == value)
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &cb {
+                                cb(value.clone(), window, cx);
+                            }
+                        }),
+                    );
+                }
+                menu
+            },
+        );
+        actions
+            .focus
+            .mark(interface_row(caption, control, tokens), &[label], tokens)
+    };
     let current_count = settings.recent_session_page_size();
     let recent_caption = t(locale, TextKey::SettingsSidebarRecentCount);
     let change_count = actions.set_sidebar_page_size.clone();
@@ -4662,9 +5703,9 @@ fn render_appearance_tab(
     div()
         .flex()
         .flex_col()
-        .gap(px(14.))
+        .gap(px(38.))
         .child(
-            settings_card(tokens)
+            settings_section()
                 .child(settings_heading(locale, TextKey::SettingsInterface, tokens))
                 .child(actions.focus.mark(
                     interface_row(theme_caption, theme, tokens),
@@ -4676,24 +5717,52 @@ fn render_appearance_tab(
                     &[TextKey::LanguageSection],
                     tokens,
                 ))
+                .child(family_picker(
+                    &pickers.ui_font_family,
+                    "settings-ui-font-family",
+                    TextKey::SettingsInterfaceFont,
+                    settings.ui_font_family.clone(),
+                    actions.set_ui_font.clone(),
+                ))
+                .child(family_picker(
+                    &pickers.reply_font_family,
+                    "settings-reply-font-family",
+                    TextKey::SettingsReplyFontFamily,
+                    settings.reply_font_family.clone(),
+                    actions.set_reply_font_family.clone(),
+                ))
+                .child(family_picker(
+                    &pickers.code_font_family,
+                    "settings-code-font-family",
+                    TextKey::SettingsCodeFontFamily,
+                    settings.code_font_family.clone(),
+                    actions.set_code_font_family.clone(),
+                ))
                 .child(actions.focus.mark(
-                    interface_row(font_family_caption, family_picker, tokens),
-                    &[TextKey::SettingsInterfaceFont],
+                    interface_row(ui_caption, ui_control, tokens).min_h(px(
+                        if tokens.column_width < 500. {
+                            105.
+                        } else {
+                            84.
+                        },
+                    )),
+                    &[TextKey::SettingsInterfaceTextSize, TextKey::FontSizeSection],
                     tokens,
                 ))
                 .child(actions.focus.mark(
-                    interface_row(font_caption, font, tokens),
-                    &[TextKey::FontSizeSection, TextKey::SettingsPromptTextSize],
-                    tokens,
-                ))
-                .child(actions.focus.mark(
-                    interface_row(reply_caption, reply, tokens),
+                    interface_row(reply_caption, reply, tokens).min_h(px(
+                        if tokens.column_width < 500. {
+                            105.
+                        } else {
+                            84.
+                        },
+                    )),
                     &[TextKey::SettingsReplySize],
                     tokens,
                 )),
         )
         .child(
-            settings_card(tokens)
+            settings_section()
                 .child(settings_heading(locale, TextKey::SettingsSidebar, tokens))
                 .child(preference_row(
                     locale,
@@ -4704,22 +5773,17 @@ fn render_appearance_tab(
                     actions,
                     tokens,
                 ))
-                .children(
-                    settings
-                        .sidebar_running_indicators
-                        .unwrap_or(true)
-                        .then(|| {
-                            preference_row(
-                                locale,
-                                TextKey::SettingsSidebarRunningBadge,
-                                None,
-                                settings.sidebar_running_badge.unwrap_or(false),
-                                Preference::SidebarRunningBadge,
-                                actions,
-                                tokens,
-                            )
-                        }),
-                )
+                .child(nested_preference_row(
+                    locale,
+                    TextKey::SettingsSidebarRunningBadge,
+                    (
+                        settings.sidebar_running_badge.unwrap_or(false),
+                        !settings.sidebar_running_indicators.unwrap_or(true),
+                    ),
+                    Preference::SidebarRunningBadge,
+                    actions,
+                    tokens,
+                ))
                 .child(preference_row(
                     locale,
                     TextKey::SettingsSidebarTimestamps,
@@ -4736,21 +5800,31 @@ fn render_appearance_tab(
                 )),
         )
         .child(
-            settings_card(tokens)
+            settings_section()
                 .child(settings_heading(
                     locale,
                     TextKey::SettingsSidebarModules,
                     tokens,
                 ))
-                .child(preference_row(
-                    locale,
-                    TextKey::PluginsTab,
-                    None,
-                    settings.sidebar_plugins.unwrap_or(true),
-                    Preference::SidebarPlugins,
-                    actions,
-                    tokens,
-                ))
+                .children(SidebarModule::ALL.into_iter().map(|module| {
+                    let key = sidebar_module_label(module);
+                    let checked = settings.sidebar_module_enabled(module);
+                    let preference = Preference::SidebarModule(module);
+                    if let Some(parent) = module.parent() {
+                        nested_preference_row(
+                            locale,
+                            key,
+                            (checked, !settings.sidebar_module_enabled(parent)),
+                            preference,
+                            actions,
+                            tokens,
+                        )
+                        .into_any_element()
+                    } else {
+                        preference_row(locale, key, None, checked, preference, actions, tokens)
+                            .into_any_element()
+                    }
+                }))
                 .child(preference_row(
                     locale,
                     TextKey::ImportSession,
@@ -4759,8 +5833,146 @@ fn render_appearance_tab(
                     Preference::SidebarImport,
                     actions,
                     tokens,
+                ))
+                .child(
+                    actions.focus.mark(
+                        div().child(
+                            Button::new("settings-reset-sidebar-modules")
+                                .small()
+                                .ghost()
+                                .tab_stop(true)
+                                .label(t(locale, TextKey::SettingsSidebarModuleReset))
+                                .on_click({
+                                    let reset = actions.reset_sidebar_modules.clone();
+                                    move |_, window, cx| {
+                                        if let Some(reset) = &reset {
+                                            reset(window, cx);
+                                        }
+                                    }
+                                }),
+                        ),
+                        &[TextKey::SettingsSidebarModuleReset],
+                        tokens,
+                    ),
+                ),
+        )
+        .child(
+            settings_section()
+                .child(
+                    div()
+                        .mb(px(4.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(tokens.ui_text(TEXT_UI_PX))
+                        .text_color(tokens.text_primary)
+                        .child("Quench"),
+                )
+                .child(actions.focus.mark(
+                    interface_row(prompt_caption, prompt_picker, tokens),
+                    &[TextKey::SettingsPromptTextSize],
+                    tokens,
                 )),
         )
+}
+
+fn sidebar_module_label(module: SidebarModule) -> TextKey {
+    match module {
+        SidebarModule::NewTask => TextKey::SettingsSidebarModuleNewTask,
+        SidebarModule::Scheduled => TextKey::SettingsSidebarModuleScheduled,
+        SidebarModule::PluginMarket => TextKey::SettingsSidebarModulePluginMarket,
+        SidebarModule::Pinned => TextKey::SettingsSidebarModulePinned,
+        SidebarModule::Recent => TextKey::SettingsSidebarModuleRecent,
+        SidebarModule::RecentSort => TextKey::SettingsSidebarModuleRecentSort,
+        SidebarModule::RecentNew => TextKey::SettingsSidebarModuleRecentNew,
+        SidebarModule::Projects => TextKey::SettingsSidebarModuleProjects,
+        SidebarModule::ProjectsAdd => TextKey::SettingsSidebarModuleProjectsAdd,
+        SidebarModule::ProjectNew => TextKey::SettingsSidebarModuleProjectNew,
+        SidebarModule::Version => TextKey::SettingsSidebarModuleVersion,
+    }
+}
+
+fn conversation_choice_row(
+    locale: Locale,
+    label: (TextKey, Option<TextKey>),
+    choices: [(TextKey, bool); 2],
+    state: (bool, bool),
+    setting: Preference,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    use gpui_kit::component::Selectable as _;
+    let (title, help) = label;
+
+    let mut control = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(PILL_RADIUS))
+        .bg(tokens.surface_deep);
+    for (label, value) in choices {
+        let change = actions.set_preference.clone();
+        let selected = state.0 == value;
+        control = control.child(
+            Button::new(("conversation-choice", label as usize))
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .h(px(28.))
+                .px(px(9.))
+                .rounded(px(PILL_RADIUS))
+                .label(t(locale, label))
+                .selected(selected)
+                .toggled(selected)
+                .disabled(state.1)
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &change {
+                        cb(setting, value, window, cx);
+                    }
+                }),
+        );
+    }
+    actions.focus.mark(
+        settings_row(
+            t(locale, title),
+            help.map(|key| t(locale, key).into()),
+            control,
+            tokens,
+        ),
+        &[title],
+        tokens,
+    )
+}
+
+fn nested_preference_row(
+    locale: Locale,
+    label: TextKey,
+    state: (bool, bool),
+    preference: Preference,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let title = t(locale, label);
+    let change = actions.set_preference.clone();
+    actions.focus.mark(
+        div().pl(px(20.)).child(settings_row(
+            title,
+            None,
+            Switch::new(("settings-preference", label as usize))
+                .accessibility_label(title)
+                .checked(state.0)
+                .disabled(state.1)
+                .on_change(move |value, window, cx| {
+                    if let Some(cb) = &change {
+                        cb(preference, *value, window, cx);
+                    }
+                }),
+            tokens,
+        )),
+        &[label],
+        tokens,
+    )
 }
 
 pub(crate) fn preference_row(
@@ -4793,11 +6005,36 @@ pub(crate) fn preference_row(
     )
 }
 
-fn settings_heading(locale: Locale, heading: TextKey, tokens: &ThemeTokens) -> impl IntoElement {
+fn settings_heading(locale: Locale, heading: TextKey, tokens: &ThemeTokens) -> gpui_kit::Div {
     div()
-        .text_size(px(TEXT_UI_PX))
+        .flex_none()
+        .min_h(px(20.))
+        .mb(px(4.))
+        .line_height(px(20.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(tokens.ui_text(TEXT_UI_PX))
         .text_color(tokens.text_primary)
         .child(t(locale, heading))
+}
+
+fn conversation_heading(locale: Locale, tokens: &ThemeTokens) -> gpui_kit::Div {
+    let caption = match locale {
+        Locale::ZhCn => Some("只影响呈现方式，不改变模型的行为。"),
+        Locale::En => Some("Changes how things are displayed, not how the model behaves."),
+        _ => None,
+    };
+    div()
+        .flex()
+        .flex_col()
+        .mb(px(5.))
+        .child(settings_heading(locale, TextKey::SettingsDisplay, tokens).mb(px(0.)))
+        .children(caption.map(|text| {
+            Label::new(text)
+                .id("settings-conversation-display-subtitle")
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_secondary)
+                .line_height(px(20.))
+        }))
 }
 
 fn render_conversation(
@@ -4820,10 +6057,10 @@ fn render_conversation(
     div()
         .flex()
         .flex_col()
-        .gap(px(14.))
+        .gap(px(38.))
         .child(
-            settings_card(tokens)
-                .child(settings_heading(locale, TextKey::SettingsDisplay, tokens))
+            settings_section()
+                .child(conversation_heading(locale, tokens))
                 .child(actions.focus.mark(
                     settings_row(
                         thinking_label,
@@ -4834,12 +6071,29 @@ fn render_conversation(
                     &[TextKey::ShowThinkingLabel],
                     tokens,
                 ))
-                .child(preference_row(
+                .child(nested_preference_row(
                     locale,
                     TextKey::SettingsAutoCollapseThinking,
-                    None,
-                    settings.auto_collapse_thinking.unwrap_or(true),
+                    (
+                        settings.auto_collapse_thinking.unwrap_or(true),
+                        !show_thinking,
+                    ),
                     Preference::AutoCollapseThinking,
+                    actions,
+                    tokens,
+                ))
+                .child(conversation_choice_row(
+                    locale,
+                    (
+                        TextKey::SettingsTranscriptDisplay,
+                        Some(TextKey::SettingsTranscriptDisplayHelp),
+                    ),
+                    [
+                        (TextKey::SettingsTranscriptCommandFirst, true),
+                        (TextKey::SettingsTranscriptFullyFolded, false),
+                    ],
+                    (settings.transcript_command_first, false),
+                    Preference::TranscriptCommandFirst,
                     actions,
                     tokens,
                 ))
@@ -4851,10 +6105,25 @@ fn render_conversation(
                     Preference::ContextUsage,
                     actions,
                     tokens,
+                ))
+                .child(conversation_choice_row(
+                    locale,
+                    (TextKey::SettingsContextDisplay, None),
+                    [
+                        (TextKey::ContextRemainingSuffix, true),
+                        (TextKey::ContextUsedSuffix, false),
+                    ],
+                    (
+                        settings.context_usage_remaining.unwrap_or(false),
+                        !settings.show_context_usage.unwrap_or(true),
+                    ),
+                    Preference::ContextRemaining,
+                    actions,
+                    tokens,
                 )),
         )
         .child(
-            settings_card(tokens)
+            settings_section()
                 .child(settings_heading(locale, TextKey::SettingsInput, tokens))
                 .child(preference_row(
                     locale,
@@ -4864,7 +6133,21 @@ fn render_conversation(
                     Preference::EnterToSend,
                     actions,
                     tokens,
-                )),
+                ))
+                .when(cfg!(windows), |section| {
+                    section.child(conversation_choice_row(
+                        locale,
+                        (TextKey::SettingsTranscriptLinkTarget, None),
+                        [
+                            (TextKey::SettingsTranscriptLinkEmbedded, true),
+                            (TextKey::SettingsTranscriptLinkExternal, false),
+                        ],
+                        (settings.transcript_links_embedded.unwrap_or(false), false),
+                        Preference::TranscriptEmbeddedLinks,
+                        actions,
+                        tokens,
+                    ))
+                }),
         )
 }
 
@@ -4923,7 +6206,7 @@ fn render_voice_preferences(
             menu
         },
     );
-    settings_card(tokens)
+    settings_section()
         .child(settings_heading(locale, TextKey::SettingsVoice, tokens))
         .child(preference_row(
             locale,
@@ -4982,19 +6265,16 @@ fn render_shortcuts_tab(
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    use gpui_kit::assets::IconName;
+    use gpui_kit::component::{Icon, Selectable as _};
+
     let overrides = &settings.keybindings;
     let recording = inputs.recording_shortcut.clone();
 
-    let mut list = div()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .p(px(12.0))
-        .rounded(px(CARD_RADIUS))
-        .bg(tokens.surface_deep);
+    let mut list = div().flex().flex_col().gap(px(6.));
     for group in SHORTCUT_GROUPS {
         list = list.child(
-            div().px(px(4.0)).pt(px(6.0)).pb(px(2.0)).child(
+            div().px(px(4.)).pt(px(5.)).child(
                 // `Label` defaults its id to the call site, so every label built on
                 // this line would share one id once the loop runs more than once.
                 Label::new(t(locale, group.label_key()))
@@ -5004,133 +6284,213 @@ fn render_shortcuts_tab(
             ),
         );
         for shortcut in shortcuts_in(group) {
-            let keystroke = effective_keystroke(shortcut, overrides);
-            let is_custom = overrides.contains_key(shortcut.id);
-            let is_recording = recording.as_deref() == Some(shortcut.id);
             let id = shortcut.id;
-
+            let title = t(locale, shortcut.label_key);
+            let keystroke =
+                configured_keystroke(shortcut, overrides, &settings.unbound_keybindings);
+            let is_custom = overrides.contains_key(id) || keystroke.is_none();
+            let is_recording = recording.as_deref() == Some(id);
             let record_action = actions.record_shortcut.clone();
             let clear_action = actions.set_shortcut.clone();
-            let pill_id = SharedString::from(format!("shortcut-keys-{id}"));
-            let pill_bg = if is_recording {
-                tokens.surface
-            } else {
-                tokens.surface_deep
-            };
-            // `pretty_keystroke` allocates per frame, so the label owns its own copy.
+            let unbind_action = actions.unbind_shortcut.clone();
             let pill_text = if is_recording {
-                SharedString::from(t(locale, TextKey::ShortcutRecording))
+                t(locale, TextKey::ShortcutRecording).to_string()
+            } else if let Some(key) = keystroke.as_ref() {
+                pretty_keystroke(key)
             } else {
-                SharedString::from(pretty_keystroke(&keystroke))
+                t(locale, TextKey::ShortcutUnbound).to_string()
             };
-            let mut pill = div()
-                .id(pill_id)
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(ITEM_RADIUS))
-                .bg(pill_bg)
-                .border_1()
-                .border_color(if is_recording {
-                    tokens.accent
-                } else {
-                    tokens.border
-                })
-                .child(
-                    Label::new(pill_text)
+            let mut keycaps = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(4.));
+            if is_recording || keystroke.is_none() {
+                keycaps = keycaps.child(
+                    div()
                         .text_size(px(TEXT_MICRO_PX))
-                        .text_color(if is_recording {
-                            tokens.accent
-                        } else {
-                            tokens.text_secondary
-                        }),
+                        .text_color(tokens.text_secondary)
+                        .child(pill_text.clone()),
                 );
-            if !is_recording && let Some(action) = record_action {
-                pill = pill.on_click(move |_, window, cx| action(id, window, cx));
+            } else {
+                for (i, part) in pill_text.split('+').enumerate() {
+                    if i > 0 {
+                        keycaps = keycaps.child(
+                            div()
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted)
+                                .child("+"),
+                        );
+                    }
+                    keycaps = keycaps.child(
+                        div()
+                            .min_w(px(24.))
+                            .h(px(22.))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .bg(tokens.surface_deep)
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_primary)
+                            .font_family(SharedString::from(if cfg!(windows) {
+                                "Consolas"
+                            } else if cfg!(target_os = "macos") {
+                                "Menlo"
+                            } else {
+                                "monospace"
+                            }))
+                            .child(part.to_owned()),
+                    );
+                }
             }
+            let can_unbind = id != EMERGENCY_STOP_ID && keystroke.is_some();
+            let unbind_label =
+                SharedString::from(format!("{}: {title}", t(locale, TextKey::ShortcutUnbind)));
+            let reset_label =
+                SharedString::from(format!("{}: {title}", t(locale, TextKey::ShortcutReset)));
             list = list.child(
                 div()
                     .flex()
-                    .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
-                    .py(px(3.0))
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .min_h(px(52.))
+                    .px(px(16.))
+                    .py(px(8.))
+                    .rounded(px(CARD_RADIUS))
+                    .bg(tokens.surface)
                     .child(
-                        Label::new(t(locale, shortcut.label_key))
-                            .id(SharedString::from(format!("shortcut-label-{}", id)))
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_primary),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                Label::new(title)
+                                    .id(SharedString::from(format!("shortcut-label-{id}")))
+                                    .text_size(px(TEXT_SMALL_PX))
+                                    .text_color(tokens.text_primary),
+                            )
+                            .children((id == EMERGENCY_STOP_ID).then(|| {
+                                Label::new(t(locale, TextKey::ShortcutEscapeAlways))
+                                    .id("shortcut-emergency-hint")
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted)
+                            })),
                     )
                     .child(
                         div()
                             .flex()
-                            .flex_row()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(if is_custom {
-                                div()
-                                    .id(SharedString::from(format!("shortcut-reset-{}", id)))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(ITEM_RADIUS))
-                                    .child(
-                                        Label::new(t(locale, TextKey::ShortcutReset))
-                                            .text_size(px(TEXT_MICRO_PX))
+                            .justify_end()
+                            .gap(px(6.))
+                            .flex_wrap()
+                            .child(
+                                Button::new(SharedString::from(format!("shortcut-keys-{id}")))
+                                    .small()
+                                    .outline()
+                                    .w(px(164.))
+                                    .h(px(32.))
+                                    .tab_stop(true)
+                                    .selected(is_recording)
+                                    .accessibility_label(SharedString::from(format!(
+                                        "{title}: {pill_text}"
+                                    )))
+                                    .child(keycaps)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(action) = &record_action {
+                                            action(id, window, cx);
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("shortcut-unbind-{id}")))
+                                    .small()
+                                    .ghost()
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .tab_stop(true)
+                                    .icon(
+                                        Icon::new(IconName::Power)
+                                            .size(px(13.))
                                             .text_color(tokens.text_muted),
                                     )
+                                    .disabled(!can_unbind)
+                                    .accessibility_label(unbind_label.clone())
+                                    .tooltip(unbind_label)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(action) = &unbind_action {
+                                            action(id, window, cx);
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("shortcut-reset-{id}")))
+                                    .small()
+                                    .ghost()
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .tab_stop(true)
+                                    .icon(Icons::rotate_cw(13., tokens.text_muted))
+                                    .disabled(!is_custom)
+                                    .accessibility_label(reset_label.clone())
+                                    .tooltip(reset_label)
                                     .on_click(move |_, window, cx| {
                                         if let Some(action) = &clear_action {
                                             action(id, None, window, cx);
                                         }
-                                    })
-                                    .into_any_element()
-                            } else {
-                                div().into_any_element()
-                            })
-                            .child(pill),
+                                    }),
+                            ),
                     ),
             );
         }
     }
 
+    let reset = actions.clone();
+    let has_overrides =
+        !settings.keybindings.is_empty() || !settings.unbound_keybindings.is_empty();
     actions
         .focus
         .mark(div(), &[TextKey::ShortcutsTitle], tokens)
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(12.))
         .child(
-            Label::new(t(locale, TextKey::ShortcutsTitle))
-                .id("settings-shortcuts-heading")
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
-        )
-        .child(
-            Label::new(t(locale, TextKey::ShortcutsEditableHint))
-                .id("settings-shortcuts-hint")
-                .text_size(px(TEXT_MICRO_PX))
-                .text_color(tokens.text_muted),
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .flex_wrap()
+                .child(
+                    Label::new(t(locale, TextKey::ShortcutsTitle))
+                        .id("settings-shortcuts-heading")
+                        .text_size(px(TEXT_UI_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(
+                    actions.focus.mark(
+                        div().child(
+                            Button::new("settings-shortcuts-reset-all")
+                                .icon(Icons::rotate_cw(13., tokens.text_muted))
+                                .label(t(locale, TextKey::SettingsResetAllShortcuts))
+                                .small()
+                                .ghost()
+                                .tab_stop(true)
+                                .disabled(!has_overrides)
+                                .on_click(move |_, window, cx| {
+                                    call(&reset.reset_shortcuts, window, cx)
+                                }),
+                        ),
+                        &[TextKey::SettingsResetAllShortcuts],
+                        tokens,
+                    ),
+                ),
         )
         .child(list)
-        .when(!settings.keybindings.is_empty(), |view| {
-            let reset = actions.clone();
-            view.child(
-                actions.focus.mark(
-                    div().flex().justify_end().child(
-                        Button::new("settings-shortcuts-reset-all")
-                            .label(t(locale, TextKey::SettingsResetAllShortcuts))
-                            .small()
-                            .outline()
-                            .tab_stop(true)
-                            .on_click(move |_, window, cx| {
-                                call(&reset.reset_shortcuts, window, cx)
-                            }),
-                    ),
-                    &[TextKey::SettingsResetAllShortcuts],
-                    tokens,
-                ),
-            )
-        })
 }
 
 fn render_execution(
@@ -5652,34 +7012,45 @@ pub(crate) fn settings_row(
                     .text_color(tokens.text_muted),
             )
     });
-    div()
+    let stacked = tokens.column_width < 500.;
+    let mut row = div()
         .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(16.))
         .w_full()
-        .min_h(px(44.))
-        .px(px(12.))
-        .py(px(7.))
-        .rounded(px(14.))
-        .bg(tokens.surface_deep)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .min_w(px(0.))
-                .gap(px(5.))
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary)
-                .child(
-                    Label::new(title.clone())
-                        .id(SharedString::from(format!("settings-row-title-{title}")))
-                        .text_size(px(TEXT_UI_PX))
-                        .text_color(tokens.text_primary),
-                )
-                .children(help),
-        )
-        .child(div().flex().items_center().flex_shrink_0().child(control))
+        .min_w(px(0.))
+        .min_h(px(if stacked { 92. } else { 60. }))
+        .px(px(16.))
+        .py(px(14.))
+        .rounded(px(16.))
+        .bg(settings_tone(tokens, 0x202020, tokens.tile));
+    row = if stacked {
+        row.flex_col().items_start().gap(px(11.))
+    } else {
+        row.items_center().justify_between().gap(px(16.))
+    };
+    row.child(
+        div()
+            .flex()
+            .items_center()
+            .min_w(px(0.))
+            .gap(px(5.))
+            .text_size(tokens.ui_text(TEXT_UI_PX))
+            .text_color(tokens.text_primary)
+            .child(
+                Label::new(title.clone())
+                    .id(SharedString::from(format!("settings-row-title-{title}")))
+                    .text_size(tokens.ui_text(TEXT_UI_PX))
+                    .text_color(tokens.text_primary),
+            )
+            .children(help),
+    )
+    .child(
+        div()
+            .flex()
+            .min_w(px(0.))
+            .items_center()
+            .flex_shrink_0()
+            .child(control),
+    )
 }
 
 fn textarea_field(
@@ -5765,15 +7136,11 @@ mod tests {
 
     #[test]
     fn modal_geometry_caps_the_surface_and_reduces_margins_at_the_compact_breakpoint() {
+        assert_eq!(dialog_size(1160., 780.), (1080., 732., 275.));
+        assert_eq!(dialog_size(798., 635.), (750., 587., 275.));
         assert_eq!(dialog_size(1500., 1000.), (1080., 760., 275.));
-        assert_eq!(
-            dialog_size(898., 658.),
-            (850., 658. - TOP_BAR_HEIGHT - 48., 275.)
-        );
-        assert_eq!(
-            dialog_size(700., 600.),
-            (676., 600. - TOP_BAR_HEIGHT - 24., 200.)
-        );
+        assert_eq!(dialog_size(898., 658.), (850., 610., 275.));
+        assert_eq!(dialog_size(700., 600.), (676., 552., 200.));
     }
 
     #[test]

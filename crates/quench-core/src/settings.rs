@@ -231,6 +231,33 @@ pub struct CustomSubagent {
     pub fallback_model: Option<String>,
 }
 
+/// Independent interface/reply type ramp compatible with PI-Desktop.
+pub const TYPE_SCALE_MIN: f32 = 0.80;
+pub const TYPE_SCALE_MAX: f32 = 1.50;
+pub const TYPE_SCALE_STEP: f32 = 0.025;
+pub const TYPE_SCALE_PRESETS: [f32; 4] = [0.85, 1.0, 1.15, 1.25];
+
+/// Clamp and snap to the supported 2.5% grid. It is never used to reinterpret
+/// the older string-based reading scale.
+pub fn normalize_type_scale(value: f32) -> f32 {
+    if !value.is_finite() {
+        return 1.0;
+    }
+    (value.clamp(TYPE_SCALE_MIN, TYPE_SCALE_MAX) * 40.).round() / 40.
+}
+
+fn deserialize_optional_type_scale<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_f64().map(|value| {
+        normalize_type_scale(
+            value.clamp(f64::from(TYPE_SCALE_MIN), f64::from(TYPE_SCALE_MAX)) as f32,
+        )
+    }))
+}
+
 /// Persisted user settings: provider profiles, UI preferences and agent defaults.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AppSettings {
@@ -252,6 +279,20 @@ pub struct AppSettings {
     /// Preferred reading typography scale (`"compact"`, `"default"`, `"comfortable"`).
     #[serde(default)]
     pub font_scale: Option<String>,
+    /// Independent interface typography. Absent is 100%; never inherit the legacy reading preset.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_type_scale",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ui_font_scale: Option<f32>,
+    /// Independent reply typography. Absent keeps legacy reply/prompt defaults before inheriting the interface.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_type_scale",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reply_font_scale_factor: Option<f32>,
     /// Preferred conversation and input column width, in logical pixels.
     #[serde(default)]
     pub reading_width: Option<u16>,
@@ -282,12 +323,22 @@ pub struct AppSettings {
     /// Whether completed reasoning blocks collapse automatically (legacy default: true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_collapse_thinking: Option<bool>,
+    /// Display recorded shell commands as standalone rows within each turn's process.
+    /// This is presentation only; false preserves the fully folded layout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transcript_command_first: bool,
     /// Whether the composer displays its context usage meter (legacy default: true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_context_usage: Option<bool>,
+    /// Explicitly show used or remaining tokens (older saved profiles default to used).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage_remaining: Option<bool>,
     /// Whether Enter sends instead of inserting a newline (legacy default: true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enter_to_send: Option<bool>,
+    /// Route clicked transcript web links into the embedded Windows browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_links_embedded: Option<bool>,
     /// Whether ordinary running status dots appear in the sidebar (legacy default: true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_running_indicators: Option<bool>,
@@ -300,7 +351,18 @@ pub struct AppSettings {
     /// First page size for each recent session group (absent uses 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_recent_page_size: Option<u8>,
-    /// Visibility of the Plugins footer shortcut (legacy default: true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_sort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_show_archived: Option<bool>,
+    /// User overrides; missing recognized sidebar modules are visible by default.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_sidebar_modules",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub sidebar_modules: std::collections::BTreeMap<String, bool>,
+    /// Legacy visibility of the Plugin Market shortcut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_plugins: Option<bool>,
     /// Visibility of the Import session footer shortcut (legacy default: true).
@@ -339,6 +401,9 @@ pub struct AppSettings {
     /// User overrides for built-in shortcuts, keyed by command id, valued by keystroke.
     #[serde(default)]
     pub keybindings: std::collections::BTreeMap<String, String>,
+    /// Commands explicitly disabled by the user; absent commands keep their defaults.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub unbound_keybindings: std::collections::BTreeSet<String>,
     /// User-defined subagent personas configurable in Settings -> Subagents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_subagents: Vec<CustomSubagent>,
@@ -384,6 +449,10 @@ pub struct AppSettings {
     /// Optional custom UI font family name (e.g. `Inter`, `Segoe UI`, `JetBrains Mono`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_font_family: Option<String>,
     /// Whether closing the main window hides Quench into the persistent system tray.
     #[serde(default)]
     pub close_to_tray: bool,
@@ -406,6 +475,8 @@ impl fmt::Debug for AppSettings {
             .field("editor_command", &self.editor_command)
             .field("language", &self.language)
             .field("theme", &self.theme)
+            .field("ui_font_scale", &self.ui_font_scale)
+            .field("reply_font_scale_factor", &self.reply_font_scale_factor)
             .field("font_scale", &self.font_scale)
             .field("agent_mode", &self.agent_mode)
             .field("permission_mode", &self.permission_mode)
@@ -421,6 +492,7 @@ impl fmt::Debug for AppSettings {
             .field("max_subagent_depth", &self.max_subagent_depth)
             .field("tool_permissions", &self.tool_permissions)
             .field("keybindings", &self.keybindings)
+            .field("unbound_keybindings", &self.unbound_keybindings)
             .field("custom_subagents", &self.custom_subagents)
             .field("remote_hosts", &self.remote_hosts)
             .field("webui_port", &self.webui_port)
@@ -445,7 +517,111 @@ impl fmt::Debug for AppSettings {
     }
 }
 
+fn deserialize_sidebar_modules<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(match raw {
+        serde_json::Value::Object(fields) => fields
+            .into_iter()
+            .filter_map(|(key, value)| value.as_bool().map(|visible| (key, visible)))
+            .collect(),
+        _ => Default::default(),
+    })
+}
+
+/// User-hideable modules in rail order. Settings is always reachable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarModule {
+    NewTask,
+    Scheduled,
+    PluginMarket,
+    Pinned,
+    Recent,
+    RecentSort,
+    RecentNew,
+    Projects,
+    ProjectsAdd,
+    ProjectNew,
+    Version,
+}
+impl SidebarModule {
+    pub const ALL: [Self; 11] = [
+        Self::NewTask,
+        Self::Scheduled,
+        Self::PluginMarket,
+        Self::Pinned,
+        Self::Recent,
+        Self::RecentSort,
+        Self::RecentNew,
+        Self::Projects,
+        Self::ProjectsAdd,
+        Self::ProjectNew,
+        Self::Version,
+    ];
+    pub fn parent(self) -> Option<Self> {
+        match self {
+            Self::RecentSort | Self::RecentNew => Some(Self::Recent),
+            Self::ProjectsAdd | Self::ProjectNew => Some(Self::Projects),
+            _ => None,
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Self::NewTask => "newTask",
+            Self::Scheduled => "scheduled",
+            Self::PluginMarket => "pluginMarket",
+            Self::Pinned => "pinnedSessions",
+            Self::Recent => "sessions",
+            Self::RecentSort => "sessionSort",
+            Self::RecentNew => "newSession",
+            Self::Projects => "projects",
+            Self::ProjectsAdd => "newProject",
+            Self::ProjectNew => "projectNewTask",
+            Self::Version => "buildVersion",
+        }
+    }
+}
+
 impl AppSettings {
+    /// Defaults for new Desktop profiles only; an existing file with these
+    /// fields absent keeps its previous display behavior.
+    pub fn apply_fresh_desktop_display_defaults(&mut self) {
+        self.context_usage_remaining.get_or_insert(true);
+        self.sidebar_running_indicators.get_or_insert(false);
+        self.transcript_links_embedded.get_or_insert(cfg!(windows));
+    }
+    pub fn sidebar_module_enabled(&self, module: SidebarModule) -> bool {
+        self.sidebar_modules
+            .get(module.key())
+            .copied()
+            .unwrap_or_else(|| {
+                module != SidebarModule::PluginMarket || self.sidebar_plugins.unwrap_or(true)
+            })
+    }
+
+    pub fn sidebar_module_visible(&self, module: SidebarModule) -> bool {
+        self.sidebar_module_enabled(module)
+            && module
+                .parent()
+                .is_none_or(|parent| self.sidebar_module_enabled(parent))
+    }
+
+    pub fn set_sidebar_module(&mut self, module: SidebarModule, enabled: bool) {
+        self.sidebar_modules.insert(module.key().into(), enabled);
+    }
+
+    pub fn reset_sidebar_modules(&mut self) {
+        for module in SidebarModule::ALL {
+            self.sidebar_modules.remove(module.key());
+        }
+        self.sidebar_plugins = None;
+        self.sidebar_import = None;
+    }
+
     /// Limits each recent-session page to an accessible, validated size.
     pub fn recent_session_page_size(&self) -> usize {
         self.sidebar_recent_page_size
@@ -990,6 +1166,42 @@ pub fn parse_model_list(raw: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn numeric_appearance_typography_is_bounded_and_leaves_legacy_values_intact() {
+        assert_eq!(TYPE_SCALE_PRESETS, [0.85, 1., 1.15, 1.25]);
+        assert_eq!(normalize_type_scale(1.119), 1.125);
+        assert_eq!(normalize_type_scale(0.2), TYPE_SCALE_MIN);
+        assert_eq!(normalize_type_scale(4.0), TYPE_SCALE_MAX);
+        assert_eq!(normalize_type_scale(f32::NAN), 1.);
+        let old = serde_json::from_str::<AppSettings>(
+            r#"{"font_scale":"compact","reply_font_scale":"comfortable"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.ui_font_scale, None);
+        assert_eq!(old.reply_font_scale_factor, None);
+        assert_eq!(old.font_scale.as_deref(), Some("compact"));
+        assert_eq!(old.reply_font_scale.as_deref(), Some("comfortable"));
+        let existing = serde_json::to_value(&old).unwrap();
+        assert!(existing.get("ui_font_scale").is_none());
+        assert!(existing.get("reply_font_scale_factor").is_none());
+
+        let new = serde_json::from_str::<AppSettings>(
+            r#"{"ui_font_scale":0.15,"reply_font_scale_factor":1.13,"font_scale":"comfortable"}"#,
+        )
+        .unwrap();
+        assert_eq!(new.ui_font_scale, Some(0.8));
+        assert_eq!(new.reply_font_scale_factor, Some(1.125));
+        assert_eq!(new.font_scale.as_deref(), Some("comfortable"));
+        let reopened: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!(reopened.reply_font_scale_factor, Some(1.125));
+        let malformed: AppSettings =
+            serde_json::from_str(r#"{"ui_font_scale":"abc","reply_font_scale_factor":null}"#)
+                .unwrap();
+        assert_eq!(malformed.ui_font_scale, None);
+        assert_eq!(malformed.reply_font_scale_factor, None);
+    }
+
     use super::*;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1014,10 +1226,71 @@ mod tests {
     }
 
     #[test]
+    fn explicit_shortcut_unbinding_preserves_old_overrides_and_round_trips() {
+        let mut settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "keybindings": { "toggle_search": "ctrl-shift-k" }
+        }))
+        .unwrap();
+        assert!(settings.unbound_keybindings.is_empty());
+        settings.unbound_keybindings.insert("toggle_sidebar".into());
+        let back: AppSettings =
+            serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        assert_eq!(
+            back.keybindings.get("toggle_search").map(String::as_str),
+            Some("ctrl-shift-k")
+        );
+        assert!(back.unbound_keybindings.contains("toggle_sidebar"));
+    }
+
+    #[test]
+    fn sidebar_module_defaults_migration_and_reset_are_scoped() {
+        let mut settings: AppSettings = serde_json::from_str(
+            r#"{"sidebar_plugins":false,"sidebar_running_badge":true,"show_thinking":false,"sidebar_modules":{"futureWidget":false,"sessionSort":"invalid"}}"#,
+        ).unwrap();
+        assert!(
+            SidebarModule::ALL
+                .into_iter()
+                .all(|module| AppSettings::default().sidebar_module_visible(module))
+        );
+        assert!(!settings.sidebar_module_visible(SidebarModule::PluginMarket));
+        assert!(settings.sidebar_module_visible(SidebarModule::RecentSort));
+        settings.set_sidebar_module(SidebarModule::PluginMarket, true);
+        settings.set_sidebar_module(SidebarModule::RecentSort, false);
+        settings.set_sidebar_module(SidebarModule::Recent, false);
+        assert!(settings.sidebar_module_enabled(SidebarModule::RecentNew));
+        assert!(!settings.sidebar_module_visible(SidebarModule::RecentNew));
+        let mut settings: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        settings.set_sidebar_module(SidebarModule::Recent, true);
+        assert!(!settings.sidebar_module_visible(SidebarModule::RecentSort));
+        assert!(settings.sidebar_module_visible(SidebarModule::RecentNew));
+        assert!(settings.sidebar_module_visible(SidebarModule::PluginMarket));
+        settings.reset_sidebar_modules();
+        assert!(
+            SidebarModule::ALL
+                .into_iter()
+                .all(|module| settings.sidebar_module_visible(module))
+        );
+        assert_eq!(settings.sidebar_running_badge, Some(true));
+        assert_eq!(settings.show_thinking, Some(false));
+        assert_eq!(settings.sidebar_modules.get("futureWidget"), Some(&false));
+        assert_eq!(settings.context_usage_remaining, None);
+        assert_eq!(settings.sidebar_running_indicators, None);
+        settings.apply_fresh_desktop_display_defaults();
+        assert_eq!(settings.context_usage_remaining, Some(true));
+        assert_eq!(settings.sidebar_running_indicators, Some(false));
+        settings.context_usage_remaining = Some(false);
+        settings.apply_fresh_desktop_display_defaults();
+        assert_eq!(settings.context_usage_remaining, Some(false));
+    }
+
+    #[test]
     fn desktop_preferences_roundtrip_and_read_legacy_defaults() {
         let legacy: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(legacy.enter_to_send.unwrap_or(true));
         assert!(legacy.auto_collapse_thinking.unwrap_or(true));
+        assert!(!legacy.transcript_command_first);
+        assert_eq!(legacy.transcript_links_embedded, None);
         assert!(!legacy.voice.microphone_enabled);
         assert_eq!(legacy.recent_session_page_size(), 10);
 
@@ -1025,6 +1298,8 @@ mod tests {
             enter_to_send: Some(false),
             auto_collapse_thinking: Some(false),
             show_context_usage: Some(false),
+            transcript_command_first: true,
+            transcript_links_embedded: Some(true),
             sidebar_recent_page_size: Some(15),
             reply_font_scale: Some("comfortable".into()),
             ..legacy
@@ -1205,6 +1480,9 @@ mod tests {
             vendor_accounts: Vec::new(),
             s3_sync: crate::config_sync::S3SyncConfig::default(),
             ui_font_family: None,
+            reply_font_family: Some("Arial".into()),
+            code_font_family: Some("Consolas".into()),
+            context_usage_remaining: Some(true),
             close_to_tray: false,
             keep_awake: true,
             keep_awake_while_app_running: false,

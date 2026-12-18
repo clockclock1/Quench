@@ -40,6 +40,7 @@ pub fn render(
     context_window_tokens: u32,
     auto_compact_ratio: f32,
     context_ratio: f32,
+    remaining: bool,
     busy: bool,
     actions: ContextPopoverActions,
     tokens: &ThemeTokens,
@@ -47,13 +48,28 @@ pub fn render(
     let actions = Rc::new(actions);
     let est_cost = quench_core::estimate_cost_usd(model_name, usage.prompt, usage.completion)
         .map(quench_core::format_cost_usd);
-    let pct = (context_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let used_pct = (context_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let (pct, ratio, count, suffix) = if remaining {
+        (
+            100 - used_pct,
+            1.0 - context_ratio.clamp(0., 1.),
+            u64::from(context_window_tokens).saturating_sub(context_tokens_used),
+            TextKey::ContextRemainingSuffix,
+        )
+    } else {
+        (
+            used_pct,
+            context_ratio.clamp(0., 1.),
+            context_tokens_used,
+            TextKey::ContextUsedSuffix,
+        )
+    };
     let fill_color = if context_ratio >= auto_compact_ratio {
         tokens.status_approval
     } else {
         tokens.accent
     };
-    let bar_width = (268.0 * context_ratio.clamp(0.0, 1.0)).max(if pct > 0 { 6.0 } else { 0.0 });
+    let bar_width = (268.0 * ratio).max(if pct > 0 { 6.0 } else { 0.0 });
     let compact_pct = (auto_compact_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
 
     let close_bg = actions.close.clone();
@@ -124,7 +140,7 @@ pub fn render(
                                 .child(
                                     Label::new(SharedString::from(format!(
                                         "{pct}% {}",
-                                        t(locale, TextKey::ContextUsedSuffix)
+                                        t(locale, suffix)
                                     )))
                                     .id("ctx-used-pct")
                                     .text_size(px(TEXT_SMALL_PX))
@@ -132,7 +148,7 @@ pub fn render(
                                 )
                                 .child(
                                     Label::new(SharedString::from(format!(
-                                        "{context_tokens_used} / {context_window_tokens} tok"
+                                        "{count} / {context_window_tokens} tok"
                                     )))
                                     .text_size(px(TEXT_MICRO_PX))
                                     .text_color(tokens.text_muted),

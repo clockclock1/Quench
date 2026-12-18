@@ -17,6 +17,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::TextView;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
@@ -281,7 +282,7 @@ fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Renders the collapsible 360px right Worktree & Files drawer.
+/// Renders the collapsible right workspace panel.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     locale: Locale,
@@ -327,6 +328,12 @@ pub fn render(
             format!("{base} ({count})")
         }
     };
+    let home = active_tab == WorkDrawerTab::Home;
+    let panel_surface = if tokens.mode == crate::UiThemeMode::PiDark {
+        gpui_kit::rgb(0x202020).into()
+    } else {
+        tokens.sidebar
+    };
     let header = div()
         .flex()
         .flex_row()
@@ -336,8 +343,23 @@ pub fn render(
         .h(px(DRAWER_TAB_HEADER_HEIGHT))
         .gap(px(4.0))
         .pb(px(DRAWER_TAB_HEADER_PADDING))
-        .border_b_1()
-        .border_color(tokens.border_subtle)
+        .when(!home, |el| {
+            el.border_b_1().border_color(tokens.border_subtle)
+        })
+        .children((!home).then(|| {
+            let actions = actions.clone();
+            Button::new("drawer-home")
+                .small()
+                .ghost()
+                .icon(Icons::chevron_left(14., tokens.text_secondary))
+                .tooltip(i18n::t(locale, TextKey::SettingsGroupWorkspace))
+                .accessibility_label(i18n::t(locale, TextKey::SettingsGroupWorkspace))
+                .on_click(move |_, window, cx| {
+                    if let Some(select) = &actions.select_tab {
+                        select(WorkDrawerTab::Home, window, cx);
+                    }
+                })
+        }))
         .child(
             div()
                 .id("drawer-tab-strip")
@@ -350,52 +372,54 @@ pub fn render(
                 .gap(px(2.0))
                 .p(px(2.0))
                 .rounded(px(ITEM_RADIUS))
-                .bg(tokens.surface_deep)
-                .child(drawer_tab_button(
-                    WorkDrawerTab::Review,
-                    "drawer-tab-review",
-                    format_tab(i18n::t(locale, TextKey::ReviewTab), review_count),
-                    active_tab == WorkDrawerTab::Review,
-                    !compact_tabs,
-                    &actions,
-                    tokens,
-                ))
-                .child(drawer_tab_button(
-                    WorkDrawerTab::Files,
-                    "drawer-tab-files",
-                    format_tab(i18n::t(locale, TextKey::FilesTab), files_count),
-                    active_tab == WorkDrawerTab::Files,
-                    !compact_tabs,
-                    &actions,
-                    tokens,
-                ))
-                .child(drawer_tab_button(
-                    WorkDrawerTab::Worktree,
-                    "drawer-tab-worktree",
-                    format_tab(i18n::t(locale, TextKey::WorktreeTab), wt_count),
-                    active_tab == WorkDrawerTab::Worktree,
-                    !compact_tabs,
-                    &actions,
-                    tokens,
-                ))
-                .child(drawer_tab_button(
-                    WorkDrawerTab::Subagents,
-                    "drawer-tab-subagents",
-                    format_tab(i18n::t(locale, TextKey::SubagentsTab), workers_count),
-                    active_tab == WorkDrawerTab::Subagents,
-                    !compact_tabs,
-                    &actions,
-                    tokens,
-                ))
-                .child(drawer_tab_button(
-                    WorkDrawerTab::Browser,
-                    "drawer-tab-browser",
-                    i18n::t(locale, TextKey::BrowserTab).to_string(),
-                    active_tab == WorkDrawerTab::Browser,
-                    !compact_tabs,
-                    &actions,
-                    tokens,
-                )),
+                .when(!home, |el| {
+                    el.bg(tokens.surface_deep)
+                        .child(drawer_tab_button(
+                            WorkDrawerTab::Review,
+                            "drawer-tab-review",
+                            format_tab(i18n::t(locale, TextKey::ReviewTab), review_count),
+                            active_tab == WorkDrawerTab::Review,
+                            !compact_tabs,
+                            &actions,
+                            tokens,
+                        ))
+                        .child(drawer_tab_button(
+                            WorkDrawerTab::Files,
+                            "drawer-tab-files",
+                            format_tab(i18n::t(locale, TextKey::FilesTab), files_count),
+                            active_tab == WorkDrawerTab::Files,
+                            !compact_tabs,
+                            &actions,
+                            tokens,
+                        ))
+                        .child(drawer_tab_button(
+                            WorkDrawerTab::Worktree,
+                            "drawer-tab-worktree",
+                            format_tab(i18n::t(locale, TextKey::WorktreeTab), wt_count),
+                            active_tab == WorkDrawerTab::Worktree,
+                            !compact_tabs,
+                            &actions,
+                            tokens,
+                        ))
+                        .child(drawer_tab_button(
+                            WorkDrawerTab::Subagents,
+                            "drawer-tab-subagents",
+                            format_tab(i18n::t(locale, TextKey::SubagentsTab), workers_count),
+                            active_tab == WorkDrawerTab::Subagents,
+                            !compact_tabs,
+                            &actions,
+                            tokens,
+                        ))
+                        .child(drawer_tab_button(
+                            WorkDrawerTab::Browser,
+                            "drawer-tab-browser",
+                            i18n::t(locale, TextKey::BrowserTab).to_string(),
+                            active_tab == WorkDrawerTab::Browser,
+                            !compact_tabs,
+                            &actions,
+                            tokens,
+                        ))
+                }),
         )
         .child({
             let actions = actions.clone();
@@ -408,6 +432,7 @@ pub fn render(
         });
 
     let body = match active_tab {
+        WorkDrawerTab::Home => drawer_home(locale, &actions, tokens).into_any_element(),
         WorkDrawerTab::Review => render_review_tab(
             locale,
             workspace_git_status,
@@ -457,11 +482,107 @@ pub fn render(
         .w(px(drawer_width))
         .h_full()
         .p(px(DRAWER_PADDING))
-        .border_l_1()
-        .border_color(tokens.border_subtle)
-        .bg(tokens.sidebar)
-        .child(header)
+        .bg(panel_surface)
+        .children((!home).then_some(header))
         .child(div().flex_1().min_h(px(0.0)).w_full().child(body))
+}
+
+fn drawer_home(
+    locale: Locale,
+    actions: &Rc<WorktreePanelActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let mut primary = div().w_full().max_w(px(224.)).flex().flex_col().gap(px(8.));
+    for (tab, id, label, icon) in [
+        (
+            WorkDrawerTab::Review,
+            "drawer-home-review",
+            TextKey::DrawerHomeReview,
+            Icons::file(17., tokens.text_primary),
+        ),
+        (
+            WorkDrawerTab::Files,
+            "drawer-home-files",
+            TextKey::DrawerHomeFiles,
+            Icons::folder(17., tokens.text_primary),
+        ),
+    ] {
+        let actions = actions.clone();
+        let label = i18n::t(locale, label);
+        primary = primary.child(
+            Button::new(id)
+                .ghost()
+                .h(px(46.))
+                .w_full()
+                .px(px(14.))
+                .rounded(px(12.))
+                .bg(tokens.tile)
+                .accessibility_label(label)
+                .on_click(move |_, window, cx| {
+                    if let Some(select) = &actions.select_tab {
+                        select(tab, window, cx);
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(icon)
+                        .child(div().flex_1().text_size(px(TEXT_UI_PX)).child(label))
+                        .child(Icons::chevron_right(12., tokens.text_muted)),
+                ),
+        );
+    }
+    div()
+        .relative()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(primary)
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .gap(px(4.))
+                .children(
+                    [
+                        (
+                            WorkDrawerTab::Worktree,
+                            "drawer-home-worktree",
+                            TextKey::WorktreeTab,
+                        ),
+                        (
+                            WorkDrawerTab::Subagents,
+                            "drawer-home-subagents",
+                            TextKey::SubagentsTab,
+                        ),
+                        (
+                            WorkDrawerTab::Browser,
+                            "drawer-home-browser",
+                            TextKey::BrowserTab,
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(tab, id, label)| {
+                        drawer_tab_button(
+                            tab,
+                            id,
+                            i18n::t(locale, label).to_string(),
+                            false,
+                            true,
+                            actions,
+                            tokens,
+                        )
+                    }),
+                ),
+        )
 }
 
 fn drawer_tab_button(
@@ -517,6 +638,7 @@ fn drawer_tab_button(
             }
         })
         .children(show_icon.then(|| match tab {
+            WorkDrawerTab::Home => Icons::panel_right(11.0, fg),
             WorkDrawerTab::Review => Icons::check(11.0, fg),
             WorkDrawerTab::Worktree => Icons::branch(11.0, fg),
             WorkDrawerTab::Files => Icons::files(11.0, fg),

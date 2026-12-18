@@ -309,6 +309,8 @@ pub enum BridgeCommand {
         reading_width: Option<u16>,
         collapsed_projects: Vec<PathBuf>,
         project_order: Vec<PathBuf>,
+        sidebar_sort: Option<String>,
+        sidebar_show_archived: Option<bool>,
     },
     /// Change only persisted defaults for sessions created in the future.
     SaveAgentDefaults {
@@ -587,6 +589,7 @@ pub enum BridgeCommand {
     /// Register a local folder selected by the user, without creating a session.
     RegisterProjectFolder { path: PathBuf },
     /// Change project archive/pin state without overwriting the rest of the record.
+    RenameProject { id: String, name: String },
     SetProjectFlags {
         id: String,
         archived: Option<bool>,
@@ -1815,7 +1818,7 @@ fn eligible_for_auto_archive(
     now_ms: u64,
     days: u16,
 ) -> bool {
-    matches!(days, 7 | 30 | 90)
+    matches!(days, 7 | 14 | 30 | 90)
         && !meta.archived
         && meta.parent_session_id.is_none()
         && meta.worktree_path.is_none()
@@ -2256,12 +2259,20 @@ impl Worker {
                 reading_width,
                 collapsed_projects,
                 project_order,
+                sidebar_sort,
+                sidebar_show_archived,
             } => {
                 let result = settings_call(self.settings_store.clone(), move |store| {
-                    let mut settings = store.load_settings()?.unwrap_or_default();
+                    let mut settings = store.load_settings()?.unwrap_or_else(|| {
+                        let mut settings = AppSettings::default();
+                        settings.apply_fresh_desktop_display_defaults();
+                        settings
+                    });
                     settings.reading_width = reading_width;
                     settings.collapsed_projects = collapsed_projects;
                     settings.project_order = project_order;
+                    settings.sidebar_sort = sidebar_sort;
+                    settings.sidebar_show_archived = sidebar_show_archived;
                     store.save_settings(&settings)
                 })
                 .await;
@@ -3328,6 +3339,22 @@ impl Worker {
                     Ok(Ok(projects)) => BridgeEvent::ProjectsLoaded {
                         projects,
                         feedback: Some((true, "Project folder registered".into())),
+                    },
+                    failure => BridgeEvent::ProjectsLoaded {
+                        projects: Vec::new(),
+                        feedback: Some((false, project_store_error(failure))),
+                    },
+                });
+            }
+            BridgeCommand::RenameProject { id, name } => {
+                let result = tokio::task::spawn_blocking(move || {
+                    ProjectStore::default_location()?.rename(&id, &name)
+                })
+                .await;
+                self.emit(match result {
+                    Ok(Ok(projects)) => BridgeEvent::ProjectsLoaded {
+                        projects,
+                        feedback: Some((true, "Project renamed".into())),
                     },
                     failure => BridgeEvent::ProjectsLoaded {
                         projects: Vec::new(),
@@ -4646,9 +4673,13 @@ impl Worker {
 
     /// Persists an environment seeded default profile when nothing was stored yet.
     async fn seed_settings(&mut self) -> AppSettings {
-        let Some(seeded) = AppSettings::seed_from_env() else {
-            return AppSettings::default();
-        };
+        let from_env = AppSettings::seed_from_env();
+        let has_env_profile = from_env.is_some();
+        let mut seeded = from_env.unwrap_or_default();
+        seeded.apply_fresh_desktop_display_defaults();
+        if !has_env_profile {
+            return seeded;
+        }
         let store = self.settings_store.clone();
         let to_save = seeded.clone();
         if let Err(error) = settings_call(store, move |store| store.save_settings(&to_save)).await {
@@ -4681,7 +4712,11 @@ impl Worker {
         archive_days: Option<Option<u16>>,
     ) {
         let result = settings_call(self.settings_store.clone(), move |store| {
-            let mut settings = store.load_settings()?.unwrap_or_default();
+            let mut settings = store.load_settings()?.unwrap_or_else(|| {
+                let mut settings = AppSettings::default();
+                settings.apply_fresh_desktop_display_defaults();
+                settings
+            });
             if let Some(agent_mode) = agent_mode {
                 settings.agent_mode = agent_mode;
             }
@@ -5559,6 +5594,13 @@ mod tests {
         assert!(eligible_for_auto_archive(&meta, &running, now, 7));
         assert!(!eligible_for_auto_archive(&meta, &running, now - 1, 7));
         assert!(!eligible_for_auto_archive(&meta, &running, now, 0));
+        assert!(!eligible_for_auto_archive(&meta, &running, now, 14));
+        assert!(eligible_for_auto_archive(
+            &meta,
+            &running,
+            now + 7 * 86_400_000,
+            14
+        ));
         running.insert(meta.id.clone());
         assert!(!eligible_for_auto_archive(&meta, &running, now, 7));
         running.clear();
@@ -6502,6 +6544,8 @@ mod tests {
                 reading_width: Some(631),
                 collapsed_projects: vec![workspace.clone()],
                 project_order: vec![workspace.clone()],
+                sidebar_sort: Some("oldest".into()),
+                sidebar_show_archived: Some(true),
             })
             .unwrap();
         bridge.send(BridgeCommand::LoadSettings).unwrap();
@@ -6512,6 +6556,8 @@ mod tests {
         assert_eq!(saved.reading_width, Some(631));
         assert_eq!(saved.collapsed_projects, std::slice::from_ref(&workspace));
         assert_eq!(saved.project_order, [workspace]);
+        assert_eq!(saved.sidebar_sort.as_deref(), Some("oldest"));
+        assert_eq!(saved.sidebar_show_archived, Some(true));
         assert_eq!(saved.profiles, updated.profiles);
         assert_eq!(saved.editor_command, updated.editor_command);
         bridge.send(BridgeCommand::Shutdown).expect("shutdown");
