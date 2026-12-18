@@ -117,16 +117,22 @@ impl BrowserBackend {
         expression: &str,
         cancel: &CancellationToken,
     ) -> Result<Value, ToolError> {
-        let reply = self
-            .command(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                }),
-                cancel,
-            )
-            .await?;
+        self.evaluate_inner(expression, None, cancel).await
+    }
+
+    async fn evaluate_inner(
+        &self,
+        expression: &str,
+        link: Option<(&str, &str)>,
+        cancel: &CancellationToken,
+    ) -> Result<Value, ToolError> {
+        let mut params = json!({"expression": expression, "returnByValue": true});
+        // This private hint is interpreted only by the embedded host. The
+        // model cannot choose a protocol method or provide either history URL.
+        if let (Self::Embedded(_), Some((from, to))) = (self, link) {
+            params["linkHistory"] = json!({"from": from, "to": to});
+        }
+        let reply = self.command("Runtime.evaluate", params, cancel).await?;
         if reply.get("exceptionDetails").is_some() {
             return Err(ToolError::InvalidInput(
                 "Browser operation failed, possibly because the selector is invalid or the page changed"
@@ -679,6 +685,25 @@ fn approved_page(preparation: ToolPreparation) -> Result<String, ToolError> {
         .ok_or_else(|| invalid("Browser interaction is missing its prepared page"))
 }
 
+fn same_origin_history_link(from: &str, to: &str) -> bool {
+    let (Ok(mut from), Ok(mut to)) = (reqwest::Url::parse(from), reqwest::Url::parse(to)) else {
+        return false;
+    };
+    if [&from, &to].into_iter().any(|url| {
+        !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+    }) || from.origin() != to.origin()
+    {
+        return false;
+    }
+    // Same-document fragment changes retain native behavior.
+    from.set_fragment(None);
+    to.set_fragment(None);
+    from != to
+}
+
 struct BrowserClickTool(BrowserBackend);
 
 #[async_trait]
@@ -717,11 +742,51 @@ impl Tool for BrowserClickTool {
         let page_json = json!(approved_page(preparation)?).to_string();
         let sel = input["selector"].as_str().unwrap_or("").trim();
         let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
-        let expr = format!(
-            "(() => {{ if (location.origin + location.pathname !== {page_json}) return 'PAGE_CHANGED'; const el = document.querySelector({sel_json}); if (!el) return 'NOT_FOUND'; if (!(el instanceof HTMLElement) || el.disabled || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return 'NOT_CLICKABLE'; if (el instanceof HTMLAnchorElement && el.hasAttribute('href') && !['http:', 'https:'].includes(el.protocol)) return 'UNSAFE_LINK'; el.click(); return 'CLICKED'; }})()"
+        // Only a same-origin, same-tab, ordinary hyperlink can receive a
+        // host-side history hint. Keep the real DOM click and site handlers,
+        // and recheck the exact anchor and document before delivering it.
+        let candidate_expr = format!(
+            "(() => {{ const el=document.querySelector({sel_json}); \
+              if (!(el instanceof HTMLAnchorElement) || !el.hasAttribute('href') || el.hasAttribute('download') || \
+                  ((el.getAttribute('target') || document.querySelector('base[target]')?.target || '_self').toLowerCase() !== '_self')) return null; \
+              return {{from: location.href, to: el.href}}; }})()"
         );
-        let value = self.0.evaluate(&expr, &ctx.cancel).await?;
-        let status = value.as_str().unwrap_or("UNKNOWN");
+        let candidate = if matches!(&self.0, BrowserBackend::Embedded(_)) {
+            self.0.evaluate(&candidate_expr, &ctx.cancel).await?
+        } else {
+            Value::Null
+        };
+        let link = candidate["from"]
+            .as_str()
+            .zip(candidate["to"].as_str())
+            .filter(|(from, to)| same_origin_history_link(from, to));
+        let recheck = link
+            .map(|(from, to)| {
+                let (from, to) = (json!(from), json!(to));
+                format!(
+                    "if (location.href !== {from} || !(el instanceof HTMLAnchorElement) || el.href !== {to} || \
+                     el.hasAttribute('download') || ((el.getAttribute('target') || document.querySelector('base[target]')?.target || '_self').toLowerCase() !== '_self')) return 'LINK_CHANGED';"
+                )
+            })
+            .unwrap_or_default();
+        let click = if link.is_some() {
+            // Capture a reference without preventing the event. A handler
+            // that cancels its real default action leaves no history hint.
+            "let observed; const capture = (event) => { if (event.target === el) observed = event; }; \
+             window.addEventListener('click', capture, true); \
+             try { el.click(); } finally { window.removeEventListener('click', capture, true); } \
+             return {status: 'CLICKED', native_default: !!observed && !observed.defaultPrevented};"
+        } else {
+            "el.click(); return 'CLICKED';"
+        };
+        let expr = format!(
+            "(() => {{ if (location.origin + location.pathname !== {page_json}) return 'PAGE_CHANGED'; const el = document.querySelector({sel_json}); if (!el) return 'NOT_FOUND'; if (!(el instanceof HTMLElement) || el.disabled || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return 'NOT_CLICKABLE'; if (el instanceof HTMLAnchorElement && el.hasAttribute('href') && !['http:', 'https:'].includes(el.protocol)) return 'UNSAFE_LINK'; {recheck} {click} }})()"
+        );
+        let value = self.0.evaluate_inner(&expr, link, &ctx.cancel).await?;
+        let status = value
+            .as_str()
+            .or_else(|| value["status"].as_str())
+            .unwrap_or("UNKNOWN");
         Ok(ToolOutput {
             content: format!("browser_click `{sel}` -> {status}"),
             is_error: status != "CLICKED",
@@ -1129,6 +1194,19 @@ mod tests {
                 .send(Ok(
                     json!({"result":{"value":"http://127.0.0.1:21001/before"}}),
                 ))
+                .unwrap();
+            // The embedded path reads a possible same-tab link before the
+            // guarded click. This probe must not activate the element or
+            // supply a history hint on its own.
+            let candidate = host.recv().await.unwrap();
+            assert_eq!(candidate.method, "Runtime.evaluate");
+            assert!(candidate.params.get("linkHistory").is_none());
+            let expression = candidate.params["expression"].as_str().unwrap();
+            assert!(expression.contains("document.querySelector"));
+            assert!(!expression.contains(".click()"));
+            candidate
+                .reply
+                .send(Ok(json!({"result":{"value":null}})))
                 .unwrap();
             let action = host.recv().await.unwrap();
             assert_eq!(action.method, "Runtime.evaluate");

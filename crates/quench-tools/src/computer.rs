@@ -887,24 +887,6 @@ fn parse_type_text(input: &Value) -> Result<String, ToolError> {
     Ok(text.to_string())
 }
 
-/// Reads the required `keys` argument of `press_key`.
-fn parse_press_keys(input: &Value) -> Result<KeyChord, ToolError> {
-    let raw = input
-        .get("keys")
-        .ok_or_else(|| ToolError::InvalidInput("missing required `keys`".to_string()))?;
-    let entries = raw
-        .as_array()
-        .ok_or_else(|| ToolError::InvalidInput("`keys` must be an array of strings".to_string()))?;
-    let mut keys = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let key = entry.as_str().ok_or_else(|| {
-            ToolError::InvalidInput("`keys` must contain only strings".to_string())
-        })?;
-        keys.push(key.to_string());
-    }
-    parse_key_chord(&keys)
-}
-
 /// Which way one `scroll` call turns the wheel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScrollDirection {
@@ -1429,15 +1411,34 @@ fn validate_click(input: &Value) -> Result<ClickInput, ToolError> {
 }
 
 fn validate_background_key(input: &Value) -> Result<KeyChord, ToolError> {
-    let chord = parse_press_keys(input)?;
+    let rejected = || {
+        ToolError::InvalidInput(format!(
+            "background press_key requires exactly one unmodified key, e.g. [\"f8\"]; \
+             modifier keys and shortcuts are not supported. Accepted keys: {}; \
+             f1-f24; single letters a-z and digits 0-9",
+            NAMED_KEYS.join(", ")
+        ))
+    };
     // Some driver versions synthesize modifier chords through the OS input queue
-    // even when addressing a legacy window. Do not invoke that route.
-    if !chord.modifiers.is_empty() {
-        return Err(ToolError::InvalidInput(
-            "background press_key accepts one unmodified key; modifier chords can reach desktop-wide input".into(),
-        ));
+    // even when addressing a legacy window. Never invoke that route.
+    let Some([entry]) = input
+        .get("keys")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return Err(rejected());
+    };
+    let Some(raw) = entry.as_str() else {
+        return Err(rejected());
+    };
+    let key = raw.trim().to_ascii_lowercase();
+    if !is_known_key(&key) {
+        return Err(rejected());
     }
-    Ok(chord)
+    Ok(KeyChord {
+        modifiers: Vec::new(),
+        key,
+    })
 }
 
 /// One bounded retry for the driver's observed transient success-with-empty-output.
@@ -1745,7 +1746,7 @@ impl Tool for PressKeyTool {
             description: "Send a single unmodified key to one exact background window. Modifier chords and desktop shortcuts are not accepted.".into(),
             parameters_schema: scoped_input_schema(json!({
                 "keys":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":1,
-                  "description":"One key: enter, tab, escape, space, backspace, delete, arrows, home, end, pageup, pagedown, f1–f24, one ASCII letter or digit"}
+                  "description":"Array with exactly one non-modifier key, e.g. [\"f8\"]. No modifier keys or shortcuts. Accepted: enter, tab, escape, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, f1-f24, one ASCII letter or digit."}
             }), &["keys"]),
         }
     }
@@ -2334,6 +2335,48 @@ mod tests {
                 .driver_key(),
             "f8"
         );
+    }
+
+    #[test]
+    fn background_key_errors_list_only_the_unmodified_key_contract() {
+        let spec = PressKeyTool.spec();
+        let keys = &spec.parameters_schema["properties"]["keys"];
+        assert_eq!(keys["minItems"], 1);
+        assert_eq!(keys["maxItems"], 1);
+        assert!(
+            keys["description"]
+                .as_str()
+                .unwrap()
+                .contains("No modifier keys or shortcuts")
+        );
+        for input in [
+            json!({}),
+            json!({"keys":"f8"}),
+            json!({"keys":[]}),
+            json!({"keys":["ctrl+f8"]}),
+            json!({"keys":["ctrl","f8"]}),
+            json!({"keys":["ctrl"]}),
+            json!({"keys":["a","b"]}),
+            json!({"keys":[8]}),
+            json!({"keys":["f25"]}),
+        ] {
+            let error = validate_background_key(&input).unwrap_err().to_string();
+            assert!(
+                error.contains("requires exactly one unmodified key"),
+                "{error}"
+            );
+            assert!(
+                error.contains("modifier keys and shortcuts are not supported"),
+                "{error}"
+            );
+            assert!(error.contains("f1-f24"), "{error}");
+            assert!(!error.contains("modifiers ctrl"), "{error}");
+        }
+        for (key, driver_key) in [("f8", "f8"), (" Enter ", "return"), ("a", "a")] {
+            let chord = validate_background_key(&json!({"keys":[key]})).unwrap();
+            assert!(chord.modifiers.is_empty());
+            assert_eq!(chord.driver_key(), driver_key);
+        }
     }
 
     #[test]

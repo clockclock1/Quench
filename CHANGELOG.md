@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-18
+
+- Preserve Back and Forward in the embedded Windows browser when an approved Agent link click changes pages before the user interacts with the page.
+- Make background keypress errors accurately describe the single-key contract without suggesting unsupported shortcuts.
+
 ## [0.6.2] - 2026-12-17
 
 Reissues the v0.6.1 fixes below after the original packaging run could not acquire a macOS ARM64 runner. No application changes beyond the version bump.
