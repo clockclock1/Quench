@@ -158,6 +158,10 @@ fn rail_label(
     }
 }
 
+pub(super) fn new_task_label(locale: Locale) -> &'static str {
+    rail_label(locale, "New task", "新建任务", "新建任務")
+}
+
 type SidebarViewCallback = Rc<dyn Fn(SidebarViewAction, &mut App)>;
 type ProjectRenameCallback = Rc<dyn Fn(String, &mut App)>;
 type ProjectTaskCallback = Rc<dyn Fn(std::path::PathBuf, &mut App)>;
@@ -221,7 +225,7 @@ pub struct SidebarActions {
     pub clean_orphan: OrphanCleanCallback,
 }
 
-fn relative_session_time(locale: Locale, now_ms: u64, then_ms: u64) -> String {
+pub(super) fn relative_session_time(locale: Locale, now_ms: u64, then_ms: u64) -> String {
     let elapsed_minutes = now_ms.saturating_sub(then_ms) / 60_000;
     let (amount, units) = match elapsed_minutes {
         0..=59 => (elapsed_minutes, ["m", "分钟", "分鐘"]),
@@ -987,7 +991,7 @@ pub fn render(
                 .when(visible(SidebarModule::NewTask), |rows| {
                     rows.child(nav(
                         "new-session",
-                        rail_label(locale, "New task", "新建任务", "新建任務"),
+                        new_task_label(locale),
                         IconName::MessageSquarePlus,
                         create_normal,
                     ))

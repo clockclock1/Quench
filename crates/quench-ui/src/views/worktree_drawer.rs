@@ -11,12 +11,12 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::TextView;
+use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
@@ -39,6 +39,7 @@ use crate::theme::{
 };
 
 const DRAWER_PADDING: f32 = 14.0;
+const FILES_PADDING: f32 = 8.;
 const DRAWER_STACK_GAP: f32 = 12.0;
 const DRAWER_TAB_STRIP_HEIGHT: f32 = 30.0;
 const DRAWER_TAB_HEADER_PADDING: f32 = 10.0;
@@ -208,6 +209,10 @@ pub struct DrawerExtras<'a> {
     pub selected_snapshot_file: Option<(TurnId, &'a str)>,
     /// Optional 1-based line highlighted in the Files preview pane.
     pub preview_highlight_line: Option<usize>,
+    /// Open read-only file tabs, containing relative path metadata only.
+    pub preview_tabs: &'a [String],
+    /// Whether the attempt to add another tab hit the tab limit.
+    pub preview_capacity_reached: bool,
     /// Latest file-manager create/delete/reveal feedback `(ok, message)`.
     pub file_manager_status: Option<(bool, &'a str)>,
     /// Input state for creating a new file or folder inside the Files tab.
@@ -264,6 +269,10 @@ pub struct WorktreePanelActions {
     pub preview_file: Option<PreviewHandler>,
     /// Closes the read-only preview.
     pub close_preview: Option<Handler>,
+    /// Select and reload one existing read-only preview tab.
+    pub select_preview_tab: Option<PreviewHandler>,
+    /// Close one tab without disturbing an unrelated active preview.
+    pub close_preview_tab: Option<PreviewHandler>,
     /// Toggles Markdown preview between rendered and raw source mode.
     pub toggle_preview_markdown: Option<Handler>,
     /// Load an address typed into the browser panel.
@@ -288,6 +297,9 @@ pub fn render(
     locale: Locale,
     drawer_width: f32,
     active_tab: WorkDrawerTab,
+    tab_in_titlebar: bool,
+    tab_close_focus: &gpui_kit::FocusHandle,
+    launcher_focus: &gpui_kit::FocusHandle,
     worktree_available: bool,
     worktree_view: Option<WorktreePanelView>,
     workspace_git_status: Option<&WorktreeDiffSummary>,
@@ -310,129 +322,54 @@ pub fn render(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let actions = Rc::new(actions);
-    let review_count = workspace_git_status.map_or(0, |d| d.files.len());
-    let wt_count = worktree_view
-        .as_ref()
-        .and_then(|v| v.diff.as_ref())
-        .map_or(0, |d| d.files.len());
-    let files_count = touched_files.len();
-    let workers_count = worker_sessions.len();
-
-    let compact_tabs = drawer_width < 430.0;
-    let format_tab = |base: &str, count: usize| {
-        if count == 0 {
-            base.to_string()
-        } else if compact_tabs {
-            format!("{base}·{count}")
-        } else {
-            format!("{base} ({count})")
-        }
-    };
     let home = active_tab == WorkDrawerTab::Home;
     let panel_surface = if tokens.mode == crate::UiThemeMode::PiDark {
         gpui_kit::rgb(0x202020).into()
     } else {
         tokens.sidebar
     };
-    let header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .flex_none()
-        .h(px(DRAWER_TAB_HEADER_HEIGHT))
-        .gap(px(4.0))
-        .pb(px(DRAWER_TAB_HEADER_PADDING))
-        .when(!home, |el| {
-            el.border_b_1().border_color(tokens.border_subtle)
-        })
-        .children((!home).then(|| {
-            let actions = actions.clone();
-            Button::new("drawer-home")
-                .small()
-                .ghost()
-                .icon(Icons::chevron_left(14., tokens.text_secondary))
-                .tooltip(i18n::t(locale, TextKey::SettingsGroupWorkspace))
-                .accessibility_label(i18n::t(locale, TextKey::SettingsGroupWorkspace))
-                .on_click(move |_, window, cx| {
-                    if let Some(select) = &actions.select_tab {
+    let show_body_header = !home && !tab_in_titlebar;
+    let header = show_body_header.then(|| {
+        let close_tab = actions.clone();
+        let close_drawer = actions.clone();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .flex_none()
+            .h(px(DRAWER_TAB_HEADER_HEIGHT))
+            .gap(px(4.0))
+            .pb(px(DRAWER_TAB_HEADER_PADDING))
+            .border_b_1()
+            .border_color(tokens.border_subtle)
+            .child(active_tab_chip(
+                locale,
+                active_tab,
+                tab_close_focus,
+                tokens,
+                move |window, cx| {
+                    if let Some(select) = &close_tab.select_tab {
                         select(WorkDrawerTab::Home, window, cx);
                     }
-                })
-        }))
-        .child(
-            div()
-                .id("drawer-tab-strip")
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_x_scroll()
-                .gap(px(2.0))
-                .p(px(2.0))
-                .rounded(px(ITEM_RADIUS))
-                .when(!home, |el| {
-                    el.bg(tokens.surface_deep)
-                        .child(drawer_tab_button(
-                            WorkDrawerTab::Review,
-                            "drawer-tab-review",
-                            format_tab(i18n::t(locale, TextKey::ReviewTab), review_count),
-                            active_tab == WorkDrawerTab::Review,
-                            !compact_tabs,
-                            &actions,
-                            tokens,
-                        ))
-                        .child(drawer_tab_button(
-                            WorkDrawerTab::Files,
-                            "drawer-tab-files",
-                            format_tab(i18n::t(locale, TextKey::FilesTab), files_count),
-                            active_tab == WorkDrawerTab::Files,
-                            !compact_tabs,
-                            &actions,
-                            tokens,
-                        ))
-                        .child(drawer_tab_button(
-                            WorkDrawerTab::Worktree,
-                            "drawer-tab-worktree",
-                            format_tab(i18n::t(locale, TextKey::WorktreeTab), wt_count),
-                            active_tab == WorkDrawerTab::Worktree,
-                            !compact_tabs,
-                            &actions,
-                            tokens,
-                        ))
-                        .child(drawer_tab_button(
-                            WorkDrawerTab::Subagents,
-                            "drawer-tab-subagents",
-                            format_tab(i18n::t(locale, TextKey::SubagentsTab), workers_count),
-                            active_tab == WorkDrawerTab::Subagents,
-                            !compact_tabs,
-                            &actions,
-                            tokens,
-                        ))
-                        .child(drawer_tab_button(
-                            WorkDrawerTab::Browser,
-                            "drawer-tab-browser",
-                            i18n::t(locale, TextKey::BrowserTab).to_string(),
-                            active_tab == WorkDrawerTab::Browser,
-                            !compact_tabs,
-                            &actions,
-                            tokens,
-                        ))
-                }),
-        )
-        .child({
-            let actions = actions.clone();
-            Button::new("drawer-close")
-                .icon(Icons::close(14.0, tokens.text_secondary))
-                .small()
-                .ghost()
-                .tooltip(i18n::t(locale, TextKey::CloseDrawer))
-                .on_click(move |_, window, cx| call(&actions.close, window, cx))
-        });
+                },
+            ))
+            .child(
+                Button::new("drawer-close")
+                    .icon(Icons::panel_right(14.0, tokens.text_secondary))
+                    .small()
+                    .ghost()
+                    .tab_stop(true)
+                    .tooltip(i18n::t(locale, TextKey::CloseDrawer))
+                    .accessibility_label(i18n::t(locale, TextKey::CloseDrawer))
+                    .on_click(move |_, window, cx| call(&close_drawer.close, window, cx)),
+            )
+    });
 
     let body = match active_tab {
-        WorkDrawerTab::Home => drawer_home(locale, &actions, tokens).into_any_element(),
+        WorkDrawerTab::Home => {
+            drawer_home(locale, launcher_focus, &actions, tokens).into_any_element()
+        }
         WorkDrawerTab::Review => render_review_tab(
             locale,
             workspace_git_status,
@@ -454,6 +391,7 @@ pub fn render(
         },
         WorkDrawerTab::Files => render_files_tab(
             locale,
+            drawer_width,
             touched_files,
             workspace_tree_files,
             collapsed_tree_dirs,
@@ -481,14 +419,85 @@ pub fn render(
         .gap(px(DRAWER_STACK_GAP))
         .w(px(drawer_width))
         .h_full()
-        .p(px(DRAWER_PADDING))
+        .p(px(if active_tab == WorkDrawerTab::Files {
+            FILES_PADDING
+        } else {
+            DRAWER_PADDING
+        }))
         .bg(panel_surface)
-        .children((!home).then_some(header))
+        .children(header)
+        // Keep the native WebView2 inset unchanged when its tab moves up.
+        .children(
+            (tab_in_titlebar && active_tab == WorkDrawerTab::Browser)
+                .then(|| div().flex_none().h(px(DRAWER_TAB_HEADER_HEIGHT))),
+        )
         .child(div().flex_1().min_h(px(0.0)).w_full().child(body))
+}
+
+/// One actual pane, with a close that returns to the launcher, not a drawer toggle.
+pub(super) fn active_tab_chip(
+    locale: Locale,
+    tab: WorkDrawerTab,
+    close_focus: &gpui_kit::FocusHandle,
+    tokens: &ThemeTokens,
+    close: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let fg = tokens.text_secondary;
+    let (text, icon) = match tab {
+        WorkDrawerTab::Home => (TextKey::SettingsGroupWorkspace, Icons::panel_right(14., fg)),
+        WorkDrawerTab::Review => (TextKey::DrawerHomeReview, Icons::file(14., fg)),
+        WorkDrawerTab::Files => (TextKey::DrawerHomeFiles, Icons::folder(14., fg)),
+        WorkDrawerTab::Worktree => (TextKey::WorktreeTab, Icons::branch(14., fg)),
+        WorkDrawerTab::Subagents => (TextKey::SubagentsTab, Icons::bot(14., fg)),
+        WorkDrawerTab::Browser => (TextKey::BrowserTab, Icons::globe(14., fg)),
+    };
+    let label = i18n::t(locale, text);
+    let close_label = SharedString::from(format!(
+        "{}: {label}",
+        i18n::t(locale, TextKey::DrawerCloseTab)
+    ));
+    div()
+        .flex()
+        .min_w(px(0.))
+        .max_w_full()
+        .items_center()
+        .gap(px(5.))
+        .h(px(28.))
+        .pl(px(9.))
+        .pr(px(3.))
+        .rounded(px(10.))
+        .bg(tokens.tile_hover)
+        .child(div().flex_none().child(icon))
+        .child(
+            Label::new(label)
+                .id("workspace-active-tab-label")
+                .min_w(px(0.))
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .overflow_hidden()
+                .text_size(tokens.ui_text(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
+        )
+        .child(
+            div().flex_none().child(
+                Button::new("workspace-close-tab")
+                    .small()
+                    .ghost()
+                    .w(px(20.))
+                    .h(px(20.))
+                    .track_focus(close_focus)
+                    .tab_stop(true)
+                    .icon(Icons::close(10., tokens.text_secondary))
+                    .tooltip(close_label.clone())
+                    .accessibility_label(close_label)
+                    .on_click(move |_, window, cx| close(window, cx)),
+            ),
+        )
 }
 
 fn drawer_home(
     locale: Locale,
+    launcher_focus: &gpui_kit::FocusHandle,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -512,6 +521,10 @@ fn drawer_home(
         primary = primary.child(
             Button::new(id)
                 .ghost()
+                .tab_stop(true)
+                .when(tab == WorkDrawerTab::Review, |button| {
+                    button.track_focus(launcher_focus)
+                })
                 .h(px(46.))
                 .w_full()
                 .px(px(14.))
@@ -1475,6 +1488,7 @@ fn render_snapshots_review(
 #[allow(clippy::too_many_arguments)]
 fn render_files_tab(
     locale: Locale,
+    drawer_width: f32,
     touched_files: &[TouchedFile],
     workspace_tree_files: &[String],
     collapsed_tree_dirs: &HashSet<String>,
@@ -1485,19 +1499,155 @@ fn render_files_tab(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     if let Some(path) = preview_path {
-        return render_preview_pane(
+        let tabs = extras.preview_tabs;
+        let body = render_preview_pane(
             locale,
-            path,
+            path.clone(),
             preview,
             extras.preview_highlight_line,
             extras.preview_markdown_rendered,
+            tabs.is_empty(),
             extras.gpui_theme,
             actions,
             tokens,
-        )
-        .into_any_element();
+        );
+        // Legacy direct preview with no indexed session still uses its original close.
+        if tabs.is_empty() {
+            return body.into_any_element();
+        }
+        let tree = preview_file_tree(
+            locale,
+            touched_files,
+            workspace_tree_files,
+            collapsed_tree_dirs,
+            &path,
+            actions,
+            tokens,
+        );
+        let limit_hint = match locale {
+            Locale::ZhCn => "最多打开 12 个预览标签，请先关闭一个。",
+            Locale::ZhTw => "最多開啟 12 個預覽標籤，請先關閉一個。",
+            _ => "At most 12 preview tabs can be open. Close one first.",
+        };
+        let document = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .gap(px(4.))
+            .child(preview_tabs_strip(locale, tabs, &path, actions, tokens))
+            .children(extras.preview_capacity_reached.then(|| {
+                div()
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.status_approval)
+                    .whitespace_normal()
+                    .child(limit_hint)
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(body),
+            );
+        return files_split(drawer_width, tree, document, tokens).into_any_element();
     }
 
+    let empty_document_title = match locale {
+        Locale::ZhCn => "还没有打开的文件",
+        Locale::ZhTw => "還沒有開啟的檔案",
+        _ => "No open files",
+    };
+    let empty_document = div()
+        .id("files-empty-document")
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(8.))
+        .size_full()
+        .px(px(6.))
+        .text_center()
+        .text_size(px(TEXT_SMALL_PX))
+        .text_color(tokens.text_muted)
+        .child(Icons::file(24., tokens.text_muted))
+        .child(empty_document_title);
+    let tree = render_manageable_file_tree(
+        locale,
+        touched_files,
+        workspace_tree_files,
+        collapsed_tree_dirs,
+        actions,
+        tokens,
+    );
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .min_h(px(0.))
+        .child(files_management_bar(extras, actions, tokens))
+        .child(div().flex_1().min_h(px(0.)).child(files_split(
+            drawer_width,
+            tree,
+            empty_document,
+            tokens,
+        )))
+        .into_any_element()
+}
+
+fn files_tree_width(drawer_width: f32) -> Option<f32> {
+    (drawer_width >= 280.).then(|| ((drawer_width - FILES_PADDING * 2.) * 0.39).clamp(102., 160.))
+}
+
+fn files_split(
+    drawer_width: f32,
+    tree: impl IntoElement,
+    document: impl IntoElement,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let tree_width = files_tree_width(drawer_width);
+    div()
+        .flex()
+        .size_full()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .when(tree_width.is_none(), |split| split.flex_col())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .border_color(tokens.border)
+                .when_some(tree_width, |tree, width| {
+                    tree.w(px(width)).h_full().border_r_1().pr(px(4.))
+                })
+                .when(tree_width.is_none(), |tree| {
+                    tree.w_full().h(px(104.)).border_b_1().pb(px(4.))
+                })
+                .child(tree),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .when(tree_width.is_some(), |document| document.pl(px(6.)))
+                .when(tree_width.is_none(), |document| document.pt(px(4.)))
+                .child(document),
+        )
+}
+
+fn files_management_bar(
+    extras: &DrawerExtras<'_>,
+    actions: &Rc<WorktreePanelActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
     let create_file_cb = actions.create_workspace_entry.clone();
     let create_dir_cb = actions.create_workspace_entry.clone();
     let create_bar = div()
@@ -1547,13 +1697,27 @@ fn render_files_tab(
             })
     });
 
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .child(create_bar)
+        .children(status_banner)
+}
+
+fn render_manageable_file_tree(
+    locale: Locale,
+    touched_files: &[TouchedFile],
+    workspace_tree_files: &[String],
+    collapsed_tree_dirs: &HashSet<String>,
+    actions: &Rc<WorktreePanelActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
     if touched_files.is_empty() && workspace_tree_files.is_empty() {
         return div()
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(create_bar)
-            .children(status_banner)
             .child(
                 div()
                     .p(px(14.0))
@@ -1576,9 +1740,7 @@ fn render_files_tab(
         .flex_col()
         .gap(px(4.0))
         .size_full()
-        .overflow_y_scroll()
-        .child(create_bar)
-        .children(status_banner);
+        .overflow_y_scroll();
 
     if !touched_files.is_empty() {
         list = list.child(
@@ -1706,7 +1868,7 @@ fn render_files_tab(
         );
         let tree_rows = build_folder_tree(workspace_tree_files, collapsed_tree_dirs);
         for (idx, row) in tree_rows.into_iter().take(280).enumerate() {
-            let indent = (row.depth as f32) * 12.0;
+            let indent = (row.depth * 8).min(30) as f32;
             let hover_bg = tokens.tile_hover;
             if row.is_dir {
                 let toggle_cb = actions.toggle_tree_dir.clone();
@@ -1758,44 +1920,46 @@ fn render_files_tab(
             let path_mention = row.path.clone();
             let path_reveal = row.path.clone();
             let path_delete = row.path.clone();
+            let file_label = SharedString::from(row.path);
             list = list.child(
                 div()
-                    .id(SharedString::from(format!("ws-tree-file-{idx}")))
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.0))
-                    .h(px(26.0))
-                    .pl(px(20.0 + indent))
-                    .pr(px(6.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .hover(move |s| s.bg(hover_bg))
-                    .cursor_pointer()
-                    .on_click(move |_, window, cx| {
-                        if let Some(cb) = &preview_cb {
-                            cb(path_preview.clone(), window, cx);
-                        }
-                    })
+                    .flex_col()
+                    .flex_none()
+                    .gap(px(2.))
+                    .pl(px(indent))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(Icons::file(12.0, tokens.text_muted))
+                        Button::new(SharedString::from(format!("ws-tree-file-{idx}")))
+                            .small()
+                            .ghost()
+                            .tab_stop(true)
+                            .w_full()
+                            .accessibility_label(file_label.clone())
+                            .tooltip(file_label)
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &preview_cb {
+                                    cb(path_preview.clone(), window, cx);
+                                }
+                            })
                             .child(
-                                div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                                    Label::new(SharedString::from(row.label))
-                                        .id(SharedString::from(format!("ws-tree-path-{idx}")))
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .text_size(px(TEXT_MONO_PX))
-                                        .text_color(tokens.text_secondary),
-                                ),
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .child(Icons::file(12., tokens.text_muted))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .text_size(px(TEXT_SMALL_PX))
+                                            .child(row.label),
+                                    ),
                             ),
                     )
                     .child(
@@ -1804,7 +1968,9 @@ fn render_files_tab(
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(8.))
+                            .pl(px(18.))
+                            .pb(px(4.))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("ws-tree-mention-{idx}")))
@@ -1872,6 +2038,187 @@ fn render_files_tab(
     list.into_any_element()
 }
 
+fn preview_tabs_strip(
+    locale: Locale,
+    tabs: &[String],
+    active: &str,
+    actions: &Rc<WorktreePanelActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .id("read-only-file-tabs")
+        .flex()
+        .flex_none()
+        .w_full()
+        .min_w(px(0.))
+        .gap(px(4.))
+        .overflow_x_scroll()
+        .children(tabs.iter().map(|tab| {
+            let select = actions.select_preview_tab.clone();
+            let close = actions.close_preview_tab.clone();
+            let selected = active == tab;
+            let select_path = tab.clone();
+            let close_path = tab.clone();
+            let display = tab.rsplit(['/', '\\']).next().unwrap_or(tab);
+            let close_label = SharedString::from(format!(
+                "{}: {tab}",
+                i18n::t(locale, TextKey::DrawerCloseTab)
+            ));
+            let tab_label = SharedString::from(tab.clone());
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(1.))
+                .rounded(px(ITEM_RADIUS))
+                .bg(if selected {
+                    tokens.tile_hover
+                } else {
+                    tokens.surface
+                })
+                .child(
+                    Button::new(SharedString::from(format!("select-preview-tab-{tab}")))
+                        .ghost()
+                        .small()
+                        .tab_stop(true)
+                        .selected(selected)
+                        .toggled(selected)
+                        .max_w(px(120.))
+                        .accessibility_label(tab_label.clone())
+                        .tooltip(tab_label)
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &select {
+                                cb(select_path.clone(), window, cx);
+                            }
+                        })
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .overflow_hidden()
+                                .text_size(px(TEXT_SMALL_PX))
+                                .child(display.to_owned()),
+                        ),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("close-preview-tab-{tab}")))
+                        .ghost()
+                        .xsmall()
+                        .tab_stop(true)
+                        .icon(Icons::close(10., tokens.text_muted))
+                        .accessibility_label(close_label.clone())
+                        .tooltip(close_label)
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &close {
+                                cb(close_path.clone(), window, cx);
+                            }
+                        }),
+                )
+        }))
+}
+
+/// The narrow companion tree is a read-only selector; existing CRUD lives in the full tree.
+fn preview_file_tree(
+    locale: Locale,
+    touched_files: &[TouchedFile],
+    workspace_tree_files: &[String],
+    collapsed: &HashSet<String>,
+    active: &str,
+    actions: &Rc<WorktreePanelActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let fallback;
+    let files = if workspace_tree_files.is_empty() {
+        fallback = touched_files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        &fallback
+    } else {
+        workspace_tree_files
+    };
+    let title = i18n::t(locale, TextKey::WorkspaceFilesSection);
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .rounded(px(ITEM_RADIUS))
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .child(
+            div()
+                .flex_none()
+                .px(px(6.))
+                .py(px(4.))
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted)
+                .child(title),
+        )
+        .child(
+            div()
+                .id("preview-companion-tree")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .overflow_y_scroll()
+                .children(
+                    build_folder_tree(files, collapsed)
+                        .into_iter()
+                        .take(280)
+                        .map(|row| {
+                            let is_dir = row.is_dir;
+                            let cb = if is_dir {
+                                actions.toggle_tree_dir.clone()
+                            } else {
+                                actions.preview_file.clone()
+                            };
+                            let selected = !is_dir && row.path == active;
+                            let path = row.path;
+                            let target = path.clone();
+                            Button::new(SharedString::from(format!("preview-tree-{path}")))
+                                .ghost()
+                                .small()
+                                .tab_stop(true)
+                                .w_full()
+                                .selected(selected)
+                                .toggled(selected)
+                                .accessibility_label(SharedString::from(path))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &cb {
+                                        cb(target.clone(), window, cx);
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .min_w(px(0.))
+                                        .w_full()
+                                        .pl(px((row.depth * 8).min(30) as f32))
+                                        .child(if is_dir {
+                                            Icons::folder(11., tokens.text_muted)
+                                        } else {
+                                            Icons::file(11., tokens.text_muted)
+                                        })
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .overflow_hidden()
+                                                .text_size(px(TEXT_SMALL_PX))
+                                                .child(row.label),
+                                        ),
+                                )
+                        }),
+                ),
+        )
+}
+
 /// First `max_chars` characters, so a large preview never builds a giant text run.
 fn clamp_preview_text(content: &str, max_chars: usize) -> String {
     if content.chars().count() <= max_chars {
@@ -1897,6 +2244,7 @@ fn render_preview_pane(
     preview: Option<&PreviewState>,
     highlight_line: Option<usize>,
     markdown_rendered: bool,
+    show_single_close: bool,
     gpui_theme: &gpui_kit::component::Theme,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
@@ -1964,14 +2312,14 @@ fn render_preview_pane(
                 .items_center()
                 .gap(px(4.0))
                 .children(md_toggle)
-                .child(
+                .children(show_single_close.then(|| {
                     Button::new("drawer-preview-close")
                         .icon(Icons::close(13.0, tokens.text_secondary))
                         .small()
                         .ghost()
                         .tooltip(i18n::t(locale, TextKey::PreviewClose))
-                        .on_click(move |_, window, cx| call(&close, window, cx)),
-                ),
+                        .on_click(move |_, window, cx| call(&close, window, cx))
+                })),
         );
 
     let body: AnyElement = match preview {
@@ -2031,6 +2379,7 @@ fn render_preview_pane(
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
+                    .overflow_x_scroll()
                     .overflow_y_scroll();
                 for (idx, line) in clamped.lines().take(600).enumerate() {
                     let line_no = idx + 1;
@@ -2038,8 +2387,9 @@ fn render_preview_pane(
                     let mut row = div()
                         .flex()
                         .flex_row()
-                        .gap(px(8.0))
-                        .w_full()
+                        .gap(px(6.0))
+                        .flex_none()
+                        .min_w_full()
                         .px(px(4.0))
                         .py(px(0.5));
                     if is_hi {
@@ -2057,6 +2407,7 @@ fn render_preview_pane(
                         )
                         .child(
                             Label::new(SharedString::from(line.to_string()))
+                                .whitespace_nowrap()
                                 .text_size(px(TEXT_MONO_PX))
                                 .text_color(tokens.text_primary),
                         ),
@@ -2560,6 +2911,17 @@ fn render_worktree_tab(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn files_split_leaves_readable_document_space_at_reference_and_min_width() {
+        for width in [280., 300., 351., 359.] {
+            let tree = super::files_tree_width(width).unwrap();
+            assert!(tree >= 102.);
+            assert!(width - super::FILES_PADDING * 2. - tree - 6. >= 150.);
+        }
+        assert!(super::files_tree_width(279.).is_none());
+        assert_eq!(super::files_tree_width(640.), Some(160.));
+    }
+
     use super::*;
     use crate::state::UiThemeMode;
     use quench_core::{WorktreeFileStat, WorktreeMergeResult};

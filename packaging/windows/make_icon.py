@@ -1,46 +1,77 @@
 """Regenerate quench.ico from the Quench brand SVG (requires Pillow)."""
 from io import BytesIO
 from pathlib import Path
-import re
 import struct
 import xml.etree.ElementTree as ET
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageColor, ImageDraw
 
 HERE = Path(__file__).resolve().parent
 svg = ET.parse(HERE.parent / "linux" / "quench.svg").getroot()
-rect, star, center = [element.attrib for element in svg]
+defs, rect, ring, tail = svg
 assert svg.attrib["viewBox"] == "0 0 128 128"
-assert re.fullmatch(r"M\d+ \d+( L\d+ \d+)+ Z", star["d"])
 
-SIZE = 1024
+SIZE = 512
 SCALE = SIZE / 128
 canvas = Image.new("RGBA", (SIZE, SIZE))
-ink = ImageDraw.Draw(canvas)
 
 
 def px(value):
     return round(float(value) * SCALE)
 
 
-x, y, w, h, r, stroke = (px(rect[key]) for key in ("x", "y", "width", "height", "rx", "stroke-width"))
-half = stroke // 2
-ink.rounded_rectangle(
-    (x - half, y - half, x + w + half, y + h + half),
-    radius=r + half,
-    fill=rect["stroke"],
+def mask():
+    return Image.new("L", canvas.size)
+
+
+def paint_gradient(shape, source, bounds):
+    name = source.removeprefix("url(#").removesuffix(")")
+    gradient = next(item for item in defs if item.attrib["id"] == name)
+    first, last = gradient
+    assert first.attrib["offset"] == "0"
+    c0 = ImageColor.getrgb(first.attrib["stop-color"])
+    c1 = ImageColor.getrgb(last.attrib["stop-color"])
+    stop = float(last.attrib["offset"])
+    x0, y0, x1, y1 = bounds
+    dx, dy = x1 - x0, y1 - y0
+    # SVG objectBoundingBox gradient, diagonal in normalized object coordinates.
+    colors = [
+        tuple(round(a + (b - a) * i / 255) for a, b in zip(c0, c1))
+        for i in range(256)
+    ]
+    gradient_image = Image.new("RGB", canvas.size)
+    gradient_image.putdata([
+        colors[round(255 * min(1, max(0, ((x - x0) / dx + (y - y0) / dy) / (2 * stop))))]
+        for y in range(SIZE)
+        for x in range(SIZE)
+    ])
+    canvas.paste(gradient_image, (0, 0), shape)
+
+
+x, y, w, h, r = (px(rect.attrib[key]) for key in ("x", "y", "width", "height", "rx"))
+tile = mask()
+ImageDraw.Draw(tile).rounded_rectangle((x, y, x + w, y + h), radius=r, fill=255)
+paint_gradient(tile, rect.attrib["fill"], (x, y, x + w, y + h))
+
+cx, cy, r, width = (px(ring.attrib[key]) for key in ("cx", "cy", "r", "stroke-width"))
+outer = r + width // 2
+ImageDraw.Draw(canvas).ellipse(
+    (cx - outer, cy - outer, cx + outer, cy + outer),
+    outline=ring.attrib["stroke"],
+    width=width,
 )
-ink.rounded_rectangle(
-    (x + half, y + half, x + w - half, y + h - half),
-    radius=r - half,
-    fill=rect["fill"],
+
+x1, y1, x2, y2, width = (
+    px(tail.attrib[key]) for key in ("x1", "y1", "x2", "y2", "stroke-width")
 )
-ink.polygon(
-    [(px(a), px(b)) for a, b in re.findall(r"[ML](\d+) (\d+)", star["d"])],
-    fill=star["fill"],
-)
-cx, cy, radius = (px(center[key]) for key in ("cx", "cy", "r"))
-ink.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=center["fill"])
+end_radius = width // 2
+stroke = mask()
+draw = ImageDraw.Draw(stroke)
+draw.line((x1, y1, x2, y2), fill=255, width=width)
+for x, y in ((x1, y1), (x2, y2)):
+    draw.ellipse((x - end_radius, y - end_radius, x + end_radius, y + end_radius), fill=255)
+paint_gradient(stroke, tail.attrib["stroke"], (x1, y1, x2, y2))
+
 
 def image_data(icon, size):
     if size == 256:
@@ -70,3 +101,12 @@ for n, image in zip(sizes, images):
     directory.append(struct.pack("<BBBBHHII", n % 256, n % 256, 0, 0, 1, 32, len(image), offset))
     offset += len(image)
 (HERE / "quench.ico").write_bytes(b"".join(directory + images))
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preview", type=Path, help="Optional path for a PNG preview")
+    args = parser.parse_args()
+    if args.preview is not None:
+        canvas.save(args.preview, optimize=True)

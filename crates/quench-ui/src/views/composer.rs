@@ -298,6 +298,8 @@ pub struct ComposerProps<'a> {
     pub model_recents: &'a [(String, String)],
     pub model_save_pending: bool,
     pub model_picker_focus: gpui_kit::FocusHandle,
+    pub mode_picker_focus: gpui_kit::FocusHandle,
+    pub mode_row_focus: [gpui_kit::FocusHandle; 3],
     pub permission_picker_focus: gpui_kit::FocusHandle,
     pub permission_row_focus: [gpui_kit::FocusHandle; 3],
     /// Approximate decoded size of the staged images, shown in the chip tooltip.
@@ -433,6 +435,13 @@ pub(crate) fn composer_thinking_levels(settings: &AppSettings) -> &'static [Thin
     &ThinkingLevel::ALL
 }
 
+/// A configured source remains a real filter even when it is the only profile.
+fn composer_model_picker_layout(viewport_width: f32, has_profiles: bool) -> (bool, f32) {
+    let show_rail = has_profiles && viewport_width >= 360.;
+    let width: f32 = if show_rail { 420. } else { 320. };
+    (show_rail, width.min(viewport_width - 24.).max(100.))
+}
+
 fn popup_anchor(menu: impl IntoElement, align_end: bool) -> impl IntoElement {
     let anchor = if align_end {
         gpui_kit::Anchor::BottomRight
@@ -538,6 +547,8 @@ fn render_capsule(
         model_recents,
         model_save_pending,
         model_picker_focus,
+        mode_picker_focus,
+        mode_row_focus,
         permission_picker_focus,
         permission_row_focus,
         attachments,
@@ -948,6 +959,7 @@ fn render_capsule(
                     .small()
                     .ghost()
                     .tab_stop(true)
+                    .track_focus(&mode_row_focus[idx])
                     .w_full()
                     .h(px(32.))
                     .px(px(6.))
@@ -1061,7 +1073,8 @@ fn render_capsule(
     let model_popover = (model_menu_open && !busy).then(|| {
         let choices = scoped_model_choices(settings, model_query, model_source, model_recents);
         let multiple_profiles = settings.profiles.len() > 1;
-        let show_rail = settings.profiles.len() + usize::from(!model_recents.is_empty()) > 1;
+        let (show_rail, popup_width) =
+            composer_model_picker_layout(viewport_width, !settings.profiles.is_empty());
         let group_headings = multiple_profiles && !model_query.trim().is_empty();
         let empty = choices.is_empty();
         let settings_actions = actions.clone();
@@ -1072,9 +1085,7 @@ fn render_capsule(
             .flex()
             .flex_col()
             .gap(px(4.))
-            .w(px((if show_rail { 420.0_f32 } else { 320.0_f32 })
-                .min(viewport_width - 24.)
-                .max(100.)))
+            .w(px(popup_width))
             .p(px(6.))
             .rounded(px(CARD_RADIUS))
             .bg(picker_surface)
@@ -1134,6 +1145,7 @@ fn render_capsule(
             }
             let selected = choice.selected;
             let model_label = SharedString::from(choice.model.clone());
+            let profile_label = SharedString::from(choice.profile_name.clone());
             let aria = SharedString::from(format!("{} · {}", choice.model, choice.profile_name));
             let actions_ref = actions.clone();
             list = list.child(
@@ -1171,6 +1183,18 @@ fn render_capsule(
                                         .text_color(tokens.text_primary),
                                 ),
                             )
+                            .children(show_rail.then(|| {
+                                div().max_w(px(104.)).min_w(px(0.)).overflow_hidden().child(
+                                    Label::new(profile_label)
+                                        .id(SharedString::from(format!(
+                                            "quick-model-profile-{idx}"
+                                        )))
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                        .text_color(tokens.text_secondary),
+                                )
+                            }))
                             .children(selected.then(|| Icons::check(13., tokens.accent))),
                     ),
             );
@@ -1225,7 +1249,7 @@ fn render_capsule(
                 .flex_none()
                 .flex()
                 .flex_col()
-                .w(px(100.))
+                .w(px(114.))
                 .pr(px(4.))
                 .gap(px(2.))
                 .border_r_1()
@@ -1801,6 +1825,7 @@ fn render_capsule(
                                 let actions_ref = actions.clone();
                                 div().relative().flex_none().child(Button::new("composer-mode-picker")
                                     .tab_stop(true)
+                                    .track_focus(&mode_picker_focus)
                                     .accessibility_label(SharedString::from(format!(
                                         "{}: {}",
                                         t(locale, TextKey::ModeLabel),
@@ -2073,6 +2098,28 @@ mod tests {
         assert_eq!(found[0].profile_id, "other");
         assert!(!found[0].selected);
         assert!(composer_model_choices(&settings, "no match").is_empty());
+    }
+
+    #[test]
+    fn configured_model_source_keeps_a_rail_at_normal_and_compact_sizes() {
+        for viewport in [800., 1160.] {
+            assert_eq!(
+                super::composer_model_picker_layout(viewport, true),
+                (true, 420.)
+            );
+        }
+        assert_eq!(
+            super::composer_model_picker_layout(800., false),
+            (false, 320.)
+        );
+        assert_eq!(
+            super::composer_model_picker_layout(360., true),
+            (true, 336.)
+        );
+        assert_eq!(
+            super::composer_model_picker_layout(340., true),
+            (false, 316.)
+        );
     }
 
     #[test]

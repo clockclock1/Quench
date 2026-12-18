@@ -35,6 +35,11 @@ impl Icons {
         Self::build(IconName::Plus, size, color)
     }
 
+    /// Message bubble with a plus for starting a new task.
+    pub fn new_task(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::MessageSquarePlus, size, color)
+    }
+
     /// Git worktree branch icon.
     pub fn branch(size: f32, color: Hsla) -> Icon {
         Self::build(IconName::GitBranch, size, color)

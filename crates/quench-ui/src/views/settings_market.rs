@@ -8,6 +8,7 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -16,7 +17,7 @@ use gpui_kit::{
 };
 use quench_core::{
     AppSettings, DiscoveredExternalSession, MarketplaceCatalog, McpMarketEntry, PluginConsentScope,
-    PluginMarketEntry, ProjectRecord, ReleaseInfo, SkillMarketEntry, WebUiStatus,
+    PluginMarketEntry, ProjectRecord, ReleaseInfo, SessionMeta, SkillMarketEntry, WebUiStatus,
     filter_marketplace, pick_platform_asset, render_pairing_badge_svg,
 };
 
@@ -435,6 +436,16 @@ pub fn render_skill_marketplace(
         .child(rows)
 }
 
+fn project_section(project: &ProjectRecord) -> usize {
+    if project.archived {
+        2
+    } else if project.pinned {
+        0
+    } else {
+        1
+    }
+}
+
 fn matching_projects<'a>(
     projects: &'a [ProjectRecord],
     query: &str,
@@ -454,12 +465,12 @@ fn matching_projects<'a>(
         })
         .collect();
     if by_name {
-        matches.sort_by_cached_key(|project| (project.archived, project.name.to_lowercase()));
+        matches
+            .sort_by_cached_key(|project| (project_section(project), project.name.to_lowercase()));
     } else {
         matches.sort_by_key(|project| {
             (
-                project.archived,
-                !project.pinned,
+                project_section(project),
                 std::cmp::Reverse(project.updated_at_ms),
             )
         });
@@ -467,19 +478,356 @@ fn matching_projects<'a>(
     matches
 }
 
+const PROJECT_CARD_SESSION_LIMIT: usize = 6;
+
+fn recent_project_card_sessions<'a>(
+    project: &ProjectRecord,
+    sessions: &'a [SessionMeta],
+) -> Vec<&'a SessionMeta> {
+    let mut matches: Vec<_> = sessions
+        .iter()
+        .filter(|session| crate::state::project_card_contains_session(project, session))
+        .collect();
+    matches.sort_by_key(|session| {
+        (
+            std::cmp::Reverse(session.updated_at_ms),
+            session.id.as_str(),
+        )
+    });
+    matches
+}
+
+fn session_count_label(locale: Locale, count: usize) -> String {
+    match locale {
+        Locale::ZhCn => format!("{count} 个会话"),
+        Locale::ZhTw => format!("{count} 個對話"),
+        _ if count == 1 => "1 session".into(),
+        _ => format!("{count} sessions"),
+    }
+}
+
+fn project_card_summary(
+    locale: Locale,
+    project: &ProjectRecord,
+    expanded: bool,
+    menu_open: bool,
+    count: usize,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let id = project.id.clone();
+    let toggle = actions.toggle_project_card.clone();
+    let title = project.name.clone();
+    let count_label = session_count_label(locale, count);
+    let action = match (locale, expanded) {
+        (Locale::ZhCn, true) => "折叠项目",
+        (Locale::ZhCn, false) => "展开项目",
+        (Locale::ZhTw, true) => "收合專案",
+        (Locale::ZhTw, false) => "展開專案",
+        (_, true) => "Collapse project",
+        (_, false) => "Expand project",
+    };
+    Button::new(SharedString::from(format!("proj-summary-{id}")))
+        .ghost()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(45.))
+        .tab_stop(!menu_open)
+        .disabled(menu_open)
+        .accessibility_label(SharedString::from(format!(
+            "{action}: {title}, {count_label}"
+        )))
+        .on_click(move |_, window, cx| {
+            if let Some(cb) = &toggle {
+                cb(id.clone(), window, cx);
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
+                .min_w(px(0.))
+                .child(if project.pinned {
+                    Icons::pin(14., tokens.text_secondary)
+                } else {
+                    Icons::folder(14., tokens.text_secondary)
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_UI_PX))
+                                .text_color(tokens.text_primary)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted)
+                                .child(project.path.to_string_lossy().into_owned()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted)
+                        .child(count_label),
+                )
+                .child(if expanded {
+                    Icons::chevron_down(12., tokens.text_secondary)
+                } else {
+                    Icons::chevron_right(12., tokens.text_secondary)
+                }),
+        )
+}
+
+fn project_card_details(
+    locale: Locale,
+    project: &ProjectRecord,
+    sessions: &[&SessionMeta],
+    menu_open: bool,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let archived = project.archived;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or_default();
+    let empty = match locale {
+        Locale::ZhCn => "此项目暂无会话",
+        Locale::ZhTw => "此專案沒有對話",
+        _ => "No sessions for this project",
+    };
+    let archive_hint = match locale {
+        Locale::ZhCn => "恢复项目后可打开会话",
+        Locale::ZhTw => "還原專案後可開啟對話",
+        _ => "Restore this project to open its sessions",
+    };
+    let hidden = sessions.len().saturating_sub(PROJECT_CARD_SESSION_LIMIT);
+    let remaining = match locale {
+        Locale::ZhCn => format!("另有 {hidden} 个会话"),
+        Locale::ZhTw => format!("另有 {hidden} 個對話"),
+        _ => format!("{hidden} more sessions"),
+    };
+    div()
+        .id(SharedString::from(format!(
+            "proj-session-list-{}",
+            project.id
+        )))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .w_full()
+        .min_w(px(0.))
+        .px(px(12.))
+        .py(px(6.))
+        .border_t_1()
+        .border_color(tokens.border_subtle)
+        .text_size(px(TEXT_SMALL_PX))
+        .text_color(tokens.text_muted)
+        .children(sessions.is_empty().then_some(empty))
+        .children((archived && !sessions.is_empty()).then_some(archive_hint))
+        .children(
+            sessions
+                .iter()
+                .take(PROJECT_CARD_SESSION_LIMIT)
+                .map(|session| {
+                    let callback = actions.open_project_card_session.clone();
+                    let owner = project.id.clone();
+                    let id = session.id.clone();
+                    let age = (session.updated_at_ms > 0 && now_ms > 0).then(|| {
+                        let age = super::sidebar::relative_session_time(
+                            locale,
+                            now_ms,
+                            session.updated_at_ms,
+                        );
+                        match locale {
+                            Locale::ZhCn | Locale::ZhTw => format!("{age}前"),
+                            _ => format!("{age} ago"),
+                        }
+                    });
+                    let title = if session.title.trim().is_empty() {
+                        t(locale, TextKey::NewChat).to_owned()
+                    } else {
+                        session.title.clone()
+                    };
+                    Button::new(SharedString::from(format!(
+                        "proj-session-{owner}-{}",
+                        id.as_str()
+                    )))
+                    .ghost()
+                    .small()
+                    .tab_stop(!archived && !menu_open)
+                    .disabled(
+                        menu_open || !crate::state::can_open_project_card_session(project, session),
+                    )
+                    .accessibility_label(SharedString::from(title.clone()))
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &callback {
+                            cb(owner.clone(), id.clone(), window, cx);
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .w_full()
+                            .min_w(px(0.))
+                            .child(Icons::file(12., tokens.text_muted))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(title),
+                            )
+                            .children(age.map(|value| {
+                                div()
+                                    .flex_none()
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted)
+                                    .child(value)
+                            })),
+                    )
+                }),
+        )
+        .children((hidden > 0).then_some(remaining))
+}
+
+fn project_card_actions_menu(
+    locale: Locale,
+    project: &ProjectRecord,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let id = project.id.clone();
+    let name = project.name.clone();
+    let archived = project.archived;
+    let pinned = project.pinned;
+    let actions = actions.clone();
+    let (action, start, pin, unpin, archive, restore, remove) = match locale {
+        Locale::ZhCn => (
+            "项目操作",
+            "在此项目中新建任务",
+            "置顶",
+            "取消置顶",
+            "归档",
+            "恢复",
+            "移出登记（保留文件）",
+        ),
+        Locale::ZhTw => (
+            "專案操作",
+            "在此專案中新增任務",
+            "置頂",
+            "取消置頂",
+            "封存",
+            "還原",
+            "移出登記（保留檔案）",
+        ),
+        _ => (
+            "Project actions",
+            "New task in this project",
+            "Pin",
+            "Unpin",
+            "Archive",
+            "Restore",
+            "Remove from registry (keep files)",
+        ),
+    };
+    let label = SharedString::from(format!("{action}: {name}"));
+    inputs.attach_project_actions(
+        Button::new(SharedString::from(format!("proj-actions-{id}")))
+            .tab_stop(true)
+            .ghost()
+            .small()
+            .w(px(30.))
+            .h(px(28.))
+            .icon(Icons::ellipsis(14., tokens.text_secondary))
+            .accessibility_label(label.clone())
+            .tooltip(label),
+        actions.notify_project_actions.clone(),
+        move |mut menu, _, _| {
+            if !archived {
+                let open = actions.open_project_workspace.clone();
+                let id = id.clone();
+                menu = menu
+                    .item(PopupMenuItem::new(start).on_click(move |_, window, cx| {
+                        if let Some(cb) = &open {
+                            cb(id.clone(), window, cx);
+                        }
+                    }))
+                    .separator();
+            }
+            let pin_cb = actions.set_project_flags.clone();
+            let archive_cb = actions.set_project_flags.clone();
+            let delete_cb = actions.delete_project.clone();
+            let pin_id = id.clone();
+            let archive_id = id.clone();
+            let remove_id = id.clone();
+            menu.item(
+                PopupMenuItem::new(if pinned { unpin } else { pin }).on_click(
+                    move |_, window, cx| {
+                        if let Some(cb) = &pin_cb {
+                            cb(pin_id.clone(), None, Some(!pinned), window, cx);
+                        }
+                    },
+                ),
+            )
+            .item(
+                PopupMenuItem::new(if archived { restore } else { archive }).on_click(
+                    move |_, window, cx| {
+                        if let Some(cb) = &archive_cb {
+                            cb(archive_id.clone(), Some(!archived), None, window, cx);
+                        }
+                    },
+                ),
+            )
+            .separator()
+            .item(PopupMenuItem::new(remove).on_click(move |_, window, cx| {
+                if let Some(cb) = &delete_cb {
+                    cb(remove_id.clone(), window, cx);
+                }
+            }))
+        },
+    )
+}
+
 /// Renders the project archive and native folder/Git actions.
 #[allow(clippy::too_many_arguments)]
 pub fn render_projects_manager(
     locale: Locale,
     projects: &[ProjectRecord],
+    sessions: &[SessionMeta],
+    expanded_card: Option<&str>,
     query: &str,
     by_name: bool,
     add_open: bool,
+    add_pending: bool,
     feedback: Option<&(bool, String)>,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let menu_open = inputs.project_actions_are_open();
     let zh = is_zh(locale);
     let visible = matching_projects(projects, query, by_name);
     let sort = div()
@@ -527,14 +875,17 @@ pub fn render_projects_manager(
             tokens,
         ))
         .child(div().flex_1())
-        .child(super::settings::catalog_form_button(
-            "proj-add-toggle",
-            TextKey::CatalogAddProject,
-            add_open,
-            locale,
-            actions,
-            tokens,
-        ));
+        .child(
+            super::settings::catalog_form_button(
+                "proj-add-toggle",
+                TextKey::CatalogAddProject,
+                add_open,
+                locale,
+                actions,
+                tokens,
+            )
+            .disabled(add_pending),
+        );
     let mut card = div()
         .flex()
         .flex_col()
@@ -568,33 +919,45 @@ pub fn render_projects_manager(
             tokens,
         ));
     } else {
-        let mut archive_heading_shown = false;
-        for (idx, project) in visible.into_iter().enumerate() {
-            if project.archived && !archive_heading_shown {
-                archive_heading_shown = true;
+        let mut counts = [0usize; 3];
+        for project in &visible {
+            counts[project_section(project)] += 1;
+        }
+        let headings = match locale {
+            Locale::ZhCn => ["已置顶", "全部项目", "已归档"],
+            Locale::ZhTw => ["已置頂", "全部專案", "已封存"],
+            _ => ["Pinned", "All projects", "Archived"],
+        };
+        let mut last_section = None;
+        for project in visible {
+            let group = project_section(project);
+            if last_section != Some(group) {
+                last_section = Some(group);
                 card = card.child(
-                    Label::new(if zh { "已归档" } else { "Archived" })
+                    div()
+                        .id(("project-group-title", group))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
                         .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_muted),
+                        .text_color(tokens.text_muted)
+                        .child(headings[group])
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .rounded_full()
+                                .bg(tokens.tile)
+                                .child(counts[group].to_string()),
+                        ),
                 );
             }
-            let pin_action = actions.clone();
-            let pin_id = project.id.clone();
-            let pinned = project.pinned;
-            let archive_action = actions.clone();
-            let archive_id = project.id.clone();
-            let archived = project.archived;
-            let del_id = project.id.clone();
-            let a_del = actions.clone();
-            let open_path = project.path.to_string_lossy().into_owned();
-            let a_open = actions.clone();
+            let expanded = expanded_card == Some(project.id.as_str());
+            let project_sessions = recent_project_card_sessions(project, sessions);
             card = card.child(
                 div()
-                    .id(SharedString::from(format!("proj-row-{idx}")))
+                    .id(SharedString::from(format!("proj-row-{}", project.id)))
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap(px(8.0))
                     .px(px(10.0))
                     .py(px(8.0))
@@ -602,102 +965,30 @@ pub fn render_projects_manager(
                     .bg(tokens.surface_deep)
                     .border_1()
                     .border_color(tokens.border_subtle)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .min_w(px(0.0))
-                            .flex_1()
-                            .child(
-                                Label::new(SharedString::from(project.name.clone()))
-                                    .id(SharedString::from(format!("proj-name-{idx}")))
-                                    .text_size(px(TEXT_UI_PX))
-                                    .text_color(tokens.text_primary),
-                            )
-                            .child(
-                                Label::new(SharedString::from(open_path.clone()))
-                                    .id(SharedString::from(format!("proj-path-{idx}")))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .text_size(px(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .flex_row()
-                            .gap(px(4.0))
-                            .child(
-                                Button::new(SharedString::from(format!("proj-open-{idx}")))
-                                    .label(if zh { "打开" } else { "Open" })
-                                    .disabled(archived)
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &a_open.open_project_workspace {
-                                            cb(open_path.clone(), window, cx);
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("proj-pin-{idx}")))
-                                    .label(match (zh, pinned) {
-                                        (true, true) => "取消置顶",
-                                        (true, false) => "置顶",
-                                        (false, true) => "Unpin",
-                                        (false, false) => "Pin",
-                                    })
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &pin_action.set_project_flags {
-                                            cb(pin_id.clone(), None, Some(!pinned), window, cx);
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("proj-archive-{idx}")))
-                                    .label(match (zh, archived) {
-                                        (true, true) => "恢复",
-                                        (true, false) => "归档",
-                                        (false, true) => "Restore",
-                                        (false, false) => "Archive",
-                                    })
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &archive_action.set_project_flags {
-                                            cb(
-                                                archive_id.clone(),
-                                                Some(!archived),
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("proj-del-{idx}")))
-                                    .tooltip(if zh {
-                                        "只移除登记，不删除文件"
-                                    } else {
-                                        "Remove from registry without deleting files"
-                                    })
-                                    .icon(Icons::trash(11.0, tokens.status_error))
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &a_del.delete_project {
-                                            cb(del_id.clone(), window, cx);
-                                        }
-                                    }),
-                            ),
-                    ),
+                    .child(project_card_summary(
+                        locale,
+                        project,
+                        expanded,
+                        menu_open,
+                        project_sessions.len(),
+                        actions,
+                        tokens,
+                    ))
+                    .children(expanded.then(|| {
+                        div().flex().justify_end().child(project_card_actions_menu(
+                            locale, project, inputs, actions, tokens,
+                        ))
+                    }))
+                    .children(expanded.then(|| {
+                        project_card_details(
+                            locale,
+                            project,
+                            &project_sessions,
+                            menu_open,
+                            actions,
+                            tokens,
+                        )
+                    })),
             );
         }
     }
@@ -716,6 +1007,7 @@ pub fn render_projects_manager(
                     })
                     .small()
                     .outline()
+                    .disabled(add_pending)
                     .on_click(move |_, window, cx| call(&add.add_project_folder, window, cx)),
             ),
         )
@@ -733,13 +1025,14 @@ pub fn render_projects_manager(
                 .flex()
                 .flex_row()
                 .gap(px(10.0))
-                .child(field(
+                .child(super::settings::field_interactive(
                     "project_clone_url",
                     if zh { "Git 仓库地址" } else { "Git URL" },
                     &inputs.project_clone_url,
+                    !add_pending,
                     tokens,
                 ))
-                .child(field(
+                .child(super::settings::field_interactive(
                     "project_clone_dest",
                     if zh {
                         "本地目标目录"
@@ -747,12 +1040,14 @@ pub fn render_projects_manager(
                         "Destination folder"
                     },
                     &inputs.project_clone_dest,
+                    !add_pending,
                     tokens,
                 )),
         )
         .child(
             div().flex().justify_end().child(
                 Button::new("proj-clone-btn")
+                    .disabled(add_pending)
                     .icon(Icons::branch_plus(12.0, tokens.accent_fg))
                     .label(if zh {
                         "克隆并添加项目"
@@ -1284,4 +1579,86 @@ pub fn render_update_installer(
 #[allow(dead_code)]
 fn _keep_i18n_import(_locale: Locale) -> &'static str {
     t(_locale, TextKey::Settings)
+}
+
+#[cfg(test)]
+mod project_group_tests {
+    use super::*;
+
+    #[test]
+    fn project_cards_scope_count_and_rows_to_exact_primary_workspace() {
+        use quench_core::SessionId;
+        use std::path::PathBuf;
+
+        let mut project = ProjectRecord::new("fixture", "Fixture", PathBuf::from("C:/qa/a"));
+        let build = |id: &str, workspace: &str, timestamp| {
+            let mut session =
+                SessionMeta::new(SessionId::from(id), "Shared title", workspace, "mock");
+            session.updated_at_ms = timestamp;
+            session
+        };
+        let same_base_worktree = {
+            let mut session = build("worktree", "C:/qa/a", 10);
+            session.workspace = PathBuf::from("C:/qa/worktrees/a");
+            session
+        };
+        let worker = build("worker", "C:/qa/a", 20).with_parent(&SessionId::from("parent"));
+        let mut archived_session = build("archived", "C:/qa/a", 30);
+        archived_session.archived = true;
+        let rows = [
+            build("target", "C:/qa/a", 1),
+            build("other", "C:/different/a", 90),
+            build("prefix-only", "C:/qa/a/other", 80),
+            same_base_worktree,
+            worker,
+            archived_session,
+        ];
+        let matched = recent_project_card_sessions(&project, &rows);
+        assert_eq!(
+            matched.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["worktree", "target"]
+        );
+        assert!(crate::state::can_open_project_card_session(
+            &project, &rows[0]
+        ));
+        for row in [&rows[1], &rows[2], &rows[4], &rows[5]] {
+            assert!(!crate::state::can_open_project_card_session(&project, row));
+        }
+        project.archived = true;
+        assert_eq!(recent_project_card_sessions(&project, &rows).len(), 2);
+        assert!(!crate::state::can_open_project_card_session(
+            &project, &rows[0]
+        ));
+        let empty = ProjectRecord::new("empty", "Empty", PathBuf::from("C:/qa/empty"));
+        assert!(recent_project_card_sessions(&empty, &rows).is_empty());
+    }
+
+    #[test]
+    fn pinned_current_and_archived_projects_stay_in_order_under_either_sort() {
+        let project = |name: &str, pinned, archived, updated_at_ms| {
+            let mut row = ProjectRecord::new(name, name, std::path::PathBuf::from(name));
+            row.pinned = pinned;
+            row.archived = archived;
+            row.updated_at_ms = updated_at_ms;
+            row
+        };
+        let rows = [
+            project("Archive", true, true, 100),
+            project("Zoo", false, false, 50),
+            project("Pinned", true, false, 3),
+            project("Aardvark", false, false, 2),
+        ];
+        let sorted = |by_name| {
+            matching_projects(&rows, "", by_name)
+                .into_iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sorted(false), ["Pinned", "Zoo", "Aardvark", "Archive"]);
+        assert_eq!(sorted(true), ["Pinned", "Aardvark", "Zoo", "Archive"]);
+        assert_eq!(
+            matching_projects(&rows, "archive", false)[0].name,
+            "Archive"
+        );
+    }
 }

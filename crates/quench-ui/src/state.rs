@@ -244,6 +244,14 @@ pub enum TimelineItem {
         /// Whether the summary preview is expanded.
         expanded: bool,
     },
+    /// A failed turn anchored to the real runtime turn id; controls affect presentation only.
+    TurnFailure {
+        id: ItemId,
+        turn_id: TurnId,
+        message: String,
+        expanded: bool,
+        dismissed: bool,
+    },
     /// A non-conversational notice (error, cancellation, bridge status).
     SystemNotice {
         /// Stable row id.
@@ -263,6 +271,7 @@ impl TimelineItem {
             | Self::AssistantMessage { id, .. }
             | Self::ToolCallCard { id, .. }
             | Self::ContextCompacted { id, .. }
+            | Self::TurnFailure { id, .. }
             | Self::SystemNotice { id, .. } => *id,
         }
     }
@@ -922,13 +931,11 @@ impl AppState {
                             .or_default()
                             .outcome = Some(TurnOutcome::Failed);
                     }
-                    let text = match turn_id {
-                        Some(turn_id) => {
-                            crate::i18n::fmt_turn_error(state.locale, *turn_id, message)
-                        }
-                        None => message.clone(),
-                    };
-                    state.push_notice(NoticeLevel::Error, text);
+                    if let Some(turn_id) = turn_id {
+                        state.push_turn_failure(*turn_id, message.clone());
+                    } else {
+                        state.push_notice(NoticeLevel::Error, message.clone());
+                    }
                 }
             }
             if state.items.len() > before {
@@ -987,6 +994,9 @@ impl AppState {
                 text, reasoning, ..
             } => matches(text) || matches(reasoning),
             TimelineItem::ToolCallCard { output, .. } => matches(output),
+            TimelineItem::TurnFailure {
+                message, dismissed, ..
+            } => !dismissed && matches(message),
             TimelineItem::ContextCompacted {
                 summary_preview, ..
             } => matches(summary_preview),
@@ -1034,6 +1044,58 @@ impl AppState {
             level,
             text: text.into(),
         })
+    }
+
+    fn push_turn_failure(&mut self, turn_id: TurnId, message: String) -> ReduceEffect {
+        let id = self.alloc_id();
+        self.push_item(TimelineItem::TurnFailure {
+            id,
+            turn_id,
+            message,
+            expanded: true,
+            dismissed: false,
+        })
+    }
+
+    /// Only the last failed turn, before any subsequent user message, may resume via a new prompt.
+    pub(crate) fn continuable_failure(&self) -> Option<ItemId> {
+        if self.is_busy() || self.pending_approval.is_some() {
+            return None;
+        }
+        self.items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                TimelineItem::UserMessage { .. } => Some(None),
+                TimelineItem::TurnFailure { id, dismissed, .. } => {
+                    Some((!*dismissed).then_some(*id))
+                }
+                _ => None,
+            })
+            .flatten()
+    }
+
+    /// Collapse or hide the card without changing the stored transcript or the turn outcome.
+    pub(crate) fn change_failure_presentation(&mut self, target: ItemId, dismiss: bool) -> bool {
+        for row in self.items.iter_mut() {
+            if let TimelineItem::TurnFailure {
+                id,
+                expanded,
+                dismissed,
+                ..
+            } = row
+                && *id == target
+                && !*dismissed
+            {
+                if dismiss {
+                    *dismissed = true;
+                } else {
+                    *expanded = !*expanded;
+                }
+                return true;
+            }
+        }
+        false
     }
 
     /// Records what the user typed and returns the command to send.
@@ -1414,7 +1476,11 @@ impl AppState {
             AgentEvent::Error { turn_id, message } => {
                 self.retry_status = None;
                 if let Some(turn_id) = turn_id {
-                    let elapsed_ms = self.active_turn_elapsed_ms();
+                    let elapsed_ms = self
+                        .turn_started_at
+                        .take()
+                        .map(|started| started.elapsed().as_millis());
+                    self.turn_latest_usage = None;
                     std::sync::Arc::make_mut(&mut self.turn_presentation).insert(
                         turn_id,
                         TurnPresentation {
@@ -1431,11 +1497,10 @@ impl AppState {
                 if self.pending_approval.take().is_some() {
                     effect = ReduceEffect::UPDATED;
                 }
-                let text = match turn_id {
-                    Some(turn_id) => crate::i18n::fmt_turn_error(self.locale, turn_id, &message),
-                    None => message,
-                };
-                effect.merge(self.push_notice(NoticeLevel::Error, text))
+                effect.merge(match turn_id {
+                    Some(turn_id) => self.push_turn_failure(turn_id, message),
+                    None => self.push_notice(NoticeLevel::Error, message),
+                })
             }
             AgentEvent::Retrying {
                 turn_id,
@@ -1702,6 +1767,14 @@ pub const FILE_HIT_MIN_QUERY_CHARS: usize = 2;
 /// Files listed in the palette's file section; deeper matches are reachable by typing more.
 pub const FILE_HIT_LIMIT: usize = 8;
 
+const MAX_PREVIEW_TABS: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviewScope {
+    owner: Option<SessionId>,
+    workspace: PathBuf,
+}
+
 /// One repository's slice of the sidebar: the sessions that started from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionGroup<'a> {
@@ -1733,6 +1806,25 @@ fn group_by_workspace(sessions: Vec<&SessionMeta>, pinned: bool) -> Vec<SessionG
     }
     groups
 }
+/// Settings Project cards intentionally use exact workspace identity, never
+/// path prefixes, directory basenames, or the active workspace as a substitute.
+pub(crate) fn project_card_contains_session(
+    project: &ProjectRecord,
+    session: &SessionMeta,
+) -> bool {
+    session.primary_workspace == project.path
+        && session.parent_session_id.is_none()
+        && !session.archived
+}
+
+/// Settings can reveal metadata for an archived card, but cannot open it.
+pub(crate) fn can_open_project_card_session(
+    project: &ProjectRecord,
+    session: &SessionMeta,
+) -> bool {
+    !project.archived && project_card_contains_session(project, session)
+}
+
 /// What the shell has to do after one workbench transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkbenchEffect {
@@ -3372,6 +3464,11 @@ pub struct WorkbenchState {
     pub preview_path: Option<String>,
     /// Load state of [`Self::preview_path`].
     pub preview: Option<PreviewState>,
+    preview_scope: Option<PreviewScope>,
+    /// Open file paths for the active preview scope. No file contents are cached per tab.
+    pub preview_tabs: Vec<String>,
+    /// An attempt to open another distinct tab reached the bounded tab count.
+    pub preview_capacity_reached: bool,
     /// Native handle of the running browser host window, `0` before it starts.
     pub browser_host_hwnd: isize,
     /// Last address reported by the native browser, independent of the edit draft.
@@ -3493,6 +3590,8 @@ pub struct WorkbenchState {
     pub sidebar_width: f32,
     /// Dynamic right work drawer width in logical pixels (drag-resizable).
     pub drawer_width: f32,
+    /// Files has its own dock width so resizing it cannot change Browser or Review.
+    files_drawer_width: Option<f32>,
     /// Session row currently showing its overflow (`⋯` / right-click) action popover.
     pub session_menu: Option<SessionId>,
     /// Multi-step activity groups manually expanded by the user.
@@ -3679,6 +3778,9 @@ impl WorkbenchState {
             drawer_tab: WorkDrawerTab::default(),
             preview_path: None,
             preview: None,
+            preview_scope: None,
+            preview_tabs: Vec::new(),
+            preview_capacity_reached: false,
             plans_open: false,
             plans: Vec::new(),
             open_plan: None,
@@ -3738,6 +3840,7 @@ impl WorkbenchState {
             sidebar_project_menu: None,
             sidebar_width: crate::theme::SIDEBAR_WIDTH,
             drawer_width: crate::theme::DRAWER_WIDTH,
+            files_drawer_width: None,
             session_menu: None,
             expanded_activity_groups: HashSet::new(),
             collapsed_activity_groups: HashSet::new(),
@@ -3925,7 +4028,21 @@ impl WorkbenchState {
 
     /// Updates the resizable right drawer width clamped within `[300.0, 640.0]`.
     pub fn set_drawer_width(&mut self, width: f32) {
-        self.drawer_width = width.clamp(300.0, 640.0);
+        let width = width.clamp(300., 640.);
+        if self.drawer_tab == WorkDrawerTab::Files {
+            self.files_drawer_width = Some(width);
+        } else {
+            self.drawer_width = width;
+        }
+    }
+
+    pub fn requested_drawer_width(&self, viewport: f32) -> f32 {
+        if self.drawer_tab == WorkDrawerTab::Files {
+            self.files_drawer_width
+                .unwrap_or_else(|| 351. + ((viewport - 800.) / 360.).clamp(0., 1.) * 8.)
+        } else {
+            self.drawer_width
+        }
     }
 
     /// Toggles the overflow (`⋯` / right-click) menu for `id`.
@@ -4687,6 +4804,12 @@ impl WorkbenchState {
                 TimelineItem::SystemNotice { level, text, .. } => {
                     out.push_str(&format!("> [{level:?}] {text}\n\n"));
                 }
+                TimelineItem::TurnFailure {
+                    turn_id, message, ..
+                } => {
+                    let error = crate::i18n::fmt_turn_error(self.locale, *turn_id, message);
+                    out.push_str(&format!("> [Error] {error}\n\n"));
+                }
             }
         }
         Some(out.trim_end().to_string())
@@ -5012,27 +5135,102 @@ impl WorkbenchState {
         }
     }
 
-    /// Opens the read-only preview for one workspace-relative file and asks the bridge for its body.
-    pub fn open_preview(&mut self, path: impl Into<String>) -> BridgeCommand {
+    fn current_preview_scope(&self) -> PreviewScope {
+        PreviewScope {
+            owner: self.active_session_id.clone(),
+            workspace: self.active_workspace_path(),
+        }
+    }
+
+    /// Drop stale paths and loaded contents if the same session moved to a different root.
+    pub(crate) fn sync_preview_scope(&mut self) -> bool {
+        let changed = self
+            .preview_scope
+            .as_ref()
+            .is_some_and(|scope| *scope != self.current_preview_scope());
+        if changed {
+            self.close_preview();
+            self.workspace_tree_files.clear();
+            self.collapsed_tree_dirs.clear();
+        }
+        changed
+    }
+
+    /// Open a path in the active read-only pane; tabs exist only with a valid session.
+    pub fn open_preview(&mut self, path: impl Into<String>) -> Option<BridgeCommand> {
+        self.sync_preview_scope();
         let path = path.into();
+        let scope = self.current_preview_scope();
+        if scope
+            .owner
+            .as_ref()
+            .is_some_and(|id| self.session_meta(id).is_some())
+            && !self.preview_tabs.contains(&path)
+        {
+            if self.preview_tabs.len() == MAX_PREVIEW_TABS {
+                self.preview_capacity_reached = true;
+                return None;
+            }
+            self.preview_tabs.push(path.clone());
+        }
+        self.preview_capacity_reached = false;
+        Some(self.load_preview(path, scope))
+    }
+
+    fn load_preview(&mut self, path: String, scope: PreviewScope) -> BridgeCommand {
         self.preview_revision = self.preview_revision.wrapping_add(1);
+        self.preview_highlight_line = None;
+        self.preview_scope = Some(scope.clone());
         self.preview_path = Some(path.clone());
         self.preview = Some(PreviewState::Loading);
         self.drawer_open = true;
         self.drawer_tab = WorkDrawerTab::Files;
         self.worktree_panel_open = false;
         BridgeCommand::PreviewWorkspaceFile {
+            owner: scope.owner,
             revision: self.preview_revision,
-            workspace: self.active_workspace_path(),
+            workspace: scope.workspace,
             path,
         }
     }
 
-    /// Drops the preview and returns the Files tab to the touched-file list.
+    /// Re-read an already-open tab without caching another file body.
+    pub(crate) fn select_preview_tab(&mut self, path: &str) -> Option<BridgeCommand> {
+        self.sync_preview_scope();
+        if !self.preview_tabs.iter().any(|tab| tab == path) {
+            return None;
+        }
+        self.preview_capacity_reached = false;
+        Some(self.load_preview(path.to_owned(), self.current_preview_scope()))
+    }
+
+    /// Close a tab; preserve the active file on unrelated closes and choose a neighbour otherwise.
+    pub(crate) fn close_preview_tab(&mut self, path: &str) -> Option<BridgeCommand> {
+        self.sync_preview_scope();
+        let index = self.preview_tabs.iter().position(|tab| tab == path)?;
+        self.preview_tabs.remove(index);
+        self.preview_capacity_reached = false;
+        if self.preview_path.as_deref() != Some(path) {
+            return None;
+        }
+        if self.preview_tabs.is_empty() {
+            self.close_preview();
+            None
+        } else {
+            let next = self.preview_tabs[index.min(self.preview_tabs.len() - 1)].clone();
+            Some(self.load_preview(next, self.current_preview_scope()))
+        }
+    }
+
+    /// Drops the scoped preview and returns the Files tab to the file tree.
     pub fn close_preview(&mut self) {
+        self.preview_revision = self.preview_revision.wrapping_add(1);
         self.preview_highlight_line = None;
         self.preview_path = None;
         self.preview = None;
+        self.preview_scope = None;
+        self.preview_tabs.clear();
+        self.preview_capacity_reached = false;
     }
 
     /// Toggles Markdown preview between rendered `TextView::markdown` and raw source lines.
@@ -6018,7 +6216,10 @@ impl WorkbenchState {
                 self.plugin_consents = consents;
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::ProjectsLoaded { projects, feedback } => {
+            BridgeEvent::ProjectsLoaded { projects, feedback }
+            | BridgeEvent::ProjectAddFinished {
+                projects, feedback, ..
+            } => {
                 if !projects.is_empty() || feedback.as_ref().is_none_or(|(ok, _)| *ok) {
                     self.projects = projects;
                 }
@@ -6149,13 +6350,20 @@ impl WorkbenchState {
                 }
             }
             BridgeEvent::WorkspaceFilePreviewed {
+                owner,
                 revision,
                 workspace,
                 path,
                 preview,
                 error,
             } => {
+                let scope_changed = self.sync_preview_scope();
                 if revision == self.preview_revision
+                    && owner == self.active_session_id
+                    && self
+                        .preview_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.owner == owner && scope.workspace == workspace)
                     && workspace == self.active_workspace_path()
                     && self.preview_path.as_deref() == Some(path.as_str())
                 {
@@ -6165,6 +6373,8 @@ impl WorkbenchState {
                             failure.unwrap_or_else(|| "preview unavailable".to_string()),
                         ),
                     });
+                    WorkbenchEffect::REPAINT
+                } else if scope_changed {
                     WorkbenchEffect::REPAINT
                 } else {
                     WorkbenchEffect::NONE
@@ -6518,6 +6728,7 @@ mod tests {
         assert!(w.preview.is_none());
         w.open_preview("same.rs");
         w.apply_bridge_event(BridgeEvent::WorkspaceFilePreviewed {
+            owner: Some(a.id.clone()),
             revision,
             workspace,
             path: "same.rs".into(),
@@ -7213,9 +7424,129 @@ mod tests {
         ));
         assert!(matches!(
             state.items.last(),
-            Some(TimelineItem::SystemNotice { level: NoticeLevel::Error, text, .. })
-                if *text == crate::i18n::fmt_turn_error(state.locale, 1, "provider unreachable")
+            Some(TimelineItem::TurnFailure { turn_id: 1, message, expanded: true, dismissed: false, .. })
+                if message == "provider unreachable"
         ));
+    }
+
+    #[test]
+    fn turn_failure_actions_do_not_replay_or_delete_runtime_history() {
+        let persisted = SessionRecord::Error {
+            timestamp_ms: 42,
+            turn_id: Some(42),
+            message: "raw <untrusted> [link](https://example.test)".into(),
+        };
+        let records = [persisted];
+        let mut state = AppState::from_meta_and_records(&meta("failure", "Fixture", 42), &records);
+        let id = state.continuable_failure().expect("idle replayed failure");
+        assert!(state.change_failure_presentation(id, false));
+        assert!(matches!(
+            state.items.last(),
+            Some(TimelineItem::TurnFailure {
+                expanded: false,
+                dismissed: false,
+                ..
+            })
+        ));
+        assert_eq!(state.continuable_failure(), Some(id));
+        state.agent_state = AgentState::Thinking;
+        assert_eq!(state.continuable_failure(), None);
+        state.agent_state = AgentState::Idle;
+        state.pending_approval = Some(diff_request("fixture"));
+        assert_eq!(state.continuable_failure(), None);
+        state.pending_approval = None;
+        assert!(
+            matches!(state.submit_user_message("continue"), Some(UserCommand::SendMessage {
+            content, images
+        }) if content == "continue" && images.is_empty())
+        );
+        assert_eq!(state.continuable_failure(), None);
+        assert!(state.change_failure_presentation(id, true));
+        assert!(
+            matches!(state.items.first(), Some(TimelineItem::TurnFailure {
+            turn_id: 42, dismissed: true, message, ..
+        }) if message.contains("<untrusted>"))
+        );
+        let replay = AppState::from_meta_and_records(&meta("failure", "Fixture", 42), &records);
+        assert_eq!(replay.continuable_failure(), Some(id));
+    }
+
+    #[test]
+    fn failed_turn_stops_its_clock_before_a_fresh_turn() {
+        let mut state = started_state();
+        let old_start = Instant::now() - Duration::from_secs(60);
+        state.turn_started_at = Some(old_start);
+        state.turn_latest_usage = Some((10, 20));
+        state.apply_event(AgentEvent::Error {
+            turn_id: Some(1),
+            message: "known failure".into(),
+        });
+        assert!(
+            state.turn_presentation[&1]
+                .elapsed_ms
+                .is_some_and(|ms| ms >= 60_000)
+        );
+        assert_eq!(state.turn_started_at, None);
+        assert_eq!(state.turn_latest_usage, None);
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Idle,
+        });
+        let recovery_start = Instant::now();
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+        assert!(
+            state
+                .turn_started_at
+                .is_some_and(|start| start >= recovery_start)
+        );
+        state.apply_event(AgentEvent::TextDelta {
+            turn_id: 2,
+            delta: "ok".into(),
+        });
+        state.apply_event(AgentEvent::TurnCompleted {
+            turn_id: 2,
+            final_text: "ok".into(),
+        });
+        assert!(
+            state.turn_presentation[&2]
+                .elapsed_ms
+                .is_some_and(|ms| { ms <= recovery_start.elapsed().as_millis() })
+        );
+    }
+
+    #[test]
+    fn separate_followup_submission_keeps_existing_composer_text() {
+        let mut w = WorkbenchState::new("C:/work", "fixture");
+        let session = meta("failure", "C:/work", 42);
+        w.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: session.clone(),
+            records: Vec::new(),
+        });
+        w.save_draft_text(&session.id, "unsent composer draft".into());
+        assert!(matches!(
+            w.submit_user_message_with_images("continue", Vec::new()),
+            Some(BridgeCommand::SendAgentCommand {
+                session_id,
+                command: UserCommand::SendMessage { content, images }
+            }) if session_id == session.id && content == "continue" && images.is_empty()
+        ));
+        assert_eq!(w.draft_text_for(&session.id), "unsent composer draft");
+    }
+
+    #[test]
+    fn non_turn_error_remains_a_notice_with_no_continue_action() {
+        let mut state = AppState::new("fixture", "fixture");
+        state.apply_event(AgentEvent::Error {
+            turn_id: None,
+            message: "bridge down".into(),
+        });
+        assert!(
+            matches!(state.items.last(), Some(TimelineItem::SystemNotice {
+            level: NoticeLevel::Error, text, ..
+        }) if text == "bridge down")
+        );
+        assert_eq!(state.continuable_failure(), None);
     }
 
     #[test]
@@ -7669,7 +8000,11 @@ mod workbench_tests {
             .iter()
             .filter(|item| matches!(item, TimelineItem::SystemNotice { .. }))
             .count();
-        assert_eq!(notices, 2);
+        assert_eq!(notices, 1);
+        assert!(state.items.iter().any(|item| matches!(item,
+            TimelineItem::TurnFailure { turn_id: 2, message, expanded: true, dismissed: false, .. }
+                if message == "approval rejected"
+        )));
         let assistants: Vec<&TimelineItem> = state
             .items
             .iter()
@@ -8762,6 +9097,30 @@ mod workbench_tests {
     }
 
     #[test]
+    fn files_dock_default_fits_both_reference_sizes_and_resizes_separately() {
+        let mut state = WorkbenchState::new("project", "model");
+        state.set_drawer_tab(WorkDrawerTab::Files);
+        for (viewport, expected) in [(800., 351.), (1160., 359.)] {
+            let fit = crate::motion::Layout::fit(
+                viewport,
+                state.sidebar_width,
+                state.requested_drawer_width(viewport),
+            );
+            assert_eq!(fit.right, expected);
+            assert!(!fit.overlay);
+        }
+        state.set_drawer_width(450.);
+        assert_eq!(state.requested_drawer_width(1160.), 450.);
+        state.set_drawer_tab(WorkDrawerTab::Review);
+        assert_eq!(state.requested_drawer_width(1160.), 310.);
+        state.set_drawer_width(320.);
+        state.set_drawer_tab(WorkDrawerTab::Browser);
+        assert_eq!(state.requested_drawer_width(1160.), 320.);
+        state.set_drawer_tab(WorkDrawerTab::Files);
+        assert_eq!(state.requested_drawer_width(1160.), 450.);
+    }
+
+    #[test]
     fn drawer_opens_to_launcher_and_preserves_the_selected_panel_on_toggle() {
         let mut workbench = WorkbenchState::new("project", "model");
         assert!(!workbench.drawer_open);
@@ -8774,6 +9133,147 @@ mod workbench_tests {
         workbench.toggle_drawer();
         workbench.toggle_drawer();
         assert_eq!(workbench.drawer_tab, WorkDrawerTab::Files);
+    }
+
+    fn preview_fixture_session(id: &str, root: &str) -> SessionMeta {
+        SessionMeta::new(
+            SessionId::new(id).expect("fixture id"),
+            "Preview fixture",
+            root,
+            "m",
+        )
+    }
+
+    #[test]
+    fn preview_tab_selection_and_close_release_only_the_selected_body() {
+        let mut w = WorkbenchState::new("a", "m");
+        let a = preview_fixture_session("file-owner", "a");
+        w.sessions = vec![a.clone()];
+        w.select_session(&a.id);
+        for path in ["first.rs", "middle.rs", "right.rs", "middle.rs"] {
+            assert!(w.open_preview(path).is_some());
+        }
+        assert_eq!(w.preview_tabs, ["first.rs", "middle.rs", "right.rs"]);
+        let old = w.preview_revision;
+        assert!(matches!(w.select_preview_tab("middle.rs"),
+            Some(BridgeCommand::PreviewWorkspaceFile { owner: Some(owner), revision, path, .. })
+            if owner == a.id && revision != old && path == "middle.rs"));
+        w.apply_bridge_event(BridgeEvent::WorkspaceFilePreviewed {
+            owner: Some(a.id.clone()),
+            revision: w.preview_revision,
+            workspace: PathBuf::from("a"),
+            path: "middle.rs".into(),
+            preview: None,
+            error: Some("loaded marker".into()),
+        });
+        let current = w.preview_revision;
+        assert!(w.close_preview_tab("first.rs").is_none());
+        assert_eq!(w.preview_revision, current);
+        assert_eq!(
+            w.preview,
+            Some(PreviewState::Failed("loaded marker".into()))
+        );
+        assert!(matches!(w.close_preview_tab("middle.rs"),
+            Some(BridgeCommand::PreviewWorkspaceFile { path, .. }) if path == "right.rs"));
+        w.open_preview("left.rs");
+        w.open_preview("right-pair.rs");
+        assert!(matches!(w.close_preview_tab("right-pair.rs"),
+            Some(BridgeCommand::PreviewWorkspaceFile { path, .. }) if path == "left.rs"));
+        assert!(w.close_preview_tab("right.rs").is_none());
+        assert!(w.close_preview_tab("left.rs").is_none());
+        assert!(w.preview_tabs.is_empty() && w.preview.is_none() && w.preview_path.is_none());
+        assert_eq!(w.drawer_tab, WorkDrawerTab::Files);
+        assert!(w.drawer_open);
+    }
+
+    #[test]
+    fn preview_tab_response_must_match_session_even_at_same_root_and_same_revision() {
+        let mut w = WorkbenchState::new("a", "m");
+        let a = preview_fixture_session("shared-one", "a");
+        let b = preview_fixture_session("shared-two", "a");
+        w.sessions = vec![a.clone(), b.clone()];
+        w.select_session(&a.id);
+        w.open_preview("same.txt");
+        w.select_session(&b.id);
+        assert!(w.preview_tabs.is_empty() && w.preview.is_none());
+        w.open_preview("same.txt");
+        let current = w.preview_revision;
+        w.apply_bridge_event(BridgeEvent::WorkspaceFilePreviewed {
+            owner: Some(a.id),
+            revision: current,
+            workspace: PathBuf::from("a"),
+            path: "same.txt".into(),
+            preview: None,
+            error: Some("wrong owner".into()),
+        });
+        assert_eq!(w.preview, Some(PreviewState::Loading));
+        w.apply_bridge_event(BridgeEvent::WorkspaceFilePreviewed {
+            owner: Some(b.id),
+            revision: current,
+            workspace: PathBuf::from("a"),
+            path: "same.txt".into(),
+            preview: None,
+            error: Some("current owner".into()),
+        });
+        assert_eq!(
+            w.preview,
+            Some(PreviewState::Failed("current owner".into()))
+        );
+    }
+
+    #[test]
+    fn changing_actual_worktree_invalidates_previews_without_changing_session_id() {
+        let mut w = WorkbenchState::new("base", "m");
+        let a = preview_fixture_session("worktree-owner", "base");
+        w.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: a.clone(),
+            records: vec![],
+        });
+        w.open_preview("same.txt");
+        let old = w.preview_revision;
+        w.workspace_tree_files = vec!["old-root.txt".into()];
+        w.collapsed_tree_dirs.insert("old".into());
+        w.active_state_mut().unwrap().workspace = PathBuf::from("isolated-worktree");
+        let stale = w.apply_bridge_event(BridgeEvent::WorkspaceFilePreviewed {
+            owner: Some(a.id.clone()),
+            revision: old,
+            workspace: PathBuf::from("base"),
+            path: "same.txt".into(),
+            preview: None,
+            error: Some("previous root".into()),
+        });
+        assert!(stale.repaint);
+        assert!(w.preview.is_none() && w.preview_tabs.is_empty());
+        assert!(w.workspace_tree_files.is_empty() && w.collapsed_tree_dirs.is_empty());
+        w.apply_bridge_event(BridgeEvent::WorkspaceTreeLoaded {
+            workspace: PathBuf::from("base"),
+            files: vec!["still-old.txt".into()],
+        });
+        assert!(w.workspace_tree_files.is_empty());
+        assert!(matches!(w.open_preview("same.txt"),
+            Some(BridgeCommand::PreviewWorkspaceFile { owner: Some(owner), workspace, .. })
+                if owner == a.id && workspace.as_path() == Path::new("isolated-worktree")));
+    }
+
+    #[test]
+    fn preview_tabs_bound_path_collection_and_leave_unscoped_preview_single() {
+        let mut w = WorkbenchState::new("a", "m");
+        w.open_preview("single");
+        assert!(w.preview_tabs.is_empty());
+        let a = preview_fixture_session("capped-owner", "a");
+        w.sessions = vec![a.clone()];
+        w.select_session(&a.id);
+        for i in 0..MAX_PREVIEW_TABS {
+            assert!(w.open_preview(format!("{i}.rs")).is_some());
+        }
+        let current = w.preview_revision;
+        assert!(w.open_preview("overflow.rs").is_none());
+        assert_eq!(w.preview_revision, current);
+        assert_eq!(w.preview_tabs.len(), MAX_PREVIEW_TABS);
+        assert!(w.preview_capacity_reached);
+        assert!(w.open_preview("0.rs").is_some());
+        assert_eq!(w.preview_tabs.len(), MAX_PREVIEW_TABS);
+        assert!(!w.preview_capacity_reached);
     }
 
     #[test]
@@ -8789,13 +9289,14 @@ mod workbench_tests {
         );
         assert_eq!(workbench.preview, Some(PreviewState::Loading));
         match command {
-            BridgeCommand::PreviewWorkspaceFile { path, .. } => {
+            Some(BridgeCommand::PreviewWorkspaceFile { path, .. }) => {
                 assert_eq!(path, "crates/quench-ui/src/app.rs");
             }
             other => panic!("expected a preview command, got {other:?}"),
         }
 
         workbench.apply_bridge_event(BridgeEvent::WorkspaceFilePreviewed {
+            owner: None,
             revision: workbench.preview_revision,
             workspace: workbench.active_workspace_path(),
             path: "crates/quench-ui/src/app.rs".to_string(),
@@ -8816,6 +9317,7 @@ mod workbench_tests {
 
         // A late answer for a file the user already navigated away from must not replace it.
         workbench.apply_bridge_event(BridgeEvent::WorkspaceFilePreviewed {
+            owner: None,
             revision: workbench.preview_revision,
             workspace: workbench.active_workspace_path(),
             path: "crates/quench-ui/src/main.rs".to_string(),
@@ -8834,6 +9336,7 @@ mod workbench_tests {
         let mut workbench = WorkbenchState::new("C:/work/quench", "deepseek-chat");
         workbench.open_preview("missing.rs");
         workbench.apply_bridge_event(BridgeEvent::WorkspaceFilePreviewed {
+            owner: None,
             revision: workbench.preview_revision,
             workspace: workbench.active_workspace_path(),
             path: "missing.rs".to_string(),

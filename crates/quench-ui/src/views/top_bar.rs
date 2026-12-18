@@ -1,18 +1,18 @@
 //! Minimal 40px split integrated title bar matching both sidebar and main canvas.
 //!
 //! Layout inside `gpui_kit::component::TitleBar` (`h = 40px`):
-//! - Left rail header (`248px` when sidebar is open, `bg = sidebar`): sidebar toggle + `Quench`
-//!   brand mark; collapses cleanly into a compact left header when the sidebar is hidden;
-//! - Center draggable canvas strip (`bg = canvas`): truncated session title (suppressed when empty)
+//! - Left rail header: Quench branding and a trailing sidebar toggle; when collapsed,
+//!   only the toggle remains at the leading edge;
+//! - Center draggable canvas strip (`bg = canvas`): truncated session title (localized new-task title when empty)
 //!   + optional clickable Worktree pill (`[branch] <name> · +N -M`);
-//! - Right action cluster (left of native Min/Max/Close controls): plan artifacts, Search
-//!   (`Ctrl+K`), Context occupancy pill (only when `usage > 0%`, toggles Context Inspector), and
-//!   Right Drawer toggle.
+//! - Right action cluster (before native Min/Max/Close): plans, grouped New Task/Search, and
+//!   the right drawer toggle.
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement as _, Styled, Window, div, px,
@@ -21,16 +21,34 @@ use quench_core::AgentState;
 
 use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
-use crate::state::AppState;
+use crate::state::{AppState, WorkDrawerTab};
 use crate::theme::{
     ITEM_RADIUS, PILL_RADIUS, TEXT_SMALL_PX, TEXT_UI_PX, TOP_BAR_HEIGHT, ThemeTokens,
 };
 
-const BRAND_LANE_WIDTH: f32 = 118.;
+const COLLAPSED_NAV_WIDTH: f32 = 34.;
 const BRANCH_PILL_WIDTH: f32 = 140.;
 
-fn brand_lane_width(sidebar_width: f32) -> f32 {
-    sidebar_width.max(BRAND_LANE_WIDTH)
+fn sidebar_control_lane_width(sidebar_width: f32) -> f32 {
+    sidebar_width.max(COLLAPSED_NAV_WIDTH)
+}
+
+/// Add room between the pane controls and native caption cluster only on wider windows.
+fn trailing_chrome_spacing(viewport_width: f32) -> (f32, f32) {
+    let wide = ((viewport_width - 760.) / 300.).clamp(0., 1.);
+    (4. + 6. * wide, 8. + 25. * wide)
+}
+
+/// Reserve the pane's share of the titlebar without displacing the native
+/// buttons. Narrow or overlay layouts use the pane's own accessible header.
+pub(crate) fn workspace_tab_lane(
+    window_width: f32,
+    target_width: f32,
+    visible_width: f32,
+    overlay: bool,
+) -> Option<f32> {
+    (window_width >= 1020. && target_width >= 300. && !overlay)
+        .then(|| (visible_width - 170.).max(0.))
 }
 
 /// Localized label of a runtime state.
@@ -155,81 +173,84 @@ pub fn render(
     sidebar_collapsed: bool,
     sidebar_width: f32,
     drawer_open: bool,
+    drawer_title_lane: Option<(f32, WorkDrawerTab)>,
+    drawer_tab_close_focus: &gpui_kit::FocusHandle,
     worktree_branch: Option<&str>,
     worktree_diff_counts: Option<(usize, usize)>,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_sidebar: impl Fn(&mut Window, &mut App) + 'static,
     on_open_worktree: impl Fn(&mut Window, &mut App) + 'static,
+    on_new_task: impl Fn(&mut Window, &mut App) + 'static,
     on_open_search: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_drawer: impl Fn(&mut Window, &mut App) + 'static,
+    on_close_drawer_tab: impl Fn(&mut Window, &mut App) + 'static,
     on_open_plans: impl Fn(&mut Window, &mut App) + 'static,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let left_reserved = brand_lane_width(sidebar_width);
+    let left_reserved = sidebar_control_lane_width(sidebar_width);
+    let new_task = super::sidebar::new_task_label(locale);
     let branch_reserved = if worktree_branch.is_some() {
         BRANCH_PILL_WIDTH
     } else {
         0.
     };
-    // Right action buttons (~108px) + native Windows controls (~148px) + padding (~32px).
-    let title_budget = (viewport_width - left_reserved - branch_reserved - 288.0).clamp(0.0, 460.0);
-    let visible_title = (title_budget >= 48.0)
-        .then(|| display_session_title(session_title, has_messages).map(str::to_string))
-        .flatten();
+    let (action_gap, caption_gap) = trailing_chrome_spacing(viewport_width);
+    // Right action group, native controls, and padding. Reserve the additional
+    // wide-window gaps here too so conversation titles still truncate safely.
+    let extra_chrome = (action_gap - 4.) * 2.
+        + (caption_gap - 8.)
+        + drawer_title_lane.map_or(0., |(width, _)| width + action_gap);
+    let title_budget =
+        (viewport_width - left_reserved - branch_reserved - 304.0 - extra_chrome).clamp(0.0, 460.0);
+    let visible_title = (title_budget >= 48.0).then(|| {
+        display_session_title(session_title, has_messages)
+            .unwrap_or(new_task)
+            .to_owned()
+    });
 
-    let brand_group = div()
+    let brand = div()
         .flex()
+        .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(6.0))
+        .child(Icons::brand(14.0, tokens.accent))
         .child(
-            Button::new("toggle-sidebar")
-                .icon(Icons::sidebar(15.0, tokens.text_secondary))
-                .small()
-                .ghost()
-                .tooltip(t(locale, TextKey::ToggleSidebarTip))
-                .accessibility_label(t(locale, TextKey::ToggleSidebarTip))
-                .tab_stop(true)
-                .on_click(move |_, window, cx| on_toggle_sidebar(window, cx)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(Icons::brand(14.0, tokens.accent))
-                .child(
-                    Label::new("Quench")
-                        .text_size(tokens.ui_text(TEXT_UI_PX))
-                        .text_color(tokens.text_primary),
-                ),
+            Label::new("Quench")
+                .text_size(tokens.ui_text(TEXT_UI_PX))
+                .text_color(tokens.text_primary),
         );
-
-    // Keep one brand/button subtree and a fixed minimum lane throughout the
-    // transition. The toggle stays under the pointer during a rapid second click.
-    let show_sidebar_seam = !sidebar_collapsed && sidebar_width >= BRAND_LANE_WIDTH;
+    let show_brand = !sidebar_collapsed && sidebar_width >= 124.;
     let left_header = div()
         .flex_none()
         .flex()
         .flex_row()
         .items_center()
+        .justify_end()
+        .when(show_brand, |left| left.justify_between())
         .w(px(left_reserved))
         .h_full()
-        .pl(px(12.0))
-        .pr(px(6.0))
-        .bg(if show_sidebar_seam {
+        .overflow_hidden()
+        .pl(px(if show_brand { 12. } else { 0. }))
+        .pr(px(if sidebar_collapsed { 0. } else { 8. }))
+        .bg(if sidebar_collapsed {
+            tokens.canvas
+        } else {
             tokens.workbench_rail()
-        } else {
-            tokens.canvas
         })
-        .border_r_1()
-        .border_color(if show_sidebar_seam {
-            tokens.border_subtle
-        } else {
-            tokens.canvas
-        })
-        .child(brand_group);
+        .children(show_brand.then_some(brand))
+        .child(
+            Button::new("toggle-sidebar")
+                .icon(Icons::sidebar(15.0, tokens.text_secondary))
+                .small()
+                .ghost()
+                .w(px(28.0))
+                .h(px(28.0))
+                .tooltip(t(locale, TextKey::ToggleSidebarTip))
+                .accessibility_label(t(locale, TextKey::ToggleSidebarTip))
+                .tab_stop(true)
+                .on_click(move |_, window, cx| on_toggle_sidebar(window, cx)),
+        );
 
     let center_cluster = div()
         .flex()
@@ -239,7 +260,7 @@ pub fn render(
         .flex_1()
         .min_w(px(0.0))
         .overflow_hidden()
-        .pl(px(16.0))
+        .pl(px(12.0))
         .pr(px(8.0))
         .children(visible_title.map(|title| {
             div()
@@ -302,8 +323,8 @@ pub fn render(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
-        .pr(px(8.0))
+        .gap(px(action_gap))
+        .pr(px(caption_gap))
         .child(
             Button::new("open-plans")
                 .icon(Icons::files(14.0, tokens.text_secondary))
@@ -315,15 +336,59 @@ pub fn render(
                 .on_click(move |_, window, cx| on_open_plans(window, cx)),
         )
         .child(
-            Button::new("open-search")
-                .icon(Icons::search(14.0, tokens.text_secondary))
-                .small()
-                .ghost()
-                .rounded(px(ITEM_RADIUS))
-                .tooltip(t(locale, TextKey::SearchCommandsTip))
-                .accessibility_label(t(locale, TextKey::SearchCommandsTip))
-                .on_click(move |_, window, cx| on_open_search(window, cx)),
+            div()
+                .flex()
+                .items_center()
+                .rounded(px(10.))
+                .bg(tokens.tile)
+                .p(px(2.))
+                .child(
+                    Button::new("topbar-new-task")
+                        .icon(Icons::new_task(14., tokens.text_secondary))
+                        .small()
+                        .ghost()
+                        .w(px(28.))
+                        .h(px(28.))
+                        .rounded(px(ITEM_RADIUS))
+                        .tooltip(new_task)
+                        .accessibility_label(new_task)
+                        .tab_stop(true)
+                        .on_click(move |_, window, cx| on_new_task(window, cx)),
+                )
+                .child(
+                    Button::new("open-search")
+                        .icon(Icons::search(14.0, tokens.text_secondary))
+                        .small()
+                        .ghost()
+                        .w(px(28.))
+                        .h(px(28.))
+                        .rounded(px(ITEM_RADIUS))
+                        .tooltip(t(locale, TextKey::SearchCommandsTip))
+                        .accessibility_label(t(locale, TextKey::SearchCommandsTip))
+                        .tab_stop(true)
+                        .on_click(move |_, window, cx| on_open_search(window, cx)),
+                ),
         )
+        .children(drawer_title_lane.map(|(width, tab)| {
+            div()
+                .id("workspace-titlebar-tab-lane")
+                .flex_none()
+                .flex()
+                .items_center()
+                .w(px(width))
+                .h_full()
+                .overflow_hidden()
+                .px(px(8.))
+                .children((tab != WorkDrawerTab::Home && width >= 40.).then(|| {
+                    super::worktree_drawer::active_tab_chip(
+                        locale,
+                        tab,
+                        drawer_tab_close_focus,
+                        tokens,
+                        on_close_drawer_tab,
+                    )
+                }))
+        }))
         .child(
             div()
                 .rounded(px(ITEM_RADIUS))
@@ -348,6 +413,7 @@ pub fn render(
         .on_close_window(move |_, window, cx| on_close(window, cx))
         .h(px(TOP_BAR_HEIGHT))
         .pl(px(0.0))
+        .border_b_0()
         .bg(tokens.canvas)
         .child(
             div()
@@ -462,11 +528,28 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_animation_never_shrinks_the_brand_lane_below_its_toggle() {
-        for width in [0., 8., 80., BRAND_LANE_WIDTH] {
-            assert_eq!(brand_lane_width(width), BRAND_LANE_WIDTH);
+    fn sidebar_control_reaches_the_trailing_edge_then_fits_in_the_collapsed_lane() {
+        for width in [0., 8., COLLAPSED_NAV_WIDTH] {
+            assert_eq!(sidebar_control_lane_width(width), COLLAPSED_NAV_WIDTH);
         }
-        assert_eq!(brand_lane_width(274.), 274.);
+        assert_eq!(sidebar_control_lane_width(80.), 80.);
+        assert_eq!(sidebar_control_lane_width(274.), 274.);
+    }
+
+    #[test]
+    fn pane_tab_moves_only_into_a_wide_docked_titlebar() {
+        assert_eq!(workspace_tab_lane(1160., 310., 310., false), Some(140.));
+        assert_eq!(workspace_tab_lane(1160., 310., 170., false), Some(0.));
+        assert_eq!(workspace_tab_lane(800., 310., 310., false), None);
+        assert_eq!(workspace_tab_lane(1160., 310., 310., true), None);
+        assert_eq!(workspace_tab_lane(1160., 0., 310., false), None);
+    }
+
+    #[test]
+    fn titlebar_action_spacing_stays_compact_and_interpolates_for_wide_windows() {
+        assert_eq!(trailing_chrome_spacing(734.), (4., 8.));
+        assert_eq!(trailing_chrome_spacing(910.), (7., 20.5));
+        assert_eq!(trailing_chrome_spacing(1160.), (10., 33.));
     }
 
     #[test]

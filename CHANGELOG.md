@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-18
+
+- Refresh the Quench app icon for Windows and Linux. Windows now ships the new artwork at nine sizes for the app, installer, and shortcuts.
+- Improve the desktop layout and interactions against the PI Desktop reference: a two-column model picker with inline reasoning, expandable thinking and tool rows, and better compact-window handling.
+- Keep real project session counts and exact navigation in Settings. Add a project actions menu with pin, archive, restore, and new-task actions; archived projects still require explicit restore.
+- Add read-only workspace preview tabs and a split file tree, with isolation across sessions and workspaces.
+- Improve MCP editing and recoverability, and make failed-turn details and Continue usable without losing the composer draft.
+
 ## [0.6.4] - 2026-12-18
 
 - Use a compact mode menu, a right workspace launcher, a stand-alone scheduled-tasks page, and list-first model, skill, MCP, subagent and project settings.

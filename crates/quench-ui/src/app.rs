@@ -311,6 +311,24 @@ fn timeline_toggle_key(item: &crate::state::TimelineItem) -> Option<TimelineTogg
     }
 }
 
+/// A single open card, identified by its stable project id, regardless of display order.
+fn toggle_project_card_id(expanded: &mut Option<String>, project: String) {
+    *expanded = (expanded.as_deref() != Some(project.as_str())).then_some(project);
+}
+
+/// Only a completion for the same form submission consumes the request.
+fn take_matching_project_add(
+    pending: &mut Option<(u64, bool)>,
+    incoming: Option<u64>,
+) -> Option<bool> {
+    let (expected, clone) = (*pending)?;
+    if incoming != Some(expected) {
+        return None;
+    }
+    *pending = None;
+    Some(clone)
+}
+
 /// Wraps a closure that needs the app entity again, so panels can report intents.
 type AppCallback = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -361,6 +379,10 @@ pub struct QuenchApp {
     composer_model_source: Option<crate::views::composer::ComposerModelSource>,
     composer_model_recents: Vec<(String, String)>,
     composer_reset_model_query: bool,
+    composer_mode_focus: FocusHandle,
+    composer_mode_rows: [FocusHandle; 3],
+    drawer_launcher_focus: FocusHandle,
+    drawer_tab_close_focus: FocusHandle,
     composer_permission_focus: FocusHandle,
     composer_permission_rows: [FocusHandle; 3],
     _composer_model_search_subscription: Subscription,
@@ -379,6 +401,9 @@ pub struct QuenchApp {
     settings_inputs: SettingsInputs,
     editing_subagent: Option<String>,
     editing_mcp_server: Option<String>,
+    mcp_editor_http: bool,
+    mcp_editor_pending: Option<McpServerConfig>,
+    pending_mcp_editor_return_focus: bool,
     editing_workspace_mode: Option<(PathBuf, String)>,
     mode_editor_tab: crate::views::settings::ModeEditorTab,
     editing_workspace_skill: Option<(PathBuf, String)>,
@@ -410,8 +435,12 @@ pub struct QuenchApp {
     _catalog_query_subscriptions: [Subscription; 3],
     catalog_queries: [String; 3],
     catalog_editor: Option<SettingsTab>,
+    project_add_serial: u64,
+    project_add_request: Option<(u64, bool)>,
+    clear_project_clone_fields: bool,
     catalog_market: Option<SettingsTab>,
     projects_sort_by_name: bool,
+    expanded_project_card: Option<String>,
     scheduled_create_open: bool,
     project_query: String,
     relocate_destination: Option<std::path::PathBuf>,
@@ -536,6 +565,10 @@ impl QuenchApp {
                 }
             },
         );
+        let composer_mode_focus = cx.focus_handle();
+        let composer_mode_rows = std::array::from_fn(|_| cx.focus_handle());
+        let drawer_launcher_focus = cx.focus_handle();
+        let drawer_tab_close_focus = cx.focus_handle();
         let composer_permission_focus = cx.focus_handle();
         let composer_permission_rows = std::array::from_fn(|_| cx.focus_handle());
         let filter_input = cx.new(|cx| {
@@ -649,6 +682,7 @@ impl QuenchApp {
             window,
             |this: &mut Self, state, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.settings_inputs.dismiss_project_actions(cx);
                     this.project_query = state.read(cx).value().to_string();
                     cx.notify();
                 }
@@ -699,6 +733,10 @@ impl QuenchApp {
             composer_model_source: None,
             composer_model_recents: Vec::new(),
             composer_reset_model_query: false,
+            composer_mode_focus,
+            composer_mode_rows,
+            drawer_launcher_focus,
+            drawer_tab_close_focus,
             composer_permission_focus,
             composer_permission_rows,
             _composer_model_search_subscription: composer_model_search_subscription,
@@ -715,6 +753,9 @@ impl QuenchApp {
             settings_inputs,
             editing_subagent: None,
             editing_mcp_server: None,
+            mcp_editor_http: false,
+            mcp_editor_pending: None,
+            pending_mcp_editor_return_focus: false,
             editing_workspace_mode: None,
             mode_editor_tab: Default::default(),
             editing_workspace_skill: None,
@@ -736,8 +777,12 @@ impl QuenchApp {
             _catalog_query_subscriptions: catalog_query_subscriptions,
             catalog_queries: Default::default(),
             catalog_editor: None,
+            project_add_serial: 0,
+            project_add_request: None,
+            clear_project_clone_fields: false,
             catalog_market: None,
             projects_sort_by_name: false,
+            expanded_project_card: None,
             scheduled_create_open: false,
             project_query: String::new(),
             relocate_destination: None,
@@ -929,6 +974,7 @@ impl QuenchApp {
                 self.notify_error_text(message.clone(), cx);
             }
             BridgeEvent::SettingsSaveFailed { ref message } if self.workbench.settings_open => {
+                self.mcp_editor_pending = None;
                 self.settings_error = Some((self.workbench.settings_tab, message.clone()));
                 cx.notify();
                 return;
@@ -1119,6 +1165,32 @@ impl QuenchApp {
                 self.composer_reset_model_query = true;
             }
         }
+        if let BridgeEvent::SettingsSaved { settings } = &event
+            && self
+                .mcp_editor_pending
+                .as_ref()
+                .is_some_and(|entry| settings.mcp_servers.contains(entry))
+        {
+            if let Some(name) = self.editing_mcp_server.take() {
+                self.workbench.mcp_test_status.remove(&name);
+            }
+            self.mcp_editor_pending = None;
+            self.catalog_editor = None;
+            self.pending_mcp_editor_return_focus = true;
+        }
+        if let BridgeEvent::ProjectAddFinished {
+            request_id,
+            feedback,
+            ..
+        } = &event
+            && let Some(clone) =
+                take_matching_project_add(&mut self.project_add_request, *request_id)
+            && feedback.as_ref().is_some_and(|(ok, _)| *ok)
+            && self.catalog_editor == Some(SettingsTab::Projects)
+        {
+            self.catalog_editor = None;
+            self.clear_project_clone_fields = clone;
+        }
         let sync_tray = settings_loaded || settings_saved;
         if settings_saved {
             self.settings_error = None;
@@ -1181,6 +1253,7 @@ impl QuenchApp {
             }
         }
         let effect = self.workbench.apply_bridge_event(event);
+        let preview_scope_changed = self.workbench.sync_preview_scope();
         if self.composer_controls_blocked()
             && (self.workbench.model_menu_open || self.workbench.permission_menu_open)
         {
@@ -1258,7 +1331,7 @@ impl QuenchApp {
         // requested (freshly created or freshly opened), or one whose files a tool just changed.
         // Without this the panel spins on `DiffPending` or shows a stale summary until the user
         // clicks refresh by hand.
-        if (created || opened.is_some() || wrote_files || worktree_changed)
+        if (created || opened.is_some() || wrote_files || worktree_changed || preview_scope_changed)
             && self.workbench.drawer_open
         {
             match self.workbench.drawer_tab {
@@ -1275,7 +1348,7 @@ impl QuenchApp {
                 WorkDrawerTab::Home | WorkDrawerTab::Subagents | WorkDrawerTab::Browser => {}
             }
         }
-        if effect.repaint {
+        if effect.repaint || preview_scope_changed {
             cx.notify();
         }
     }
@@ -1351,6 +1424,25 @@ impl QuenchApp {
     }
 
     /// Sends one bridge command, surfacing bridge failures as a timeline notice.
+    fn begin_project_add(&mut self, clone: bool) -> u64 {
+        self.project_add_serial = self.project_add_serial.wrapping_add(1);
+        self.project_add_request = Some((self.project_add_serial, clone));
+        self.project_add_serial
+    }
+
+    fn dispatch_project_add(&mut self, command: BridgeCommand, cx: &mut Context<Self>) {
+        let sent = self
+            .bridge
+            .as_ref()
+            .ok_or_else(|| i18n::t(self.workbench.locale, TextKey::RuntimeNotRunning).to_owned())
+            .and_then(|bridge| bridge.send(command));
+        if let Err(error) = sent {
+            self.project_add_request = None;
+            self.workbench.project_feedback = Some((false, error));
+        }
+        cx.notify();
+    }
+
     fn dispatch(&mut self, command: BridgeCommand, _cx: &mut Context<Self>) {
         let Some(bridge) = self.bridge.as_ref() else {
             let locale = self.workbench.locale;
@@ -1399,6 +1491,61 @@ impl QuenchApp {
                 }
             }
             ComposerIntent::None => {}
+        }
+    }
+
+    fn continuable_failure(&self) -> Option<crate::state::ItemId> {
+        self.workbench.active_session_id.as_ref()?;
+        self.bridge.as_ref()?;
+        if !self.pending_images.is_empty()
+            || !self.workbench.active_attachments().is_empty()
+            || !self.workbench.active_queued_prompts().is_empty()
+        {
+            return None;
+        }
+        self.workbench.active_state()?.continuable_failure()
+    }
+
+    fn on_turn_failure(
+        &mut self,
+        id: crate::state::ItemId,
+        action: crate::views::timeline::FailureAction,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views::timeline::FailureAction;
+        if matches!(action, FailureAction::Continue) {
+            if self.continuable_failure() == Some(id) {
+                let prompt = match self.workbench.locale {
+                    Locale::ZhCn => "继续当前任务",
+                    Locale::ZhTw => "繼續目前的任務",
+                    Locale::Ja => "現在のタスクを続けてください",
+                    Locale::Ko => "현재 작업을 계속해 주세요",
+                    Locale::De => "Setze die aktuelle Aufgabe fort.",
+                    Locale::Es => "Continúa con la tarea actual.",
+                    Locale::Fr => "Poursuis la tâche en cours.",
+                    Locale::PtBr => "Continue a tarefa atual.",
+                    Locale::En => "Continue the current task.",
+                };
+                // This action sends a new fixed prompt, separate from the composer's unsent
+                // draft. Do not consume or clear text, attachments, or images from the composer.
+                if let Some(command) = self
+                    .workbench
+                    .submit_user_message_with_images(prompt, Vec::new())
+                {
+                    self.workbench.close_all_composer_popovers();
+                    self.workbench.record_history(prompt);
+                    self.dispatch(command, cx);
+                    self.sync_scroller(APPENDED, cx);
+                }
+            }
+            return;
+        }
+        if self.workbench.active_state_mut().is_some_and(|state| {
+            state.change_failure_presentation(id, matches!(action, FailureAction::Dismiss))
+        }) {
+            self.scroller
+                .update(cx, |scroller, cx| scroller.remeasure(cx));
+            cx.notify();
         }
     }
 
@@ -1805,14 +1952,16 @@ impl QuenchApp {
                     cx.notify();
                 }
             })),
-            toggle_mode_menu: Some(callback(weak.clone(), |app, _window, cx| {
-                app.workbench.toggle_mode_menu();
-                cx.notify();
+            toggle_mode_menu: Some(callback(weak.clone(), |app, window, cx| {
+                app.toggle_composer_mode(window, cx);
             })),
             select_agent_mode: Some(std::rc::Rc::new({
                 let weak = weak.clone();
-                move |mode: AgentMode, _window: &mut Window, cx: &mut App| {
-                    let _ = weak.update(cx, |app, cx| app.choose_agent_mode(mode, cx));
+                move |mode: AgentMode, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.choose_agent_mode(mode, cx);
+                        window.focus(&app.composer_mode_focus, cx);
+                    });
                 }
             })),
             toggle_permission_menu: Some(callback(weak.clone(), |app, window, cx| {
@@ -1937,7 +2086,15 @@ impl QuenchApp {
             return;
         }
         if self.workbench.settings_open {
-            if self.settings_inputs.dismiss_appearance_picker(cx) {
+            if self.catalog_editor == Some(SettingsTab::Mcp)
+                && self.workbench.settings_tab == SettingsTab::Mcp
+            {
+                self.dismiss_mcp_editor(window, cx);
+                return;
+            }
+            if self.settings_inputs.dismiss_project_actions(cx)
+                || self.settings_inputs.dismiss_appearance_picker(cx)
+            {
                 return;
             }
             self.dismiss_settings(window, cx);
@@ -1972,16 +2129,14 @@ impl QuenchApp {
             || self.workbench.model_menu_open
         {
             let focus = if self.workbench.model_menu_open {
-                Some(self.composer_model_focus.clone())
+                self.composer_model_focus.clone()
             } else if self.workbench.permission_menu_open {
-                Some(self.composer_permission_focus.clone())
+                self.composer_permission_focus.clone()
             } else {
-                None
+                self.composer_mode_focus.clone()
             };
             self.workbench.close_all_composer_popovers();
-            if let Some(focus) = focus {
-                window.focus(&focus, cx);
-            }
+            window.focus(&focus, cx);
             cx.notify();
             return;
         }
@@ -2324,6 +2479,22 @@ impl QuenchApp {
         cx.notify();
     }
 
+    fn toggle_composer_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.toggle_mode_menu();
+        let focus = if self.workbench.mode_menu_open {
+            let index = match self.workbench.agent_mode {
+                AgentMode::Agent => 0,
+                AgentMode::Plan => 1,
+                AgentMode::Goal => 2,
+            };
+            &self.composer_mode_rows[index]
+        } else {
+            &self.composer_mode_focus
+        };
+        window.focus(focus, cx);
+        cx.notify();
+    }
+
     fn toggle_composer_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.composer_controls_blocked() || self.workbench.agent_mode == AgentMode::Goal {
             return;
@@ -2382,7 +2553,9 @@ impl QuenchApp {
         }
         let key = event.keystroke.key.as_str();
         if key == "escape"
-            && (self.workbench.permission_menu_open || self.workbench.model_menu_open)
+            && (self.workbench.mode_menu_open
+                || self.workbench.permission_menu_open
+                || self.workbench.model_menu_open)
         {
             self.on_escape_action(window, cx);
             return true;
@@ -2908,9 +3081,32 @@ impl QuenchApp {
         cx.notify();
     }
 
+    fn project_actions_owner(&self, id: &str) -> Option<&quench_core::ProjectRecord> {
+        if !self.workbench.settings_open
+            || self.workbench.settings_tab != SettingsTab::Projects
+            || self.expanded_project_card.as_deref() != Some(id)
+            || self.bridge.is_none()
+        {
+            return None;
+        }
+        let query = self.project_query.trim().to_lowercase();
+        self.workbench.projects.iter().find(|project| {
+            project.id == id
+                && (query.is_empty()
+                    || project.name.to_lowercase().contains(&query)
+                    || project
+                        .path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&query))
+        })
+    }
+
     /// Switches the active Settings modal section tab.
     fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         if self.workbench.settings_tab != tab {
+            self.expanded_project_card = None;
+            self.settings_inputs.dismiss_project_actions(cx);
             self.settings_inputs.dismiss_appearance_picker(cx);
             self.settings_focus = Default::default();
         }
@@ -3809,12 +4005,19 @@ impl QuenchApp {
         else {
             return;
         };
+        self.clear_mcp_form(window, cx);
+        self.catalog_editor = Some(SettingsTab::Mcp);
         self.editing_mcp_server = Some(name);
+        self.mcp_editor_http = entry.is_http();
+        self.settings_inputs.mcp_name.update(cx, |input, cx| {
+            input.set_value(entry.name, window, cx);
+            input.focus(window, cx);
+        });
         self.settings_inputs
-            .mcp_name
-            .update(cx, |input, cx| input.set_value(entry.name, window, cx));
-        self.settings_inputs.mcp_target.update(cx, |input, cx| {
-            input.set_value(entry.url.unwrap_or(entry.command), window, cx)
+            .mcp_target
+            .update(cx, |input, cx| input.set_value(entry.command, window, cx));
+        self.settings_inputs.mcp_url.update(cx, |input, cx| {
+            input.set_value(entry.url.unwrap_or_default(), window, cx)
         });
         self.settings_inputs.mcp_args.update(cx, |input, cx| {
             let args = if entry.args.is_empty() {
@@ -3827,17 +4030,27 @@ impl QuenchApp {
         cx.notify();
     }
 
-    fn reset_mcp_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_mcp_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_mcp_server = None;
-        self.settings_inputs
-            .mcp_name
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.settings_inputs
-            .mcp_target
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.settings_inputs
-            .mcp_args
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.mcp_editor_http = false;
+        self.settings_error = None;
+        for input in [
+            &self.settings_inputs.mcp_name,
+            &self.settings_inputs.mcp_target,
+            &self.settings_inputs.mcp_url,
+            &self.settings_inputs.mcp_args,
+        ] {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+    }
+
+    fn dismiss_mcp_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mcp_editor_pending.is_some() {
+            return;
+        }
+        self.catalog_editor = None;
+        self.clear_mcp_form(window, cx);
+        window.focus(&self.settings_inputs.mcp_editor_trigger, cx);
         cx.notify();
     }
 
@@ -3859,7 +4072,11 @@ impl QuenchApp {
     }
 
     /// Adds or edits one server from the visual Settings -> MCP form.
-    fn add_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_mcp_server(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.mcp_editor_pending.is_some() {
+            return;
+        }
+        let http = self.mcp_editor_http;
         let name = self
             .settings_inputs
             .mcp_name
@@ -3867,20 +4084,25 @@ impl QuenchApp {
             .value()
             .trim()
             .to_string();
-        let target = self
-            .settings_inputs
-            .mcp_target
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
+        let target_input = if http {
+            &self.settings_inputs.mcp_url
+        } else {
+            &self.settings_inputs.mcp_target
+        };
+        let target = target_input.read(cx).value().trim().to_string();
         let args_raw = self.settings_inputs.mcp_args.read(cx).value().to_string();
         if name.is_empty() || target.is_empty() {
+            let message = match self.workbench.locale {
+                Locale::ZhCn => "请填写服务器名称和连接地址或命令。",
+                Locale::ZhTw => "請填寫伺服器名稱及連線位址或命令。",
+                _ => "Enter a server name and its URL or command.",
+            };
+            self.settings_error = Some((SettingsTab::Mcp, message.into()));
+            cx.notify();
             return;
         }
         let mut settings = self.workbench.settings.clone();
         let edited = self.editing_mcp_server.as_deref();
-        let http = target.starts_with("http://") || target.starts_with("https://");
         if settings
             .mcp_servers
             .iter()
@@ -3946,29 +4168,33 @@ impl QuenchApp {
             cx.notify();
             return;
         }
+        self.mcp_editor_pending = Some(server.clone());
         if let Some(pos) = settings
             .mcp_servers
             .iter()
             .position(|item| Some(item.name.as_str()) == edited)
         {
-            self.workbench
-                .mcp_test_status
-                .remove(&settings.mcp_servers[pos].name);
             settings.mcp_servers[pos] = server;
         } else {
             settings.mcp_servers.push(server);
         }
-        self.workbench.settings = settings.clone();
-        self.settings_inputs.load_mcp_servers(&settings, window, cx);
-        self.reset_mcp_form(window, cx);
-        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        self.settings_error = None;
+        let send_result = self
+            .bridge
+            .as_ref()
+            .ok_or_else(|| i18n::t(self.workbench.locale, TextKey::RuntimeNotRunning).to_owned())
+            .and_then(|bridge| bridge.send(BridgeCommand::SaveSettings { settings }));
+        if let Err(error) = send_result {
+            self.mcp_editor_pending = None;
+            self.settings_error = Some((SettingsTab::Mcp, error));
+        }
         cx.notify();
     }
 
     /// Removes one MCP server by name and persists settings.
     fn remove_mcp_server(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing_mcp_server.as_deref() == Some(name.as_str()) {
-            self.reset_mcp_form(window, cx);
+            self.dismiss_mcp_editor(window, cx);
         }
         self.workbench.mcp_test_status.remove(&name);
         let mut settings = self.workbench.settings.clone();
@@ -4445,15 +4671,15 @@ impl QuenchApp {
 
     /// Loads one workspace file into the read-only drawer preview.
     fn open_preview(&mut self, path: &str, cx: &mut Context<Self>) {
-        let command = self.workbench.open_preview(path.to_string());
-        self.dispatch(command, cx);
+        if let Some(command) = self.workbench.open_preview(path.to_string()) {
+            self.dispatch(command, cx);
+        }
         cx.notify();
     }
 
     /// Drops the drawer preview and returns to the touched-file list.
     fn close_preview(&mut self, cx: &mut Context<Self>) {
         self.workbench.close_preview();
-        cx.notify();
         cx.notify();
     }
     /// Loads an address in the embedded browser panel, opening the drawer on its tab.
@@ -4796,8 +5022,14 @@ impl QuenchApp {
 
     /// Every return path clears the settings-only search and restores keyboard focus.
     fn dismiss_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.catalog_editor == Some(SettingsTab::Mcp) {
+            self.dismiss_mcp_editor(window, cx);
+            return;
+        }
+        self.settings_inputs.dismiss_project_actions(cx);
         self.settings_inputs.dismiss_appearance_picker(cx);
         self.workbench.settings_open = false;
+        self.expanded_project_card = None;
         self.workbench.set_settings_search(String::new());
         self.settings_focus = Default::default();
         self.settings_error = None;
@@ -5249,7 +5481,13 @@ impl QuenchApp {
                         && let Some(path) = paths.into_iter().next()
                     {
                         let _ = this.update_in(cx, |app, _, cx| {
-                            app.dispatch(BridgeCommand::RegisterProjectFolder { path }, cx);
+                            app.dispatch(
+                                BridgeCommand::RegisterProjectFolder {
+                                    path,
+                                    request_id: None,
+                                },
+                                cx,
+                            );
                         });
                     }
                 })
@@ -5674,10 +5912,25 @@ impl QuenchApp {
             focus: self.settings_focus.clone(),
             toggle_catalog_editor: Some(callback(weak.clone(), |app, window, cx| {
                 let tab = app.workbench.settings_tab;
+                if tab == SettingsTab::Mcp {
+                    if app.catalog_editor == Some(tab) {
+                        app.dismiss_mcp_editor(window, cx);
+                    } else {
+                        app.clear_mcp_form(window, cx);
+                        app.catalog_editor = Some(tab);
+                        app.settings_inputs
+                            .mcp_name
+                            .update(cx, |input, cx| input.focus(window, cx));
+                        cx.notify();
+                    }
+                    return;
+                }
                 let closing = app.catalog_editor == Some(tab);
+                if tab == SettingsTab::Projects && app.project_add_request.is_some() {
+                    return;
+                }
                 app.catalog_editor = (!closing).then_some(tab);
                 match tab {
-                    SettingsTab::Mcp => app.reset_mcp_form(window, cx),
                     SettingsTab::Skills => app.reset_skill_form(window, cx),
                     SettingsTab::Subagents => {
                         app.editing_subagent = None;
@@ -5706,6 +5959,7 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |by_name, _, cx| {
                     let _ = weak.update(cx, |app, cx| {
+                        app.settings_inputs.dismiss_project_actions(cx);
                         app.projects_sort_by_name = by_name;
                         cx.notify();
                     });
@@ -5817,14 +6071,25 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |name, window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
-                        app.catalog_editor = Some(SettingsTab::Mcp);
                         app.edit_mcp_server(name, window, cx);
                         cx.notify();
                     });
                 }
             })),
             reset_mcp_form: Some(callback(weak.clone(), |app, window, cx| {
-                app.reset_mcp_form(window, cx)
+                app.dismiss_mcp_editor(window, cx)
+            })),
+            set_mcp_editor_http: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |http, _, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.mcp_editor_pending.is_none() {
+                            app.mcp_editor_http = http;
+                            app.settings_error = None;
+                            cx.notify();
+                        }
+                    });
+                }
             })),
             toggle_mcp_enabled: Some(std::rc::Rc::new({
                 let weak = weak.clone();
@@ -6602,25 +6867,85 @@ impl QuenchApp {
                     });
                 }
             })),
+            notify_project_actions: Some(callback(weak.clone(), |_, _, cx| {
+                cx.notify();
+            })),
             open_project_workspace: Some(std::rc::Rc::new({
                 let weak = weak.clone();
-                move |raw_path: String, window, cx: &mut App| {
-                    let _ = weak.update(cx, |app, cx| {
-                        let path = std::path::PathBuf::from(raw_path);
-                        app.workbench.primary_workspace = path.clone();
-                        app.toggle_settings(window, cx);
-                        app.dispatch(
-                            BridgeCommand::CreateSession {
-                                workspace: path,
-                                title: None,
-                                use_worktree: false,
-                            },
-                            cx,
-                        );
+                move |project_id: String, window, cx: &mut App| {
+                    let _ = weak.update(cx, |_, cx| {
+                        // This callback runs while GPUI is updating the native PopupMenu.
+                        // Let the menu finish dismissing before closing Settings, which
+                        // may otherwise try to update that very same menu entity.
+                        cx.spawn_in(window, async move |this, cx| {
+                            let _ = this.update_in(cx, |app, window, cx| {
+                                let Some(path) = app
+                                    .project_actions_owner(&project_id)
+                                    .filter(|project| !project.archived)
+                                    .map(|project| project.path.clone())
+                                else {
+                                    return;
+                                };
+                                app.workbench.primary_workspace = path.clone();
+                                app.dismiss_settings(window, cx);
+                                app.dispatch(
+                                    BridgeCommand::CreateSession {
+                                        workspace: path,
+                                        title: None,
+                                        use_worktree: false,
+                                    },
+                                    cx,
+                                );
+                            });
+                        })
+                        .detach();
                     });
                 }
             })),
-            add_project_folder: Some(callback(weak.clone(), |_app, window, cx| {
+            toggle_project_card: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |project, _window, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.workbench.settings_open
+                            && app.workbench.settings_tab == SettingsTab::Projects
+                            && app.workbench.projects.iter().any(|p| p.id == project)
+                        {
+                            app.settings_inputs.dismiss_project_actions(cx);
+                            toggle_project_card_id(&mut app.expanded_project_card, project);
+                            cx.notify();
+                        }
+                    });
+                }
+            })),
+            open_project_card_session: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |project_id, session_id, window, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if !app.workbench.settings_open
+                            || app.workbench.settings_tab != SettingsTab::Projects
+                            || app.expanded_project_card.as_deref() != Some(project_id.as_str())
+                            || app.settings_inputs.project_actions_are_open()
+                            || app.bridge.is_none()
+                        {
+                            return;
+                        }
+                        let project = app.workbench.projects.iter().find(|p| p.id == project_id);
+                        let session = app.workbench.session_meta(&session_id);
+                        if let (Some(project), Some(session)) = (project, session)
+                            && crate::state::can_open_project_card_session(project, session)
+                        {
+                            app.select_session(session_id.clone(), cx);
+                            if app.workbench.active_session_id.as_ref() == Some(&session_id) {
+                                app.dismiss_settings(window, cx);
+                            }
+                        }
+                    });
+                }
+            })),
+            add_project_folder: Some(callback(weak.clone(), |app, window, cx| {
+                if app.project_add_request.is_some() {
+                    return;
+                }
                 let receiver = cx.prompt_for_paths(PathPromptOptions {
                     files: false,
                     directories: true,
@@ -6632,7 +6957,12 @@ impl QuenchApp {
                         && let Some(path) = paths.into_iter().next()
                     {
                         let _ = this.update_in(cx, |app, _window, cx| {
-                            app.dispatch(BridgeCommand::RegisterProjectFolder { path }, cx);
+                            let request_id = app.begin_project_add(false);
+                            let command = BridgeCommand::RegisterProjectFolder {
+                                path,
+                                request_id: Some(request_id),
+                            };
+                            app.dispatch_project_add(command, cx);
                         });
                     }
                 })
@@ -6642,6 +6972,14 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |id: String, archived, pinned, _window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
+                        let Some(project) = app.project_actions_owner(&id) else {
+                            return;
+                        };
+                        if archived.is_some_and(|value| value == project.archived)
+                            || pinned.is_some_and(|value| value == project.pinned)
+                        {
+                            return;
+                        }
                         app.dispatch(
                             BridgeCommand::SetProjectFlags {
                                 id,
@@ -6657,11 +6995,17 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |id: String, _window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
+                        if app.project_actions_owner(&id).is_none() {
+                            return;
+                        }
                         app.dispatch(BridgeCommand::DeleteProject { id }, cx);
                     });
                 }
             })),
-            clone_project_repo: Some(callback(weak.clone(), |app, window, cx| {
+            clone_project_repo: Some(callback(weak.clone(), |app, _window, cx| {
+                if app.project_add_request.is_some() {
+                    return;
+                }
                 let url = app
                     .settings_inputs
                     .project_clone_url
@@ -6684,21 +7028,22 @@ impl QuenchApp {
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "repo".to_string());
-                app.workbench.project_feedback = Some((true, format!("Cloning {url}...")));
-                app.dispatch(
+                let request_id = app.begin_project_add(true);
+                let loading = match app.workbench.locale {
+                    Locale::ZhCn => "正在克隆项目…",
+                    Locale::ZhTw => "正在複製專案…",
+                    _ => "Cloning project…",
+                };
+                app.workbench.project_feedback = Some((true, loading.into()));
+                app.dispatch_project_add(
                     BridgeCommand::CloneProjectRepo {
                         url,
                         dest_dir,
                         name,
+                        request_id: Some(request_id),
                     },
                     cx,
                 );
-                app.settings_inputs
-                    .project_clone_url
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                app.settings_inputs
-                    .project_clone_dest
-                    .update(cx, |s, cx| s.set_value("", window, cx));
                 cx.notify();
             })),
             discover_external_sessions: Some(callback(weak.clone(), |app, _window, cx| {
@@ -6845,6 +7190,8 @@ impl QuenchApp {
 
     /// The right Worktree & Files drawer callbacks.
     fn worktree_actions(&self, weak: WeakEntity<Self>) -> WorktreePanelActions {
+        let preview_owner = self.workbench.active_session_id.clone();
+        let preview_workspace = self.workbench.active_workspace_path();
         WorktreePanelActions {
             close: Some(callback(weak.clone(), |app, _window, cx| {
                 app.workbench.close_drawer();
@@ -6852,9 +7199,14 @@ impl QuenchApp {
             })),
             select_tab: Some(std::rc::Rc::new({
                 let weak = weak.clone();
-                move |tab: WorkDrawerTab, _window: &mut Window, cx: &mut App| {
+                move |tab: WorkDrawerTab, window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
                         app.workbench.set_drawer_tab(tab);
+                        if tab == WorkDrawerTab::Home {
+                            window.focus(&app.drawer_launcher_focus, cx);
+                        } else {
+                            window.focus(&app.drawer_tab_close_focus, cx);
+                        }
                         match tab {
                             WorkDrawerTab::Review => app.refresh_workspace_review(cx),
                             WorkDrawerTab::Files => app.refresh_workspace_tree(cx),
@@ -7079,13 +7431,61 @@ impl QuenchApp {
             })),
             preview_file: Some(std::rc::Rc::new({
                 let weak = weak.clone();
+                let owner = preview_owner.clone();
+                let workspace = preview_workspace.clone();
                 move |path: String, _window: &mut Window, cx: &mut App| {
-                    let _ = weak.update(cx, |app, cx| app.open_preview(&path, cx));
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.workbench.active_session_id == owner
+                            && app.workbench.active_workspace_path() == workspace
+                        {
+                            app.open_preview(&path, cx);
+                        }
+                    });
                 }
             })),
-            close_preview: Some(callback(weak.clone(), |app, _window, cx| {
-                app.close_preview(cx);
+            select_preview_tab: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                let owner = preview_owner.clone();
+                let workspace = preview_workspace.clone();
+                move |path: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.workbench.active_session_id == owner
+                            && app.workbench.active_workspace_path() == workspace
+                            && let Some(command) = app.workbench.select_preview_tab(&path)
+                        {
+                            app.dispatch(command, cx);
+                            cx.notify();
+                        }
+                    });
+                }
             })),
+            close_preview_tab: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |path: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.workbench.active_session_id == preview_owner
+                            && app.workbench.active_workspace_path() == preview_workspace
+                        {
+                            if let Some(command) = app.workbench.close_preview_tab(&path) {
+                                app.dispatch(command, cx);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
+            })),
+            close_preview: Some({
+                let owner = self.workbench.active_session_id.clone();
+                let workspace = self.workbench.active_workspace_path();
+                callback(weak.clone(), move |app, _window, cx| {
+                    if app.workbench.active_session_id == owner
+                        && app.workbench.active_workspace_path() == workspace
+                        && app.workbench.preview_tabs.is_empty()
+                    {
+                        app.close_preview(cx);
+                    }
+                })
+            }),
             toggle_preview_markdown: Some(callback(weak.clone(), |app, _window, cx| {
                 app.workbench.toggle_preview_markdown_rendered();
                 cx.notify();
@@ -7282,6 +7682,8 @@ impl QuenchApp {
                     mode_editor_tab: self.mode_editor_tab,
                     mode_feedback: self.workbench.mode_save_feedback.as_ref(),
                     mcp_editor_id: self.editing_mcp_server.as_deref(),
+                    mcp_editor_http: self.mcp_editor_http,
+                    mcp_editor_saving: self.mcp_editor_pending.is_some(),
                     mcp_test_status: &self.workbench.mcp_test_status,
                     sync_feedback: self.workbench.sync_feedback.as_ref(),
                     scheduled_tasks: &self.workbench.scheduled_tasks,
@@ -7299,11 +7701,14 @@ impl QuenchApp {
                     market_feedback: self.workbench.market_feedback.as_ref(),
                     plugin_consents: &self.workbench.plugin_consents,
                     projects: &self.workbench.projects,
+                    project_sessions: &self.workbench.sessions,
+                    expanded_project_card: self.expanded_project_card.as_deref(),
                     project_query: &self.project_query,
                     catalog_queries: &self.catalog_queries,
                     catalog_editor: self.catalog_editor,
                     catalog_market: self.catalog_market,
                     projects_sort_by_name: self.projects_sort_by_name,
+                    project_add_pending: self.project_add_request.is_some(),
                     project_feedback: self.workbench.project_feedback.as_ref(),
                     discovered_external_sessions: &self.workbench.discovered_external_sessions,
                     external_scan_done: self.workbench.external_scan_done,
@@ -7329,6 +7734,7 @@ impl QuenchApp {
         weak: WeakEntity<Self>,
         tokens: &ThemeTokens,
         gpui_theme: &gpui_kit::component::Theme,
+        tab_in_titlebar: bool,
     ) -> Option<gpui_kit::AnyElement> {
         if self.right_dock.width <= 0. {
             return None;
@@ -7381,6 +7787,9 @@ impl QuenchApp {
                 self.workbench.locale,
                 self.right_dock.content_width(),
                 self.workbench.drawer_tab,
+                tab_in_titlebar,
+                &self.drawer_tab_close_focus,
+                &self.drawer_launcher_focus,
                 self.workbench.worktree_available,
                 worktree_view,
                 self.workbench.workspace_git_status.as_ref(),
@@ -7407,6 +7816,8 @@ impl QuenchApp {
                         .as_ref()
                         .map(|(t, p)| (*t, p.as_str())),
                     preview_highlight_line: self.workbench.preview_highlight_line,
+                    preview_tabs: &self.workbench.preview_tabs,
+                    preview_capacity_reached: self.workbench.preview_capacity_reached,
 
                     file_manager_status: self
                         .workbench
@@ -7638,6 +8049,7 @@ enum DrainOutcome {
 impl Render for QuenchApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.show_pending_prompts(window, cx);
+        self.workbench.sync_preview_scope();
         if self.sync_draft {
             self.sync_draft = false;
             let text = self
@@ -7682,7 +8094,7 @@ impl Render for QuenchApp {
                 self.workbench.sidebar_width
             },
             if self.workbench.drawer_open {
-                self.workbench.drawer_width
+                self.workbench.requested_drawer_width(width)
             } else {
                 0.
             },
@@ -7705,6 +8117,22 @@ impl Render for QuenchApp {
             window.request_animation_frame();
         }
         self.sync_browser_panel(window, cx);
+        if std::mem::take(&mut self.pending_mcp_editor_return_focus)
+            && self.workbench.settings_open
+            && self.workbench.settings_tab == SettingsTab::Mcp
+        {
+            self.settings_inputs
+                .load_mcp_servers(&self.workbench.settings, window, cx);
+            window.focus(&self.settings_inputs.mcp_editor_trigger, cx);
+        }
+        if std::mem::take(&mut self.clear_project_clone_fields) {
+            for field in [
+                &self.settings_inputs.project_clone_url,
+                &self.settings_inputs.project_clone_dest,
+            ] {
+                field.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
         if self.pending_settings_sync && self.workbench.settings_open {
             self.pending_settings_sync = false;
             self.load_settings_fields(window, cx);
@@ -7809,11 +8237,19 @@ impl Render for QuenchApp {
             .and_then(|s| s.worktree_diff.as_ref())
             .map(|d| (d.total_insertions, d.total_deletions));
 
+        let drawer_title_lane = crate::views::top_bar::workspace_tab_lane(
+            width,
+            target_layout.right,
+            right,
+            layout.overlay,
+        );
         let top_bar = {
             let toggle_handle = weak.clone();
             let worktree_handle = weak.clone();
+            let new_task_handle = weak.clone();
             let search_handle = weak.clone();
             let drawer_handle = weak.clone();
+            let drawer_tab_handle = weak.clone();
             let plans_handle = weak.clone();
             let close_handle = weak.clone();
             crate::views::top_bar::render(
@@ -7824,6 +8260,8 @@ impl Render for QuenchApp {
                 !sidebar_visible,
                 left,
                 self.workbench.drawer_open,
+                drawer_title_lane.map(|space| (space, self.workbench.drawer_tab)),
+                &self.drawer_tab_close_focus,
                 branch.as_deref(),
                 worktree_diff_counts,
                 move |window, cx| {
@@ -7844,11 +8282,24 @@ impl Render for QuenchApp {
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = worktree_handle.update(cx, |app, cx| app.toggle_worktree_panel(cx));
                 },
+                move |_window: &mut Window, cx: &mut App| {
+                    let _ = new_task_handle.update(cx, |app, cx| {
+                        let workspace = app.workbench.active_base_workspace_path();
+                        app.create_session(workspace, false, cx);
+                    });
+                },
                 move |window: &mut Window, cx: &mut App| {
                     let _ = search_handle.update(cx, |app, cx| app.toggle_search(window, cx));
                 },
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = drawer_handle.update(cx, |app, cx| app.toggle_drawer(cx));
+                },
+                move |window: &mut Window, cx: &mut App| {
+                    let _ = drawer_tab_handle.update(cx, |app, cx| {
+                        app.workbench.set_drawer_tab(WorkDrawerTab::Home);
+                        window.focus(&app.drawer_launcher_focus, cx);
+                        cx.notify();
+                    });
                 },
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = plans_handle.update(cx, |app, cx| app.open_plans(cx));
@@ -7928,6 +8379,8 @@ impl Render for QuenchApp {
                     model_recents: &self.composer_model_recents,
                     model_save_pending: self.composer_model_save.is_some(),
                     model_picker_focus: self.composer_model_focus.clone(),
+                    mode_picker_focus: self.composer_mode_focus.clone(),
+                    mode_row_focus: self.composer_mode_rows.clone(),
                     permission_picker_focus: self.composer_permission_focus.clone(),
                     permission_row_focus: self.composer_permission_rows.clone(),
                     attachments: self.workbench.active_attachments(),
@@ -7970,7 +8423,12 @@ impl Render for QuenchApp {
             &tokens,
             f32::from(window.viewport_size().height),
         );
-        let worktree_panel = self.render_worktree_panel(weak.clone(), &tokens, cx.theme());
+        let worktree_panel = self.render_worktree_panel(
+            weak.clone(),
+            &tokens,
+            cx.theme(),
+            drawer_title_lane.is_some(),
+        );
         let plans_panel = self.render_plans_panel(weak.clone(), &tokens);
         let context_popover = self.workbench.context_inspector_open.then(|| {
             let close_h = weak.clone();
@@ -8122,6 +8580,7 @@ impl Render for QuenchApp {
             let image_h = weak.clone();
             let turn_h = weak.clone();
             let toggle_card_handle = weak.clone();
+            let failure_handle = weak.clone();
             let toggle_group_handle = weak.clone();
             let copy_code_handle = weak.clone();
             let open_timeline_handle = weak.clone();
@@ -8130,6 +8589,7 @@ impl Render for QuenchApp {
             let inspect_sub_handle = weak.clone();
             let context_ratio = self.workbench.active_context_usage_ratio();
             let timeline_session = self.workbench.active_session_id.clone();
+            let failure_session = timeline_session.clone();
             let (disclosures, process_search_reveal, turn_presentation, turn_elapsed_ms) = self
                 .workbench
                 .active_state()
@@ -8185,6 +8645,14 @@ impl Render for QuenchApp {
                     width - left - right
                 },
                 busy,
+                self.continuable_failure(),
+                move |id, action, cx| {
+                    let _ = failure_handle.update(cx, |app, cx| {
+                        if app.workbench.active_session_id == failure_session {
+                            app.on_turn_failure(id, action, cx);
+                        }
+                    });
+                },
                 show_context_pill.then_some((
                     context_ratio,
                     self.workbench
@@ -9050,6 +9518,35 @@ mod tests {
     };
     use crate::bridge::BridgeEvent;
     use quench_core::{SessionId, WorktreeMergeResult, worktree::MergeStrategy};
+
+    #[test]
+    fn project_cards_expand_only_one_stable_id_and_click_again_closes() {
+        let mut open = None;
+        super::toggle_project_card_id(&mut open, "a".into());
+        assert_eq!(open.as_deref(), Some("a"));
+        super::toggle_project_card_id(&mut open, "b".into());
+        assert_eq!(open.as_deref(), Some("b"));
+        super::toggle_project_card_id(&mut open, "b".into());
+        assert_eq!(open, None);
+    }
+
+    #[test]
+    fn project_result_consumes_only_the_matching_form_request() {
+        let mut local = Some((100, false));
+        assert_eq!(super::take_matching_project_add(&mut local, None), None);
+        assert_eq!(super::take_matching_project_add(&mut local, Some(99)), None);
+        assert_eq!(local, Some((100, false)));
+        assert_eq!(
+            super::take_matching_project_add(&mut local, Some(100)),
+            Some(false)
+        );
+        assert_eq!(local, None);
+        let mut clone = Some((101, true));
+        assert_eq!(
+            super::take_matching_project_add(&mut clone, Some(101)),
+            Some(true)
+        );
+    }
 
     #[test]
     fn browser_events_do_not_overwrite_a_focused_unsent_address() {

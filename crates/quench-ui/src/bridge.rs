@@ -587,7 +587,11 @@ pub enum BridgeCommand {
         record: ProjectRecord,
     },
     /// Register a local folder selected by the user, without creating a session.
-    RegisterProjectFolder { path: PathBuf },
+    RegisterProjectFolder {
+        path: PathBuf,
+        /// Identifies a Settings add form; absent for actions from the sidebar.
+        request_id: Option<u64>,
+    },
     /// Change project archive/pin state without overwriting the rest of the record.
     RenameProject { id: String, name: String },
     SetProjectFlags {
@@ -608,6 +612,8 @@ pub enum BridgeCommand {
         dest_dir: PathBuf,
         /// Display name for the registered project.
         name: String,
+        /// Identifies the Settings add form that initiated the clone.
+        request_id: Option<u64>,
     },
     /// Auto-discover external agent sessions (Claude Code / Codex / OpenCode / PI-Desktop).
     DiscoverExternalSessions,
@@ -720,6 +726,8 @@ pub enum BridgeCommand {
     },
     /// Load one workspace file for the read-only work-panel preview.
     PreviewWorkspaceFile {
+        /// Session that opened the file, independent of its workspace path.
+        owner: Option<SessionId>,
         /// Monotonic request number.
         revision: u64,
         /// Sandbox root the path is validated against.
@@ -1202,6 +1210,12 @@ pub enum BridgeEvent {
         /// Optional status feedback (e.g. after clone/save/delete).
         feedback: Option<(bool, String)>,
     },
+    /// Exact result of a folder registration or Git clone, distinct from general list updates.
+    ProjectAddFinished {
+        request_id: Option<u64>,
+        projects: Vec<ProjectRecord>,
+        feedback: Option<(bool, String)>,
+    },
     /// Auto-discovered external agent sessions.
     ExternalSessionsDiscovered {
         /// Discovered session candidates sorted newest first.
@@ -1330,6 +1344,8 @@ pub enum BridgeEvent {
     },
     /// Result of [`BridgeCommand::PreviewWorkspaceFile`].
     WorkspaceFilePreviewed {
+        /// Session that opened the file, independent of its workspace path.
+        owner: Option<SessionId>,
         /// Originating workspace and request.
         workspace: PathBuf,
         revision: u64,
@@ -3330,17 +3346,19 @@ impl Worker {
                     }),
                 }
             }
-            BridgeCommand::RegisterProjectFolder { path } => {
+            BridgeCommand::RegisterProjectFolder { path, request_id } => {
                 let result = tokio::task::spawn_blocking(move || {
                     ProjectStore::default_location()?.register_folder(&path)
                 })
                 .await;
                 self.emit(match result {
-                    Ok(Ok(projects)) => BridgeEvent::ProjectsLoaded {
+                    Ok(Ok(projects)) => BridgeEvent::ProjectAddFinished {
+                        request_id,
                         projects,
                         feedback: Some((true, "Project folder registered".into())),
                     },
-                    failure => BridgeEvent::ProjectsLoaded {
+                    failure => BridgeEvent::ProjectAddFinished {
+                        request_id,
                         projects: Vec::new(),
                         feedback: Some((false, project_store_error(failure))),
                     },
@@ -3408,6 +3426,7 @@ impl Worker {
                 url,
                 dest_dir,
                 name,
+                request_id,
             } => {
                 let events = self.events.clone();
                 tokio::spawn(async move {
@@ -3435,7 +3454,8 @@ impl Worker {
                             .await;
                             match saved {
                                 Ok(Ok(projects)) => {
-                                    let _ = events.send(BridgeEvent::ProjectsLoaded {
+                                    let _ = events.send(BridgeEvent::ProjectAddFinished {
+                                        request_id,
                                         projects,
                                         feedback: Some((
                                             true,
@@ -3444,13 +3464,15 @@ impl Worker {
                                     });
                                 }
                                 Ok(Err(err)) => {
-                                    let _ = events.send(BridgeEvent::ProjectsLoaded {
+                                    let _ = events.send(BridgeEvent::ProjectAddFinished {
+                                        request_id,
                                         projects: Vec::new(),
                                         feedback: Some((false, err.to_string())),
                                     });
                                 }
                                 Err(err) => {
-                                    let _ = events.send(BridgeEvent::ProjectsLoaded {
+                                    let _ = events.send(BridgeEvent::ProjectAddFinished {
+                                        request_id,
                                         projects: Vec::new(),
                                         feedback: Some((false, err.to_string())),
                                     });
@@ -3458,7 +3480,8 @@ impl Worker {
                             }
                         }
                         Err(err) => {
-                            let _ = events.send(BridgeEvent::ProjectsLoaded {
+                            let _ = events.send(BridgeEvent::ProjectAddFinished {
+                                request_id,
                                 projects: Vec::new(),
                                 feedback: Some((false, err.to_string())),
                             });
@@ -3647,6 +3670,7 @@ impl Worker {
                 });
             }
             BridgeCommand::PreviewWorkspaceFile {
+                owner,
                 workspace,
                 path,
                 revision,
@@ -3663,6 +3687,7 @@ impl Worker {
                     Err(join) => (None, Some(join.to_string())),
                 };
                 self.emit(BridgeEvent::WorkspaceFilePreviewed {
+                    owner,
                     workspace,
                     revision,
                     path,

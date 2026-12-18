@@ -19,12 +19,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::theme::Theme;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div, px, rems,
@@ -255,6 +255,18 @@ type OpenLinkFn = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
 type CodeCopyFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 type CodePreviewFn = Arc<dyn Fn(String, String, &mut Window, &mut App) + Send + Sync>;
 type InspectSubagentFn = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+type FailureFn = std::rc::Rc<dyn Fn(crate::state::ItemId, FailureAction, &mut App)>;
+
+/// User action on a turn-owned error card.
+#[derive(Clone, Copy)]
+pub enum FailureAction {
+    /// Toggle the raw details.
+    Toggle,
+    /// Hide this card without deleting any message or record.
+    Dismiss,
+    /// Send a new prompt; never replays the original tool call.
+    Continue,
+}
 
 struct TimelineRenderCtx<'a> {
     locale: Locale,
@@ -274,6 +286,8 @@ struct TimelineRenderCtx<'a> {
     on_code_copied: &'a CodeCopyFn,
     on_preview_code: &'a CodePreviewFn,
     on_inspect_subagent: &'a InspectSubagentFn,
+    on_failure: &'a FailureFn,
+    continuable_failure: Option<crate::state::ItemId>,
     copied_code_key: Option<&'a str>,
     snapshot: &'a [TimelineItem],
     context_readout: Option<(f32, bool)>,
@@ -341,6 +355,8 @@ pub fn render(
     turn_elapsed_ms: Option<u128>,
     width: f32,
     busy: bool,
+    continuable_failure: Option<crate::state::ItemId>,
+    on_failure: impl Fn(crate::state::ItemId, FailureAction, &mut App) + 'static,
     context_readout: Option<(f32, bool)>,
     live: Option<LiveActivity>,
     on_image: impl Fn(String, &mut App) + 'static,
@@ -356,6 +372,7 @@ pub fn render(
     gpui_theme: &Theme,
 ) -> impl IntoElement {
     let open_image: CopyFn = std::rc::Rc::new(on_image);
+    let on_failure: FailureFn = std::rc::Rc::new(on_failure);
     let open_embedded_link =
         embed_transcript_links.then(|| Arc::new(open_embedded_link) as OpenLinkFn);
     let blocks = snapshot.blocks();
@@ -421,6 +438,8 @@ pub fn render(
                         on_code_copied: &code_copied,
                         on_preview_code: &preview_code,
                         on_inspect_subagent: &inspect_subagent,
+                        on_failure: &on_failure,
+                        continuable_failure,
                         copied_code_key: copied_code_key.as_deref(),
                         snapshot: &snapshot,
                         context_readout,
@@ -461,6 +480,8 @@ pub fn render(
                     on_code_copied: &code_copied,
                     on_preview_code: &preview_code,
                     on_inspect_subagent: &inspect_subagent,
+                    on_failure: &on_failure,
+                    continuable_failure,
                     copied_code_key: copied_code_key.as_deref(),
                     disclosures: &disclosures,
                     reveal,
@@ -1007,28 +1028,7 @@ fn render_thinking_row(
             TextKey::ThinkingDoneLabel
         },
     );
-    let mut row = div().w_full().flex().flex_row().items_center().gap(px(7.0));
-    if ctx.show_thinking {
-        row = row.child(process_header(
-            tokens,
-            format!("thinking-header-{id}"),
-            title.to_string(),
-            color,
-            open,
-            key,
-            ctx.toggle_group.clone(),
-        ));
-    } else if active {
-        // "Show thinking" controls access to the body, not the live status prefix.
-        // Unlike PI's compact mode, keep this status text-only for Quench's existing hide preference.
-        row = row.child(Icons::sparkles(13.0, color)).child(
-            Label::new(title)
-                .id(SharedString::from(format!("thinking-status-{id}")))
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(color),
-        );
-    }
-    if ctx.show_thinking && !open {
+    let excerpt = if ctx.show_thinking && !open {
         let text_style = window.text_style();
         let font = text_style.font();
         let measure = |value: &str| -> f32 {
@@ -1057,21 +1057,72 @@ fn render_thinking_row(
         };
         // Subtract both disclosure rails and the button chrome from the reading column.
         let available = (ctx.content_width - 108.0 - measure(title)).max(0.0);
-        let excerpt = fit_excerpt(reasoning, |value| measure(value) <= available);
-        if !excerpt.is_empty() {
-            row = row.child(
-                Label::new(SharedString::from(excerpt))
-                    .id(SharedString::from(format!("thinking-excerpt-{id}")))
-                    .flex_1()
-                    .min_w(px(0.0))
+        fit_excerpt(reasoning, |value| measure(value) <= available)
+    } else {
+        String::new()
+    };
+    let row = if ctx.show_thinking {
+        let toggle = ctx.toggle_group.clone();
+        let spill = (!excerpt.is_empty()).then(|| {
+            Label::new(SharedString::from(excerpt))
+                .id(SharedString::from(format!("thinking-excerpt-{id}")))
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+        });
+        Button::new(SharedString::from(format!("thinking-header-{id}")))
+            .ghost()
+            .small()
+            .tab_stop(true)
+            .toggled(open)
+            .w_full()
+            .accessibility_label(title)
+            .on_click(move |_, _, cx| toggle(key, !open, cx))
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(Icons::sparkles(13., color))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(color)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .children(spill),
+                    )
+                    .child(div().flex_none().child(caret(open, tokens.text_muted))),
+            )
+            .into_any_element()
+    } else {
+        // A hidden live thought exposes only status, never an excerpt or body.
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.))
+            .children(active.then(|| Icons::sparkles(13., color)))
+            .children(active.then(|| {
+                Label::new(title)
+                    .id(SharedString::from(format!("thinking-status-{id}")))
                     .text_size(px(TEXT_SMALL_PX))
-                    .text_color(tokens.text_muted)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis(),
-            );
-        }
-    }
+                    .text_color(color)
+            }))
+            .into_any_element()
+    };
     div()
         .w_full()
         .flex()
@@ -1875,6 +1926,26 @@ fn render_item(
                 .into_any_element()
             }
         }
+        TimelineItem::TurnFailure {
+            id,
+            turn_id,
+            message,
+            expanded,
+            dismissed,
+        } => {
+            if dismissed {
+                div().h(px(0.)).into_any_element()
+            } else {
+                centered_row(
+                    tokens,
+                    index,
+                    px(6.),
+                    px(6.),
+                    render_turn_failure(id, turn_id, &message, expanded, ctx),
+                )
+                .into_any_element()
+            }
+        }
         TimelineItem::SystemNotice { id, level, text } => {
             let color = match level {
                 NoticeLevel::Info => tokens.text_muted,
@@ -1891,11 +1962,16 @@ fn render_item(
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap(px(10.0))
+                    .gap(px(NOTICE_RULE_GAP))
                     .w_full()
                     .child(div().flex_1().h(px(1.0)).bg(tokens.border_subtle))
                     .child(
                         div()
+                            .min_w(px(0.))
+                            .max_w(px(notice_max_width(
+                                tokens.column_width,
+                                tokens.reading_width,
+                            )))
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded(px(PILL_RADIUS))
@@ -1908,6 +1984,9 @@ fn render_item(
                                     text,
                                 )
                                 .style(rich_style)
+                                .min_w(px(0.))
+                                .max_w_full()
+                                .whitespace_normal()
                                 .selectable(true),
                             ),
                     )
@@ -2044,6 +2123,27 @@ fn render_tool_step(
 
     let is_subagent = tool_name == "task";
     let inspect_cb = ctx.on_inspect_subagent.clone();
+    let toggle_trailing = toggle.clone();
+    let details_action = match (locale, expanded) {
+        (Locale::ZhCn, false) => "显示工具详情",
+        (Locale::ZhCn, true) => "隐藏工具详情",
+        (Locale::ZhTw, false) => "顯示工具詳情",
+        (Locale::ZhTw, true) => "隱藏工具詳情",
+        (Locale::Ja, false) => "ツールの詳細を表示",
+        (Locale::Ja, true) => "ツールの詳細を非表示",
+        (Locale::Ko, false) => "도구 세부 정보 표시",
+        (Locale::Ko, true) => "도구 세부 정보 숨기기",
+        (Locale::De, false) => "Werkzeugdetails anzeigen",
+        (Locale::De, true) => "Werkzeugdetails ausblenden",
+        (Locale::Es, false) => "Mostrar detalles de la herramienta",
+        (Locale::Es, true) => "Ocultar detalles de la herramienta",
+        (Locale::Fr, false) => "Afficher les détails de l’outil",
+        (Locale::Fr, true) => "Masquer les détails de l’outil",
+        (Locale::PtBr, false) => "Mostrar detalhes da ferramenta",
+        (Locale::PtBr, true) => "Ocultar detalhes da ferramenta",
+        (Locale::En, false) => "Show tool details",
+        (Locale::En, true) => "Hide tool details",
+    };
     let step_bar = div()
         .id(SharedString::from(format!("step-{call_id}")))
         .flex()
@@ -2157,21 +2257,40 @@ fn render_tool_step(
                         })
                 }))
                 .child(
-                    Label::new(SharedString::from(match exit {
-                        Some(code) if code != 0 => format!("{display_status} ({code})"),
-                        _ => display_status.to_string(),
-                    }))
-                    .id(SharedString::from(format!("tool-state-{card_id}")))
-                    .text_size(px(TEXT_MICRO_PX))
-                    .text_color(color),
-                )
-                .children((!duration.is_empty()).then(|| {
-                    Label::new(SharedString::from(duration))
-                        .id(SharedString::from(format!("tool-dur-{card_id}")))
-                        .text_size(px(TEXT_MICRO_PX))
-                        .text_color(tokens.text_muted)
-                }))
-                .child(caret(expanded, tokens.text_muted)),
+                    Button::new(SharedString::from(format!(
+                        "tool-trailing-toggle-{card_id}"
+                    )))
+                    .xsmall()
+                    .ghost()
+                    // The row's main control remains the sole tab stop for toggling.
+                    .tab_stop(false)
+                    .accessibility_label(details_action)
+                    .tooltip(details_action)
+                    .on_click(move |_, window, cx| toggle_trailing(index, window, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Label::new(SharedString::from(match exit {
+                                    Some(code) if code != 0 => format!("{display_status} ({code})"),
+                                    _ => display_status.to_string(),
+                                }))
+                                .id(SharedString::from(format!("tool-state-{card_id}")))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(color),
+                            )
+                            .children((!duration.is_empty()).then(|| {
+                                Label::new(SharedString::from(duration))
+                                    .id(SharedString::from(format!("tool-dur-{card_id}")))
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted)
+                            }))
+                            .child(caret(expanded, tokens.text_muted)),
+                    ),
+                ),
         );
 
     let mut container = div()
@@ -2362,6 +2481,159 @@ pub fn format_turn_stats_with_cost(
     }
 }
 
+fn render_turn_failure(
+    id: crate::state::ItemId,
+    turn_id: quench_core::TurnId,
+    message: &str,
+    expanded: bool,
+    ctx: &TimelineRenderCtx<'_>,
+) -> impl IntoElement {
+    let locale = ctx.locale;
+    let tokens = ctx.tokens;
+    let [title, reveal, hide, continue_label, dismiss, turn] = match locale {
+        Locale::ZhCn => [
+            "本轮未完成。",
+            "显示详情",
+            "隐藏详情",
+            "继续",
+            "关闭错误卡片",
+            "轮次",
+        ],
+        Locale::ZhTw => [
+            "本輪未完成。",
+            "顯示詳情",
+            "隱藏詳情",
+            "繼續",
+            "關閉錯誤卡片",
+            "輪次",
+        ],
+        _ => [
+            "This turn did not finish.",
+            "Show details",
+            "Hide details",
+            "Continue",
+            "Dismiss error card",
+            "Turn",
+        ],
+    };
+    let action = |key: &'static str, kind: FailureAction| {
+        let cb = ctx.on_failure.clone();
+        Button::new((key, id as usize))
+            .small()
+            .ghost()
+            .tab_stop(true)
+            .on_click(move |_, _, cx| cb(id, kind, cx))
+    };
+    let details = if expanded { hide } else { reveal };
+    let ready = ctx.continuable_failure == Some(id);
+    let copy = ctx.copy.clone();
+    let raw = message.to_owned();
+    div()
+        .id(("turn-failure", id as usize))
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .min_w(px(0.))
+        .w_full()
+        .p(px(12.))
+        .rounded(px(CARD_RADIUS))
+        .border_1()
+        .border_color(tokens.status_error.opacity(0.30))
+        .bg(tokens.status_error.opacity(0.06))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(Icons::alert(14., tokens.status_error))
+                        .child(div().text_color(tokens.status_error).child(title)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            action("failure-details", FailureAction::Toggle)
+                                .label(details)
+                                .accessibility_label(details),
+                        )
+                        .child(
+                            action("failure-continue", FailureAction::Continue)
+                                .label(continue_label)
+                                .accessibility_label(continue_label)
+                                .disabled(!ready),
+                        )
+                        .child(
+                            action("failure-dismiss", FailureAction::Dismiss)
+                                .icon(Icons::close(12., tokens.text_muted))
+                                .accessibility_label(dismiss)
+                                .tooltip(dismiss),
+                        ),
+                ),
+        )
+        .children(expanded.then(|| {
+            let copy_label = i18n::t(locale, TextKey::Copy);
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .min_w(px(0.))
+                .w_full()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_color(tokens.text_muted)
+                                .text_size(px(TEXT_SMALL_PX))
+                                .child(format!("{turn} {turn_id}")),
+                        )
+                        .child(
+                            Button::new(("failure-copy", id as usize))
+                                .small()
+                                .ghost()
+                                .tab_stop(true)
+                                .icon(Icons::copy(12., tokens.text_secondary))
+                                .accessibility_label(copy_label)
+                                .tooltip(copy_label)
+                                .on_click(move |_, _, cx| copy(raw.clone(), cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .w_full()
+                        .p(px(8.))
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(tokens.canvas)
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary)
+                        .whitespace_normal()
+                        .child(SharedString::from(message.to_owned())),
+                )
+        }))
+}
+
+const NOTICE_RULE_GAP: f32 = 10.;
+
+/// Leave room for the scroller margins, message gutters and the two divider
+/// gaps even when a rich notice would prefer to measure at its intrinsic width.
+fn notice_max_width(column_width: f32, reading_width: f32) -> f32 {
+    ((column_width - 24.).min(reading_width) - 2. * (CONTENT_PX + NOTICE_RULE_GAP)).max(0.)
+}
+
 /// Height of the full-width header strip drawn at the top of every code block.
 const CODE_HEADER_HEIGHT: f32 = 24.0;
 
@@ -2455,6 +2727,14 @@ fn render_live_activity(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notice_can_wrap_without_consuming_rules_or_message_gutters() {
+        let gutters = 24. + 2. * (super::CONTENT_PX + super::NOTICE_RULE_GAP);
+        assert_eq!(super::notice_max_width(576., 760.), 576. - gutters);
+        assert_eq!(super::notice_max_width(1160., 760.), 760. - gutters + 24.);
+        assert_eq!(super::notice_max_width(0., 760.), 0.);
+    }
+
     use super::*;
 
     #[test]

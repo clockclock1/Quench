@@ -89,6 +89,8 @@ pub struct ExtendedSettingsView<'a> {
     pub mode_editor_tab: ModeEditorTab,
     pub mode_feedback: Option<&'a (bool, String)>,
     pub mcp_editor_id: Option<&'a str>,
+    pub mcp_editor_http: bool,
+    pub mcp_editor_saving: bool,
     pub mcp_test_status: &'a HashMap<String, Option<Result<usize, String>>>,
     pub sync_feedback: Option<&'a (bool, String)>,
     pub scheduled_tasks: &'a [ScheduledTask],
@@ -106,11 +108,14 @@ pub struct ExtendedSettingsView<'a> {
     pub market_feedback: Option<&'a (bool, String)>,
     pub plugin_consents: &'a BTreeMap<String, BTreeSet<PluginConsentScope>>,
     pub projects: &'a [ProjectRecord],
+    pub project_sessions: &'a [quench_core::SessionMeta],
+    pub expanded_project_card: Option<&'a str>,
     pub project_query: &'a str,
     pub catalog_queries: &'a [String; 3],
     pub catalog_editor: Option<SettingsTab>,
     pub catalog_market: Option<SettingsTab>,
     pub projects_sort_by_name: bool,
+    pub project_add_pending: bool,
     pub project_feedback: Option<&'a (bool, String)>,
     pub discovered_external_sessions: &'a [DiscoveredExternalSession],
     pub external_scan_done: bool,
@@ -182,6 +187,7 @@ struct AppearancePickers {
 /// Input entities bound by the Settings modal.
 pub struct SettingsInputs {
     appearance_pickers: AppearancePickers,
+    project_actions_menu: AppearancePicker,
     ui_scale_slider: Entity<AppearanceScaleSlider>,
     reply_scale_slider: Entity<AppearanceScaleSlider>,
     installed_fonts: Rc<[String]>,
@@ -209,6 +215,8 @@ pub struct SettingsInputs {
     pub mcp_name: Entity<InputState>,
     /// Visual MCP form: stdio command or HTTP URL.
     pub mcp_target: Entity<InputState>,
+    pub mcp_url: Entity<InputState>,
+    pub mcp_editor_trigger: FocusHandle,
     /// Visual MCP form: space-separated arguments for stdio servers.
     pub mcp_args: Entity<InputState>,
     /// Skills tab creator: skill display name.
@@ -352,6 +360,33 @@ impl SettingsInputs {
         .any(|picker| picker.dismiss(cx))
     }
 
+    pub(super) fn attach_project_actions(
+        &self,
+        trigger: Button,
+        notify: Option<Handler>,
+        build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    ) -> impl IntoElement {
+        let menu_state = self.project_actions_menu.state.clone();
+        let open_state = menu_state.clone();
+        trigger
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, window, cx| {
+                menu_state.borrow_mut().menu = Some(cx.weak_entity());
+                build(menu, window, cx)
+            })
+            .on_open_change(move |open, window, cx| {
+                open_state.borrow_mut().open = *open;
+                call(&notify, window, cx);
+            })
+    }
+
+    pub(crate) fn project_actions_are_open(&self) -> bool {
+        self.project_actions_menu.state.borrow().open
+    }
+
+    pub(crate) fn dismiss_project_actions(&self, cx: &mut App) -> bool {
+        self.project_actions_menu.dismiss(cx)
+    }
+
     /// Fills only the global MCP server field, which is not part of a provider profile.
     pub fn load_mcp_servers(&self, settings: &AppSettings, window: &mut Window, cx: &mut App) {
         set_textarea(
@@ -385,6 +420,7 @@ impl SettingsInputs {
     pub fn new(locale: Locale, window: &mut Window, cx: &mut App) -> Self {
         Self {
             appearance_pickers: AppearancePickers::default(),
+            project_actions_menu: AppearancePicker::default(),
             ui_scale_slider: cx.new(|cx| AppearanceScaleSlider::new(window, cx)),
             reply_scale_slider: cx.new(|cx| AppearanceScaleSlider::new(window, cx)),
             installed_fonts: Rc::from(cx.text_system().all_font_names().into_boxed_slice()),
@@ -404,7 +440,10 @@ impl SettingsInputs {
             headers: cx
                 .new(|cx| TextareaState::new(window, cx).placeholder("X-Custom-Header: value")),
             mcp_name: cx.new(|cx| InputState::new(window, cx).placeholder("filesystem")),
-            mcp_target: cx.new(|cx| InputState::new(window, cx).placeholder("npx or https://...")),
+            mcp_target: cx.new(|cx| InputState::new(window, cx).placeholder("npx")),
+            mcp_url: cx
+                .new(|cx| InputState::new(window, cx).placeholder("https://mcp.example.com/mcp")),
+            mcp_editor_trigger: cx.focus_handle(),
             mcp_args: cx
                 .new(|cx| InputState::new(window, cx).placeholder("-y @modelcontextprotocol/...")),
             skill_name: cx.new(|cx| InputState::new(window, cx).placeholder("Code Review")),
@@ -865,6 +904,7 @@ type LanguageHandler = Rc<dyn Fn(LanguageSetting, &mut Window, &mut App)>;
 type FontScaleHandler = Rc<dyn Fn(FontScale, &mut Window, &mut App)>;
 type NumericFontScaleHandler = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 type BoolHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+type ProjectSessionHandler = Rc<dyn Fn(String, quench_core::SessionId, &mut Window, &mut App)>;
 type ToolPermissionHandler = Rc<dyn Fn(&str, ToolPermission, &mut Window, &mut App)>;
 type DepthHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 type ProviderKindHandler = Rc<dyn Fn(ProviderKind, &mut Window, &mut App)>;
@@ -1000,6 +1040,7 @@ pub struct SettingsActions {
     pub edit_mcp_server: Option<ProfileHandler>,
     /// Discard the current visual form draft.
     pub reset_mcp_form: Option<Handler>,
+    pub set_mcp_editor_http: Option<BoolHandler>,
     /// Change whether the server is loaded into new agent sessions.
     pub toggle_mcp_enabled: Option<ProfileHandler>,
     /// Probe a server on demand even when it is disabled for sessions.
@@ -1164,6 +1205,11 @@ pub struct SettingsActions {
     pub set_plugin_consent: Option<PluginConsentHandler>,
     /// Opens a registered project directory as the active workspace.
     pub open_project_workspace: Option<ProfileHandler>,
+    pub notify_project_actions: Option<Handler>,
+    /// Expands a project card without loading its transcript or filesystem.
+    pub toggle_project_card: Option<ProfileHandler>,
+    /// Selects an already existing indexed session from its owning project.
+    pub open_project_card_session: Option<ProjectSessionHandler>,
     /// Removes a project record by id.
     pub delete_project: Option<ProfileHandler>,
     /// Clones a Git repository and registers it as a project.
@@ -1598,12 +1644,10 @@ pub fn render(
                 mcp_connected_tools,
                 mcp_failures,
                 mcp_oauth_status,
-                extended.mcp_editor_id,
                 extended.mcp_test_status,
                 &extended.catalog_queries[1],
                 extended.catalog_market == Some(SettingsTab::Mcp),
-                extended.catalog_editor == Some(SettingsTab::Mcp)
-                    || actions.focus.key == Some(TextKey::McpCommandOrUrlLabel),
+                extended.catalog_editor == Some(SettingsTab::Mcp),
                 mcp_raw_json_open || actions.focus.key == Some(TextKey::McpServersLabel),
                 external_import_feedback,
                 inputs,
@@ -1684,9 +1728,12 @@ pub fn render(
         SettingsTab::Projects => crate::views::settings_market::render_projects_manager(
             locale,
             extended.projects,
+            extended.project_sessions,
+            extended.expanded_project_card,
             extended.project_query,
             extended.projects_sort_by_name,
             extended.catalog_editor == Some(SettingsTab::Projects),
+            extended.project_add_pending,
             extended.project_feedback,
             inputs,
             &actions,
@@ -1924,6 +1971,8 @@ pub fn render(
 
     let close_scrim = actions.clone();
     let close_button = actions.clone();
+    let mcp_dialog_open =
+        active_tab == SettingsTab::Mcp && extended.catalog_editor == Some(SettingsTab::Mcp);
     let modal = div()
         .id("settings-studio")
         .relative()
@@ -2086,17 +2135,23 @@ pub fn render(
                                 ),
                         ),
                 )
-                .children(actions.save_error.clone().map(|error| {
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .px(px(16.))
-                        .py(px(8.))
-                        .bg(tokens.status_error.opacity(0.10))
-                        .text_color(tokens.status_error)
-                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                        .child(error)
-                }))
+                .children(
+                    actions
+                        .save_error
+                        .clone()
+                        .filter(|_| !mcp_dialog_open)
+                        .map(|error| {
+                            div()
+                                .flex_none()
+                                .w_full()
+                                .px(px(16.))
+                                .py(px(8.))
+                                .bg(tokens.status_error.opacity(0.10))
+                                .text_color(tokens.status_error)
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .child(error)
+                        }),
+                )
                 .children(
                     (active_tab == SettingsTab::Providers && provider_editor_visible).then(|| {
                         let can_delete =
@@ -2213,6 +2268,239 @@ pub fn render(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| call(&close_scrim.close, window, cx))
         .child(modal)
+        .children(mcp_dialog_open.then(|| {
+            render_mcp_editor_dialog(
+                locale,
+                McpEditorState {
+                    editing: extended.mcp_editor_id.is_some(),
+                    http: extended.mcp_editor_http,
+                    saving: extended.mcp_editor_saving,
+                },
+                (viewport_width, viewport_height),
+                inputs,
+                &actions,
+                tokens,
+            )
+        }))
+}
+
+struct McpEditorState {
+    editing: bool,
+    http: bool,
+    saving: bool,
+}
+
+fn render_mcp_editor_dialog(
+    locale: Locale,
+    McpEditorState {
+        editing,
+        http,
+        saving,
+    }: McpEditorState,
+    (width, height): (f32, f32),
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let heading = t(
+        locale,
+        if editing {
+            TextKey::EditLabel
+        } else {
+            TextKey::AddMcpServer
+        },
+    );
+    let labels = match locale {
+        Locale::ZhCn => [
+            "连接方式",
+            "本地程序",
+            "HTTP 地址",
+            "命令",
+            "服务地址",
+            "全局级 · 对新会话生效",
+        ],
+        Locale::ZhTw => [
+            "連線方式",
+            "本機程式",
+            "HTTP 位址",
+            "命令",
+            "服務位址",
+            "全域 · 對新對話生效",
+        ],
+        _ => [
+            "Transport",
+            "Local program",
+            "HTTP address",
+            "Command",
+            "Server URL",
+            "Global · Applies to new sessions",
+        ],
+    };
+    let close_scrim = actions.clone();
+    let close_button = actions.clone();
+    let cancel = actions.clone();
+    let save = actions.clone();
+    div()
+        .id("mcp-editor-overlay")
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(tokens.scrim)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            call(&close_scrim.reset_mcp_form, window, cx);
+        })
+        .child(
+            div()
+                .id("mcp-editor-dialog")
+                .occlude()
+                .w(px(520.0_f32.min((width - 24.).max(0.))))
+                .max_h(px((height - 30.).max(0.)))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(13.))
+                .p(px(20.))
+                .rounded(px(18.))
+                .bg(tokens.surface)
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .shadow(tokens.shadow_dialog())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_color(tokens.text_primary).child(heading))
+                        .child(
+                            Button::new("mcp-editor-x")
+                                .icon(Icons::close(12., tokens.text_secondary))
+                                .small()
+                                .ghost()
+                                .tab_stop(true)
+                                .disabled(saving)
+                                .accessibility_label(t(locale, TextKey::PromptCancel))
+                                .on_click(move |_, window, cx| {
+                                    call(&close_button.reset_mcp_form, window, cx)
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary)
+                        .child(labels[0]),
+                )
+                .child(
+                    div().flex().gap(px(8.)).children(
+                        [(false, labels[1]), (true, labels[2])].into_iter().map(
+                            |(choice, label)| {
+                                let select = actions.set_mcp_editor_http.clone();
+                                Button::new(("mcp-transport", choice as usize))
+                                    .label(label)
+                                    .ghost()
+                                    .tab_stop(true)
+                                    .flex_1()
+                                    .h(px(40.))
+                                    .bg(tokens.tile)
+                                    .selected(choice == http)
+                                    .toggled(choice == http)
+                                    .disabled(saving)
+                                    .icon(if choice {
+                                        Icons::layers(14., tokens.text_secondary)
+                                    } else {
+                                        Icons::terminal(14., tokens.text_secondary)
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(select) = &select {
+                                            select(choice, window, cx);
+                                        }
+                                    })
+                            },
+                        ),
+                    ),
+                )
+                .child(field_interactive(
+                    "mcp_new_name",
+                    t(locale, TextKey::McpNameLabel),
+                    &inputs.mcp_name,
+                    !saving,
+                    tokens,
+                ))
+                .child(if http {
+                    field_interactive("mcp_new_url", labels[4], &inputs.mcp_url, !saving, tokens)
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(field_interactive(
+                            "mcp_new_command",
+                            labels[3],
+                            &inputs.mcp_target,
+                            !saving,
+                            tokens,
+                        ))
+                        .child(field_interactive(
+                            "mcp_new_args",
+                            t(locale, TextKey::McpArgsLabel),
+                            &inputs.mcp_args,
+                            !saving,
+                            tokens,
+                        ))
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_muted)
+                        .child(labels[5]),
+                )
+                .children(actions.save_error.clone().map(|error| {
+                    div()
+                        .text_color(tokens.status_error)
+                        .whitespace_normal()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .child(error)
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("mcp-cancel-edit")
+                                .label(t(locale, TextKey::PromptCancel))
+                                .small()
+                                .ghost()
+                                .tab_stop(true)
+                                .disabled(saving)
+                                .on_click(move |_, window, cx| {
+                                    call(&cancel.reset_mcp_form, window, cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("mcp-add-submit")
+                                .label(t(locale, TextKey::SaveAndApply))
+                                .small()
+                                .primary()
+                                .tab_stop(true)
+                                .disabled(saving)
+                                .on_click(move |_, window, cx| {
+                                    call(&save.add_mcp_server, window, cx)
+                                }),
+                        ),
+                ),
+        )
 }
 
 fn provider_editor_visible(
@@ -2681,7 +2969,6 @@ fn render_mcp_tab(
     connected_tools: usize,
     failures: &[(String, String)],
     oauth_status: &std::collections::HashMap<String, crate::bridge::McpOAuthStatus>,
-    editing_id: Option<&str>,
     test_status: &HashMap<String, Option<Result<usize, String>>>,
     query: &str,
     market_open: bool,
@@ -2694,7 +2981,14 @@ fn render_mcp_tab(
 ) -> impl IntoElement {
     let query = query.trim().to_lowercase();
     let matches = |server: &quench_core::McpServerConfig| {
-        catalog_match(&query, &[&server.name, &server.command])
+        catalog_match(
+            &query,
+            &[
+                &server.name,
+                &server.command,
+                server.url.as_deref().unwrap_or(""),
+            ],
+        )
     };
     let matched_count = settings
         .mcp_servers
@@ -2714,14 +3008,24 @@ fn render_mcp_tab(
             actions,
             tokens,
         ))
-        .child(catalog_form_button(
-            "mcp-toggle-editor",
-            TextKey::AddMcpServer,
-            editor_open,
-            locale,
-            actions,
-            tokens,
-        ));
+        .child(
+            actions.focus.mark(
+                div().child(
+                    catalog_form_button(
+                        "mcp-toggle-editor",
+                        TextKey::AddMcpServer,
+                        editor_open,
+                        locale,
+                        actions,
+                        tokens,
+                    )
+                    .track_focus(&inputs.mcp_editor_trigger)
+                    .tab_stop(true),
+                ),
+                &[TextKey::McpCommandOrUrlLabel],
+                tokens,
+            ),
+        );
     let mut server_list = settings_card(tokens).child(
         div()
             .flex()
@@ -2984,73 +3288,6 @@ fn render_mcp_tab(
         }
     }
 
-    let add_actions = actions.clone();
-    let reset_actions = actions.clone();
-    let add_card = settings_card(tokens)
-        .child(
-            Label::new(if editing_id.is_some() {
-                t(locale, TextKey::EditLabel)
-            } else {
-                t(locale, TextKey::AddMcpServer)
-            })
-            .id("mcp-add-heading")
-            .text_size(px(TEXT_UI_PX))
-            .text_color(tokens.text_primary),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(field(
-                    "mcp_new_name",
-                    t(locale, TextKey::McpNameLabel),
-                    &inputs.mcp_name,
-                    tokens,
-                ))
-                .child(field(
-                    "mcp_new_target",
-                    t(locale, TextKey::McpCommandOrUrlLabel),
-                    &inputs.mcp_target,
-                    tokens,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_end()
-                .gap(px(10.0))
-                .child(field(
-                    "mcp_new_args",
-                    t(locale, TextKey::McpArgsLabel),
-                    &inputs.mcp_args,
-                    tokens,
-                ))
-                .child(
-                    Button::new("mcp-add-submit")
-                        .label(if editing_id.is_some() {
-                            t(locale, TextKey::SaveAndApply)
-                        } else {
-                            t(locale, TextKey::AddMcpServer)
-                        })
-                        .small()
-                        .primary()
-                        .on_click(move |_, window, cx| {
-                            call(&add_actions.add_mcp_server, window, cx)
-                        }),
-                )
-                .children(editing_id.is_some().then(|| {
-                    Button::new("mcp-cancel-edit")
-                        .label(t(locale, TextKey::PromptCancel))
-                        .small()
-                        .ghost()
-                        .on_click(move |_, window, cx| {
-                            call(&reset_actions.reset_mcp_form, window, cx)
-                        })
-                })),
-        );
-
     let raw_toggle_actions = actions.clone();
     let raw_save_actions = actions.clone();
     let import_actions = actions.clone();
@@ -3129,7 +3366,6 @@ fn render_mcp_tab(
         .w_full()
         .child(toolbar)
         .child(server_list)
-        .children((editor_open || editing_id.is_some()).then_some(add_card))
         .child(raw_section)
 }
 
@@ -6068,20 +6304,28 @@ fn render_conversation(
                         thinking,
                         tokens,
                     ),
-                    &[TextKey::ShowThinkingLabel],
+                    if show_thinking {
+                        &[TextKey::ShowThinkingLabel]
+                    } else {
+                        // A search hit for the hidden child should reveal the setting
+                        // that makes it available, without turning it on automatically.
+                        &[
+                            TextKey::ShowThinkingLabel,
+                            TextKey::SettingsAutoCollapseThinking,
+                        ]
+                    },
                     tokens,
                 ))
-                .child(nested_preference_row(
-                    locale,
-                    TextKey::SettingsAutoCollapseThinking,
-                    (
-                        settings.auto_collapse_thinking.unwrap_or(true),
-                        !show_thinking,
-                    ),
-                    Preference::AutoCollapseThinking,
-                    actions,
-                    tokens,
-                ))
+                .children(show_thinking.then(|| {
+                    nested_preference_row(
+                        locale,
+                        TextKey::SettingsAutoCollapseThinking,
+                        (settings.auto_collapse_thinking.unwrap_or(true), false),
+                        Preference::AutoCollapseThinking,
+                        actions,
+                        tokens,
+                    )
+                }))
                 .child(conversation_choice_row(
                     locale,
                     (
@@ -7096,6 +7340,16 @@ pub(crate) fn field(
     input: &Entity<InputState>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    field_interactive(key, label, input, true, tokens)
+}
+
+pub(super) fn field_interactive(
+    key: &'static str,
+    label: &'static str,
+    input: &Entity<InputState>,
+    enabled: bool,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
@@ -7108,7 +7362,7 @@ pub(crate) fn field(
                 .text_size(px(TEXT_SMALL_PX))
                 .text_color(tokens.text_secondary),
         )
-        .child(Input::new(input))
+        .child(Input::new(input).disabled(!enabled))
 }
 
 #[cfg(test)]

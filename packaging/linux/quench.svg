@@ -1,5 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="#262624" stroke="#3D3D3A" stroke-width="4"/>
-  <path d="M64 26 L73 55 L102 64 L73 73 L64 102 L55 73 L26 64 L55 55 Z" fill="#D97757"/>
-  <circle cx="64" cy="64" r="7" fill="#ECEBE4"/>
+  <defs>
+    <linearGradient id="tile" x2="100%" y2="100%" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#214DD8"/>
+      <stop offset="1" stop-color="#0A123E"/>
+    </linearGradient>
+    <linearGradient id="tail" x2="100%" y2="100%" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#FBF8ED"/>
+      <stop offset="0.85" stop-color="#21E7D5"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="5" width="118" height="118" rx="26" fill="url(#tile)"/>
+  <circle cx="61" cy="60" r="32" fill="none" stroke="#FBF8ED" stroke-width="16"/>
+  <line x1="66" y1="74" x2="96" y2="102" stroke="url(#tail)" stroke-width="16" stroke-linecap="round"/>
 </svg>
