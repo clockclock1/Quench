@@ -5,6 +5,20 @@
 //! `한국어`, `Deutsch`, `Español`, `Français`, `Português (Brasil)`), defaulting to
 //! [`LanguageSetting::Auto`] resolved from the host OS.
 
+/// Text shared by model capabilities, composer and global defaults.
+pub(crate) const fn thinking_level_key(level: quench_core::ThinkingLevel) -> TextKey {
+    use quench_core::ThinkingLevel::*;
+    match level {
+        Off => TextKey::ThinkingOff,
+        Minimal => TextKey::ThinkingMinimal,
+        Low => TextKey::ThinkingLow,
+        Medium => TextKey::ThinkingMedium,
+        High => TextKey::ThinkingHigh,
+        XHigh => TextKey::ThinkingXHigh,
+        Max => TextKey::ThinkingMax,
+    }
+}
+
 /// Supported desktop UI languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Locale {
@@ -189,6 +203,11 @@ fn windows_user_locale_name() -> Option<String> {
 pub enum TextKey {
     // Welcome & empty states
     WelcomeTitle,
+    WelcomeStartDraft,
+    WelcomeInsertDraft,
+    WelcomeDraftInProgress,
+    WelcomeConfigureModel,
+    WelcomeConfigureHelp,
     ChipExplain,
     ChipTests,
     ChipGitDiff,
@@ -213,8 +232,9 @@ pub enum TextKey {
     Pinned,
     Recents,
     NoConversationsYet,
-    FilterChatsPlaceholder,
-    NoMatchingChats,
+    FilterProjectsPlaceholder,
+    NoMatchingProjects,
+    NoProjectsInSidebar,
     Settings,
     RenameChatTip,
     DeleteChatTip,
@@ -403,6 +423,9 @@ pub enum TextKey {
 
     // Settings
     WelcomeConfigureProvider,
+    ProviderSetupDetails,
+    ProviderSetupSave,
+    ProviderSetupHelp,
     TabProviders,
     TabAppearance,
     TabEditor,
@@ -429,6 +452,9 @@ pub enum TextKey {
     PiLightName,
     WarmDarkName,
     WarmLightName,
+    PureBlackName,
+    PureWhiteName,
+    LoadingConversation,
     MoreActionsTip,
     TurnChangesTitle,
     EditTurn,
@@ -441,9 +467,12 @@ pub enum TextKey {
     ComposerReasoningUnavailable,
     ThinkingLabel,
     ThinkingOff,
+    ThinkingMinimal,
     ThinkingLow,
     ThinkingMedium,
     ThinkingHigh,
+    ThinkingXHigh,
+    ThinkingMax,
     ThinkingActive,
     ThinkingDoneLabel,
     ShowThinkingLabel,
@@ -806,6 +835,11 @@ pub enum TextKey {
 /// Every [`TextKey`] variant, so exhaustive coverage can be asserted in tests.
 pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::WelcomeTitle,
+    TextKey::WelcomeStartDraft,
+    TextKey::WelcomeInsertDraft,
+    TextKey::WelcomeDraftInProgress,
+    TextKey::WelcomeConfigureModel,
+    TextKey::WelcomeConfigureHelp,
     TextKey::ChipExplain,
     TextKey::ChipTests,
     TextKey::ChipGitDiff,
@@ -825,8 +859,9 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::Pinned,
     TextKey::Recents,
     TextKey::NoConversationsYet,
-    TextKey::FilterChatsPlaceholder,
-    TextKey::NoMatchingChats,
+    TextKey::FilterProjectsPlaceholder,
+    TextKey::NoMatchingProjects,
+    TextKey::NoProjectsInSidebar,
     TextKey::Settings,
     TextKey::RenameChatTip,
     TextKey::DeleteChatTip,
@@ -977,6 +1012,9 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::CmdToggleTheme,
     TextKey::CmdOpenSettings,
     TextKey::WelcomeConfigureProvider,
+    TextKey::ProviderSetupDetails,
+    TextKey::ProviderSetupSave,
+    TextKey::ProviderSetupHelp,
     TextKey::TabProviders,
     TextKey::TabAppearance,
     TextKey::TabEditor,
@@ -1003,6 +1041,9 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::PiLightName,
     TextKey::WarmDarkName,
     TextKey::WarmLightName,
+    TextKey::PureBlackName,
+    TextKey::PureWhiteName,
+    TextKey::LoadingConversation,
     TextKey::MoreActionsTip,
     TextKey::TurnChangesTitle,
     TextKey::EditTurn,
@@ -1015,9 +1056,12 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::ComposerReasoningUnavailable,
     TextKey::ThinkingLabel,
     TextKey::ThinkingOff,
+    TextKey::ThinkingMinimal,
     TextKey::ThinkingLow,
     TextKey::ThinkingMedium,
     TextKey::ThinkingHigh,
+    TextKey::ThinkingXHigh,
+    TextKey::ThinkingMax,
     TextKey::ThinkingActive,
     TextKey::ThinkingDoneLabel,
     TextKey::ShowThinkingLabel,
@@ -1373,14 +1417,75 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
     match key {
         TextKey::WelcomeTitle => match locale {
             Locale::En => "What would you like to work on?",
-            Locale::ZhCn => "今天想一起完成什么开发任务？",
-            Locale::ZhTw => "今天想一起完成什麼開發任務？",
+            Locale::ZhCn => "今天想做点什么？",
+            Locale::ZhTw => "今天想做點什麼？",
             Locale::Ja => "今日は何に取り組みますか？",
             Locale::Ko => "오늘 어떤 작업을 도와드릴까요?",
             Locale::De => "Woran möchtest du arbeiten?",
             Locale::Es => "¿En qué quieres trabajar?",
             Locale::Fr => "Sur quoi voulez-vous travailler ?",
             Locale::PtBr => "No que você quer trabalhar?",
+        },
+        TextKey::WelcomeStartDraft => match locale {
+            Locale::En => "Start with an example, or write your own.",
+            Locale::ZhCn => "从一个示例开始，或写下你想做的事。",
+            Locale::ZhTw => "從一個範例開始，或寫下你想做的事。",
+            Locale::Ja => "例から始めるか、やりたいことを書いてください。",
+            Locale::Ko => "예시로 시작하거나 원하는 작업을 적어 보세요.",
+            Locale::De => "Wähle ein Beispiel oder schreibe eine eigene Anfrage.",
+            Locale::Es => "Empieza con un ejemplo o escribe tu propia solicitud.",
+            Locale::Fr => "Pars d’un exemple ou rédige ta propre demande.",
+            Locale::PtBr => "Comece com um exemplo ou escreva seu próprio pedido.",
+        },
+        TextKey::WelcomeInsertDraft => match locale {
+            Locale::En => "Insert as a draft without sending",
+            Locale::ZhCn => "填入输入框，不会发送",
+            Locale::ZhTw => "填入輸入框，不會傳送",
+            Locale::Ja => "送信せずに下書きへ入力",
+            Locale::Ko => "전송하지 않고 초안에 넣기",
+            Locale::De => "Als Entwurf einfügen, ohne zu senden",
+            Locale::Es => "Insertar como borrador sin enviar",
+            Locale::Fr => "Insérer dans le brouillon sans envoyer",
+            Locale::PtBr => "Inserir no rascunho sem enviar",
+        },
+        TextKey::WelcomeDraftInProgress => match locale {
+            Locale::En => "You already have a draft",
+            Locale::ZhCn => "输入框里已有草稿",
+            Locale::ZhTw => "輸入框裡已有草稿",
+            Locale::Ja => "入力中の下書きがあります",
+            Locale::Ko => "작성 중인 초안이 있습니다",
+            Locale::De => "Es gibt bereits einen Entwurf",
+            Locale::Es => "Ya tienes un borrador",
+            Locale::Fr => "Tu as déjà un brouillon",
+            Locale::PtBr => "Você já tem um rascunho",
+        },
+        TextKey::WelcomeConfigureModel => match locale {
+            Locale::En => "Set up a model",
+            Locale::ZhCn => "配置模型",
+            Locale::ZhTw => "設定模型",
+            Locale::Ja => "モデルを設定",
+            Locale::Ko => "모델 설정",
+            Locale::De => "Modell einrichten",
+            Locale::Es => "Configurar un modelo",
+            Locale::Fr => "Configurer un modèle",
+            Locale::PtBr => "Configurar um modelo",
+        },
+        TextKey::WelcomeConfigureHelp => match locale {
+            Locale::En => "You can write a draft now. Set up a model before sending.",
+            Locale::ZhCn => "现在可以写草稿，配置模型后再发送。",
+            Locale::ZhTw => "現在可以寫草稿，設定模型後再傳送。",
+            Locale::Ja => "下書きは今すぐ作成できます。送信にはモデルの設定が必要です。",
+            Locale::Ko => "지금 초안을 작성할 수 있어요. 보내려면 모델을 설정하세요.",
+            Locale::De => {
+                "Du kannst jetzt einen Entwurf schreiben. Richte vor dem Senden ein Modell ein."
+            }
+            Locale::Es => "Ya puedes escribir un borrador. Configura un modelo antes de enviarlo.",
+            Locale::Fr => {
+                "Tu peux déjà rédiger un brouillon. Configure un modèle avant de l’envoyer."
+            }
+            Locale::PtBr => {
+                "Você já pode escrever um rascunho. Configure um modelo antes de enviar."
+            }
         },
         TextKey::ChipExplain => match locale {
             Locale::En => "Explain this codebase",
@@ -1591,27 +1696,38 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Aucune conversation pour l'instant",
             Locale::PtBr => "Nenhuma conversa ainda",
         },
-        TextKey::FilterChatsPlaceholder => match locale {
-            Locale::En => "Filter chats...",
-            Locale::ZhCn => "筛选会话…",
-            Locale::ZhTw => "篩選對話…",
-            Locale::Ja => "チャットを絞り込む…",
-            Locale::Ko => "대화 필터…",
-            Locale::De => "Chats filtern…",
-            Locale::Es => "Filtrar chats…",
-            Locale::Fr => "Filtrer les chats…",
-            Locale::PtBr => "Filtrar conversas…",
+        TextKey::FilterProjectsPlaceholder => match locale {
+            Locale::En => "Filter projects…",
+            Locale::ZhCn => "筛选项目…",
+            Locale::ZhTw => "篩選專案…",
+            Locale::Ja => "プロジェクトを絞り込む…",
+            Locale::Ko => "프로젝트 필터링…",
+            Locale::De => "Projekte filtern…",
+            Locale::Es => "Filtrar proyectos…",
+            Locale::Fr => "Filtrer les projets…",
+            Locale::PtBr => "Filtrar projetos…",
         },
-        TextKey::NoMatchingChats => match locale {
-            Locale::En => "No matching chats",
-            Locale::ZhCn => "没有匹配的会话",
-            Locale::ZhTw => "沒有符合的對話",
-            Locale::Ja => "一致するチャットがありません",
-            Locale::Ko => "일치하는 대화가 없습니다",
-            Locale::De => "Keine passenden Chats",
-            Locale::Es => "No hay chats coincidentes",
-            Locale::Fr => "Aucun chat correspondant",
-            Locale::PtBr => "Nenhuma conversa encontrada",
+        TextKey::NoMatchingProjects => match locale {
+            Locale::En => "No matching projects",
+            Locale::ZhCn => "没有匹配的项目",
+            Locale::ZhTw => "沒有符合的專案",
+            Locale::Ja => "該当するプロジェクトはありません",
+            Locale::Ko => "일치하는 프로젝트가 없습니다",
+            Locale::De => "Keine passenden Projekte",
+            Locale::Es => "No hay proyectos coincidentes",
+            Locale::Fr => "Aucun projet correspondant",
+            Locale::PtBr => "Nenhum projeto correspondente",
+        },
+        TextKey::NoProjectsInSidebar => match locale {
+            Locale::En => "No projects yet",
+            Locale::ZhCn => "暂无项目",
+            Locale::ZhTw => "尚無專案",
+            Locale::Ja => "プロジェクトはまだありません",
+            Locale::Ko => "아직 프로젝트가 없습니다",
+            Locale::De => "Noch keine Projekte",
+            Locale::Es => "Aún no hay proyectos",
+            Locale::Fr => "Aucun projet pour le moment",
+            Locale::PtBr => "Ainda não há projetos",
         },
         TextKey::Settings => match locale {
             Locale::En => "Settings",
@@ -3344,6 +3460,53 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Bienvenue dans Quench — configurez un fournisseur",
             Locale::PtBr => "Bem-vindo ao Quench — configure um provedor",
         },
+        TextKey::ProviderSetupDetails => match locale {
+            Locale::En => "Connection details",
+            Locale::ZhCn => "连接信息",
+            Locale::ZhTw => "連線資訊",
+            Locale::Ja => "接続情報",
+            Locale::Ko => "연결 정보",
+            Locale::De => "Verbindungsdaten",
+            Locale::Es => "Datos de conexión",
+            Locale::Fr => "Informations de connexion",
+            Locale::PtBr => "Dados da conexão",
+        },
+        TextKey::ProviderSetupSave => match locale {
+            Locale::En => "Save and use model",
+            Locale::ZhCn => "保存并使用模型",
+            Locale::ZhTw => "儲存並使用模型",
+            Locale::Ja => "保存してモデルを使う",
+            Locale::Ko => "저장하고 모델 사용",
+            Locale::De => "Speichern und Modell verwenden",
+            Locale::Es => "Guardar y usar el modelo",
+            Locale::Fr => "Enregistrer et utiliser le modèle",
+            Locale::PtBr => "Salvar e usar o modelo",
+        },
+        TextKey::ProviderSetupHelp => match locale {
+            Locale::En => {
+                "Testing uses these fields without saving them. Local endpoints may not need an API key."
+            }
+            Locale::ZhCn => "测试连接不会保存设置。本地接口不一定需要 API 密钥。",
+            Locale::ZhTw => "測試連線不會儲存設定。本機端點不一定需要 API 金鑰。",
+            Locale::Ja => {
+                "接続テストでは設定を保存しません。ローカルでは API キーが不要な場合があります。"
+            }
+            Locale::Ko => {
+                "연결 테스트는 설정을 저장하지 않습니다. 로컬은 API 키가 필요 없을 수 있습니다."
+            }
+            Locale::De => {
+                "Der Test speichert nichts. Lokale Endpunkte brauchen eventuell keinen API-Schlüssel."
+            }
+            Locale::Es => {
+                "La prueba no guarda los cambios. Las conexiones locales pueden no requerir clave API."
+            }
+            Locale::Fr => {
+                "Le test ne sauvegarde rien. Une connexion locale peut ne pas demander de clé API."
+            }
+            Locale::PtBr => {
+                "O teste não salva alterações. Conexões locais podem não precisar de chave de API."
+            }
+        },
         TextKey::TabProviders => match locale {
             Locale::En => "Providers",
             Locale::ZhCn => "模型接口",
@@ -3607,6 +3770,39 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Warm Light",
             Locale::Fr => "Warm Light",
             Locale::PtBr => "Warm Light",
+        },
+        TextKey::PureBlackName => match locale {
+            Locale::En => "Pure Black",
+            Locale::ZhCn => "纯黑",
+            Locale::ZhTw => "純黑",
+            Locale::Ja => "ピュアブラック",
+            Locale::Ko => "퓨어 블랙",
+            Locale::De => "Reines Schwarz",
+            Locale::Es => "Negro puro",
+            Locale::Fr => "Noir pur",
+            Locale::PtBr => "Preto puro",
+        },
+        TextKey::LoadingConversation => match locale {
+            Locale::En => "Loading conversation…",
+            Locale::ZhCn => "正在载入会话…",
+            Locale::ZhTw => "正在載入對話…",
+            Locale::Ja => "会話を読み込み中…",
+            Locale::Ko => "대화 불러오는 중…",
+            Locale::De => "Unterhaltung wird geladen…",
+            Locale::Es => "Cargando conversación…",
+            Locale::Fr => "Chargement de la conversation…",
+            Locale::PtBr => "Carregando conversa…",
+        },
+        TextKey::PureWhiteName => match locale {
+            Locale::En => "Pure White",
+            Locale::ZhCn => "纯白",
+            Locale::ZhTw => "純白",
+            Locale::Ja => "ピュアホワイト",
+            Locale::Ko => "퓨어 화이트",
+            Locale::De => "Reines Weiß",
+            Locale::Es => "Blanco puro",
+            Locale::Fr => "Blanc pur",
+            Locale::PtBr => "Branco puro",
         },
         TextKey::ActiveBadge => match locale {
             Locale::En => "Active",
@@ -4405,26 +4601,26 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Remover mesmo assim",
         },
         TextKey::PiDarkName => match locale {
-            Locale::En => "PI Dark",
-            Locale::ZhCn => "PI 深黑",
-            Locale::ZhTw => "PI 深黑",
-            Locale::Ja => "PI ダーク",
-            Locale::Ko => "PI 다크",
-            Locale::De => "PI Dunkel",
-            Locale::Es => "PI Oscuro",
-            Locale::Fr => "PI Sombre",
-            Locale::PtBr => "PI Escuro",
+            Locale::En => "Quench Dark",
+            Locale::ZhCn => "Quench 深色",
+            Locale::ZhTw => "Quench 深色",
+            Locale::Ja => "Quench ダーク",
+            Locale::Ko => "Quench 다크",
+            Locale::De => "Quench Dunkel",
+            Locale::Es => "Quench Oscuro",
+            Locale::Fr => "Quench Sombre",
+            Locale::PtBr => "Quench Escuro",
         },
         TextKey::PiLightName => match locale {
-            Locale::En => "PI Light",
-            Locale::ZhCn => "PI 浅白",
-            Locale::ZhTw => "PI 淺白",
-            Locale::Ja => "PI ライト",
-            Locale::Ko => "PI 라이트",
-            Locale::De => "PI Hell",
-            Locale::Es => "PI Claro",
-            Locale::Fr => "PI Clair",
-            Locale::PtBr => "PI Claro",
+            Locale::En => "Quench Light",
+            Locale::ZhCn => "Quench 浅色",
+            Locale::ZhTw => "Quench 淺色",
+            Locale::Ja => "Quench ライト",
+            Locale::Ko => "Quench 라이트",
+            Locale::De => "Quench Hell",
+            Locale::Es => "Quench Claro",
+            Locale::Fr => "Quench Clair",
+            Locale::PtBr => "Quench Claro",
         },
         TextKey::MoreActionsTip => match locale {
             Locale::En => "More actions",
@@ -4598,6 +4794,39 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Alto",
             Locale::Fr => "Élevé",
             Locale::PtBr => "Alto",
+        },
+        TextKey::ThinkingMinimal => match locale {
+            Locale::En => "Minimal",
+            Locale::ZhCn => "极低",
+            Locale::ZhTw => "極低",
+            Locale::Ja => "最小",
+            Locale::Ko => "최소",
+            Locale::De => "Minimal",
+            Locale::Es => "Mínimo",
+            Locale::Fr => "Minimal",
+            Locale::PtBr => "Mínimo",
+        },
+        TextKey::ThinkingXHigh => match locale {
+            Locale::En => "Extra high",
+            Locale::ZhCn => "超高",
+            Locale::ZhTw => "超高",
+            Locale::Ja => "超高",
+            Locale::Ko => "매우 높음",
+            Locale::De => "Sehr hoch",
+            Locale::Es => "Muy alto",
+            Locale::Fr => "Très élevé",
+            Locale::PtBr => "Muito alto",
+        },
+        TextKey::ThinkingMax => match locale {
+            Locale::En => "Max",
+            Locale::ZhCn => "最高",
+            Locale::ZhTw => "最高",
+            Locale::Ja => "最大",
+            Locale::Ko => "최대",
+            Locale::De => "Maximal",
+            Locale::Es => "Máximo",
+            Locale::Fr => "Maximum",
+            Locale::PtBr => "Máximo",
         },
         TextKey::ThinkingActive => match locale {
             Locale::En => "Thinking...",
@@ -5970,9 +6199,9 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             _ => "User message size",
         },
         TextKey::SettingsSidebarRecentCount => match locale {
-            Locale::ZhCn => "每页最近会话数",
-            Locale::ZhTw => "每頁最近對話數",
-            _ => "Recent sessions per page",
+            Locale::ZhCn => "每个项目每页会话数",
+            Locale::ZhTw => "每個專案每頁會話數",
+            _ => "Sessions per project page",
         },
         TextKey::SettingsSidebarModules => match locale {
             Locale::ZhCn => "侧边栏模块",

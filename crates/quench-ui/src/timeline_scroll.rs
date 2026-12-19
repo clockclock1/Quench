@@ -1,0 +1,508 @@
+//! Timeline-specific virtual list. Large histories get provisional extent without
+//! having to render every message before a scrollbar can reach the middle.
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::{
+    AnyElement, App, Bounds, Context, DispatchPhase, Entity, FollowMode, InteractiveElement as _,
+    IntoElement as _, ListAlignment, ListOffset, ListState, MouseDownEvent, ParentElement as _,
+    Pixels, Point, Role, ScrollDelta, ScrollEvent, ScrollSource, Size,
+    StatefulInteractiveElement as _, Styled as _, Window,
+    base::{
+        ScrollBounce, ScrollbarHandle,
+        motion::{Transition, transition},
+    },
+    canvas,
+    component::{
+        ActiveTheme as _, Disableable as _, IconName, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        scroll::ScrollableElement as _,
+    },
+    div, list,
+    prelude::FluentBuilder as _,
+    px, rems,
+};
+
+const ESTIMATED_AT: usize = 512;
+const ROW_ESTIMATE: f32 = 105.;
+// A large speculative layout band tends to parse new Markdown ahead of every
+// flick. Keep a small look-ahead; the list still always measures visible rows.
+const OVERDRAW: f32 = 140.;
+
+pub(crate) struct MessageScrollerState {
+    list: ListState,
+    hint_width: Option<Pixels>,
+    hint_pending: Cell<bool>,
+    wheel: Rc<RefCell<WheelProgress>>,
+}
+
+impl MessageScrollerState {
+    pub(crate) fn new(count: usize, cx: &mut Context<Self>) -> Self {
+        let list = ListState::new(count, ListAlignment::Top, px(OVERDRAW));
+        list.set_follow_mode(FollowMode::Tail);
+        let weak = cx.weak_entity();
+        list.set_scroll_handler(move |_, _, cx| {
+            let state = weak.clone();
+            cx.defer(move |cx| {
+                let _ = state.update(cx, |_, cx| cx.notify());
+            });
+        });
+        Self {
+            list,
+            hint_width: None,
+            hint_pending: Cell::new(false),
+            wheel: Default::default(),
+        }
+    }
+
+    pub(crate) fn item_count(&self) -> usize {
+        self.list.item_count()
+    }
+
+    pub(crate) fn cancel_wheel(&self) {
+        self.wheel.borrow_mut().cancel();
+    }
+
+    pub(crate) fn reset(&mut self, count: usize, cx: &mut Context<Self>) {
+        // An outstanding frame belongs to the old viewport, even if its
+        // native callback has already been queued.
+        self.wheel.borrow_mut().cancel();
+        self.wheel = Default::default();
+        let width = self.list.viewport_bounds().size.width;
+        if count >= ESTIMATED_AT && width > px(0.) {
+            self.list.reset_with_uniform_height(count, px(ROW_ESTIMATE));
+            self.hint_width = Some(width);
+        } else {
+            self.list.reset(count);
+            self.hint_width = None;
+        }
+        self.list.set_follow_mode(FollowMode::Tail);
+        cx.notify();
+    }
+
+    /// The two transcript boundary wrappers (the former and current last
+    /// rows) may have changed padding. A live row can disappear without
+    /// invalidating the height tree or the reader's historical anchor.
+    pub(crate) fn update_tail(&mut self, count: usize, cx: &mut Context<Self>) {
+        let old = self.item_count();
+        if old != count {
+            let shared = old.min(count);
+            self.list.splice(shared..old, count - shared);
+            if shared > 0 && shared < count {
+                self.list.remeasure_items(shared - 1..shared);
+            }
+        }
+        if count > 0 {
+            self.list.remeasure_items(count - 1..count);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remeasure(&mut self, cx: &mut Context<Self>) {
+        self.list.remeasure();
+        cx.notify();
+    }
+
+    pub(crate) fn remeasure_items(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        if range.start <= range.end && range.end <= self.item_count() {
+            self.list.remeasure_items(range);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn logical_scroll_top(&self) -> ListOffset {
+        self.list.logical_scroll_top()
+    }
+
+    pub(crate) fn is_following_tail(&self) -> bool {
+        self.list.is_following_tail()
+    }
+
+    pub(crate) fn scroll_to_offset(&mut self, offset: ListOffset, cx: &mut Context<Self>) -> bool {
+        if offset.item_ix >= self.item_count() {
+            return false;
+        }
+        self.wheel.borrow_mut().cancel();
+        self.list.pause_following_tail();
+        self.list.scroll_to(offset);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn scroll_to_item(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        self.scroll_to_offset(
+            ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            },
+            cx,
+        )
+    }
+
+    fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
+        self.wheel.borrow_mut().cancel();
+        self.list.set_follow_mode(FollowMode::Tail);
+        self.list.scroll_to_end();
+        cx.notify();
+    }
+}
+
+/// Distribute coarse wheel notches over native frames without changing how
+/// trackpads, drag, or nested code/output panes receive input. A reversal
+/// drops any unpainted inertia in the old direction.
+#[derive(Default)]
+struct WheelProgress {
+    remaining: f32,
+    scheduled: bool,
+    armed: bool,
+    projected: Option<Point<Pixels>>,
+    last_frame: Option<Instant>,
+}
+
+impl WheelProgress {
+    fn cancel(&mut self) {
+        self.remaining = 0.;
+        self.last_frame = None;
+        self.armed = false;
+        self.projected = None;
+    }
+
+    fn queue(&mut self, delta: f32, limit: f32) {
+        if delta == 0. {
+            return;
+        }
+        if self.remaining * delta < 0. {
+            self.remaining = 0.;
+        }
+        self.remaining = (self.remaining + delta).clamp(-limit, limit);
+    }
+
+    fn start_packet(&mut self, delta: f32, limit: f32) -> f32 {
+        // Cold or reversed wheel input should move on the very next paint,
+        // not wait behind a separately scheduled animation callback.
+        let leading = if self.remaining * delta <= 0. {
+            delta * 0.22
+        } else {
+            0.0
+        };
+        self.queue(delta - leading, limit);
+        leading
+    }
+
+    fn take_step(&mut self, seconds: f32) -> f32 {
+        if self.remaining.abs() <= 0.8 {
+            return std::mem::take(&mut self.remaining);
+        }
+        let amount = self.remaining * (1. - (-seconds.clamp(0.004, 0.06) / 0.016).exp());
+        self.remaining -= amount;
+        amount
+    }
+}
+
+#[derive(Clone)]
+struct TranscriptWheel {
+    list: ListState,
+    motion: Rc<RefCell<WheelProgress>>,
+}
+
+impl ScrollbarHandle for TranscriptWheel {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.list.viewport_bounds()
+    }
+    fn content_size(&self) -> Size<Pixels> {
+        self.list.content_size()
+    }
+    fn offset(&self) -> Point<Pixels> {
+        self.motion
+            .borrow()
+            .projected
+            .unwrap_or_else(|| self.list.offset())
+    }
+    fn set_offset(&self, offset: Point<Pixels>) {
+        let mut motion = self.motion.borrow_mut();
+        if motion.armed {
+            let before = self.list.offset();
+            let delta = (offset.y - motion.projected.unwrap_or(before).y).as_f32();
+            let limit = self
+                .list
+                .viewport_bounds()
+                .size
+                .height
+                .as_f32()
+                .max(delta.abs());
+            let leading = motion.start_packet(delta, limit);
+            if leading != 0.0 {
+                self.list
+                    .set_offset(Point::new(before.x, before.y + px(leading)));
+            }
+            motion.projected = Some(offset);
+        } else {
+            self.list.set_offset(offset);
+        }
+    }
+}
+
+impl TranscriptWheel {
+    fn arm(frame: Rc<RefCell<WheelProgress>>) -> impl gpui_kit::IntoElement {
+        // Do not take a hitbox or consume input. The existing ScrollBounce
+        // ownership logic still decides whether a nested pane owns the wheel.
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let mouse = frame.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, _| {
+                    if phase == DispatchPhase::Capture && bounds.contains(&event.position) {
+                        mouse.borrow_mut().cancel();
+                    }
+                });
+                window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
+                        return;
+                    }
+                    let mut state = frame.borrow_mut();
+                    state.armed = !cx.reduce_motion()
+                        && event.source == ScrollSource::Pointer
+                        && matches!(event.delta, ScrollDelta::Lines(d) if d.x == 0. && d.y != 0.)
+                        && !event.modifiers.control
+                        && !event.modifiers.alt;
+                    if !state.armed {
+                        state.cancel();
+                        return;
+                    }
+                    state.projected = None;
+                    drop(state);
+                    let done = frame.clone();
+                    cx.defer(move |_| {
+                        let mut motion = done.borrow_mut();
+                        motion.armed = false;
+                        motion.projected = None;
+                    });
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn request_frame(&self, window: &mut Window, cx: &App) {
+        let mut motion = self.motion.borrow_mut();
+        if motion.scheduled || motion.remaining == 0. {
+            return;
+        }
+        motion.scheduled = true;
+        motion
+            .last_frame
+            .get_or_insert_with(|| cx.background_executor().now());
+        drop(motion);
+        let wheel = self.clone();
+        window.on_next_frame(move |window, cx| wheel.tick(window, cx));
+    }
+
+    fn tick(self, window: &mut Window, cx: &mut App) {
+        let mut motion = self.motion.borrow_mut();
+        motion.scheduled = false;
+        if self.list.is_scrollbar_dragging() || motion.remaining == 0. {
+            motion.cancel();
+            return;
+        }
+        let now = cx.background_executor().now();
+        let seconds = motion.last_frame.replace(now).map_or(0.01, |last| {
+            now.saturating_duration_since(last).as_secs_f32()
+        });
+        let delta = motion.take_step(seconds);
+        if motion.remaining == 0. {
+            motion.last_frame = None;
+        }
+        drop(motion);
+        let before = self.list.offset();
+        let max = self.list.max_offset_for_scrollbar().y;
+        let y = (before.y + px(delta)).clamp(-max, px(0.));
+        if y == before.y {
+            self.motion.borrow_mut().cancel();
+            return;
+        }
+        self.list.set_offset(Point::new(before.x, y));
+        window.refresh();
+        self.request_frame(window, cx);
+    }
+}
+
+pub(crate) fn render(
+    state: Entity<MessageScrollerState>,
+    scope: usize,
+    label: &'static str,
+    mut row: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl gpui_kit::IntoElement {
+    let state_ref = state.read(cx);
+    let count = state_ref.item_count();
+    let list_state = state_ref.list.clone();
+    // GPUI clears estimates when the viewport width first becomes known or
+    // changes. Seed using the last painted width, once it has settled, not
+    // repeatedly during a dock/window resize. The normal scrolling path
+    // never scans the whole height tree.
+    let width = list_state.viewport_bounds().size.width;
+    if count >= ESTIMATED_AT
+        && Some(width) != state_ref.hint_width
+        && !state_ref.hint_pending.replace(true)
+    {
+        let weak = state.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |state, cx| {
+                state.hint_pending.set(false);
+                let painted = state.list.viewport_bounds().size.width;
+                if painted > px(0.)
+                    && (width == px(0.) || width == painted)
+                    && Some(painted) != state.hint_width
+                    && state.item_count() >= ESTIMATED_AT
+                {
+                    let _ = state
+                        .list
+                        .clone()
+                        .with_uniform_item_height(px(ROW_ESTIMATE));
+                    state.hint_width = Some(painted);
+                    cx.notify();
+                } else if painted > px(0.) && width != painted && state.item_count() >= ESTIMATED_AT
+                {
+                    // Render once more even if this was the final resize frame.
+                    cx.notify();
+                }
+            });
+        });
+    }
+    let scrolled_up = list_state.max_offset_for_scrollbar().y > px(0.)
+        && !list_state.is_following_tail()
+        && !list_state.is_scrolled_to_end().unwrap_or(false);
+    let jump = transition(
+        (
+            gpui_kit::ElementId::from(("timeline", scope)),
+            "jump-visibility",
+        ),
+        if scrolled_up { 1. } else { 0. },
+        Transition::new(Duration::from_millis(200)),
+        window,
+        cx,
+    );
+    let list = list(list_state.clone(), move |index, window, cx| {
+        div()
+            .w_full()
+            .when(index == 0, |el| el.pt_2())
+            .when(index + 1 == count, |el| el.pb_2())
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .when(index + 1 < count, |el| el.pb_8())
+                    .child(row(index, window, cx)),
+            )
+            .into_any_element()
+    })
+    .size_full()
+    .min_h_0();
+    let weak = state.downgrade();
+    let mut viewport = div()
+        .id(("timeline-viewport", scope))
+        .relative()
+        .role(Role::Log)
+        .size_full()
+        .min_h_0()
+        .min_w_0();
+    if count >= ESTIMATED_AT {
+        let wheel = TranscriptWheel {
+            list: list_state.clone(),
+            motion: state.read(cx).wheel.clone(),
+        };
+        viewport = viewport
+            .child(TranscriptWheel::arm(wheel.motion.clone()))
+            .child(
+                ScrollBounce::new(("timeline-bounce", scope), &wheel, list).on_scroll(
+                    move |window, cx| {
+                        if wheel.motion.borrow().armed {
+                            wheel.request_frame(window, cx);
+                        }
+                        let _ = weak.update(cx, |_, cx| cx.notify());
+                    },
+                ),
+            );
+    } else {
+        viewport = viewport.child(
+            ScrollBounce::new(("timeline-bounce", scope), &list_state, list).on_scroll(
+                move |_, cx| {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                },
+            ),
+        );
+    }
+    let viewport = viewport.vertical_scrollbar(&list_state);
+    let tokens = cx.theme().semantic_tokens();
+    let radius = cx.theme().radius_full();
+    div()
+        .id(("timeline", scope))
+        .relative()
+        .size_full()
+        .min_h_0()
+        .overflow_hidden()
+        .child(viewport)
+        .when(jump > 0., |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(rems(0.5 + jump * 0.5))
+                    .flex()
+                    .justify_center()
+                    .opacity(jump)
+                    .child(
+                        Button::new(("timeline-jump-to-latest", scope))
+                            .secondary()
+                            .icon(IconName::ArrowDown)
+                            .xsmall()
+                            .label(label)
+                            .tooltip(label)
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(tokens.colors.border)
+                            .bg(tokens.colors.background)
+                            .text_color(tokens.colors.foreground)
+                            .disabled(!scrolled_up)
+                            .on_click(move |_, _, cx| {
+                                state.update(cx, |state, cx| state.scroll_to_end(cx))
+                            }),
+                    ),
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WheelProgress;
+    #[test]
+    fn wheel_reversal_discards_old_residual_and_settles_exactly() {
+        let mut motion = WheelProgress::default();
+        motion.queue(80., 400.);
+        let first = motion.take_step(0.01);
+        assert!(first > 0. && first < 80.);
+        motion.queue(-50., 400.);
+        let mut moved = 0.;
+        for _ in 0..30 {
+            let step = motion.take_step(0.01);
+            assert!(step <= 0.);
+            moved += step;
+        }
+        assert_eq!(motion.remaining, 0.);
+        assert!((moved + 50.).abs() < 0.001);
+        motion.queue(900., 400.);
+        assert_eq!(motion.remaining, 400.);
+        motion.cancel();
+        assert_eq!(motion.take_step(0.2), 0.);
+        assert!((motion.start_packet(50., 400.) - 11.).abs() < 0.001);
+        assert_eq!(motion.start_packet(20., 400.), 0.);
+        assert!((motion.start_packet(-50., 400.) + 11.).abs() < 0.001);
+        assert!((motion.remaining + 39.).abs() < 0.001);
+    }
+}

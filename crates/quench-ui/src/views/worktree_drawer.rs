@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -30,8 +31,8 @@ use quench_core::{
 use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
 use crate::state::{
-    FileTouchKind, PreviewState, TimelineItem, TouchedFile, WorkDrawerTab, WorktreeMergeFeedback,
-    build_folder_tree,
+    FileTouchKind, PreviewState, TimelineItem, TimelineItems, TouchedFile, WorkDrawerTab,
+    WorktreeMergeFeedback, build_folder_tree,
 };
 use crate::theme::{
     CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_MONO_PX, TEXT_SMALL_PX, TEXT_UI_PX,
@@ -312,7 +313,7 @@ pub fn render(
     workspace_tree_files: &[String],
     collapsed_tree_dirs: &HashSet<String>,
     worker_sessions: &[SessionMeta],
-    inspected_worker: Option<&(SessionMeta, Vec<TimelineItem>)>,
+    inspected_worker: Option<&(SessionMeta, TimelineItems)>,
     preview_path: Option<String>,
     preview: Option<PreviewState>,
     commit_message: Entity<InputState>,
@@ -431,7 +432,22 @@ pub fn render(
             (tab_in_titlebar && active_tab == WorkDrawerTab::Browser)
                 .then(|| div().flex_none().h(px(DRAWER_TAB_HEADER_HEIGHT))),
         )
-        .child(div().flex_1().min_h(px(0.0)).w_full().child(body))
+        .child({
+            let content = div().flex_1().min_h(px(0.0)).w_full().child(body);
+            if active_tab == WorkDrawerTab::Browser {
+                // The native HWND isn't painted by GPUI. Do not fade or mount a
+                // transition shield over the WebView2 chrome, host or input area.
+                content.into_any_element()
+            } else {
+                content
+                    .with_animation(
+                        ElementId::Name(format!("workspace-pane-in:{}", active_tab.label()).into()),
+                        crate::motion::enter(crate::motion::FAST_MS),
+                        |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                    )
+                    .into_any_element()
+            }
+        })
 }
 
 /// One actual pane, with a close that returns to the launcher, not a drawer toggle.
@@ -664,6 +680,33 @@ fn drawer_tab_button(
                 .whitespace_nowrap()
                 .text_size(px(TEXT_MICRO_PX))
                 .text_color(fg),
+        )
+}
+
+/// Only the genuine pending branch mounts this indicator; finished/error
+/// replacements stop its clock. The label and input geometry remain static.
+fn pending_row(id: &'static str, label: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex_none()
+                .w(px(12.0))
+                .h(px(12.0))
+                .child(Icons::clock(12.0, tokens.text_muted))
+                .with_animation(
+                    "clock",
+                    crate::motion::pulse().with_max_fps(24.0),
+                    |el, p| el.opacity(p),
+                ),
+        )
+        .child(
+            Label::new(label)
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
         )
 }
 
@@ -1211,13 +1254,11 @@ fn render_review_tab(
             }
             box_el = box_el.child(lines_col);
         } else {
-            box_el = box_el.child(
-                div().p(px(10.0)).child(
-                    Label::new(i18n::t(locale, TextKey::PreviewLoading))
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_muted),
-                ),
-            );
+            box_el = box_el.child(div().p(px(10.0)).child(pending_row(
+                "review-pending",
+                i18n::t(locale, TextKey::PreviewLoading),
+                tokens,
+            )));
         }
         box_el
     });
@@ -1695,6 +1736,11 @@ fn files_management_bar(
             } else {
                 tokens.status_error
             })
+            .with_animation(
+                "file-operation-status-in",
+                crate::motion::enter(crate::motion::FAST_MS),
+                |el, p| el.opacity(crate::motion::settle_opacity(p)),
+            )
     });
 
     div()
@@ -2323,13 +2369,21 @@ fn render_preview_pane(
         );
 
     let body: AnyElement = match preview {
-        None | Some(PreviewState::Loading) => div()
+        None => div()
             .p(px(12.0))
             .child(
                 Label::new(i18n::t(locale, TextKey::PreviewLoading))
                     .text_size(px(TEXT_SMALL_PX))
                     .text_color(tokens.text_muted),
             )
+            .into_any_element(),
+        Some(PreviewState::Loading) => div()
+            .p(px(12.0))
+            .child(pending_row(
+                "file-preview-pending",
+                i18n::t(locale, TextKey::PreviewLoading),
+                tokens,
+            ))
             .into_any_element(),
         Some(PreviewState::Failed(message)) => div()
             .p(px(12.0))
@@ -2490,7 +2544,7 @@ fn render_preview_pane(
 fn render_subagents_tab(
     locale: Locale,
     workers: &[SessionMeta],
-    inspected: Option<&(SessionMeta, Vec<TimelineItem>)>,
+    inspected: Option<&(SessionMeta, TimelineItems)>,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -2703,12 +2757,12 @@ fn render_worktree_tab(
                 );
             }
         }
-    } else {
-        files = files.child(
-            Label::new(i18n::t(locale, TextKey::LoadingDiff))
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_muted),
-        );
+    } else if view.diff_error.is_none() {
+        files = files.child(pending_row(
+            "worktree-diff-pending",
+            i18n::t(locale, TextKey::LoadingDiff),
+            tokens,
+        ));
     }
 
     let strategy_button_label = strategy_label(locale, &view.strategy);
@@ -2905,6 +2959,15 @@ fn render_worktree_tab(
                     Label::new(SharedString::from(message))
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(message_color),
+                )
+                .with_animation(
+                    if view.confirm_pending {
+                        "merge-confirm-in"
+                    } else {
+                        "merge-feedback-in"
+                    },
+                    crate::motion::enter(crate::motion::FAST_MS),
+                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
                 )
         }))
 }

@@ -16,13 +16,14 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, AppContext as _, Context, DismissEvent, Entity, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement, RenderOnce, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div, px, rgb,
+    App, AppContext as _, Context, DismissEvent, ElementId, Entity, FocusHandle, Focusable as _,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement, RenderOnce,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div,
+    px, rgb,
 };
 use quench_core::settings::SidebarModule;
 use quench_core::{
@@ -30,10 +31,11 @@ use quench_core::{
     DEFAULT_MAX_STEPS, DiscoveredExternalSession, MarketplaceCatalog, McpMarketEntry,
     ModeDefinition, ModeSource, ModelTuningConfig, PluginConsentScope, PluginMarketEntry,
     PluginSource, ProjectRecord, ProviderKind, ProviderProfile, ProviderTlsConfig, ReleaseAsset,
-    ReleaseInfo, RemoteProbeResult, S3SyncConfig, ScheduledTask, SkillMarketEntry, StorageStats,
-    ThinkingLevel, ToolPermission, TurnPermissionCeiling, WebSearchBackend, WebUiStatus,
+    ReleaseInfo, ScheduledTask, SkillMarketEntry, StorageStats, ThinkingLevel, ToolPermission,
+    TurnPermissionCeiling, WebSearchBackend, WebUiStatus,
 };
 
+use super::settings_controls::AnimatedSwitch;
 use crate::bridge::{PluginSummary, SkillSummary};
 
 use crate::i18n::{
@@ -92,12 +94,10 @@ pub struct ExtendedSettingsView<'a> {
     pub mcp_editor_http: bool,
     pub mcp_editor_saving: bool,
     pub mcp_test_status: &'a HashMap<String, Option<Result<usize, String>>>,
-    pub sync_feedback: Option<&'a (bool, String)>,
     pub scheduled_tasks: &'a [ScheduledTask],
     pub scheduled_runs: &'a [quench_core::ScheduledRunRecord],
     pub webui_status: Option<&'a WebUiStatus>,
     pub webui_error: Option<&'a str>,
-    pub remote_probes: &'a HashMap<String, RemoteProbeResult>,
     pub latest_release: Option<&'a ReleaseInfo>,
     pub update_check_error: Option<&'a str>,
     pub checking_updates: bool,
@@ -120,7 +120,6 @@ pub struct ExtendedSettingsView<'a> {
     pub discovered_external_sessions: &'a [DiscoveredExternalSession],
     pub external_scan_done: bool,
     pub export_feedback: Option<&'a (bool, String)>,
-    pub s3_feedback: Option<&'a (bool, String)>,
     pub relocate_feedback: Option<&'a (bool, String)>,
     pub relocate_destination: Option<&'a std::path::Path>,
     pub update_download_feedback: Option<&'a (bool, String)>,
@@ -135,6 +134,7 @@ struct AppearancePicker {
 #[derive(Default)]
 struct AppearancePickerState {
     open: bool,
+    epoch: usize,
     menu: Option<WeakEntity<PopupMenu>>,
 }
 
@@ -144,14 +144,11 @@ impl AppearancePicker {
         trigger: Button,
         build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
     ) -> impl IntoElement {
-        let build_state = self.state.clone();
-        let open_state = self.state.clone();
-        trigger
-            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, window, cx| {
-                build_state.borrow_mut().menu = Some(cx.weak_entity());
-                build(menu, window, cx)
-            })
-            .on_open_change(move |open, _, _| open_state.borrow_mut().open = *open)
+        AnimatedSettingsPicker {
+            trigger,
+            state: self.state.clone(),
+            build: Rc::new(build),
+        }
     }
 
     fn dismiss(&self, cx: &mut App) -> bool {
@@ -172,6 +169,92 @@ impl AppearancePicker {
     }
 }
 
+type PickerBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
+/// Uses the native PopupMenu (keyboard selection, accessibility, and dismiss events) inside
+/// a GPUI Popover. Only the anchored visual entrance is customized.
+#[derive(IntoElement)]
+struct AnimatedSettingsPicker {
+    trigger: Button,
+    state: Rc<RefCell<AppearancePickerState>>,
+    build: PickerBuilder,
+}
+
+impl RenderOnce for AnimatedSettingsPicker {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let trigger_id = self
+            .trigger
+            .interactivity()
+            .element_id
+            .clone()
+            .unwrap_or(0.into());
+        let menu_slot = window.use_keyed_state(
+            ElementId::NamedChild(trigger_id.clone().into(), "settings-picker-menu".into()),
+            cx,
+            |_, _| None::<Entity<PopupMenu>>,
+        );
+        let close_slot = menu_slot.clone();
+        let open_state = self.state.clone();
+        let focus_state = self.state;
+        let builder = self.build;
+
+        Popover::new(ElementId::NamedChild(
+            trigger_id.into(),
+            "settings-picker".into(),
+        ))
+        .appearance(false)
+        .overlay_closable(false)
+        .anchor(gpui_kit::Anchor::TopRight)
+        .trigger(self.trigger)
+        .on_open_change(move |open, _, cx| {
+            let mut state = open_state.borrow_mut();
+            state.open = *open;
+            if *open {
+                state.epoch = state.epoch.wrapping_add(1);
+            } else {
+                state.menu = None;
+                close_slot.update(cx, |menu, _| *menu = None);
+            }
+        })
+        .content(move |_, window, cx| {
+            let existing = menu_slot.read(cx).clone();
+            let menu = existing.unwrap_or_else(|| {
+                let builder = builder.clone();
+                let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+                    builder(menu, window, cx)
+                });
+                menu_slot.update(cx, |slot, _| *slot = Some(menu.clone()));
+                focus_state.borrow_mut().menu = Some(menu.downgrade());
+                let popover = cx.entity().downgrade();
+                window
+                    .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
+                        if let Some(popover) = popover.upgrade() {
+                            popover.update(cx, |state, cx| state.dismiss(window, cx));
+                        }
+                    })
+                    .detach();
+                // Defer once: prepaint must not report two focused accessibility nodes.
+                let menu_focus = menu.focus_handle(cx);
+                let popover = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    if popover
+                        .upgrade()
+                        .is_some_and(|entity| entity.read(cx).is_open())
+                    {
+                        menu_focus.focus(window, cx);
+                    }
+                });
+                menu
+            });
+            div().relative().child(menu).with_animation(
+                ("settings-picker-open", focus_state.borrow().epoch),
+                crate::motion::enter(crate::motion::FAST_MS),
+                |surface, p| surface.top(px(-4. * (1. - p))).opacity(0.8 + 0.2 * p),
+            )
+        })
+    }
+}
+
 #[derive(Default)]
 struct AppearancePickers {
     theme: AppearancePicker,
@@ -182,6 +265,141 @@ struct AppearancePickers {
     code_font_family: AppearancePicker,
     voice_provider: AppearancePicker,
     sidebar_count: AppearancePicker,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ModelAdvancedChange {
+    ToggleThinking(ThinkingLevel),
+    DefaultThinking(Option<ThinkingLevel>),
+    Vision(Option<bool>),
+    ReasoningEffort(Option<bool>),
+    ContextWindow(Option<u32>),
+    MaxOutput(Option<u32>),
+}
+
+type ModelAdvancedHandler = Rc<dyn Fn(String, ModelAdvancedChange, &mut Window, &mut App)>;
+
+pub(crate) struct ProviderModelFields {
+    alias: Entity<InputState>,
+    context: Entity<InputState>,
+    output: Entity<InputState>,
+    pub(crate) subscriptions: Vec<Subscription>,
+}
+
+fn model_advanced_limit(value: &str, min: u32) -> Result<Option<u32>, ()> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    value
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (min..=16_000_000).contains(n))
+        .map(Some)
+        .ok_or(())
+}
+
+impl ProviderModelFields {
+    pub(crate) fn new(
+        locale: Locale,
+        config: &quench_core::ProviderModelOverride,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let make = |placeholder: SharedString, value: String, window: &mut Window, cx: &mut App| {
+            let field = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            field.update(cx, |input, cx| input.set_value(value, window, cx));
+            field
+        };
+        let automatic = || SharedString::from(model_copy(locale, "Auto", "自动", "自動"));
+        Self {
+            alias: make(
+                model_copy(locale, "Model alias", "模型别名", "模型別名").into(),
+                config.alias.clone().unwrap_or_default(),
+                window,
+                cx,
+            ),
+            context: make(
+                automatic(),
+                config
+                    .context_window_tokens
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            ),
+            output: make(
+                automatic(),
+                config
+                    .max_output_tokens
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            ),
+            subscriptions: Vec::new(),
+        }
+    }
+
+    pub(crate) fn inputs(&self) -> [Entity<InputState>; 3] {
+        [
+            self.alias.clone(),
+            self.context.clone(),
+            self.output.clone(),
+        ]
+    }
+
+    pub(crate) fn read_into(
+        &self,
+        draft: &mut quench_core::ProviderModelOverride,
+        cx: &App,
+    ) -> Result<(), ()> {
+        let alias = read(&self.alias, cx);
+        let alias = alias.trim();
+        if alias.chars().count() > 100 || alias.chars().any(char::is_control) {
+            return Err(());
+        }
+        draft.alias = (!alias.is_empty()).then(|| alias.to_owned());
+        draft.context_window_tokens = model_advanced_limit(&read(&self.context, cx), 1024)?;
+        draft.max_output_tokens = model_advanced_limit(&read(&self.output, cx), 1)?;
+        if matches!((draft.context_window_tokens, draft.max_output_tokens), (Some(context), Some(output)) if output > context)
+        {
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn service_permits_thinking_level(
+    live: Option<&quench_core::ProviderModelMetadata>,
+    level: ThinkingLevel,
+) -> bool {
+    level == ThinkingLevel::Off
+        || !live.is_some_and(|metadata| {
+            metadata.supports_reasoning == Some(false)
+                || metadata
+                    .reasoning_levels
+                    .as_ref()
+                    .is_some_and(|levels| !levels.contains(&level))
+        })
+}
+
+pub(crate) fn provider_model_draft_thinking(
+    manual: Option<&quench_core::ProviderModelOverride>,
+    published: Option<&quench_core::ProviderModelMetadata>,
+) -> Vec<ThinkingLevel> {
+    if let Some(levels) = manual.and_then(|m| m.reasoning_levels.as_ref()) {
+        return levels.clone();
+    }
+    if let Some(published) = published {
+        if published.supports_reasoning == Some(false) {
+            return vec![];
+        }
+        if let Some(levels) = &published.reasoning_levels {
+            return levels.clone();
+        }
+    }
+    vec![]
 }
 
 /// Input entities bound by the Settings modal.
@@ -199,6 +417,33 @@ pub struct SettingsInputs {
     pub model: Entity<InputState>,
     /// API key (created masked with `.mask_toggle()`).
     pub api_key: Entity<InputState>,
+    /// Provider protocol, identity and model enrollment are local until Save.
+    pub(crate) provider_kind_draft: Option<ProviderKind>,
+    pub(crate) provider_preset_draft: Option<ProviderProfile>,
+    pub(crate) provider_model_draft: Vec<String>,
+    pub(crate) provider_discovered_models: Vec<String>,
+    pub(crate) provider_editor_default_model: String,
+    pub(crate) provider_discovered_metadata: BTreeMap<String, quench_core::ProviderModelMetadata>,
+    pub(crate) provider_enrolled_metadata: BTreeMap<String, quench_core::ProviderModelMetadata>,
+    // Exact draft route for the offline lookup, never a persisted endpoint fact.
+    pub(crate) provider_catalog_base: String,
+    pub(crate) provider_initial_models: BTreeSet<String>,
+    pub(crate) provider_touched_thinking_defaults: BTreeSet<String>,
+    pub(crate) provider_model_overrides: BTreeMap<String, quench_core::ProviderModelOverride>,
+    pub(crate) provider_model_fields: BTreeMap<String, ProviderModelFields>,
+    pub(crate) provider_expanded_model: Option<String>,
+    pub(crate) provider_default_picker_open: bool,
+    pub(crate) provider_connection_open: bool,
+    pub(crate) provider_manual_entry_open: bool,
+    pub(crate) provider_model_filter: String,
+    pub(crate) provider_model_search: Entity<InputState>,
+    pub(crate) provider_chosen_search: Entity<InputState>,
+    pub(crate) provider_chosen_query: String,
+    pub(crate) provider_preset_search: Entity<InputState>,
+    pub(crate) provider_preset_query: String,
+    pub(crate) provider_catalog_scroll: gpui_kit::ScrollHandle,
+    pub(crate) provider_configured_scroll: gpui_kit::ScrollHandle,
+    pub(crate) provider_manual_model: Entity<InputState>,
     /// Tool-loop step ceiling.
     pub max_steps: Entity<InputState>,
     /// Context window in tokens.
@@ -253,10 +498,6 @@ pub struct SettingsInputs {
     pub proxy_url: Entity<InputState>,
     /// Network tab: `NO_PROXY` bypass host list.
     pub proxy_no_proxy: Entity<InputState>,
-    /// Network & Sync tab: encrypted sync vault path.
-    pub sync_path: Entity<InputState>,
-    /// Network & Sync tab: encryption passphrase (masked).
-    pub sync_passphrase: Entity<InputState>,
     /// Automation tab: scheduled task name.
     pub sched_name: Entity<InputState>,
     /// Automation tab: interval in minutes.
@@ -271,16 +512,6 @@ pub struct SettingsInputs {
     pub sched_permission: Entity<InputState>,
     /// Automation tab: LAN WebUI TCP port.
     pub webui_port: Entity<InputState>,
-    /// Automation tab: remote SSH host name.
-    pub remote_name: Entity<InputState>,
-    /// Automation tab: remote SSH host/IP.
-    pub remote_host: Entity<InputState>,
-    /// Automation tab: remote SSH username.
-    pub remote_user: Entity<InputState>,
-    /// Automation tab: remote SSH port.
-    pub remote_port: Entity<InputState>,
-    /// Optional absolute POSIX workspace root used by the saved SSH connection.
-    pub remote_workspace: Entity<InputState>,
     /// Command id of the shortcut currently being recorded, if any.
     pub recording_shortcut: Option<String>,
     /// Global settings search filter input.
@@ -328,20 +559,64 @@ pub struct SettingsInputs {
     pub catalog_query: [Entity<InputState>; 3],
     /// Projects tab: local destination folder for git clone.
     pub project_clone_dest: Entity<InputState>,
-    /// Network tab: S3/R2 endpoint URL.
-    pub s3_endpoint: Entity<InputState>,
-    /// Network tab: S3/R2 region.
-    pub s3_region: Entity<InputState>,
-    /// Network tab: S3/R2 bucket name.
-    pub s3_bucket: Entity<InputState>,
-    /// Network tab: S3/R2 object key.
-    pub s3_object_key: Entity<InputState>,
-    /// Network tab: S3/R2 access key id.
-    pub s3_access_key: Entity<InputState>,
-    /// Network tab: S3/R2 secret access key (masked).
-    pub s3_secret_key: Entity<InputState>,
     /// Network tab: destination directory for data relocation.
     pub relocate_dest: Entity<InputState>,
+}
+
+impl SettingsInputs {
+    pub(crate) fn new_model_default_thinking(
+        &self,
+        model: &str,
+        published: Option<&quench_core::ProviderModelMetadata>,
+    ) -> Option<ThinkingLevel> {
+        if self.provider_initial_models.contains(model)
+            || self.provider_touched_thinking_defaults.contains(model)
+        {
+            return None;
+        }
+        let published = published?;
+        // Only use a disclosed effort menu; a capability bit alone is not a tier.
+        let levels = published.reasoning_levels.as_ref()?;
+        if published.supports_reasoning == Some(false) {
+            return None;
+        }
+        let allowed = self
+            .provider_model_overrides
+            .get(model)
+            .and_then(|draft| draft.reasoning_levels.as_ref());
+        let can_use = |level: &ThinkingLevel| {
+            levels.contains(level) && allowed.is_none_or(|levels| levels.contains(level))
+        };
+        if let Some(default) = published.default_reasoning_level.filter(can_use) {
+            Some(default)
+        } else if can_use(&ThinkingLevel::Medium) {
+            Some(ThinkingLevel::Medium)
+        } else {
+            ThinkingLevel::ALL.into_iter().find(can_use)
+        }
+    }
+
+    pub(crate) fn automatic_model_facts(
+        &self,
+        model: &str,
+        enrolled: bool,
+    ) -> (Option<quench_core::ProviderModelMetadata>, bool) {
+        let catalog =
+            quench_core::model_catalog::catalog_model_metadata(&self.provider_catalog_base, model);
+        let live = if enrolled {
+            self.provider_enrolled_metadata.get(model)
+        } else {
+            self.provider_discovered_metadata.get(model)
+        }
+        .cloned()
+        .unwrap_or_default();
+        let merged = live.clone().with_catalog_fallback(catalog);
+        let catalog_used = live != merged;
+        (
+            (merged != Default::default()).then_some(merged),
+            catalog_used,
+        )
+    }
 }
 
 impl SettingsInputs {
@@ -353,6 +628,8 @@ impl SettingsInputs {
             &pickers.language,
             &pickers.prompt_message_size,
             &pickers.ui_font_family,
+            &pickers.reply_font_family,
+            &pickers.code_font_family,
             &pickers.voice_provider,
             &pickers.sidebar_count,
         ]
@@ -428,6 +705,52 @@ impl SettingsInputs {
             api_base: cx.new(|cx| InputState::new(window, cx)),
             model: cx.new(|cx| InputState::new(window, cx)),
             api_key: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            provider_kind_draft: None,
+            provider_preset_draft: None,
+            provider_model_draft: Vec::new(),
+            provider_discovered_models: Vec::new(),
+            provider_editor_default_model: String::new(),
+            provider_discovered_metadata: BTreeMap::new(),
+            provider_enrolled_metadata: BTreeMap::new(),
+            provider_catalog_base: String::new(),
+            provider_initial_models: BTreeSet::new(),
+            provider_touched_thinking_defaults: BTreeSet::new(),
+            provider_model_overrides: BTreeMap::new(),
+            provider_model_fields: BTreeMap::new(),
+            provider_expanded_model: None,
+            provider_default_picker_open: false,
+            provider_connection_open: false,
+            provider_manual_entry_open: false,
+            provider_model_filter: String::new(),
+            provider_catalog_scroll: gpui_kit::ScrollHandle::new(),
+            provider_configured_scroll: gpui_kit::ScrollHandle::new(),
+            provider_chosen_query: String::new(),
+            provider_preset_query: String::new(),
+            provider_chosen_search: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Search configured models",
+                    "搜索已选模型",
+                    "搜尋已選模型",
+                ))
+            }),
+            provider_preset_search: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Search services",
+                    "搜索服务",
+                    "搜尋服務",
+                ))
+            }),
+            provider_model_search: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Search model IDs",
+                    "搜索模型 ID",
+                    "搜尋模型 ID",
+                ))
+            }),
+            provider_manual_model: cx.new(|cx| InputState::new(window, cx).placeholder("model-id")),
             max_steps: cx.new(|cx| InputState::new(window, cx)),
             context_window: cx.new(|cx| InputState::new(window, cx)),
             compact_ratio: cx.new(|cx| InputState::new(window, cx)),
@@ -485,13 +808,6 @@ impl SettingsInputs {
                 .new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:7890")),
             proxy_no_proxy: cx
                 .new(|cx| InputState::new(window, cx).placeholder("localhost,127.0.0.1")),
-            sync_path: cx
-                .new(|cx| InputState::new(window, cx).placeholder("D:/Sync/quench.vault.json")),
-            sync_passphrase: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder("Passphrase")
-            }),
             sched_name: cx.new(|cx| InputState::new(window, cx).placeholder("Nightly Test Check")),
             sched_interval: cx.new(|cx| InputState::new(window, cx).placeholder("60")),
             sched_prompt: cx.new(|cx| {
@@ -502,12 +818,6 @@ impl SettingsInputs {
             sched_permission: cx
                 .new(|cx| InputState::new(window, cx).placeholder("ask / accept-edits / auto")),
             webui_port: cx.new(|cx| InputState::new(window, cx).placeholder("17890")),
-            remote_name: cx.new(|cx| InputState::new(window, cx).placeholder("Build Server")),
-            remote_host: cx.new(|cx| InputState::new(window, cx).placeholder("192.168.1.50")),
-            remote_user: cx.new(|cx| InputState::new(window, cx).placeholder("ubuntu")),
-            remote_port: cx.new(|cx| InputState::new(window, cx).placeholder("22")),
-            remote_workspace: cx
-                .new(|cx| InputState::new(window, cx).placeholder("/srv/workspace")),
             recording_shortcut: None,
             settings_search: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -559,19 +869,6 @@ impl SettingsInputs {
             }),
             project_clone_dest: cx
                 .new(|cx| InputState::new(window, cx).placeholder("D:/code/repo")),
-            s3_endpoint: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("https://s3.us-east-1.amazonaws.com")
-            }),
-            s3_region: cx.new(|cx| InputState::new(window, cx).placeholder("us-east-1")),
-            s3_bucket: cx.new(|cx| InputState::new(window, cx).placeholder("my-quench-sync")),
-            s3_object_key: cx
-                .new(|cx| InputState::new(window, cx).placeholder("quench/settings.vault.json")),
-            s3_access_key: cx.new(|cx| InputState::new(window, cx).placeholder("AKIA...")),
-            s3_secret_key: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder("Secret")
-            }),
             relocate_dest: cx.new(|cx| InputState::new(window, cx).placeholder("D:/QuenchData")),
         }
     }
@@ -655,52 +952,6 @@ impl SettingsInputs {
             window,
             cx,
         );
-        set(&self.s3_endpoint, &settings.s3_sync.endpoint, window, cx);
-        set(&self.s3_region, &settings.s3_sync.region, window, cx);
-        set(&self.s3_bucket, &settings.s3_sync.bucket, window, cx);
-        set(
-            &self.s3_object_key,
-            &settings.s3_sync.object_key,
-            window,
-            cx,
-        );
-        set(
-            &self.s3_access_key,
-            &settings.s3_sync.access_key_id,
-            window,
-            cx,
-        );
-        set(
-            &self.s3_secret_key,
-            &settings.s3_sync.secret_access_key,
-            window,
-            cx,
-        );
-    }
-
-    /// Reads S3/R2 sync fields from the Network tab inputs.
-    pub fn read_s3_config(&self, existing: &S3SyncConfig, cx: &App) -> S3SyncConfig {
-        let mut cfg = existing.clone();
-        cfg.endpoint = read(&self.s3_endpoint, cx).trim().to_string();
-        let region = read(&self.s3_region, cx).trim().to_string();
-        cfg.region = if region.is_empty() {
-            "us-east-1".to_string()
-        } else {
-            region
-        };
-        cfg.bucket = read(&self.s3_bucket, cx).trim().to_string();
-        let key = read(&self.s3_object_key, cx).trim().to_string();
-        cfg.object_key = if key.is_empty() {
-            "quench/settings.vault.json".to_string()
-        } else {
-            key
-        };
-        cfg.access_key_id = read(&self.s3_access_key, cx).trim().to_string();
-        let secret = read(&self.s3_secret_key, cx).trim().to_string();
-        if !secret.is_empty() {
-            cfg.secret_access_key = secret;
-        }
-        cfg
     }
 
     /// Reads per-provider TLS & tuning inputs into `settings` for `profile_id`.
@@ -822,10 +1073,7 @@ impl SettingsInputs {
         profile.name = read(&self.name, cx).trim().to_string();
         profile.api_base = read(&self.api_base, cx).trim().to_string();
         profile.model = read(&self.model, cx).trim().to_string();
-        let key = read(&self.api_key, cx).trim().to_string();
-        if !key.is_empty() {
-            profile.api_key = key;
-        }
+        profile.api_key = read(&self.api_key, cx).trim().to_string();
         profile.max_steps = read(&self.max_steps, cx)
             .trim()
             .parse()
@@ -978,13 +1226,14 @@ pub(crate) enum Preference {
     TranscriptEmbeddedLinks,
     SidebarRunningIndicators,
     SidebarSessionTimestamps,
-    SidebarRunningBadge,
     SidebarModule(SidebarModule),
     SidebarImport,
     Microphone,
 }
 
 /// Intents emitted by the Settings modal.
+type ProviderDefaultModelAction = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
+
 #[derive(Clone, Default)]
 pub struct SettingsActions {
     pub(crate) focus: SettingsFocus,
@@ -1028,8 +1277,19 @@ pub struct SettingsActions {
     pub test: Option<Handler>,
     /// Fetches live model IDs from `GET <api_base>/models`.
     pub fetch_models: Option<Handler>,
-    /// Applies one fetched model ID to the current model input & profile.
+    pub select_visible_provider_models: Option<Handler>,
+    pub change_provider_service: Option<Handler>,
+    pub toggle_discovered_model: Option<ProfileHandler>,
     pub pick_fetched_model: Option<ProfileHandler>,
+    pub(crate) toggle_model_advanced: Option<ProfileHandler>,
+    pub(crate) change_model_advanced: Option<ModelAdvancedHandler>,
+    pub choose_provider_default_model: Option<ProfileHandler>,
+    pub add_provider_manual_model: Option<Handler>,
+    pub cancel_provider_editor: Option<Handler>,
+    pub toggle_provider_connection: Option<Handler>,
+    pub toggle_provider_manual_entry: Option<Handler>,
+    pub toggle_default_provider_model: Option<Handler>,
+    pub set_default_provider_model: Option<ProviderDefaultModelAction>,
     /// Toggles showing collapsible thinking blocks in the timeline.
     pub set_show_thinking: Option<BoolHandler>,
     /// Adds one MCP server from the visual MCP form.
@@ -1101,10 +1361,6 @@ pub struct SettingsActions {
     pub save_proxy: Option<Handler>,
     /// Toggles encrypted local credential vault mode (`$VAULT:<id>`).
     pub toggle_credential_vault: Option<BoolHandler>,
-    /// Pushes encrypted settings bundle to `sync_path`.
-    pub sync_push: Option<Handler>,
-    /// Pulls and restores settings from `sync_path`.
-    pub sync_pull: Option<Handler>,
     /// Adds a recurring scheduled task from the Automation tab form.
     pub add_scheduled_task: Option<Handler>,
     /// Triggers one scheduled task immediately by id.
@@ -1119,12 +1375,6 @@ pub struct SettingsActions {
     pub stop_webui: Option<Handler>,
     /// Copies the LAN WebUI pairing URL to the clipboard.
     pub copy_webui_url: Option<ProfileHandler>,
-    /// Adds a remote SSH host from the Automation tab form.
-    pub add_remote_host: Option<Handler>,
-    /// Probes SSH connectivity to a remote host by id.
-    pub probe_remote_host: Option<ProfileHandler>,
-    /// Deletes a remote SSH host by id.
-    pub delete_remote_host: Option<ProfileHandler>,
     /// Toggles desktop / system-tray notifications.
     pub toggle_notifications: Option<BoolHandler>,
     /// Sends a test native desktop notification.
@@ -1148,7 +1398,7 @@ pub struct SettingsActions {
     /// Explicitly unbinds one non-emergency shortcut without restoring its default.
     pub unbind_shortcut: Option<ShortcutHandler>,
     /// Toggles the provider profile editor card in Providers Studio.
-    pub toggle_provider_editor: Option<Handler>,
+
     /// Sets the given profile id as the active default profile immediately.
     pub activate_profile_id: Option<ProfileHandler>,
     /// Reorders a profile by `(profile_id, delta)`.
@@ -1224,10 +1474,6 @@ pub struct SettingsActions {
     pub import_external_path: Option<ProfileHandler>,
     /// Exports the active session transcript to a Markdown file.
     pub export_active_markdown: Option<Handler>,
-    /// Encrypts and pushes settings to S3/R2 storage.
-    pub s3_sync_push: Option<Handler>,
-    /// Pulls and decrypts settings from S3/R2 storage.
-    pub s3_sync_pull: Option<Handler>,
     /// Copies Quench's data directory to a new destination.
     pub relocate_data_dir: Option<Handler>,
     /// Pick the destination directory without initiating a copy.
@@ -1270,8 +1516,6 @@ fn tab_icon(tab: SettingsTab, size: f32, color: Hsla) -> gpui_kit::component::Ic
         SettingsTab::Modes => IconName::Compass,
         SettingsTab::Projects => IconName::Archive,
         SettingsTab::Network => IconName::Monitor,
-        SettingsTab::CloudSync => IconName::CloudDownload,
-        SettingsTab::RemoteHosts => IconName::Globe,
         SettingsTab::Info => IconName::Info,
         SettingsTab::Plugins => IconName::Puzzle,
         SettingsTab::Automation => IconName::Clock,
@@ -1285,29 +1529,6 @@ fn tab_icon(tab: SettingsTab, size: f32, color: Hsla) -> gpui_kit::component::Ic
 
 fn tab_label(locale: Locale, tab: SettingsTab) -> &'static str {
     t(locale, tab.text_key())
-}
-
-fn experimental(tab: SettingsTab) -> bool {
-    matches!(tab, SettingsTab::CloudSync | SettingsTab::RemoteHosts)
-}
-
-fn experimental_badge(locale: Locale, tokens: &ThemeTokens) -> impl IntoElement {
-    div()
-        .flex_none()
-        .rounded(px(PILL_RADIUS))
-        .px(px(6.))
-        .text_size(px(TEXT_MICRO_PX))
-        .text_color(if tokens.mode == UiThemeMode::PiDark {
-            tokens.status_approval
-        } else {
-            tokens.accent
-        })
-        .bg(if tokens.mode == UiThemeMode::PiDark {
-            tokens.status_approval.opacity(0.17)
-        } else {
-            tokens.accent.opacity(0.11)
-        })
-        .child(t(locale, TextKey::SettingsExperimental))
 }
 
 /// The reference settings pages pair a mode title with a concise explanation.
@@ -1361,14 +1582,6 @@ fn settings_description(locale: Locale, tab: SettingsTab) -> Option<&'static str
         SettingsTab::Network => (
             "管理网络、存储、电源和通知。",
             "Manage network, storage, power, and notifications.",
-        ),
-        SettingsTab::CloudSync => (
-            "备份与还原加密的应用设置。",
-            "Back up and restore your encrypted app settings.",
-        ),
-        SettingsTab::RemoteHosts => (
-            "配置通过 SSH 连接的远程工作区。",
-            "Configure remote workspaces over SSH.",
         ),
         SettingsTab::Info => (
             "查看应用版本、更新和反馈入口。",
@@ -1475,7 +1688,7 @@ pub fn render(
 ) -> impl IntoElement {
     let actions = Rc::new(actions);
     let title = if onboarding {
-        t(locale, TextKey::WelcomeConfigureProvider)
+        t(locale, TextKey::WelcomeConfigureModel)
     } else {
         t(locale, TextKey::Settings)
     };
@@ -1585,9 +1798,6 @@ pub fn render(
                                     .text_ellipsis()
                                     .text_size(tokens.ui_text(TEXT_UI_PX))
                                     .text_color(fg),
-                            )
-                            .children(
-                                experimental(tab).then(|| experimental_badge(locale, tokens)),
                             ),
                     ),
             );
@@ -1603,8 +1813,12 @@ pub fn render(
             | SettingsTab::Subagents
             | SettingsTab::Projects
     );
-    let provider_editor_visible =
-        provider_editor_visible(onboarding, extended.provider_editor_open, actions.focus.key);
+    let provider_chooser_open = active_tab == SettingsTab::Providers
+        && extended.catalog_editor == Some(SettingsTab::Providers);
+    let provider_dialog_open = active_tab == SettingsTab::Providers
+        && !onboarding
+        && (provider_chooser_open
+            || provider_editor_visible(false, extended.provider_editor_open, actions.focus.key));
     let section_title = if onboarding && active_tab == SettingsTab::Providers {
         title
     } else {
@@ -1617,15 +1831,21 @@ pub fn render(
     };
     let (connection_text, connection_color) = connection_line(locale, connection, tokens);
     let body = match active_tab {
+        SettingsTab::Providers if onboarding && provider_chooser_open => {
+            render_provider_service_chooser(locale, inputs, &actions, tokens).into_any_element()
+        }
         SettingsTab::Providers => render_providers_tab(
             locale,
             settings,
             editing_profile_id,
             onboarding,
-            extended.provider_editor_open,
-            extended.catalog_editor == Some(SettingsTab::Providers),
+            onboarding,
+            false,
             fetching_models,
             fetched_models_error,
+            viewport_width < 900.,
+            viewport_height,
+            false,
             context_window_tokens,
             auto_compact_ratio,
             inputs,
@@ -1830,56 +2050,6 @@ pub fn render(
                 tokens,
             ))
             .into_any_element(),
-        SettingsTab::CloudSync => div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .w_full()
-            .child(
-                actions.focus.mark(
-                    settings_card(tokens)
-                        .child(super::settings_system::heading(
-                            if super::settings_system::zh(locale) {
-                                "备份加密"
-                            } else {
-                                "Backup encryption"
-                            },
-                            tokens,
-                        ))
-                        .child(field(
-                            "net_sync_pass",
-                            t(locale, TextKey::SyncPassphraseLabel),
-                            &inputs.sync_passphrase,
-                            tokens,
-                        )),
-                    &[TextKey::EncryptedSyncTitle],
-                    tokens,
-                ),
-            )
-            .child(crate::views::settings_market::render_cloud_sync(
-                locale,
-                extended.s3_feedback,
-                inputs,
-                &actions,
-                tokens,
-            ))
-            .child(render_encrypted_backup(
-                locale,
-                extended.sync_feedback,
-                inputs,
-                &actions,
-                tokens,
-            ))
-            .into_any_element(),
-        SettingsTab::RemoteHosts => render_remote_hosts(
-            locale,
-            settings,
-            extended.remote_probes,
-            inputs,
-            &actions,
-            tokens,
-        )
-        .into_any_element(),
         SettingsTab::Info => div()
             .flex()
             .flex_col()
@@ -2059,7 +2229,11 @@ pub fn render(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(27.))
+                                .gap(px(if onboarding && active_tab == SettingsTab::Providers {
+                                    12.
+                                } else {
+                                    27.
+                                }))
                                 .w_full()
                                 .child(
                                     div()
@@ -2121,10 +2295,6 @@ pub fn render(
                                                                 .text_color(tokens.text_secondary)
                                                         }),
                                                 ),
-                                        )
-                                        .children(
-                                            experimental(active_tab)
-                                                .then(|| experimental_badge(locale, tokens)),
                                         ),
                                 )
                                 .child(body)
@@ -2139,7 +2309,7 @@ pub fn render(
                     actions
                         .save_error
                         .clone()
-                        .filter(|_| !mcp_dialog_open)
+                        .filter(|_| !mcp_dialog_open && !provider_dialog_open)
                         .map(|error| {
                             div()
                                 .flex_none()
@@ -2153,9 +2323,11 @@ pub fn render(
                         }),
                 )
                 .children(
-                    (active_tab == SettingsTab::Providers && provider_editor_visible).then(|| {
-                        let can_delete =
-                            settings.profiles.len() > 1 && editing_profile_id.is_some();
+                    (active_tab == SettingsTab::Providers && onboarding).then(|| {
+                        let can_delete = settings.profiles.len() > 1
+                            && editing_profile_id.is_some_and(|id| {
+                                settings.profiles.iter().any(|profile| profile.id == id)
+                            });
                         div()
                             .flex_none()
                             .flex()
@@ -2182,10 +2354,12 @@ pub fn render(
                                             .max_h(px(52.))
                                             .overflow_y_scroll()
                                             .child(
-                                                Label::new(SharedString::from(connection_text))
-                                                    .id("settings-connection-status")
-                                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                                    .text_color(connection_color),
+                                                Label::new(SharedString::from(
+                                                    connection_text.clone(),
+                                                ))
+                                                .id("settings-connection-status")
+                                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                                .text_color(connection_color),
                                             )
                                     }))
                                     .child(
@@ -2197,25 +2371,70 @@ pub fn render(
                                             .gap(px(8.0))
                                             .child({
                                                 let actions = actions.clone();
-                                                Button::new("settings-test")
-                                                    .label(t(locale, TextKey::TestConnection))
-                                                    .small()
-                                                    .outline()
-                                                    .on_click(move |_, window, cx| {
-                                                        call(&actions.test, window, cx)
-                                                    })
-                                            })
-                                            .children(can_delete.then(|| {
-                                                let actions = actions.clone();
-                                                Button::new("settings-delete")
-                                                    .label(t(locale, TextKey::Delete))
+                                                Button::new("settings-setup-cancel")
+                                                    .label(t(locale, TextKey::Cancel))
                                                     .small()
                                                     .ghost()
+                                                    .tab_stop(true)
                                                     .on_click(move |_, window, cx| {
-                                                        call(&actions.delete_profile, window, cx)
+                                                        call(
+                                                            &actions.cancel_provider_editor,
+                                                            window,
+                                                            cx,
+                                                        )
                                                     })
-                                            }))
-                                            .child({
+                                            })
+                                            .children(
+                                                (!provider_chooser_open
+                                                    && (onboarding
+                                                        || inputs.provider_connection_open
+                                                        || inputs.provider_preset_draft.is_some()
+                                                        || actions.focus.key
+                                                            == Some(TextKey::TestConnection)))
+                                                .then(|| {
+                                                    let actions = actions.clone();
+                                                    Button::new("settings-test")
+                                                        .label(t(
+                                                            locale,
+                                                            if matches!(
+                                                                connection,
+                                                                ConnectionTestState::Testing
+                                                            ) {
+                                                                TextKey::TestingConnection
+                                                            } else {
+                                                                TextKey::TestConnection
+                                                            },
+                                                        ))
+                                                        .small()
+                                                        .outline()
+                                                        .tab_stop(true)
+                                                        .disabled(matches!(
+                                                            connection,
+                                                            ConnectionTestState::Testing
+                                                        ))
+                                                        .on_click(move |_, window, cx| {
+                                                            call(&actions.test, window, cx)
+                                                        })
+                                                }),
+                                            )
+                                            .children(
+                                                (can_delete && inputs.provider_connection_open)
+                                                    .then(|| {
+                                                        let actions = actions.clone();
+                                                        Button::new("settings-delete")
+                                                            .label(t(locale, TextKey::Delete))
+                                                            .small()
+                                                            .ghost()
+                                                            .on_click(move |_, window, cx| {
+                                                                call(
+                                                                    &actions.delete_profile,
+                                                                    window,
+                                                                    cx,
+                                                                )
+                                                            })
+                                                    }),
+                                            )
+                                            .children((!onboarding).then(|| {
                                                 let actions = actions.clone();
                                                 Button::new("settings-activate")
                                                     .label(t(locale, TextKey::UseThisProfile))
@@ -2224,17 +2443,25 @@ pub fn render(
                                                     .on_click(move |_, window, cx| {
                                                         call(&actions.activate, window, cx)
                                                     })
-                                            })
-                                            .child({
+                                            }))
+                                            .children((!provider_chooser_open).then(|| {
                                                 let actions = actions.clone();
                                                 Button::new("settings-save")
-                                                    .label(t(locale, TextKey::SaveAndApply))
+                                                    .label(t(
+                                                        locale,
+                                                        if onboarding {
+                                                            TextKey::ProviderSetupSave
+                                                        } else {
+                                                            TextKey::SaveAndApply
+                                                        },
+                                                    ))
                                                     .small()
                                                     .primary()
+                                                    .tab_stop(true)
                                                     .on_click(move |_, window, cx| {
                                                         call(&actions.save, window, cx)
                                                     })
-                                            }),
+                                            })),
                                     ),
                             )
                     }),
@@ -2268,6 +2495,276 @@ pub fn render(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| call(&close_scrim.close, window, cx))
         .child(modal)
+        .children(provider_dialog_open.then(|| {
+            let cancel = actions.clone();
+            let save = actions.clone();
+            let test = actions.clone();
+            let advanced = actions.clone();
+            let usable_width = (viewport_width - 48.).clamp(280., 1040.);
+            let chooser = provider_chooser_open;
+            let editing = inputs.provider_preset_draft.is_none()
+                && !chooser
+                && editing_profile_id
+                    .is_some_and(|id| settings.profiles.iter().any(|profile| profile.id == id));
+            let title = if editing {
+                t(locale, TextKey::EditServiceTitle)
+            } else {
+                model_copy(locale, "Add AI service", "添加 AI 服务", "新增 AI 服務")
+            };
+            let content = if chooser {
+                render_provider_service_chooser(locale, inputs, &actions, tokens).into_any_element()
+            } else {
+                render_providers_tab(
+                    locale,
+                    settings,
+                    editing_profile_id,
+                    false,
+                    true,
+                    false,
+                    fetching_models,
+                    fetched_models_error,
+                    usable_width < 810.,
+                    viewport_height,
+                    false,
+                    context_window_tokens,
+                    auto_compact_ratio,
+                    inputs,
+                    &actions,
+                    tokens,
+                )
+                .into_any_element()
+            };
+            div()
+                .id("provider-setup-overlay")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(tokens.scrim)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("provider-setup-dialog")
+                        .w(px(usable_width))
+                        .h(px((viewport_height - 64.).clamp(280., 720.)))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .p(px(16.))
+                        .rounded(px(16.))
+                        .border_1()
+                        .border_color(tokens.border_subtle)
+                        .bg(settings_tone(tokens, 0x262626, tokens.surface))
+                        .shadow(tokens.shadow_popover())
+                        .occlude()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(tokens.ui_text(16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(tokens.text_primary)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .children((!chooser).then(|| {
+                                            Button::new("pi-provider-advanced")
+                                                .ghost()
+                                                .small()
+                                                .tab_stop(true)
+                                                .label(model_copy(
+                                                    locale,
+                                                    "Advanced settings",
+                                                    "高级设置",
+                                                    "進階設定",
+                                                ))
+                                                .on_click(move |_, window, cx| {
+                                                    call(&advanced.toggle_advanced, window, cx)
+                                                })
+                                        }))
+                                        .children(editing.then(|| {
+                                            Button::new("pi-provider-test")
+                                                .ghost()
+                                                .small()
+                                                .tab_stop(true)
+                                                .disabled(matches!(
+                                                    connection,
+                                                    ConnectionTestState::Testing
+                                                ))
+                                                .label(t(
+                                                    locale,
+                                                    if matches!(
+                                                        connection,
+                                                        ConnectionTestState::Testing
+                                                    ) {
+                                                        TextKey::TestingConnection
+                                                    } else {
+                                                        TextKey::TestConnection
+                                                    },
+                                                ))
+                                                .on_click(move |_, window, cx| {
+                                                    call(&test.test, window, cx)
+                                                })
+                                        }))
+                                        .child(
+                                            Button::new("pi-provider-cancel")
+                                                .ghost()
+                                                .small()
+                                                .tab_stop(true)
+                                                .label(t(locale, TextKey::Cancel))
+                                                .on_click(move |_, window, cx| {
+                                                    call(&cancel.cancel_provider_editor, window, cx)
+                                                }),
+                                        )
+                                        .children((!chooser).then(|| {
+                                            Button::new("pi-provider-save")
+                                                .primary()
+                                                .small()
+                                                .tab_stop(true)
+                                                .disabled(inputs.provider_model_draft.is_empty())
+                                                .label(model_copy(
+                                                    locale,
+                                                    "Save service",
+                                                    "保存服务",
+                                                    "儲存服務",
+                                                ))
+                                                .on_click(move |_, window, cx| {
+                                                    call(&save.save, window, cx)
+                                                })
+                                        })),
+                                ),
+                        )
+                        .children(actions.save_error.clone().map(|message| {
+                            div()
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.status_error)
+                                .child(message)
+                        }))
+                        .children((!connection_text.is_empty() && !chooser).then(|| {
+                            div()
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(connection_color)
+                                .child(connection_text.clone())
+                        }))
+                        .child(
+                            div()
+                                .id("provider-setup-body")
+                                .w_full()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .overflow_y_scroll()
+                                .child(content),
+                        )
+                        .with_animation(
+                            "provider-setup-in",
+                            crate::motion::surface_in(),
+                            |el, p| el.opacity(p),
+                        ),
+                )
+        }))
+        .children(
+            (provider_dialog_open && !provider_chooser_open && actions.focus.advanced).then(|| {
+                let close = actions.clone();
+                div()
+                    .id("provider-advanced-overlay")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(tokens.scrim)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("provider-advanced-dialog")
+                            .w(px((viewport_width - 48.).clamp(280., 560.)))
+                            .max_h(px((viewport_height - 64.).clamp(260., 560.)))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .rounded(px(16.))
+                            .p(px(16.))
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .occlude()
+                            .bg(settings_tone(tokens, 0x262626, tokens.surface))
+                            .shadow(tokens.shadow_popover())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(tokens.ui_text(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(model_copy(
+                                                locale,
+                                                "Advanced settings",
+                                                "高级设置",
+                                                "進階設定",
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("provider-advanced-return")
+                                            .ghost()
+                                            .small()
+                                            .tab_stop(true)
+                                            .label(model_copy(locale, "Done", "完成", "完成"))
+                                            .on_click(move |_, window, cx| {
+                                                call(&close.toggle_advanced, window, cx)
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("provider-advanced-scroll")
+                                    .min_h(px(0.))
+                                    .flex_1()
+                                    .overflow_y_scroll()
+                                    .child(render_providers_tab(
+                                        locale,
+                                        settings,
+                                        editing_profile_id,
+                                        false,
+                                        true,
+                                        false,
+                                        fetching_models,
+                                        fetched_models_error,
+                                        true,
+                                        viewport_height,
+                                        true,
+                                        context_window_tokens,
+                                        auto_compact_ratio,
+                                        inputs,
+                                        &actions,
+                                        tokens,
+                                    )),
+                            )
+                            .with_animation(
+                                "provider-advanced-in",
+                                crate::motion::surface_in(),
+                                |el, p| el.opacity(p),
+                            ),
+                    )
+            }),
+        )
         .children(mcp_dialog_open.then(|| {
             render_mcp_editor_dialog(
                 locale,
@@ -2521,235 +3018,242 @@ fn render_providers_tab(
     show_presets: bool,
     fetching_models: bool,
     fetched_models_error: Option<&str>,
+    compact_setup: bool,
+    viewport_height: f32,
+    expanded: bool,
     context_window_tokens: u32,
     auto_compact_ratio: f32,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let expanded = !onboarding || actions.focus.advanced;
-    let edited = editing_profile(settings, editing_profile_id);
-    let current_kind = edited
-        .as_ref()
-        .map(|profile| profile.kind)
+    let edited = inputs
+        .provider_preset_draft
+        .clone()
+        .or_else(|| editing_profile(settings, editing_profile_id));
+    let current_kind = inputs
+        .provider_kind_draft
+        .or_else(|| edited.as_ref().map(|profile| profile.kind))
         .unwrap_or_default();
-    let mut kind_chips = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .min_w(px(0.))
-        .gap(px(6.0));
-    for (kind, label) in [
-        (ProviderKind::OpenAi, "OpenAI 兼容"),
-        (ProviderKind::Anthropic, "Anthropic Messages"),
-    ] {
-        let actions_ref = actions.clone();
-        kind_chips = kind_chips.child(tool_choice_chip(
-            SharedString::from(format!("settings-provider-kind-{}", kind.as_str())),
-            SharedString::from(label),
-            kind == current_kind,
-            tokens,
-            move |window, cx| {
-                if let Some(cb) = &actions_ref.set_provider_kind {
-                    cb(kind, window, cx);
-                }
-            },
-        ));
-    }
+    let kind_actions = actions.clone();
+    let kind_chips = Button::new("pi-provider-api-format")
+        .outline()
+        .small()
+        .h(px(36.))
+        .w_full()
+        .tab_stop(true)
+        .label(match current_kind {
+            ProviderKind::OpenAi => "OpenAI Chat Completions",
+            ProviderKind::Anthropic => "Anthropic Messages",
+        })
+        .icon(Icons::chevron_down(13., tokens.text_muted))
+        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopLeft, move |mut menu, _, _| {
+            for (kind, label) in [
+                (ProviderKind::OpenAi, "OpenAI Chat Completions"),
+                (ProviderKind::Anthropic, "Anthropic Messages"),
+            ] {
+                let callback = kind_actions.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(kind == current_kind)
+                        .on_click(move |_, window, cx| {
+                            if let Some(action) = &callback.set_provider_kind {
+                                action(kind, window, cx);
+                            }
+                        }),
+                );
+            }
+            menu
+        });
 
     let compact_percent = (auto_compact_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let show_editor = provider_editor_visible(onboarding, provider_editor_open, actions.focus.key);
+    let show_editor = onboarding || provider_editor_open;
+    let services = || {
+        crate::views::settings_studio::render_providers_studio_header_and_cards(
+            locale,
+            settings,
+            editing_profile_id,
+            show_editor,
+            onboarding,
+            show_presets,
+            inputs.provider_default_picker_open,
+            actions,
+            tokens,
+        )
+    };
 
+    let change = actions.clone();
+    let service_name = edited
+        .as_ref()
+        .map(|profile| profile.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| model_copy(locale, "Custom endpoint", "自定义端点", "自訂端點"))
+        .to_owned();
+    let field_label = |label: &'static str| {
+        div()
+            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+            .text_color(tokens.text_secondary)
+            .child(label)
+    };
+    let connection = || {
+        actions
+            .focus
+            .mark(
+                div().flex().flex_col().gap(px(8.)).w_full(),
+                &[
+                    TextKey::DisplayName,
+                    TextKey::ApiBaseUrlLabel,
+                    TextKey::ApiKeyLabel,
+                    TextKey::TestConnection,
+                ],
+                tokens,
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(field_label(model_copy(locale, "Service", "服务", "服務")))
+                    .child(
+                        Button::new("provider-change-service")
+                            .outline()
+                            .small()
+                            .h(px(36.))
+                            .w_full()
+                            .tab_stop(true)
+                            .accessibility_label(SharedString::from(format!(
+                                "{} {service_name}",
+                                model_copy(locale, "Change service", "更改服务", "變更服務")
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .w_full()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .text_ellipsis()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(service_name),
+                                    )
+                                    .child(Icons::chevron_down(14., tokens.text_muted)),
+                            )
+                            .on_click(move |_, window, cx| {
+                                call(&change.change_provider_service, window, cx)
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .when(compact_setup, |el| el.flex_col())
+                    .w_full()
+                    .child(provider_connection_field(
+                        t(locale, TextKey::DisplayName),
+                        &inputs.name,
+                        Some(0.40),
+                        compact_setup,
+                        tokens,
+                    ))
+                    .child(provider_connection_field(
+                        t(locale, TextKey::ApiBaseUrlLabel),
+                        &inputs.api_base,
+                        None,
+                        compact_setup,
+                        tokens,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(12.))
+                    .when(compact_setup, |el| el.flex_col())
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .when(compact_setup, |el| el.w_full())
+                            .when(!compact_setup, |el| el.flex_1())
+                            .min_w(px(0.))
+                            .gap(px(4.))
+                            .child(field_label(t(locale, TextKey::ApiKeyLabel)))
+                            .child(
+                                Input::new(&inputs.api_key)
+                                    .h(px(36.))
+                                    .w_full()
+                                    .mask_toggle(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .when(compact_setup, |el| el.w_full())
+                            .when(!compact_setup, |el| el.flex_1())
+                            .min_w(px(0.))
+                            .gap(px(4.))
+                            .child(field_label(model_copy(
+                                locale,
+                                "API format",
+                                "接口格式",
+                                "介面格式",
+                            )))
+                            .child(kind_chips),
+                    ),
+            )
+    };
     div()
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(12.))
         .w_full()
-        .child(
-            crate::views::settings_studio::render_providers_studio_header_and_cards(
+        .children((!show_editor).then(&services))
+        .children((show_editor && !expanded).then(connection))
+        .children((onboarding && show_editor && !expanded).then(|| {
+            actions.focus.mark(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .rounded(px(12.))
+                    .bg(settings_tone(tokens, 0x151515, tokens.surface_deep))
+                    .p(px(9.))
+                    .child(render_provider_manual_model(
+                        locale, inputs, actions, tokens,
+                    )),
+                &[TextKey::ModelLabel],
+                tokens,
+            )
+        }))
+        .children((show_editor && !expanded).then(|| {
+            let panes = render_provider_model_panes(
+                compact_setup,
+                !onboarding,
+                viewport_height,
                 locale,
-                settings,
-                editing_profile_id,
-                show_editor,
-                show_presets,
+                fetching_models,
+                fetched_models_error,
+                current_kind,
+                inputs,
                 actions,
                 tokens,
-            ),
-        )
-        .children(show_editor.then(|| {
-            actions
-                .focus
-                .mark(
-                    settings_card(tokens),
-                    &[
-                        TextKey::DisplayName,
-                        TextKey::ModelLabel,
-                        TextKey::ApiBaseUrlLabel,
-                        TextKey::ApiKeyLabel,
-                        TextKey::TestConnection,
-                    ],
-                    tokens,
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            Label::new(t(locale, TextKey::EditServiceTitle))
-                                .id("studio-edit-service-heading")
-                                .text_size(px(TEXT_UI_PX))
-                                .text_color(tokens.text_primary),
-                        )
-                        .child(kind_chips),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(10.0))
-                        .child(field(
-                            "display_name",
-                            t(locale, TextKey::DisplayName),
-                            &inputs.name,
-                            tokens,
-                        ))
-                        .child(field(
-                            "model",
-                            t(locale, TextKey::ModelLabel),
-                            &inputs.model,
-                            tokens,
-                        )),
-                )
-                .child({
-                    let fetched_models = editing_profile(settings, editing_profile_id)
-                        .map(|p| p.available_models)
-                        .unwrap_or_default();
-                    let fetch_actions = actions.clone();
-                    let mut models_box = div().flex().flex_col().gap(px(6.0)).w_full().child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                Label::new(t(locale, TextKey::ProviderModelsLabel))
-                                    .id("settings-models-heading")
-                                    .text_size(px(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted),
-                            )
-                            .child(
-                                Button::new("settings-fetch-models")
-                                    .icon(Icons::refresh(11.0, tokens.text_secondary))
-                                    .label(if fetching_models {
-                                        t(locale, TextKey::FetchingModels)
-                                    } else {
-                                        t(locale, TextKey::FetchModels)
-                                    })
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(move |_, window, cx| {
-                                        call(&fetch_actions.fetch_models, window, cx)
-                                    }),
-                            ),
-                    );
-                    if let Some(err) = fetched_models_error {
-                        models_box = models_box.child(
-                            Label::new(SharedString::from(err.to_string()))
-                                .id("settings-fetch-models-err")
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(tokens.status_error),
-                        );
-                    }
-                    if !fetched_models.is_empty() {
-                        let current_model = editing_profile(settings, editing_profile_id)
-                            .map(|p| p.model)
-                            .unwrap_or_default();
-                        let mut chips = div()
-                            .id("settings-fetched-models")
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .max_h(px(110.0))
-                            .overflow_y_scroll();
-                        for (idx, model_id) in fetched_models.iter().take(40).enumerate() {
-                            let is_active = model_id == &current_model;
-                            let picked = model_id.clone();
-                            let pick_actions = actions.clone();
-                            let hover_bg = tokens.tile_hover;
-                            chips = chips.child(
-                                div()
-                                    .id(SharedString::from(format!("fetched-model-{idx}")))
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(PILL_RADIUS))
-                                    .bg(if is_active {
-                                        tokens.active
-                                    } else {
-                                        tokens.surface_deep
-                                    })
-                                    .border_1()
-                                    .border_color(if is_active {
-                                        tokens.accent
-                                    } else {
-                                        tokens.border_subtle
-                                    })
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &pick_actions.pick_fetched_model {
-                                            cb(picked.clone(), window, cx);
-                                        }
-                                    })
-                                    .child(
-                                        Label::new(SharedString::from(model_id.clone()))
-                                            .id(SharedString::from(format!("fetched-m-lbl-{idx}")))
-                                            .text_size(px(TEXT_MICRO_PX))
-                                            .text_color(if is_active {
-                                                tokens.text_primary
-                                            } else {
-                                                tokens.text_secondary
-                                            }),
-                                    ),
-                            );
-                        }
-                        models_box = models_box.child(chips);
-                    }
-                    models_box
-                })
-                .child(div().flex().flex_row().w_full().child(field(
-                    "api_base",
-                    t(locale, TextKey::ApiBaseUrlLabel),
-                    &inputs.api_base,
-                    tokens,
-                )))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            Label::new(t(locale, TextKey::ApiKeyLabel))
-                                .id("settings-api-key-label")
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(tokens.text_secondary),
-                        )
-                        .child(
-                            div().flex().flex_row().items_center().gap(px(8.0)).child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .child(Input::new(&inputs.api_key).mask_toggle()),
-                            ),
-                        ),
-                )
+            );
+            if onboarding {
+                panes.into_any_element()
+            } else {
+                actions
+                    .focus
+                    .mark(panes, &[TextKey::ModelLabel], tokens)
+                    .into_any_element()
+            }
         }))
-        .children(show_editor.then(|| {
+        .children((show_editor && expanded).then(|| {
             crate::views::settings_studio::render_provider_advanced_and_accounts(
                 locale,
                 settings,
@@ -2758,19 +3262,6 @@ fn render_providers_tab(
                 actions,
                 tokens,
             )
-        }))
-        .children(onboarding.then(|| {
-            let actions = actions.clone();
-            Button::new("toggle-provider-advanced")
-                .ghost()
-                .small()
-                .icon(if expanded {
-                    Icons::chevron_down(12., tokens.text_muted)
-                } else {
-                    Icons::chevron_right(12., tokens.text_muted)
-                })
-                .label(t(locale, TextKey::SectionAdvanced))
-                .on_click(move |_, window, cx| call(&actions.toggle_advanced, window, cx))
         }))
         .children((show_editor && expanded).then(|| {
             div()
@@ -2855,6 +3346,1732 @@ fn render_providers_tab(
                         )),
                 )
         }))
+}
+
+pub(crate) fn model_copy(
+    locale: Locale,
+    en: &'static str,
+    zh: &'static str,
+    tw: &'static str,
+) -> &'static str {
+    match locale {
+        Locale::ZhCn => zh,
+        Locale::ZhTw => tw,
+        _ => en,
+    }
+}
+
+fn render_provider_service_chooser(
+    locale: Locale,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let query = inputs.provider_preset_query.trim().to_lowercase();
+    let mut presets = AppSettings::preset_templates();
+    // Public service IDs and endpoint URLs aligned with the PI Desktop 7f2d236
+    // catalog. Only formats supported by Quench are offered here.
+    let endpoints = [
+        (
+            "anthropic",
+            "Anthropic",
+            "https://api.anthropic.com",
+            ProviderKind::Anthropic,
+        ),
+        (
+            "openrouter",
+            "OpenRouter",
+            "https://openrouter.ai/api/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "groq",
+            "Groq",
+            "https://api.groq.com/openai/v1",
+            ProviderKind::OpenAi,
+        ),
+        ("xai", "xAI", "https://api.x.ai/v1", ProviderKind::OpenAi),
+        (
+            "mistral",
+            "Mistral",
+            "https://api.mistral.ai/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "togetherai",
+            "Together AI",
+            "https://api.together.xyz/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "fireworks-ai",
+            "Fireworks",
+            "https://api.fireworks.ai/inference/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "zai",
+            "Z.AI",
+            "https://api.z.ai/api/paas/v4",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "zai-coding-plan",
+            "Z.AI Coding Plan",
+            "https://api.z.ai/api/coding/paas/v4",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "deepseek",
+            "DeepSeek",
+            "https://api.deepseek.com",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "alibaba-cn",
+            "Alibaba (China)",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "moonshotai-cn",
+            "Moonshot AI (China)",
+            "https://api.moonshot.cn/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "zhipuai",
+            "Zhipu AI",
+            "https://open.bigmodel.cn/api/paas/v4",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "zhipuai-coding-plan",
+            "Zhipu AI Coding Plan",
+            "https://open.bigmodel.cn/api/coding/paas/v4",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "siliconflow-cn",
+            "SiliconFlow (China)",
+            "https://api.siliconflow.cn/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "volcengine",
+            "Volcengine Ark",
+            "https://ark.cn-beijing.volces.com/api/v3",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "minimax-cn",
+            "MiniMax",
+            "https://api.minimaxi.com/anthropic/v1",
+            ProviderKind::Anthropic,
+        ),
+        (
+            "minimax-cn-openai",
+            "MiniMax (OpenAI)",
+            "https://api.minimaxi.com/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "xiaomi",
+            "Xiaomi",
+            "https://api.xiaomimimo.com/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "kimi-for-coding",
+            "Kimi For Coding",
+            "https://api.kimi.com/coding/v1",
+            ProviderKind::Anthropic,
+        ),
+        (
+            "ant-ling",
+            "Ant Ling",
+            "https://api.ant-ling.com/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "baseten",
+            "Baseten",
+            "https://inference.baseten.co/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "cerebras",
+            "Cerebras",
+            "https://api.cerebras.ai/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "huggingface",
+            "Hugging Face",
+            "https://router.huggingface.co/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "minimax",
+            "MiniMax (International)",
+            "https://api.minimax.io/anthropic/v1",
+            ProviderKind::Anthropic,
+        ),
+        (
+            "moonshotai",
+            "Moonshot AI (International)",
+            "https://api.moonshot.ai/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "nvidia",
+            "NVIDIA",
+            "https://integrate.api.nvidia.com/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "opencode",
+            "OpenCode Zen",
+            "https://opencode.ai/zen/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "vercel",
+            "Vercel AI Gateway",
+            "https://ai-gateway.vercel.sh/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "alibaba-token-plan",
+            "Qwen Token Plan",
+            "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "alibaba-token-plan-cn",
+            "Qwen Token Plan (China)",
+            "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "xiaomi-token-plan-cn",
+            "Xiaomi Token Plan (China)",
+            "https://token-plan-cn.xiaomimimo.com/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "xiaomi-token-plan-ams",
+            "Xiaomi Token Plan (Europe)",
+            "https://token-plan-ams.xiaomimimo.com/v1",
+            ProviderKind::OpenAi,
+        ),
+        (
+            "xiaomi-token-plan-sgp",
+            "Xiaomi Token Plan (Singapore)",
+            "https://token-plan-sgp.xiaomimimo.com/v1",
+            ProviderKind::OpenAi,
+        ),
+    ];
+    if let Some(baseline) = presets.first().cloned() {
+        for (id, name, base, kind) in endpoints {
+            if presets.iter().any(|p| {
+                p.api_base.trim_end_matches('/') == base.trim_end_matches('/') && p.kind == kind
+            }) {
+                continue;
+            }
+            let mut preset = baseline.clone();
+            preset.id = id.to_owned();
+            preset.name = name.to_owned();
+            preset.api_base = base.to_owned();
+            preset.kind = kind;
+            preset.api_key.clear();
+            preset.model.clear();
+            preset.available_models.clear();
+            presets.push(preset);
+        }
+    }
+    if let Some(mut profile) = presets.first().cloned() {
+        profile.id = "custom".into();
+        profile.name = model_copy(locale, "Custom endpoint", "自定义端点", "自訂端點").into();
+        profile.api_base.clear();
+        profile.model.clear();
+        presets.insert(0, profile);
+    }
+    let mut cards = div().flex().flex_wrap().gap(px(8.)).w_full();
+    let mut matched = false;
+    for preset in presets {
+        if !format!("{} {} {}", preset.name, preset.id, preset.api_base)
+            .to_lowercase()
+            .contains(&query)
+        {
+            continue;
+        }
+        matched = true;
+        let name = preset.name.clone();
+        let host = preset.api_base.clone();
+        let add = actions.clone();
+        cards = cards.child(
+            Button::new(SharedString::from(format!("pi-service-{}", preset.id)))
+                .outline()
+                .tab_stop(true)
+                .h(px(56.))
+                .min_w(px(200.))
+                .flex_1()
+                .accessibility_label(SharedString::from(name.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(Icons::layers(18., tokens.text_secondary))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .items_start()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_color(tokens.text_primary)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .overflow_hidden()
+                                        .text_color(tokens.text_muted)
+                                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                        .child(if host.is_empty() {
+                                            model_copy(
+                                                locale,
+                                                "OpenAI or Anthropic compatible",
+                                                "兼容 OpenAI 或 Anthropic",
+                                                "相容 OpenAI 或 Anthropic",
+                                            )
+                                            .to_owned()
+                                        } else {
+                                            host
+                                        }),
+                                ),
+                        ),
+                )
+                .on_click(move |_, window, cx| {
+                    if let Some(action) = &add.add_template {
+                        action(preset.clone(), window, cx);
+                    }
+                }),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .w_full()
+                .child(catalog_search(&inputs.provider_preset_search, tokens)),
+        )
+        .child(
+            div()
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .text_color(tokens.text_secondary)
+                .child(model_copy(
+                    locale,
+                    "Available services",
+                    "可用服务",
+                    "可用服務",
+                )),
+        )
+        .child(cards)
+        .children((!matched).then(|| {
+            div().text_color(tokens.text_muted).child(model_copy(
+                locale,
+                "No matching services",
+                "没有匹配的服务",
+                "沒有符合的服務",
+            ))
+        }))
+}
+
+fn show_model_facts_source(
+    locale: Locale,
+    detail: Option<SharedString>,
+    catalog_used: bool,
+) -> Option<SharedString> {
+    if catalog_used {
+        return detail.map(|detail| {
+            format!(
+                "{detail} · {}",
+                model_copy(locale, "Built-in catalog", "内置目录", "內建目錄")
+            )
+            .into()
+        });
+    }
+    detail
+}
+
+fn provider_model_detail(
+    locale: Locale,
+    metadata: Option<&quench_core::ProviderModelMetadata>,
+) -> Option<SharedString> {
+    let data = metadata?;
+    let mut facts = Vec::new();
+    if let Some(context) = data.context_window_tokens {
+        facts.push(format!(
+            "{} {context}",
+            model_copy(locale, "Context", "上下文", "上下文")
+        ));
+    }
+    if let Some(output) = data.max_output_tokens {
+        facts.push(format!(
+            "{} {output}",
+            model_copy(locale, "Max output", "最大输出", "最大輸出")
+        ));
+    }
+    let reasoning = if data.supports_reasoning == Some(false) {
+        Some(
+            model_copy(
+                locale,
+                "Reasoning not supported",
+                "不支持思考",
+                "不支援思考",
+            )
+            .to_owned(),
+        )
+    } else {
+        let tiers: Vec<_> = data
+            .reasoning_levels
+            .iter()
+            .flatten()
+            .filter(|level| **level != ThinkingLevel::Off)
+            .map(|level| t(locale, crate::i18n::thinking_level_key(*level)))
+            .collect();
+        if !tiers.is_empty() {
+            Some(format!(
+                "{} {}",
+                model_copy(locale, "Reasoning", "思考", "思考"),
+                tiers.join(" / ")
+            ))
+        } else if data.supports_reasoning == Some(true) {
+            Some(model_copy(locale, "Reasoning supported", "支持思考", "支援思考").to_owned())
+        } else {
+            None
+        }
+    };
+    facts.extend(reasoning);
+    (!facts.is_empty()).then(|| facts.join("  ·  ").into())
+}
+
+fn model_row_name(
+    model: String,
+    detail: Option<SharedString>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .flex_1()
+        .min_w(px(0.))
+        .gap(px(2.))
+        .child(
+            div()
+                .max_w_full()
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .text_color(tokens.text_primary)
+                .font_weight(FontWeight::MEDIUM)
+                .text_ellipsis()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(model),
+        )
+        .children(detail.map(|detail| {
+            div()
+                .max_w_full()
+                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                .text_color(tokens.text_secondary)
+                .text_ellipsis()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(detail)
+        }))
+}
+
+fn model_status_pill(
+    label: &'static str,
+    highlighted: bool,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .flex_none()
+        .rounded(px(5.))
+        .px(px(7.))
+        .py(px(2.))
+        .bg(if highlighted {
+            tokens.accent.opacity(0.14)
+        } else {
+            tokens.hover
+        })
+        .text_color(if highlighted {
+            tokens.accent
+        } else {
+            tokens.text_secondary
+        })
+        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+        .whitespace_nowrap()
+        .child(label)
+}
+
+fn provider_connection_field(
+    label: &'static str,
+    input: &Entity<InputState>,
+    ratio: Option<f32>,
+    compact: bool,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .min_w(px(0.))
+        .when(compact, |el| el.w_full())
+        .when(!compact && ratio.is_some(), |el| {
+            el.w(gpui_kit::relative(ratio.unwrap_or(0.4)))
+        })
+        .when(!compact && ratio.is_none(), |el| el.flex_1())
+        .child(
+            div()
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .text_color(tokens.text_secondary)
+                .child(label),
+        )
+        .child(Input::new(input).h(px(36.)))
+}
+
+fn provider_pane_search(input: &Entity<InputState>, tokens: &ThemeTokens) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .w(px(156.))
+        .h(px(25.))
+        .min_w(px(100.))
+        .px(px(7.))
+        .rounded(px(6.))
+        .bg(settings_tone(tokens, 0x1f1f1f, tokens.tile))
+        .child(Icons::search(11., tokens.text_muted))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(Input::new(input).small().appearance(false)),
+        )
+}
+
+fn model_limit_text(tokens: Option<u32>) -> String {
+    match tokens {
+        None => "—".into(),
+        Some(n) if n >= 1_000_000 => format!("{:.2}M", n as f64 / 1_000_000.),
+        Some(n) if n >= 1000 && n % 1000 == 0 => format!("{}k", n / 1000),
+        Some(n) if n >= 1000 => format!("{:.1}k", n as f64 / 1000.),
+        Some(n) => n.to_string(),
+    }
+}
+
+fn model_thinking_label(locale: Locale, level: ThinkingLevel) -> &'static str {
+    t(locale, crate::i18n::thinking_level_key(level))
+}
+
+fn model_advanced_label(label: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
+    div()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+        .text_color(tokens.text_primary)
+        .child(label)
+}
+
+fn model_parameter_panel(tokens: &ThemeTokens) -> gpui_kit::Div {
+    div()
+        .min_w(px(0.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .bg(settings_tone(tokens, 0x242424, tokens.tile))
+}
+
+fn model_parameter_badge(
+    label: &'static str,
+    highlight: bool,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .flex_none()
+        .rounded(px(5.))
+        .px(px(6.))
+        .py(px(1.))
+        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+        .text_color(if highlight {
+            tokens.accent
+        } else {
+            tokens.text_secondary
+        })
+        .bg(if highlight {
+            tokens.accent.opacity(0.12)
+        } else {
+            tokens.hover
+        })
+        .child(label)
+}
+
+fn model_parameter_number(value: u32) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.bytes().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(char::from(digit));
+    }
+    grouped
+}
+
+#[allow(clippy::too_many_arguments)]
+fn model_advanced_token_field(
+    id: &'static str,
+    caption: &'static str,
+    model: &str,
+    change: fn(Option<u32>) -> ModelAdvancedChange,
+    actions: &Rc<SettingsActions>,
+    field: &Entity<InputState>,
+    presets: &[(&'static str, u32)],
+    manual: Option<u32>,
+    automatic: Option<u32>,
+    locale: Locale,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let effective = manual.or(automatic);
+    let label = if manual.is_some() {
+        model_copy(locale, "Manual", "手动", "手動")
+    } else if automatic.is_some() {
+        model_copy(locale, "Auto", "自动", "自動")
+    } else {
+        model_copy(locale, "Unknown", "未公布", "未公布")
+    };
+    let mut chips = div().flex().flex_wrap().gap(px(2.)).min_w(px(0.));
+    for (index, &(label, value)) in presets.iter().enumerate() {
+        let field = field.clone();
+        let model = model.to_owned();
+        let actions = actions.clone();
+        let selected = effective == Some(value);
+        chips = chips.child(
+            Button::new((id, index))
+                .ghost()
+                .xsmall()
+                .tab_stop(true)
+                .selected(selected)
+                .h(px(23.))
+                .px(px(3.))
+                .rounded(px(5.))
+                .label(label)
+                .accessibility_label(SharedString::from(format!("{caption} · {label}")))
+                .on_click(move |_, window, cx| {
+                    field.update(cx, |input, cx| {
+                        input.set_value(value.to_string(), window, cx)
+                    });
+                    if let Some(action) = &actions.change_model_advanced {
+                        action(model.clone(), change(Some(value)), window, cx);
+                    }
+                }),
+        );
+    }
+    let restore_name = model_copy(locale, "Restore automatic", "恢复自动", "恢復自動");
+    let restore_target = field.clone();
+    let restore_model = model.to_owned();
+    let restore_actions = actions.clone();
+    let input = Input::new(field)
+        .h(px(31.))
+        .small()
+        .when_some(automatic.filter(|_| manual.is_none()), |input, value| {
+            input.suffix(
+                div()
+                    .flex_none()
+                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tokens.text_primary)
+                    .child(model_parameter_number(value)),
+            )
+        })
+        .when(manual.is_some(), |input| {
+            input.suffix(
+                Button::new((id, 100_usize))
+                    .ghost()
+                    .xsmall()
+                    .tab_stop(true)
+                    .h(px(23.))
+                    .icon(Icons::rotate_cw(12., tokens.text_secondary))
+                    .tooltip(restore_name)
+                    .accessibility_label(SharedString::from(format!("{restore_name} · {caption}")))
+                    .on_click(move |_, window, cx| {
+                        restore_target.update(cx, |input, cx| input.set_value("", window, cx));
+                        if let Some(action) = &restore_actions.change_model_advanced {
+                            action(restore_model.clone(), change(None), window, cx);
+                        }
+                    }),
+            )
+        });
+    model_parameter_panel(tokens)
+        .flex()
+        .flex_1()
+        .flex_col()
+        .gap(px(5.))
+        .p(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .min_w(px(0.))
+                .gap(px(4.))
+                .child(model_advanced_label(caption, tokens))
+                .child(model_parameter_badge(
+                    label,
+                    manual.is_none() && automatic.is_some(),
+                    tokens,
+                )),
+        )
+        .child(input)
+        .child(chips)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn model_advanced_select<T: Copy + Eq + 'static>(
+    id: (&'static str, usize),
+    model: &str,
+    caption: &'static str,
+    value: T,
+    choices: Vec<(T, &'static str)>,
+    change: fn(T) -> ModelAdvancedChange,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let label = choices
+        .iter()
+        .find(|(option, _)| *option == value)
+        .map(|(_, label)| *label)
+        .unwrap_or("—");
+    let model = model.to_owned();
+    let actions = actions.clone();
+    div()
+        .min_w(px(0.))
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(model_advanced_label(caption, tokens))
+        .child(
+            Button::new(id)
+                .outline()
+                .small()
+                .h(px(28.))
+                .w_full()
+                .tab_stop(true)
+                .label(label)
+                .accessibility_label(SharedString::from(format!("{caption}: {label}")))
+                .icon(Icons::chevron_down(11., tokens.text_muted))
+                .dropdown_menu_with_anchor(gpui_kit::Anchor::TopLeft, move |mut menu, _, _| {
+                    for &(option, label) in &choices {
+                        let model = model.clone();
+                        let actions = actions.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(label).checked(option == value).on_click(
+                                move |_, window, cx| {
+                                    if let Some(action) = &actions.change_model_advanced {
+                                        action(model.clone(), change(option), window, cx);
+                                    }
+                                },
+                            ));
+                    }
+                    menu
+                }),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_model_advanced(
+    model: &str,
+    index: usize,
+    fields: &ProviderModelFields,
+    manual: Option<&quench_core::ProviderModelOverride>,
+    published: Option<&quench_core::ProviderModelMetadata>,
+    live: Option<&quench_core::ProviderModelMetadata>,
+    catalog_used: bool,
+    initial_thinking: Option<ThinkingLevel>,
+    locale: Locale,
+    protocol: Option<ProviderKind>,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let caption = model_copy(locale, "Thinking levels", "思考等级", "思考等級");
+    let enabled = provider_model_draft_thinking(manual, published)
+        .into_iter()
+        .filter(|level| service_permits_thinking_level(live, *level))
+        .collect::<Vec<_>>();
+    let mut thinking = div()
+        .flex()
+        .flex_wrap()
+        .gap(px(5.))
+        .p(px(3.))
+        .rounded(px(8.))
+        .bg(settings_tone(tokens, 0x1d1d1d, tokens.surface_deep));
+    for (level_index, level) in ThinkingLevel::ALL.into_iter().enumerate() {
+        let model = model.to_owned();
+        let actions = actions.clone();
+        let label = model_thinking_label(locale, level);
+        let rejected_by_service = !service_permits_thinking_level(live, level);
+        let selected = enabled.contains(&level) && !rejected_by_service;
+        let tip = if rejected_by_service {
+            model_copy(
+                locale,
+                "This service does not report this level.",
+                "该服务未公布支持此档。",
+                "此服務未公布支援此檔。",
+            )
+        } else {
+            level.as_str()
+        };
+        thinking = thinking.child(
+            Button::new(("model-thinking-chip", level_index))
+                .ghost()
+                .xsmall()
+                .tab_stop(true)
+                .selected(selected)
+                .toggled(selected)
+                .disabled(rejected_by_service)
+                .tooltip(tip)
+                .flex_1()
+                .h(px(28.))
+                .px(px(7.))
+                .rounded(px(6.))
+                .label(label)
+                .accessibility_label(SharedString::from(format!("{caption} · {label}")))
+                .on_click(move |_, window, cx| {
+                    if let Some(action) = &actions.change_model_advanced {
+                        action(
+                            model.clone(),
+                            ModelAdvancedChange::ToggleThinking(level),
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+        );
+    }
+    let auto = model_copy(locale, "Auto", "自动", "自動");
+    let tri_state = || {
+        vec![
+            (None, auto),
+            (Some(true), model_copy(locale, "Enabled", "启用", "啟用")),
+            (Some(false), model_copy(locale, "Disabled", "禁用", "停用")),
+        ]
+    };
+    let mut options = div().flex().gap(px(8.)).min_w(px(0.));
+    if !enabled.is_empty() {
+        let mut choices = vec![(None, auto)];
+        choices.extend(
+            ThinkingLevel::ALL
+                .into_iter()
+                .filter(|level| *level == ThinkingLevel::Off || enabled.contains(level))
+                .map(|level| (Some(level), model_thinking_label(locale, level))),
+        );
+        options = options.child(model_advanced_select(
+            ("model-default-thinking", index),
+            model,
+            model_copy(
+                locale,
+                "Default thinking level",
+                "默认思考级别",
+                "預設思考級別",
+            ),
+            manual
+                .and_then(|m| m.default_thinking_level)
+                .or(initial_thinking),
+            choices,
+            ModelAdvancedChange::DefaultThinking,
+            actions,
+            tokens,
+        ));
+    }
+    let standard = model_copy(locale, "Standard", "标准", "標準");
+    let protocol_caption = model_copy(locale, "Thinking protocol", "思考协议", "思考協議");
+    options = options.child(
+        div()
+            .min_w(px(0.))
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(model_advanced_label(protocol_caption, tokens))
+            .child(
+                Button::new(("model-thinking-protocol", index))
+                    .outline()
+                    .small()
+                    .h(px(28.))
+                    .w_full()
+                    .label(standard)
+                    .disabled(true)
+                    .tooltip(model_copy(
+                        locale,
+                        "The current Quench protocol only supports Standard thinking here.",
+                        "当前 Quench 接口仅支持标准思考协议。",
+                        "目前 Quench 介面僅支援標準思考協議。",
+                    )),
+            ),
+    );
+    if protocol != Some(ProviderKind::Anthropic) {
+        options = options.child(model_advanced_select(
+            ("model-wire-effort", index),
+            model,
+            model_copy(
+                locale,
+                "Reasoning effort parameter",
+                "思考强度参数",
+                "思考強度參數",
+            ),
+            manual.and_then(|m| m.supports_reasoning_effort),
+            vec![
+                (None, auto),
+                (Some(true), model_copy(locale, "Send", "发送", "傳送")),
+                (Some(false), model_copy(locale, "Omit", "省略", "省略")),
+            ],
+            ModelAdvancedChange::ReasoningEffort,
+            actions,
+            tokens,
+        ));
+    }
+    let section = || {
+        model_parameter_panel(tokens)
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(9.))
+    };
+    div()
+        .id(("model-advanced-inline", index))
+        .flex()
+        .flex_col()
+        .flex_none()
+        .px(px(9.))
+        .pt(px(8.))
+        .pb(px(10.))
+        .gap(px(8.))
+        .min_w(px(0.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(Icons::settings_2(13., tokens.text_secondary))
+                        .child(model_advanced_label(
+                            model_copy(locale, "Model parameters", "模型参数", "模型參數"),
+                            tokens,
+                        )),
+                )
+                .children(catalog_used.then(|| {
+                    model_parameter_badge(
+                        model_copy(locale, "Built-in catalog", "内置目录", "內建目錄"),
+                        true,
+                        tokens,
+                    )
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .pt(px(1.))
+                .child(div().w(px(45.)).flex_none().child(model_advanced_label(
+                    model_copy(locale, "Alias", "别名", "別名"),
+                    tokens,
+                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(Input::new(&fields.alias).small().h(px(30.))),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(model_advanced_token_field(
+                    "model-context-preset",
+                    model_copy(locale, "Context window", "上下文窗口", "上下文視窗"),
+                    model,
+                    ModelAdvancedChange::ContextWindow,
+                    actions,
+                    &fields.context,
+                    &[
+                        ("200k", 200_000),
+                        ("400k", 400_000),
+                        ("1M", 1_000_000),
+                        ("1Mi", 1_048_576),
+                        ("1.05M", 1_050_000),
+                    ],
+                    manual.and_then(|m| m.context_window_tokens),
+                    published.and_then(|m| m.context_window_tokens),
+                    locale,
+                    tokens,
+                ))
+                .child(model_advanced_token_field(
+                    "model-output-preset",
+                    model_copy(locale, "Max output", "最大输出", "最大輸出"),
+                    model,
+                    ModelAdvancedChange::MaxOutput,
+                    actions,
+                    &fields.output,
+                    &[
+                        ("8Ki", 8192),
+                        ("64k", 64_000),
+                        ("64Ki", 65536),
+                        ("128k", 128_000),
+                        ("384Ki", 393216),
+                    ],
+                    manual.and_then(|m| m.max_output_tokens),
+                    published.and_then(|m| m.max_output_tokens),
+                    locale,
+                    tokens,
+                )),
+        )
+        .child(
+            section()
+                .child(model_advanced_label(caption, tokens))
+                .child(thinking)
+                .child(options),
+        )
+        .child(
+            section()
+                .child(model_advanced_label(
+                    model_copy(locale, "Model capabilities", "模型能力", "模型能力"),
+                    tokens,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(model_advanced_select(
+                            ("model-vision", index),
+                            model,
+                            model_copy(locale, "Image input", "图片输入", "圖片輸入"),
+                            manual.and_then(|m| m.supports_vision),
+                            tri_state(),
+                            ModelAdvancedChange::Vision,
+                            actions,
+                            tokens,
+                        ))
+                        .child(div().flex_1()),
+                ),
+        )
+}
+
+fn model_pane_scrollbar(
+    id: &'static str,
+    handle: &gpui_kit::ScrollHandle,
+    tokens: &ThemeTokens,
+) -> gpui_kit::base::Scrollbar {
+    // An always-present thumb must be visible in both palettes without hover.
+    // Use the palette's existing text contrast instead of the generic faint rail.
+    gpui_kit::base::Scrollbar::vertical(handle)
+        .id(id)
+        .mode(gpui_kit::base::ScrollbarMode::Always)
+        .styles(|styles| {
+            styles
+                .thumb(|thumb| thumb.bg(tokens.text_secondary.opacity(0.72)))
+                .thumb_hover(|thumb| thumb.bg(tokens.text_primary.opacity(0.80)))
+                .thumb_active(|thumb| thumb.bg(tokens.accent))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_provider_model_panes(
+    compact: bool,
+    show_manual: bool,
+    viewport_height: f32,
+    locale: Locale,
+    fetching: bool,
+    error: Option<&str>,
+    kind: ProviderKind,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Div {
+    let configured = &inputs.provider_model_draft;
+    let discovered = &inputs.provider_discovered_models;
+    let query = inputs.provider_model_filter.trim().to_lowercase();
+    let unknown = model_copy(
+        locale,
+        "Capabilities not published",
+        "能力信息未公布",
+        "能力資訊未公布",
+    );
+    let enrolled_label = model_copy(locale, "Added", "已添加", "已新增");
+    let active_label = model_copy(locale, "Default", "默认", "預設");
+    let fetch_actions = actions.clone();
+    let bulk_actions = actions.clone();
+    let pane_height = if compact {
+        318.
+    } else {
+        (viewport_height - 350.).clamp(250., 430.)
+    };
+    let mut list = div()
+        .id("settings-fetched-models")
+        .track_scroll(&inputs.provider_catalog_scroll)
+        .flex()
+        .flex_col()
+        .min_w(px(0.))
+        .h(px(pane_height - 60.))
+        .rounded(px(7.))
+        .bg(settings_tone(tokens, 0x181818, tokens.tile))
+        .overflow_y_scroll()
+        .p(px(4.))
+        .pr(px(10.))
+        .gap(px(3.));
+    let mut matched = 0;
+    let mut has_detail = false;
+    let mut missing_detail = false;
+    for (index, model) in discovered.iter().enumerate() {
+        if !query.is_empty() && !model.to_lowercase().contains(&query) {
+            continue;
+        }
+        matched += 1;
+        if matched > 200 {
+            continue;
+        }
+        let enrolled = configured.contains(model);
+        let selected = enrolled;
+        let (automatic, catalog_used) = inputs.automatic_model_facts(model, false);
+        let detail = show_model_facts_source(
+            locale,
+            provider_model_detail(locale, automatic.as_ref()),
+            catalog_used,
+        );
+        has_detail |= detail.is_some();
+        missing_detail |= detail.is_none();
+        let a11y = SharedString::from(format!(
+            "{model}. {}{}",
+            detail.as_deref().unwrap_or(unknown),
+            if enrolled {
+                format!(" · {enrolled_label}")
+            } else {
+                String::new()
+            }
+        ));
+        let toggle = actions.clone();
+        let id = model.clone();
+        let checkbox = div()
+            .size(px(17.))
+            .flex_none()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(if selected {
+                tokens.accent
+            } else {
+                tokens.border
+            })
+            .bg(if selected {
+                tokens.accent.opacity(0.18)
+            } else {
+                tokens.surface_deep
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .children((selected || enrolled).then(|| {
+                Icons::check(
+                    12.,
+                    if selected {
+                        tokens.accent
+                    } else {
+                        tokens.text_secondary
+                    },
+                )
+            }));
+        list = list.child(
+            Button::new(("available-provider-model", index))
+                .ghost()
+                .tab_stop(true)
+                .toggled(selected || enrolled)
+                .disabled(fetching)
+                .selected(selected)
+                .w_full()
+                .min_w(px(0.))
+                .h(px(if detail.is_some() { 45. } else { 35. }))
+                .px(px(8.))
+                .accessibility_label(a11y.clone())
+                .tooltip(a11y)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .min_w(px(0.))
+                        .gap(px(9.))
+                        .child(checkbox)
+                        .child(model_row_name(model.clone(), detail, tokens))
+                        .children(
+                            enrolled.then(|| model_status_pill(enrolled_label, false, tokens)),
+                        ),
+                )
+                .on_click(move |_, window, cx| {
+                    if let Some(action) = &toggle.toggle_discovered_model {
+                        action(id.clone(), window, cx);
+                    }
+                }),
+        );
+    }
+    if matched == 0 {
+        let empty = if fetching {
+            t(locale, TextKey::FetchingModels)
+        } else if discovered.is_empty() {
+            model_copy(
+                locale,
+                "Fetch models from this service, or add one by ID.",
+                "从服务拉取模型，也可以按 ID 手动添加。",
+                "從服務拉取模型，也可以依 ID 手動新增。",
+            )
+        } else {
+            model_copy(
+                locale,
+                "No models match this search.",
+                "没有匹配的模型。",
+                "沒有符合的模型。",
+            )
+        };
+        list = list.child(
+            div()
+                .h(px(pane_height - 64.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(11.))
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .text_color(tokens.text_secondary)
+                .child(empty),
+        );
+    }
+    let mut chosen = div()
+        .id("settings-configured-model-list")
+        .track_scroll(&inputs.provider_configured_scroll)
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .min_w(px(0.))
+        .h(px(pane_height - 112.))
+        .rounded(px(8.))
+        .pr(px(9.))
+        .overflow_y_scroll();
+    let default_model = &inputs.provider_editor_default_model;
+    let chosen_query = inputs.provider_chosen_query.trim().to_lowercase();
+    let mut chosen_matches = 0;
+    for (index, model) in configured.iter().enumerate() {
+        let manual = inputs.provider_model_overrides.get(model);
+        let alias = manual.and_then(|config| config.alias.as_deref());
+        if !chosen_query.is_empty()
+            && !model.to_lowercase().contains(&chosen_query)
+            && !alias.is_some_and(|name| name.to_lowercase().contains(&chosen_query))
+        {
+            continue;
+        }
+        chosen_matches += 1;
+        let (automatic, catalog_used) = inputs.automatic_model_facts(model, true);
+        let published = automatic.as_ref();
+        let expanded = inputs.provider_expanded_model.as_deref() == Some(model);
+        let detail = show_model_facts_source(
+            locale,
+            provider_model_detail(locale, published),
+            catalog_used,
+        );
+        let limits: SharedString = format!(
+            "{} · {}",
+            model_limit_text(
+                manual
+                    .and_then(|m| m.context_window_tokens)
+                    .or_else(|| published.and_then(|m| m.context_window_tokens))
+            ),
+            model_limit_text(
+                manual
+                    .and_then(|m| m.max_output_tokens)
+                    .or_else(|| published.and_then(|m| m.max_output_tokens))
+            ),
+        )
+        .into();
+        let advanced = model_copy(locale, "Advanced", "高级", "進階");
+        let advanced_actions = actions.clone();
+        let toggle_model = model.clone();
+        let active = model == default_model;
+        let use_model = model.clone();
+        let remove_model = model.clone();
+        let use_actions = actions.clone();
+        let remove_actions = actions.clone();
+        let a11y = SharedString::from(format!(
+            "{model}. {}{}",
+            detail.as_deref().unwrap_or(unknown),
+            if active {
+                format!(" · {active_label}")
+            } else {
+                String::new()
+            }
+        ));
+        chosen = chosen.child(
+            div()
+                .id(("configured-model-card", index))
+                .flex_none()
+                .min_w(px(0.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(if expanded {
+                    tokens.accent.opacity(0.27)
+                } else {
+                    tokens.border_subtle
+                })
+                .bg(settings_tone(tokens, 0x1c1c1c, tokens.surface))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_w(px(0.))
+                        .gap(px(4.))
+                        .pr(px(4.))
+                        .when(expanded, |head| {
+                            head.border_b_1()
+                                .border_color(tokens.border_subtle)
+                                .bg(tokens.accent.opacity(0.055))
+                        })
+                        .child(
+                            Button::new(("configured-provider-model", index))
+                                .ghost()
+                                .tab_stop(true)
+                                .min_w(px(0.))
+                                .flex_1()
+                                .h(px(if alias.is_some() { 42. } else { 34. }))
+                                .px(px(7.))
+                                .accessibility_label(a11y)
+                                .tooltip(t(locale, TextKey::SetAsDefault))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(22.))
+                                                .rounded(px(6.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(tokens.accent.opacity(0.10))
+                                                .child(Icons::cpu(13., tokens.accent)),
+                                        )
+                                        .child(model_row_name(
+                                            model.clone(),
+                                            alias.map(SharedString::from),
+                                            tokens,
+                                        ))
+                                        .children(active.then(|| {
+                                            model_status_pill(active_label, true, tokens)
+                                        })),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    if let Some(action) = &use_actions.choose_provider_default_model
+                                    {
+                                        action(use_model.clone(), window, cx);
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted)
+                                .child(limits),
+                        )
+                        .child(
+                            Button::new(("advanced-configured-provider-model", index))
+                                .ghost()
+                                .xsmall()
+                                .tab_stop(true)
+                                .toggled(expanded)
+                                .selected(expanded)
+                                .rounded(px(6.))
+                                .px(px(7.))
+                                .bg(if expanded {
+                                    tokens.accent.opacity(0.13)
+                                } else {
+                                    tokens.hover
+                                })
+                                .label(advanced)
+                                .icon(if expanded {
+                                    Icons::chevron_up(10., tokens.accent)
+                                } else {
+                                    Icons::chevron_down(10., tokens.text_muted)
+                                })
+                                .accessibility_label(SharedString::from(format!(
+                                    "{advanced} · {model}"
+                                )))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(action) = &advanced_actions.toggle_model_advanced {
+                                        action(toggle_model.clone(), window, cx);
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new(("remove-configured-provider-model", index))
+                                .ghost()
+                                .xsmall()
+                                .tab_stop(true)
+                                .icon(Icons::close(13., tokens.text_muted))
+                                .accessibility_label(SharedString::from(format!(
+                                    "{} {model}",
+                                    t(locale, TextKey::Delete)
+                                )))
+                                .tooltip(t(locale, TextKey::Delete))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(action) = &remove_actions.pick_fetched_model {
+                                        action(remove_model.clone(), window, cx);
+                                    }
+                                }),
+                        ),
+                )
+                .children(
+                    expanded
+                        .then(|| inputs.provider_model_fields.get(model))
+                        .flatten()
+                        .map(|fields| {
+                            render_model_advanced(
+                                model,
+                                index,
+                                fields,
+                                manual,
+                                published,
+                                inputs.provider_enrolled_metadata.get(model),
+                                catalog_used,
+                                inputs.new_model_default_thinking(model, published),
+                                locale,
+                                Some(kind),
+                                actions,
+                                tokens,
+                            )
+                        }),
+                ),
+        );
+    }
+    if chosen_matches == 0 {
+        chosen = chosen.child(
+            div()
+                .h(px(pane_height - 111.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(4.))
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted)
+                .child(model_copy(
+                    locale,
+                    "No models added yet.",
+                    "未选择模型。",
+                    "尚未選取模型。",
+                )),
+        );
+    }
+    let label_text = |label: SharedString| {
+        div()
+            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(tokens.text_primary)
+            .child(label)
+    };
+    let all_selected = matched > 0
+        && discovered
+            .iter()
+            .filter(|id| query.is_empty() || id.to_lowercase().contains(&query))
+            .all(|id| configured.contains(id));
+    let catalog_help = if matched > 200 {
+        Some(model_copy(
+            locale,
+            "Refine your search to see more models.",
+            "缩小搜索范围查看更多模型。",
+            "縮小搜尋範圍以查看更多模型。",
+        ))
+    } else if missing_detail && !has_detail {
+        Some(unknown)
+    } else {
+        None
+    };
+    let pane = || {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(7.))
+            .p(px(9.))
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .bg(settings_tone(tokens, 0x151515, tokens.surface_deep))
+            .rounded(px(12.))
+    };
+    div()
+        .flex()
+        .when(compact, |el| el.flex_col())
+        .items_stretch()
+        .w_full()
+        .gap(px(12.))
+        .min_w(px(0.))
+        .child(
+            pane()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .children((matched > 0).then(|| {
+                                    Button::new("settings-toggle-visible-models")
+                                        .ghost()
+                                        .xsmall()
+                                        .tab_stop(true)
+                                        .toggled(all_selected)
+                                        .disabled(fetching)
+                                        .w(px(20.))
+                                        .h(px(20.))
+                                        .accessibility_label(model_copy(
+                                            locale,
+                                            "Select or clear matching models",
+                                            "全选或清除匹配的模型",
+                                            "全選或清除符合的模型",
+                                        ))
+                                        .child(
+                                            div()
+                                                .w(px(13.))
+                                                .h(px(13.))
+                                                .rounded(px(3.))
+                                                .border_1()
+                                                .border_color(tokens.border)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .children(
+                                                    all_selected
+                                                        .then(|| Icons::check(10., tokens.accent)),
+                                                ),
+                                        )
+                                        .on_click(move |_, window, cx| {
+                                            call(
+                                                &bulk_actions.select_visible_provider_models,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                }))
+                                .child(label_text(
+                                    model_copy(
+                                        locale,
+                                        "Service models",
+                                        "该服务的模型",
+                                        "該服務的模型",
+                                    )
+                                    .into(),
+                                )),
+                        )
+                        .child(
+                            Button::new("settings-fetch-models")
+                                .small()
+                                .ghost()
+                                .tab_stop(true)
+                                .disabled(fetching)
+                                .icon(Icons::refresh(13., tokens.text_secondary))
+                                .label(t(
+                                    locale,
+                                    if fetching {
+                                        TextKey::FetchingModels
+                                    } else {
+                                        TextKey::FetchModels
+                                    },
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    call(&fetch_actions.fetch_models, window, cx)
+                                }),
+                        )
+                        .child(provider_pane_search(&inputs.provider_model_search, tokens)),
+                )
+                .children(error.map(|message| {
+                    div()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.status_error)
+                        .child(message.to_owned())
+                }))
+                .children(catalog_help.map(|help| {
+                    div()
+                        .px(px(5.))
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted)
+                        .child(help)
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .min_w(px(0.))
+                        .child(
+                            gpui_kit::base::ScrollBounce::new(
+                                "provider-catalog-wheel",
+                                &inputs.provider_catalog_scroll,
+                                list,
+                            )
+                            .enabled(false),
+                        )
+                        .child(model_pane_scrollbar(
+                            "provider-catalog-visible-scroll",
+                            &inputs.provider_catalog_scroll,
+                            tokens,
+                        )),
+                ),
+        )
+        .child(
+            pane()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(Icons::layers(14., tokens.text_secondary))
+                                .child(label_text(
+                                    model_copy(
+                                        locale,
+                                        "Model configurations",
+                                        "模型设置",
+                                        "模型設定",
+                                    )
+                                    .into(),
+                                ))
+                                .child(
+                                    div()
+                                        .rounded(px(5.))
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .bg(tokens.accent.opacity(0.10))
+                                        .text_color(tokens.accent)
+                                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                        .child(configured.len().to_string()),
+                                ),
+                        )
+                        .child(provider_pane_search(&inputs.provider_chosen_search, tokens)),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .min_w(px(0.))
+                        .child(
+                            gpui_kit::base::ScrollBounce::new(
+                                "provider-configured-wheel",
+                                &inputs.provider_configured_scroll,
+                                chosen,
+                            )
+                            .enabled(false),
+                        )
+                        .child(model_pane_scrollbar(
+                            "provider-configured-visible-scroll",
+                            &inputs.provider_configured_scroll,
+                            tokens,
+                        )),
+                )
+                .child(div().flex_1().min_h(px(8.)))
+                .children(show_manual.then(|| {
+                    render_provider_manual_model(locale, inputs, actions, tokens)
+                        .pt(px(6.))
+                        .border_t_1()
+                        .border_color(tokens.border_subtle)
+                })),
+        )
+}
+
+/// During onboarding this row sits above the model lists, not below them where the
+/// fixed Test/Save footer can cover it. The regular nested editor keeps it in the right pane.
+fn render_provider_manual_model(
+    locale: Locale,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Div {
+    let add = actions.add_provider_manual_model.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(tokens.text_primary)
+                .child(model_copy(locale, "Custom", "自定义", "自訂")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(85.))
+                        .child(Input::new(&inputs.provider_manual_model).small()),
+                )
+                .child(
+                    Button::new("settings-manual-model-add")
+                        .small()
+                        .ghost()
+                        .tab_stop(true)
+                        .icon(Icons::plus(12., tokens.text_secondary))
+                        .label(model_copy(
+                            locale,
+                            "Add custom model",
+                            "添加自定义模型",
+                            "新增自訂模型",
+                        ))
+                        .on_click(move |_, window, cx| call(&add, window, cx)),
+                ),
+        )
 }
 
 pub(super) fn catalog_search(input: &Entity<InputState>, tokens: &ThemeTokens) -> impl IntoElement {
@@ -4697,61 +6914,6 @@ fn render_network_tab(
         .child(vault_card)
 }
 
-fn render_encrypted_backup(
-    locale: Locale,
-    sync_feedback: Option<&(bool, String)>,
-    inputs: &SettingsInputs,
-    actions: &Rc<SettingsActions>,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let push_actions = actions.clone();
-    let pull_actions = actions.clone();
-    settings_card(tokens)
-        .child(
-            Label::new(t(locale, TextKey::EncryptedSyncTitle))
-                .id("net-sync-heading")
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
-        )
-        .child(field(
-            "net_sync_path",
-            t(locale, TextKey::SyncPathLabel),
-            &inputs.sync_path,
-            tokens,
-        ))
-        .children(sync_feedback.map(|(ok, msg)| {
-            Label::new(SharedString::from(msg.clone()))
-                .id("net-sync-feedback")
-                .text_size(px(TEXT_MICRO_PX))
-                .text_color(if *ok {
-                    tokens.status_ok
-                } else {
-                    tokens.status_error
-                })
-        }))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .gap(px(8.0))
-                .child(
-                    Button::new("net-sync-pull")
-                        .label(t(locale, TextKey::SyncPullButton))
-                        .small()
-                        .outline()
-                        .on_click(move |_, window, cx| call(&pull_actions.sync_pull, window, cx)),
-                )
-                .child(
-                    Button::new("net-sync-push")
-                        .label(t(locale, TextKey::SyncPushButton))
-                        .small()
-                        .primary()
-                        .on_click(move |_, window, cx| call(&push_actions.sync_push, window, cx)),
-                ),
-        )
-}
-
 fn render_scheduled_tasks(
     locale: Locale,
     scheduled_tasks: &[ScheduledTask],
@@ -5267,191 +7429,6 @@ fn render_lan_webui(
     webui_card
 }
 
-fn render_remote_hosts(
-    locale: Locale,
-    settings: &AppSettings,
-    remote_probes: &HashMap<String, RemoteProbeResult>,
-    inputs: &SettingsInputs,
-    actions: &Rc<SettingsActions>,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let zh = super::settings_system::zh(locale);
-    let mut remote_card = settings_card(tokens).child(
-        Label::new(SharedString::from(format!(
-            "{} ({})",
-            if zh {
-                "已登记主机"
-            } else {
-                "Registered hosts"
-            },
-            settings.remote_hosts.len()
-        )))
-        .id("auto-remote-heading")
-        .text_size(px(TEXT_UI_PX))
-        .text_color(tokens.text_primary),
-    );
-    if settings.remote_hosts.is_empty() {
-        remote_card = remote_card.child(
-            Label::new(t(locale, TextKey::RemoteEmptyState))
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_muted),
-        );
-    } else {
-        for (idx, host) in settings.remote_hosts.iter().enumerate() {
-            let probe_actions = actions.clone();
-            let probe_id = host.id.clone();
-            let del_actions = actions.clone();
-            let del_id = host.id.clone();
-            let probe_res = remote_probes.get(&host.id);
-            remote_card =
-                remote_card.child(
-                    div()
-                        .id(SharedString::from(format!("remote-row-{idx}")))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .p(px(10.0))
-                        .rounded(px(ITEM_RADIUS))
-                        .bg(tokens.surface_deep)
-                        .border_1()
-                        .border_color(tokens.border_subtle)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    Label::new(SharedString::from(format!(
-                                        "{} · {}:{}",
-                                        host.name,
-                                        host.destination(),
-                                        host.port
-                                    )))
-                                    .id(SharedString::from(format!("remote-lbl-{idx}")))
-                                    .text_size(px(TEXT_SMALL_PX))
-                                    .text_color(tokens.text_primary),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "remote-test-{idx}"
-                                            )))
-                                            .label(t(locale, TextKey::TestSshLabel))
-                                            .xsmall()
-                                            .outline()
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(cb) = &probe_actions.probe_remote_host {
-                                                    cb(probe_id.clone(), window, cx);
-                                                }
-                                            }),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "remote-del-{idx}"
-                                            )))
-                                            .icon(Icons::trash(11.0, tokens.status_error))
-                                            .xsmall()
-                                            .ghost()
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(cb) = &del_actions.delete_remote_host {
-                                                    cb(del_id.clone(), window, cx);
-                                                }
-                                            }),
-                                        ),
-                                ),
-                        )
-                        .children((!host.remote_path.is_empty()).then(|| {
-                            Label::new(SharedString::from(host.remote_path.clone()))
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(tokens.text_muted)
-                        }))
-                        .children(probe_res.map(|res| {
-                            Label::new(SharedString::from(res.message.clone()))
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(if res.ok {
-                                    tokens.status_ok
-                                } else {
-                                    tokens.status_error
-                                })
-                        })),
-                );
-        }
-    }
-    let add_remote_actions = actions.clone();
-    let add_card = actions.focus.mark(settings_card(tokens), &[TextKey::RemoteHostsTitle], tokens)
-        .child(super::settings_system::heading(if zh { "新增远程主机" } else { "Add remote host" }, tokens))
-        .child(Label::new(if zh {
-            "登记现有 SSH 主机。连接使用本机 OpenSSH 配置和已可信的主机密钥；登记不会立即连接。"
-        } else {
-            "Register an existing SSH host. Connections use local OpenSSH authentication and trusted host keys. Registering does not connect."
-        }).text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_muted))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(field(
-                    "remote_new_name",
-                    t(locale, TextKey::DisplayName),
-                    &inputs.remote_name,
-                    tokens,
-                ))
-                .child(field(
-                    "remote_new_host",
-                    t(locale, TextKey::RemoteHostLabel),
-                    &inputs.remote_host,
-                    tokens,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_end()
-                .gap(px(10.0))
-                .child(field(
-                    "remote_new_user",
-                    t(locale, TextKey::RemoteUserLabel),
-                    &inputs.remote_user,
-                    tokens,
-                ))
-                .child(field(
-                    "remote_new_port",
-                    t(locale, TextKey::RemotePortLabel),
-                    &inputs.remote_port,
-                    tokens,
-                ))
-        )
-        .child(field(
-            "remote_new_workspace",
-            if zh { "远程工作目录（可选）" } else { "Remote workspace directory (optional)" },
-            &inputs.remote_workspace, tokens,
-        ))
-        .child(div().flex().justify_end().child(
-            Button::new("remote-add-btn")
-                .label(t(locale, TextKey::AddRemoteHost))
-                .small()
-                .primary()
-                .on_click(move |_, window, cx| call(&add_remote_actions.add_remote_host, window, cx)),
-        ));
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-        .w_full()
-        .child(add_card)
-        .child(remote_card)
-}
-
 fn appearance_control(
     id: &'static str,
     caption: &str,
@@ -5718,6 +7695,14 @@ impl RenderOnce for FontScaleControl {
     }
 }
 
+fn theme_label(locale: Locale, mode: UiThemeMode) -> &'static str {
+    match mode {
+        UiThemeMode::PureBlack => t(locale, TextKey::PureBlackName),
+        UiThemeMode::PureWhite => t(locale, TextKey::PureWhiteName),
+        _ => mode.label(),
+    }
+}
+
 fn render_appearance_tab(
     locale: Locale,
     (theme_mode, language_setting, font_scale): (UiThemeMode, LanguageSetting, FontScale),
@@ -5733,14 +7718,14 @@ fn render_appearance_tab(
         appearance_control(
             "settings-theme-select",
             theme_caption,
-            theme_mode.label(),
+            theme_label(locale, theme_mode),
             tokens,
         ),
         move |mut menu, _, _| {
             for mode in UiThemeMode::ALL {
                 let callback = theme_action.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(mode.label())
+                    PopupMenuItem::new(theme_label(locale, mode))
                         .checked(mode == theme_mode)
                         .on_click(move |_, window, cx| {
                             if let Some(cb) = &callback {
@@ -6009,17 +7994,6 @@ fn render_appearance_tab(
                     actions,
                     tokens,
                 ))
-                .child(nested_preference_row(
-                    locale,
-                    TextKey::SettingsSidebarRunningBadge,
-                    (
-                        settings.sidebar_running_badge.unwrap_or(false),
-                        !settings.sidebar_running_indicators.unwrap_or(true),
-                    ),
-                    Preference::SidebarRunningBadge,
-                    actions,
-                    tokens,
-                ))
                 .child(preference_row(
                     locale,
                     TextKey::SettingsSidebarTimestamps,
@@ -6042,25 +8016,15 @@ fn render_appearance_tab(
                     TextKey::SettingsSidebarModules,
                     tokens,
                 ))
-                .children(SidebarModule::ALL.into_iter().map(|module| {
-                    let key = sidebar_module_label(module);
-                    let checked = settings.sidebar_module_enabled(module);
-                    let preference = Preference::SidebarModule(module);
-                    if let Some(parent) = module.parent() {
-                        nested_preference_row(
-                            locale,
-                            key,
-                            (checked, !settings.sidebar_module_enabled(parent)),
-                            preference,
-                            actions,
-                            tokens,
-                        )
-                        .into_any_element()
-                    } else {
-                        preference_row(locale, key, None, checked, preference, actions, tokens)
-                            .into_any_element()
-                    }
-                }))
+                .child(preference_row(
+                    locale,
+                    sidebar_module_label(SidebarModule::Version),
+                    None,
+                    settings.sidebar_module_enabled(SidebarModule::Version),
+                    Preference::SidebarModule(SidebarModule::Version),
+                    actions,
+                    tokens,
+                ))
                 .child(preference_row(
                     locale,
                     TextKey::ImportSession,
@@ -6195,7 +8159,7 @@ fn nested_preference_row(
         div().pl(px(20.)).child(settings_row(
             title,
             None,
-            Switch::new(("settings-preference", label as usize))
+            AnimatedSwitch::new(("settings-preference", label as usize))
                 .accessibility_label(title)
                 .checked(state.0)
                 .disabled(state.1)
@@ -6226,7 +8190,7 @@ pub(crate) fn preference_row(
         settings_row(
             title,
             hint.map(|key| t(locale, key).into()),
-            Switch::new(("settings-preference", label as usize))
+            AnimatedSwitch::new(("settings-preference", label as usize))
                 .accessibility_label(title)
                 .checked(checked)
                 .on_change(move |value, window, cx| {
@@ -6282,7 +8246,7 @@ fn render_conversation(
 ) -> impl IntoElement {
     let change = actions.set_show_thinking.clone();
     let thinking_label = t(locale, TextKey::ShowThinkingLabel);
-    let thinking = Switch::new("settings-toggle-show-thinking")
+    let thinking = AnimatedSwitch::new("settings-toggle-show-thinking")
         .accessibility_label(thinking_label)
         .checked(show_thinking)
         .on_change(move |enabled, window, cx| {
@@ -7058,17 +9022,12 @@ fn render_notifications(
                         }),
                 )
                 .child(
-                    Button::new("settings-notif-toggle")
-                        .label(if desktop_notifications {
-                            t(locale, TextKey::EnabledLabel)
-                        } else {
-                            t(locale, TextKey::DisabledLabel)
-                        })
-                        .xsmall()
-                        .outline()
-                        .on_click(move |_, window, cx| {
+                    AnimatedSwitch::new("settings-notif-toggle")
+                        .accessibility_label(t(locale, TextKey::NotificationsTitle))
+                        .checked(desktop_notifications)
+                        .on_change(move |next, window, cx| {
                             if let Some(cb) = &notif_toggle.toggle_notifications {
-                                cb(!desktop_notifications, window, cx);
+                                cb(*next, window, cx);
                             }
                         }),
                 ),
@@ -7368,6 +9327,21 @@ pub(super) fn field_interactive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_detail_distinguishes_published_limits_from_unknown() {
+        assert!(provider_model_detail(Locale::En, None).is_none());
+        let advertised = quench_core::ProviderModelMetadata {
+            context_window_tokens: Some(65_536),
+            max_output_tokens: Some(4_096),
+            supports_reasoning: Some(false),
+            ..Default::default()
+        };
+        let label = provider_model_detail(Locale::En, Some(&advertised)).unwrap();
+        assert!(label.contains("65536"));
+        assert!(label.contains("4096"));
+        assert!(label.contains("Reasoning not supported"));
+    }
 
     fn profile(id: &str) -> ProviderProfile {
         ProviderProfile {

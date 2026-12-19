@@ -518,40 +518,229 @@ fn summary_preview(summary: &str) -> String {
     }
     preview
 }
-/// An immutable render snapshot shared across frames until the transcript changes.
+/// A render snapshot with copy-on-write pages. A streaming delta must not
+/// duplicate 100,000 immutable messages merely because the previous frame
+/// still owns a snapshot. Only the changed item and its pointer page detach.
 #[derive(Debug, Clone, Default)]
 pub struct TimelineItems {
-    rows: std::sync::Arc<Vec<TimelineItem>>,
+    pages: std::sync::Arc<Vec<TimelinePage>>,
+    len: usize,
+    streaming_rows: Vec<usize>,
     blocks: std::sync::Arc<std::sync::OnceLock<Vec<TimelineBlock>>>,
+    turn_positions: std::sync::Arc<std::sync::OnceLock<TurnPositions>>,
+    touched_files: std::sync::Arc<std::sync::OnceLock<Vec<TouchedFile>>>,
+    review_turn_files: std::sync::Arc<std::sync::OnceLock<ReviewTurnFiles>>,
+}
+
+type ReviewTurnFiles = Vec<(usize, Vec<String>)>;
+
+type TimelinePage = std::sync::Arc<Vec<std::sync::Arc<TimelineItem>>>;
+const TIMELINE_PAGE_LEN: usize = 64;
+
+pub(crate) type TurnPositions = std::sync::Arc<[(usize, usize)]>;
+
+/// Common read-only access for a live paged transcript and ordinary row slices.
+pub trait TimelineRows: std::ops::Index<usize, Output = TimelineItem> {
+    /// Number of rows.
+    fn row_count(&self) -> usize;
+    /// Row at an index, if present.
+    fn row(&self, index: usize) -> Option<&TimelineItem>;
+    /// Rows in display order.
+    fn rows(&self) -> impl ExactSizeIterator<Item = &TimelineItem> + DoubleEndedIterator {
+        (0..self.row_count()).map(|index| &self[index])
+    }
+}
+
+impl TimelineRows for [TimelineItem] {
+    fn row_count(&self) -> usize {
+        self.len()
+    }
+    fn row(&self, index: usize) -> Option<&TimelineItem> {
+        self.get(index)
+    }
+    fn rows(&self) -> impl ExactSizeIterator<Item = &TimelineItem> + DoubleEndedIterator {
+        self.iter()
+    }
+}
+
+impl TimelineRows for Vec<TimelineItem> {
+    fn row_count(&self) -> usize {
+        self.len()
+    }
+    fn row(&self, index: usize) -> Option<&TimelineItem> {
+        self.get(index)
+    }
+    fn rows(&self) -> impl ExactSizeIterator<Item = &TimelineItem> + DoubleEndedIterator {
+        self.iter()
+    }
+}
+
+impl<const N: usize> TimelineRows for [TimelineItem; N] {
+    fn row_count(&self) -> usize {
+        N
+    }
+    fn row(&self, index: usize) -> Option<&TimelineItem> {
+        self.get(index)
+    }
+    fn rows(&self) -> impl ExactSizeIterator<Item = &TimelineItem> + DoubleEndedIterator {
+        self.iter()
+    }
+}
+
+impl TimelineRows for TimelineItems {
+    fn row_count(&self) -> usize {
+        self.len()
+    }
+    fn row(&self, index: usize) -> Option<&TimelineItem> {
+        self.get(index)
+    }
+    fn rows(&self) -> impl ExactSizeIterator<Item = &TimelineItem> + DoubleEndedIterator {
+        self.iter()
+    }
 }
 
 impl TimelineItems {
-    // Appending deltas to the tail does not change block boundaries.
+    /// Number of rows in the snapshot.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    /// True if there are no rows in the snapshot.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// Returns a row without copying its payload.
+    pub fn get(&self, index: usize) -> Option<&TimelineItem> {
+        self.pages
+            .get(index / TIMELINE_PAGE_LEN)?
+            .get(index % TIMELINE_PAGE_LEN)
+            .map(std::sync::Arc::as_ref)
+    }
+    pub(crate) fn row_handle(&self, index: usize) -> Option<&std::sync::Arc<TimelineItem>> {
+        self.pages
+            .get(index / TIMELINE_PAGE_LEN)?
+            .get(index % TIMELINE_PAGE_LEN)
+    }
+
+    /// Traverses rows in display order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &TimelineItem> + DoubleEndedIterator {
+        (0..self.len).map(|index| &self[index])
+    }
+    /// First row, if present.
+    pub fn first(&self) -> Option<&TimelineItem> {
+        self.get(0)
+    }
+    /// Last row, if present.
+    pub fn last(&self) -> Option<&TimelineItem> {
+        self.get(self.len.checked_sub(1)?)
+    }
+
+    fn invalidate_layout(&mut self) {
+        if self.blocks.get().is_some() || std::sync::Arc::strong_count(&self.blocks) > 1 {
+            self.blocks = Default::default();
+            self.turn_positions = Default::default();
+        }
+        if self.touched_files.get().is_some()
+            || std::sync::Arc::strong_count(&self.touched_files) > 1
+        {
+            self.touched_files = Default::default();
+        }
+        if self.review_turn_files.get().is_some()
+            || std::sync::Arc::strong_count(&self.review_turn_files) > 1
+        {
+            self.review_turn_files = Default::default();
+        }
+    }
+
+    /// Add an item to the transcript.
+    pub fn push(&mut self, item: TimelineItem) {
+        self.invalidate_layout();
+        if matches!(
+            &item,
+            TimelineItem::AssistantMessage {
+                streaming: true,
+                ..
+            }
+        ) {
+            self.streaming_rows.push(self.len);
+        }
+        let pages = std::sync::Arc::make_mut(&mut self.pages);
+        if self.len % TIMELINE_PAGE_LEN == 0 {
+            pages.push(std::sync::Arc::new(Vec::with_capacity(TIMELINE_PAGE_LEN)));
+        }
+        std::sync::Arc::make_mut(&mut pages[self.len / TIMELINE_PAGE_LEN])
+            .push(std::sync::Arc::new(item));
+        self.len += 1;
+    }
+
+    fn row_mut(&mut self, index: usize) -> Option<&mut TimelineItem> {
+        let pages = std::sync::Arc::make_mut(&mut self.pages);
+        let page = std::sync::Arc::make_mut(pages.get_mut(index / TIMELINE_PAGE_LEN)?);
+        Some(std::sync::Arc::make_mut(
+            page.get_mut(index % TIMELINE_PAGE_LEN)?,
+        ))
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut TimelineItem> {
+        self.invalidate_layout();
+        self.row_mut(index)
+    }
+
+    // Appending streaming text changes neither grouping nor turn positions.
     fn streaming_tail(&mut self) -> Option<&mut TimelineItem> {
-        std::sync::Arc::make_mut(&mut self.rows).last_mut()
+        self.row_mut(self.len.checked_sub(1)?)
     }
 
     /// Reuse the same grouping for measurement, search and rendering.
     pub fn blocks(&self) -> &[TimelineBlock] {
-        self.blocks
-            .get_or_init(|| group_timeline_blocks(&self.rows))
+        self.blocks.get_or_init(|| group_timeline_blocks(self))
     }
-}
-impl std::ops::Deref for TimelineItems {
-    type Target = Vec<TimelineItem>;
-    fn deref(&self) -> &Self::Target {
-        &self.rows
+
+    pub(crate) fn touched_files(&self) -> &[TouchedFile] {
+        self.touched_files
+            .get_or_init(|| session_touched_files(self))
     }
-}
-impl std::ops::DerefMut for TimelineItems {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        if self.blocks.get().is_some() || std::sync::Arc::strong_count(&self.blocks) > 1 {
-            self.blocks = Default::default();
-        }
-        std::sync::Arc::make_mut(&mut self.rows)
+
+    pub(crate) fn review_turn_files(&self) -> &[(usize, Vec<String>)] {
+        self.review_turn_files
+            .get_or_init(|| turn_modified_files_by_turn(self))
+    }
+
+    /// User-turn positions do not change with streaming payloads.
+    pub(crate) fn turn_positions(&self) -> TurnPositions {
+        self.turn_positions
+            .get_or_init(|| {
+                self.blocks()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(block, item)| match *item {
+                        TimelineBlock::Single(i)
+                            if matches!(self.get(i), Some(TimelineItem::UserMessage { .. })) =>
+                        {
+                            Some((block, i))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .clone()
     }
 }
 
+impl std::ops::Index<usize> for TimelineItems {
+    type Output = TimelineItem;
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.pages[index / TIMELINE_PAGE_LEN][index % TIMELINE_PAGE_LEN]
+    }
+}
+
+impl std::ops::IndexMut<usize> for TimelineItems {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        self.invalidate_layout();
+        let pages = std::sync::Arc::make_mut(&mut self.pages);
+        let page = std::sync::Arc::make_mut(&mut pages[index / TIMELINE_PAGE_LEN]);
+        std::sync::Arc::make_mut(&mut page[index % TIMELINE_PAGE_LEN])
+    }
+}
 /// The complete, GPUI-free state of one Quench workbench session.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -664,17 +853,15 @@ impl AppState {
 
     /// Toggles the collapsible thinking block on assistant message `id`.
     pub fn toggle_reasoning(&mut self, item_id: ItemId) -> bool {
-        for item in self.items.iter_mut() {
-            if let TimelineItem::AssistantMessage {
-                id,
-                reasoning_expanded,
-                ..
-            } = item
-                && *id == item_id
-            {
-                *reasoning_expanded = !*reasoning_expanded;
-                return true;
-            }
+        let index = self.items.iter().position(
+            |item| matches!(item, TimelineItem::AssistantMessage { id, .. } if *id == item_id),
+        );
+        if let Some(TimelineItem::AssistantMessage {
+            reasoning_expanded, ..
+        }) = index.and_then(|index| self.items.row_mut(index))
+        {
+            *reasoning_expanded = !*reasoning_expanded;
+            return true;
         }
         false
     }
@@ -739,6 +926,14 @@ impl AppState {
     /// The reducer state is replayed from the append-only record log, so a reopened session shows
     /// the same turns, tool cards, notices and token counters it had when it was last closed.
     pub fn from_meta_and_records(meta: &SessionMeta, records: &[SessionRecord]) -> Self {
+        Self::from_records_while(meta, records, &|| true).expect("unconditional transcript replay")
+    }
+
+    pub(crate) fn from_records_while(
+        meta: &SessionMeta,
+        records: &[SessionRecord],
+        keep_going: &dyn Fn() -> bool,
+    ) -> Option<Self> {
         let mut state = Self::new(meta.workspace.clone(), meta.model.clone());
         state.worktree_branch = meta.worktree_branch.clone();
         state.prompt_tokens = meta.prompt_tokens;
@@ -747,9 +942,14 @@ impl AppState {
         // sources are never summed twice.
         let replay_usage = meta.prompt_tokens == 0 && meta.completion_tokens == 0;
         let mut turn_times: HashMap<TurnId, (u64, u64)> = HashMap::new();
-        let mut call_times: HashMap<String, u64> = HashMap::new();
+        let mut call_times = HashMap::new();
+        let mut call_cards = HashMap::new();
+        let mut turn_cards: HashMap<TurnId, Vec<usize>> = HashMap::new();
 
         for (record_index, record) in records.iter().enumerate() {
+            if !keep_going() {
+                return None;
+            }
             let before = state.items.len();
             let timestamp = record.timestamp_ms();
             if timestamp != 0
@@ -809,8 +1009,10 @@ impl AppState {
                     ..
                 } => {
                     if timestamp != 0 {
-                        call_times.insert(call_id.clone(), timestamp);
+                        call_times.insert(call_id.as_str(), timestamp);
                     }
+                    call_cards.insert(call_id.as_str(), before);
+                    turn_cards.entry(*turn_id).or_default().push(before);
                     let (file_path, line) = match extract_file_target(tool_name, arguments) {
                         Some((path, line)) => (Some(path), line),
                         None => (None, None),
@@ -843,7 +1045,18 @@ impl AppState {
                         }
                         ApprovalDecision::Reject { .. } => ToolCardStatus::Rejected,
                     };
-                    state.set_card_status(call_id, status);
+                    if let Some(&index) = call_cards.get(call_id.as_str())
+                        && let TimelineItem::ToolCallCard {
+                            status: card_status,
+                            started_at,
+                            ..
+                        } = &mut state.items[index]
+                    {
+                        *card_status = status;
+                        if status == ToolCardStatus::Running && started_at.is_none() {
+                            *started_at = Some(Instant::now());
+                        }
+                    }
                 }
                 SessionRecord::ToolCallFinished {
                     call_id,
@@ -856,7 +1069,7 @@ impl AppState {
                     } else {
                         ToolCardStatus::Succeeded
                     };
-                    if let Some(index) = state.tool_card_index(call_id)
+                    if let Some(&index) = call_cards.get(call_id.as_str())
                         && let TimelineItem::ToolCallCard {
                             status: card_status,
                             output: card_output,
@@ -867,7 +1080,7 @@ impl AppState {
                         if *card_status != ToolCardStatus::Rejected {
                             *card_status = status;
                         }
-                        *duration_ms = call_times.remove(call_id).and_then(|start| {
+                        *duration_ms = call_times.remove(call_id.as_str()).and_then(|start| {
                             (timestamp != 0).then(|| u128::from(timestamp.saturating_sub(start)))
                         });
                         card_output.clone_from(output);
@@ -889,13 +1102,8 @@ impl AppState {
                         .entry(*turn_id)
                         .or_default()
                         .outcome = Some(TurnOutcome::Stopped);
-                    for item in state.items.iter_mut() {
-                        if let TimelineItem::ToolCallCard {
-                            turn_id: card_turn,
-                            status,
-                            ..
-                        } = item
-                            && card_turn == turn_id
+                    for &index in turn_cards.get(turn_id).into_iter().flatten() {
+                        if let TimelineItem::ToolCallCard { status, .. } = &mut state.items[index]
                             && status.is_pending()
                         {
                             *status = ToolCardStatus::Cancelled;
@@ -950,7 +1158,60 @@ impl AppState {
                     .elapsed_ms = Some(u128::from(end - start));
             }
         }
-        state
+        Some(state)
+    }
+
+    /// Approximate retained bytes for the browse cache, including the strings/attachments
+    /// that dominate memory. Structural indices and allocation overhead are budgeted per row.
+    pub(crate) fn cached_transcript_bytes(&self) -> usize {
+        let overhead = self
+            .items
+            .len()
+            .saturating_mul(std::mem::size_of::<TimelineItem>() + 128)
+            .saturating_add(
+                self.record_rows
+                    .capacity()
+                    .saturating_mul(2 * std::mem::size_of::<usize>()),
+            );
+        self.items.iter().fold(overhead, |bytes, item| {
+            let payload = match item {
+                TimelineItem::UserMessage { text, images, .. } => text
+                    .capacity()
+                    .saturating_add(images.iter().map(|image| image.len() + 32).sum()),
+                TimelineItem::AssistantMessage {
+                    text, reasoning, ..
+                } => text.capacity() + reasoning.capacity(),
+                TimelineItem::ToolCallCard {
+                    call_id,
+                    tool_name,
+                    summary,
+                    file_path,
+                    arguments_pretty,
+                    output,
+                    command_output,
+                    ..
+                } => {
+                    [
+                        call_id,
+                        tool_name,
+                        summary,
+                        arguments_pretty,
+                        output,
+                        command_output,
+                    ]
+                    .iter()
+                    .map(|s| s.capacity())
+                    .sum::<usize>()
+                        + file_path.as_ref().map_or(0, String::capacity)
+                }
+                TimelineItem::ContextCompacted {
+                    summary_preview, ..
+                } => summary_preview.capacity(),
+                TimelineItem::TurnFailure { message, .. } => message.capacity(),
+                TimelineItem::SystemNotice { text, .. } => text.capacity(),
+            };
+            bytes.saturating_add(payload)
+        })
     }
 
     #[cfg(test)]
@@ -1077,23 +1338,21 @@ impl AppState {
 
     /// Collapse or hide the card without changing the stored transcript or the turn outcome.
     pub(crate) fn change_failure_presentation(&mut self, target: ItemId, dismiss: bool) -> bool {
-        for row in self.items.iter_mut() {
-            if let TimelineItem::TurnFailure {
-                id,
-                expanded,
-                dismissed,
-                ..
-            } = row
-                && *id == target
-                && !*dismissed
-            {
-                if dismiss {
-                    *dismissed = true;
-                } else {
-                    *expanded = !*expanded;
-                }
-                return true;
+        let index = self.items.iter().position(|item| {
+            matches!(item, TimelineItem::TurnFailure { id, dismissed: false, .. } if *id == target)
+        });
+        if let Some(TimelineItem::TurnFailure {
+            expanded,
+            dismissed,
+            ..
+        }) = index.and_then(|index| self.items.row_mut(index))
+        {
+            if dismiss {
+                *dismissed = true;
+            } else {
+                *expanded = !*expanded;
             }
+            return true;
         }
         false
     }
@@ -1135,9 +1394,12 @@ impl AppState {
 
     /// Ends any streaming assistant message.
     fn seal_streaming(&mut self) -> bool {
+        // A UI notice or compaction divider can appear after a live row.
+        // Seal only tracked live rows without scanning or copying history.
         let mut changed = false;
-        for item in self.items.iter_mut() {
-            if let TimelineItem::AssistantMessage { streaming, .. } = item
+        while let Some(index) = self.items.streaming_rows.pop() {
+            if let Some(TimelineItem::AssistantMessage { streaming, .. }) =
+                self.items.row_mut(index)
                 && *streaming
             {
                 *streaming = false;
@@ -1425,6 +1687,8 @@ impl AppState {
                         appended: false,
                         updated_last: true,
                     };
+                    // Also handle a stream with an intervening UI notice.
+                    self.seal_streaming();
                 } else if self.seal_streaming() {
                     effect = ReduceEffect::UPDATED;
                 }
@@ -1446,16 +1710,24 @@ impl AppState {
                 if self.seal_streaming() {
                     effect = ReduceEffect::UPDATED;
                 }
-                for item in self.items.iter_mut() {
-                    if let TimelineItem::ToolCallCard {
-                        turn_id: card_turn,
+                let pending: Vec<_> = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter_map(|(index, item)| {
+                        matches!(item, TimelineItem::ToolCallCard { turn_id: owner, status, .. }
+                            if *owner == turn_id && status.is_pending())
+                        .then_some(index)
+                    })
+                    .collect();
+                for index in pending {
+                    if let Some(TimelineItem::ToolCallCard {
                         status,
                         started_at,
                         duration_ms,
                         ..
-                    } = item
-                        && *card_turn == turn_id
-                        && status.is_pending()
+                    }) = self.items.row_mut(index)
                     {
                         *duration_ms = started_at.take().map(|s| s.elapsed().as_millis());
                         *status = ToolCardStatus::Cancelled;
@@ -1561,17 +1833,14 @@ impl AppState {
 
     /// Flips the compacted-conversation summary card; returns the new expanded state.
     pub fn toggle_compacted_card(&mut self, id: ItemId) -> bool {
-        for item in self.items.iter_mut() {
-            if let TimelineItem::ContextCompacted {
-                id: card_id,
-                expanded,
-                ..
-            } = item
-                && *card_id == id
-            {
-                *expanded = !*expanded;
-                return *expanded;
-            }
+        let index = self.items.iter().position(
+            |item| matches!(item, TimelineItem::ContextCompacted { id: owner, .. } if *owner == id),
+        );
+        if let Some(TimelineItem::ContextCompacted { expanded, .. }) =
+            index.and_then(|index| self.items.row_mut(index))
+        {
+            *expanded = !*expanded;
+            return *expanded;
         }
         false
     }
@@ -1912,11 +2181,22 @@ pub enum UiThemeMode {
     WarmDark,
     /// Warm cream palette aligned with Claude Light (`#FAF9F5` canvas, terracotta accent).
     WarmLight,
+    /// Pure black workbench with neutral elevated fills.
+    PureBlack,
+    /// Pure white workbench with neutral elevated fills.
+    PureWhite,
 }
 
 impl UiThemeMode {
-    /// All four shipped theme presets in display order.
-    pub const ALL: [Self; 4] = [Self::PiDark, Self::PiLight, Self::WarmDark, Self::WarmLight];
+    /// All shipped theme presets in display order.
+    pub const ALL: [Self; 6] = [
+        Self::PiDark,
+        Self::PiLight,
+        Self::WarmDark,
+        Self::WarmLight,
+        Self::PureBlack,
+        Self::PureWhite,
+    ];
 
     /// Parses a persisted `settings.json` theme key (`None` defaults to `PiDark`).
     pub fn from_setting(raw: Option<&str>) -> Self {
@@ -1928,6 +2208,8 @@ impl UiThemeMode {
             Some(s) if s.eq_ignore_ascii_case("warm-light") || s.eq_ignore_ascii_case("light") => {
                 Self::WarmLight
             }
+            Some(s) if s.eq_ignore_ascii_case("pure-black") => Self::PureBlack,
+            Some(s) if s.eq_ignore_ascii_case("pure-white") => Self::PureWhite,
             _ => Self::PiDark,
         }
     }
@@ -1939,6 +2221,8 @@ impl UiThemeMode {
             Self::PiLight => "pi-light",
             Self::WarmDark => "warm-dark",
             Self::WarmLight => "warm-light",
+            Self::PureBlack => "pure-black",
+            Self::PureWhite => "pure-white",
         }
     }
 
@@ -1949,32 +2233,38 @@ impl UiThemeMode {
             Self::PiLight => Self::PiDark,
             Self::WarmDark => Self::WarmLight,
             Self::WarmLight => Self::WarmDark,
+            Self::PureBlack => Self::PureWhite,
+            Self::PureWhite => Self::PureBlack,
         }
     }
 
     /// Human-readable label shown in Settings -> Appearance.
     pub fn label(self) -> &'static str {
         match self {
-            Self::PiDark => "PI Dark",
-            Self::PiLight => "PI Light",
+            Self::PiDark => "Quench Dark",
+            Self::PiLight => "Quench Light",
             Self::WarmDark => "Warm Dark",
             Self::WarmLight => "Warm Light",
+            Self::PureBlack => "Pure Black",
+            Self::PureWhite => "Pure White",
         }
     }
 
     /// Short description shown in Settings -> Appearance.
     pub fn description(self) -> &'static str {
         match self {
-            Self::PiDark => "Neutral monochrome dark (#181818) with soft elevation",
-            Self::PiLight => "Crisp neutral light (#FFFFFF) with subtle tonal depth",
+            Self::PiDark => "Cool graphite surfaces with a periwinkle accent",
+            Self::PiLight => "Soft daylight surfaces with a blue accent",
             Self::WarmDark => "Warm charcoal surfaces (#262624) with terracotta accents",
             Self::WarmLight => "Warm parchment canvas (#FAF9F5) with terracotta accents",
+            Self::PureBlack => "Pure black canvas (#000000) with neutral surfaces",
+            Self::PureWhite => "Pure white canvas (#FFFFFF) with neutral surfaces",
         }
     }
 
     /// Whether this mode uses dark surfaces.
     pub fn is_dark(self) -> bool {
-        matches!(self, Self::PiDark | Self::WarmDark)
+        matches!(self, Self::PiDark | Self::WarmDark | Self::PureBlack)
     }
 }
 
@@ -2018,13 +2308,13 @@ fn process_turn(item: &TimelineItem) -> Option<TurnId> {
 }
 
 /// Build layout boundaries from immutable record identity, not streaming text/status.
-pub fn group_timeline_blocks(items: &[TimelineItem]) -> Vec<TimelineBlock> {
+pub fn group_timeline_blocks(items: &(impl TimelineRows + ?Sized)) -> Vec<TimelineBlock> {
     let mut blocks = Vec::new();
     let mut i = 0;
-    while i < items.len() {
+    while i < items.row_count() {
         if let Some(turn_id) = process_turn(&items[i]) {
             let mut j = i + 1;
-            while j < items.len() && process_turn(&items[j]) == Some(turn_id) {
+            while j < items.row_count() && process_turn(&items[j]) == Some(turn_id) {
                 j += 1;
             }
             blocks.push(TimelineBlock::AssistantTurn {
@@ -2042,16 +2332,30 @@ pub fn group_timeline_blocks(items: &[TimelineItem]) -> Vec<TimelineBlock> {
 
 /// Keep the newest suffix rather than the stale beginning of a streaming thought.
 pub fn thinking_excerpt(text: &str, max_chars: usize) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((offset, ch)) = collapsed.char_indices().rev().nth(max_chars) {
-        format!("…{}", &collapsed[offset + ch.len_utf8()..])
-    } else {
-        collapsed
+    let mut reverse = text
+        .split_whitespace()
+        .rev()
+        .enumerate()
+        .flat_map(|(i, word)| {
+            (i != 0)
+                .then_some(' ')
+                .into_iter()
+                .chain(word.chars().rev())
+        });
+    let result: Vec<_> = reverse.by_ref().take(max_chars).collect();
+    let mut excerpt = String::new();
+    if reverse.next().is_some() {
+        excerpt.push('…');
     }
+    excerpt.extend(result.into_iter().rev());
+    excerpt
 }
 
 /// Collects deduplicated files edited or written inside a specific tool-call slice (`TurnChangesCard`).
-pub fn turn_modified_files(items: &[TimelineItem], indices: &[usize]) -> Vec<TouchedFile> {
+pub fn turn_modified_files(
+    items: &(impl TimelineRows + ?Sized),
+    indices: &[usize],
+) -> Vec<TouchedFile> {
     let mut out: Vec<TouchedFile> = Vec::new();
     for &idx in indices {
         let Some(TimelineItem::ToolCallCard {
@@ -2060,7 +2364,7 @@ pub fn turn_modified_files(items: &[TimelineItem], indices: &[usize]) -> Vec<Tou
             line,
             status,
             ..
-        }) = items.get(idx)
+        }) = items.row(idx)
         else {
             continue;
         };
@@ -2121,17 +2425,18 @@ pub fn single_line_preview(text: &str, max_chars: usize) -> String {
 ///
 /// A model narrates before it acts: every `AssistantMessage` that a `ToolCallCard` follows
 /// inside the same turn belongs to the activity flow and must never own a Turn Footer.
-pub fn is_intermediate_assistant(items: &[TimelineItem], index: usize) -> bool {
+pub fn is_intermediate_assistant(items: &(impl TimelineRows + ?Sized), index: usize) -> bool {
     let Some(TimelineItem::AssistantMessage {
         turn_id, streaming, ..
-    }) = items.get(index)
+    }) = items.row(index)
     else {
         return false;
     };
     if *streaming {
         return false;
     }
-    for item in &items[index + 1..] {
+    for index in index + 1..items.row_count() {
+        let item = &items[index];
         match item {
             TimelineItem::ToolCallCard {
                 turn_id: tool_turn, ..
@@ -2146,10 +2451,10 @@ pub fn is_intermediate_assistant(items: &[TimelineItem], index: usize) -> bool {
 }
 
 /// Whether `items[index]` is the final answer of its turn and owns the Turn Footer.
-pub fn is_final_answer(items: &[TimelineItem], index: usize) -> bool {
+pub fn is_final_answer(items: &(impl TimelineRows + ?Sized), index: usize) -> bool {
     let Some(TimelineItem::AssistantMessage {
         text, streaming, ..
-    }) = items.get(index)
+    }) = items.row(index)
     else {
         return false;
     };
@@ -2300,7 +2605,10 @@ pub struct SubagentWorker {
 ///
 /// A `task` fan-out (`jobs: [...]`) yields one row per job so the topology card shows the
 /// parallel shape; a single call yields exactly one row.
-pub fn subagent_workers(items: &[TimelineItem], indices: &[usize]) -> Vec<SubagentWorker> {
+pub fn subagent_workers(
+    items: &(impl TimelineRows + ?Sized),
+    indices: &[usize],
+) -> Vec<SubagentWorker> {
     let mut workers = Vec::new();
     for &index in indices {
         let Some(TimelineItem::ToolCallCard {
@@ -2310,7 +2618,7 @@ pub fn subagent_workers(items: &[TimelineItem], indices: &[usize]) -> Vec<Subage
             arguments_pretty,
             status,
             ..
-        }) = items.get(index)
+        }) = items.row(index)
         else {
             continue;
         };
@@ -2399,8 +2707,6 @@ pub enum SettingsTab {
     Modes,
     Projects,
     Network,
-    CloudSync,
-    RemoteHosts,
     Info,
     Plugins,
     Automation,
@@ -2458,12 +2764,7 @@ impl SettingsGroup {
                 SettingsTab::Modes,
             ],
             Self::Workspace => &[SettingsTab::Projects],
-            Self::System => &[
-                SettingsTab::Network,
-                SettingsTab::CloudSync,
-                SettingsTab::RemoteHosts,
-                SettingsTab::Info,
-            ],
+            Self::System => &[SettingsTab::Network, SettingsTab::Info],
             Self::Extensions => &[
                 SettingsTab::Plugins,
                 SettingsTab::Automation,
@@ -2494,9 +2795,7 @@ impl SettingsTab {
             | Self::Subagents
             | Self::Modes => SettingsGroup::Agent,
             Self::Projects => SettingsGroup::Workspace,
-            Self::Network | Self::CloudSync | Self::RemoteHosts | Self::Info => {
-                SettingsGroup::System
-            }
+            Self::Network | Self::Info => SettingsGroup::System,
             Self::Plugins | Self::Automation | Self::Import | Self::Editor => {
                 SettingsGroup::Extensions
             }
@@ -2504,7 +2803,7 @@ impl SettingsTab {
     }
 
     /// Every destination, in settings rail order.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 18] = [
         Self::Appearance,
         Self::Conversation,
         Self::Shortcuts,
@@ -2518,8 +2817,6 @@ impl SettingsTab {
         Self::Modes,
         Self::Projects,
         Self::Network,
-        Self::CloudSync,
-        Self::RemoteHosts,
         Self::Info,
         Self::Plugins,
         Self::Automation,
@@ -2563,8 +2860,6 @@ impl SettingsTab {
             Self::Modes => TextKey::ModesTab,
             Self::Projects => TextKey::ProjectsTab,
             Self::Network => TextKey::SettingsSystem,
-            Self::CloudSync => TextKey::SettingsCloudSync,
-            Self::RemoteHosts => TextKey::SettingsRemoteHosts,
             Self::Info => TextKey::SettingsInfo,
             Self::Plugins => TextKey::PluginsTab,
             Self::Automation => TextKey::SettingsSchedules,
@@ -2681,10 +2976,6 @@ impl SettingsTab {
                 "配对",
                 "密钥库",
             ],
-            Self::CloudSync => &[
-                "sync", "backup", "s3", "r2", "webdav", "cloud", "同步", "备份", "云端",
-            ],
-            Self::RemoteHosts => &["remote", "ssh", "host", "远程", "主机"],
             Self::Info => &[
                 "about",
                 "info",
@@ -2727,7 +3018,7 @@ mod settings_navigation_tests {
     use super::*;
 
     #[test]
-    fn pi_desktop_destinations_and_quench_extensions_have_a_single_canonical_order() {
+    fn visible_destinations_have_a_single_canonical_order() {
         use SettingsTab::*;
         let core = [
             Appearance,
@@ -2743,8 +3034,6 @@ mod settings_navigation_tests {
             Modes,
             Projects,
             Network,
-            CloudSync,
-            RemoteHosts,
             Info,
         ];
         let grouped: Vec<_> = SettingsGroup::ALL
@@ -2770,8 +3059,6 @@ mod settings_navigation_tests {
                 "模式",
                 "项目",
                 "系统",
-                "云同步",
-                "远程主机",
                 "信息",
             ]
         );
@@ -2788,14 +3075,9 @@ mod settings_navigation_tests {
             matching_settings_tabs("代理", Locale::ZhCn),
             [SettingsTab::Subagents, SettingsTab::Network]
         );
-        assert_eq!(
-            matching_settings_tabs("云同步", Locale::ZhCn),
-            [SettingsTab::CloudSync]
-        );
-        assert_eq!(
-            matching_settings_tabs("SSH", Locale::De),
-            [SettingsTab::RemoteHosts]
-        );
+        for query in ["云同步", "远程主机", "SSH", "S3"] {
+            assert!(matching_settings_tabs(query, Locale::ZhCn).is_empty());
+        }
         assert_eq!(
             matching_settings_tabs("computer use", Locale::En),
             [SettingsTab::Ai]
@@ -3259,10 +3541,12 @@ pub fn build_folder_tree(files: &[String], collapsed: &HashSet<String>) -> Vec<F
 }
 
 /// Groups unique edited/written files by 1-based user turn number for Per-Turn Git Review filtering.
-pub fn turn_modified_files_by_turn(items: &[TimelineItem]) -> Vec<(usize, Vec<String>)> {
+pub fn turn_modified_files_by_turn(
+    items: &(impl TimelineRows + ?Sized),
+) -> Vec<(usize, Vec<String>)> {
     let mut turns: Vec<(usize, Vec<String>)> = Vec::new();
     let mut current_turn = 0usize;
-    for item in items {
+    for item in items.rows() {
         match item {
             TimelineItem::UserMessage { .. } => {
                 current_turn += 1;
@@ -3274,7 +3558,7 @@ pub fn turn_modified_files_by_turn(items: &[TimelineItem]) -> Vec<(usize, Vec<St
                 ..
             } if matches!(tool_name.as_str(), "edit_file" | "write_file") && current_turn > 0 => {
                 let norm = path.replace('\\', "/");
-                if let Some(entry) = turns.iter_mut().find(|(t, _)| *t == current_turn) {
+                if let Some(entry) = turns.last_mut().filter(|(t, _)| *t == current_turn) {
                     if !entry.1.contains(&norm) {
                         entry.1.push(norm);
                     }
@@ -3305,9 +3589,9 @@ pub fn decode_data_url_image(data_url: &str) -> Option<(String, Vec<u8>)> {
 /// Collects unique files touched via `read_file`, `edit_file`, or `write_file`, newest touch first.
 ///
 /// Write/Edit takes priority over Read when the same path appears multiple times.
-pub fn session_touched_files(items: &[TimelineItem]) -> Vec<TouchedFile> {
+pub fn session_touched_files(items: &(impl TimelineRows + ?Sized)) -> Vec<TouchedFile> {
     let mut out: Vec<TouchedFile> = Vec::new();
-    for item in items.iter().rev() {
+    for item in items.rows().rev() {
         let TimelineItem::ToolCallCard {
             tool_name,
             file_path,
@@ -3427,6 +3711,8 @@ pub struct WorkbenchState {
     pub active_session_id: Option<SessionId>,
     /// Hydrated view model per session.
     pub states: HashMap<SessionId, AppState>,
+    // Oldest first. Live agent states are not disposable browse snapshots.
+    browsed_transcripts: Vec<(SessionId, usize)>,
     /// Repository the shell started from.
     pub primary_workspace: PathBuf,
     /// Model new sessions start with.
@@ -3583,9 +3869,6 @@ pub struct WorkbenchState {
     pub(crate) sidebar_recent_pages: std::collections::BTreeMap<PathBuf, usize>,
     /// Dynamic left sidebar width in logical pixels (drag-resizable).
     pub(crate) sidebar_menu_place: Option<String>,
-    pub(crate) sidebar_global_pages: usize,
-    pub(crate) sidebar_recents_folded: bool,
-    pub(crate) sidebar_sort_menu: bool,
     pub(crate) sidebar_project_menu: Option<PathBuf>,
     pub sidebar_width: f32,
     /// Dynamic right work drawer width in logical pixels (drag-resizable).
@@ -3686,7 +3969,7 @@ pub struct WorkbenchState {
     /// Collapsed directory paths inside the right-drawer collapsible workspace tree.
     pub collapsed_tree_dirs: HashSet<String>,
     /// Inspected worker/subagent session metadata and timeline rows in Drawer -> Subagents.
-    pub inspected_worker: Option<(SessionMeta, Vec<TimelineItem>)>,
+    pub inspected_worker: Option<(SessionMeta, TimelineItems)>,
     /// Loaded workspace instruction files as `(relative_path, bytes)` for Settings -> Projects.
     pub project_instructions_list: Vec<(String, usize)>,
     /// Current `.quench/MEMORY.md` text loaded from disk.
@@ -3756,6 +4039,7 @@ impl WorkbenchState {
             sessions: Vec::new(),
             active_session_id: None,
             states: HashMap::new(),
+            browsed_transcripts: Vec::new(),
             primary_workspace: primary_workspace.into(),
             default_model: default_model.into(),
             sidebar_collapsed: false,
@@ -3834,9 +4118,6 @@ impl WorkbenchState {
             sidebar_filter: String::new(),
             sidebar_recent_pages: Default::default(),
             sidebar_menu_place: None,
-            sidebar_global_pages: 1,
-            sidebar_recents_folded: false,
-            sidebar_sort_menu: false,
             sidebar_project_menu: None,
             sidebar_width: crate::theme::SIDEBAR_WIDTH,
             drawer_width: crate::theme::DRAWER_WIDTH,
@@ -4610,7 +4891,7 @@ impl WorkbenchState {
             .map(String::as_str)
     }
 
-    /// Updates the sidebar session filter query.
+    /// Updates the sidebar project filter query.
     pub fn set_sidebar_filter(&mut self, query: impl Into<String>) {
         self.sidebar_filter = query.into();
     }
@@ -5618,7 +5899,13 @@ impl WorkbenchState {
         self.locale = language_setting.resolve();
         self.font_scale = FontScale::from_setting(self.settings.font_scale.as_deref());
         self.restore_session_execution_settings();
-        self.thinking_level = self.settings.thinking_level;
+        self.thinking_level =
+            self.settings
+                .active_profile()
+                .map_or(self.settings.thinking_level, |profile| {
+                    self.settings
+                        .resolved_model_default_thinking(profile, &profile.model)
+                });
         self.show_thinking = self.settings.show_thinking.unwrap_or(true);
     }
 
@@ -5628,11 +5915,14 @@ impl WorkbenchState {
             return;
         };
         self.default_model = profile.model.clone();
-        self.active_context_window_tokens = profile.context_window_tokens;
+        let context_window = self
+            .settings
+            .resolved_model_context_window(&profile, &profile.model);
+        self.active_context_window_tokens = context_window;
         self.active_auto_compact_ratio = profile.auto_compact_ratio;
         for state in self.states.values_mut() {
             state.model = profile.model.clone();
-            state.context_window_tokens = profile.context_window_tokens;
+            state.context_window_tokens = context_window;
             state.auto_compact_ratio = profile.auto_compact_ratio;
             state.locale = self.locale;
         }
@@ -5669,9 +5959,76 @@ impl WorkbenchState {
         self.history_cursor = None;
         self.clear_mentions();
         self.close_all_composer_popovers();
+        if let Some(index) = self
+            .browsed_transcripts
+            .iter()
+            .position(|(cached, _)| cached == id)
+        {
+            let recent = self.browsed_transcripts.remove(index);
+            self.browsed_transcripts.push(recent);
+        }
         Some(BridgeCommand::OpenSession {
             session_id: id.clone(),
         })
+    }
+
+    pub(crate) fn install_browsed_transcript(
+        &mut self,
+        id: SessionId,
+        mut state: AppState,
+        estimated_bytes: usize,
+    ) -> Option<AppState> {
+        if self.active_session_id.as_ref() != Some(&id)
+            || self.session_meta(&id).is_none()
+            || self.states.contains_key(&id)
+        {
+            return Some(state);
+        }
+        state.locale = self.locale;
+        self.session_execution_settings
+            .entry(id.clone())
+            .or_insert((self.settings.agent_mode, self.settings.permission_mode));
+        self.states.insert(id.clone(), state);
+        self.browsed_transcripts.push((id, estimated_bytes));
+        None
+    }
+
+    /// Keep a small, weighted LRU of disposable saved transcripts. The visible history
+    /// is never truncated, even if a single active session exceeds the warm-cache budget.
+    pub(crate) fn prune_browsed_transcripts(&mut self) -> Vec<AppState> {
+        const MAX_BROWSED_SESSIONS: usize = 8;
+        // Leave room for a 50,000-turn history and the other conversation
+        // being compared. A single oversized active transcript is exempt,
+        // but cannot crowd out the bounded cache once it is left.
+        const MAX_BROWSED_BYTES: usize = 96 * 1024 * 1024;
+        let mut retired = Vec::new();
+        while self.browsed_transcripts.len() > MAX_BROWSED_SESSIONS
+            || self
+                .browsed_transcripts
+                .iter()
+                .map(|(_, bytes)| *bytes)
+                .fold(0usize, usize::saturating_add)
+                > MAX_BROWSED_BYTES
+        {
+            let Some(index) = self.browsed_transcripts.iter().position(|(id, _)| {
+                self.active_session_id.as_ref() != Some(id)
+                    && self
+                        .states
+                        .get(id)
+                        .is_none_or(|state| !state.is_busy() && state.pending_approval.is_none())
+            }) else {
+                break;
+            };
+            let (id, _) = self.browsed_transcripts.remove(index);
+            if let Some(state) = self.states.remove(&id) {
+                retired.push(state);
+            }
+        }
+        retired
+    }
+
+    fn keep_live_transcript(&mut self, id: &SessionId) {
+        self.browsed_transcripts.retain(|(cached, _)| cached != id);
     }
 
     /// Reduces one bridge event, keeping background sessions out of the active timeline.
@@ -5721,7 +6078,28 @@ impl WorkbenchState {
                 self.upsert_meta(meta);
                 WorkbenchEffect::REPAINT
             }
+            BridgeEvent::SessionPreview { .. } | BridgeEvent::DesktopSessionReused { .. } => {
+                WorkbenchEffect::NONE
+            }
+            BridgeEvent::RuntimeHistoryPrepared {
+                session_id,
+                mut state,
+            } => {
+                if self.states.contains_key(&session_id) || self.session_meta(&session_id).is_none()
+                {
+                    return WorkbenchEffect::NONE;
+                }
+                state.locale = self.locale;
+                let active = self.active_session_id.as_ref() == Some(&session_id);
+                self.states.insert(session_id, *state);
+                if active {
+                    WorkbenchEffect::RESET
+                } else {
+                    WorkbenchEffect::REPAINT
+                }
+            }
             BridgeEvent::SessionOpened { meta, records } => {
+                self.keep_live_transcript(&meta.id);
                 if self.states.get(&meta.id).is_some_and(AppState::is_busy) {
                     return WorkbenchEffect::REPAINT;
                 }
@@ -5749,6 +6127,7 @@ impl WorkbenchState {
             BridgeEvent::SessionDeleted { session_id } => {
                 self.sessions.retain(|meta| meta.id != session_id);
                 self.states.remove(&session_id);
+                self.keep_live_transcript(&session_id);
                 self.attached_files.remove(&session_id);
                 self.draft_texts.remove(&session_id);
                 self.queued_prompts.remove(&session_id);
@@ -5818,10 +6197,7 @@ impl WorkbenchState {
                 workspace,
                 is_git_repo,
             } => {
-                let touches_active = self
-                    .active_state()
-                    .is_some_and(|state| state.workspace == workspace);
-                if workspace == self.primary_workspace || touches_active {
+                if self.active_workspace_path() == workspace {
                     self.worktree_available = is_git_repo;
                     return WorkbenchEffect::REPAINT;
                 }
@@ -5855,10 +6231,8 @@ impl WorkbenchState {
             } => {
                 self.settings = settings;
                 self.settings_onboarding = needs_onboarding;
-                self.settings_open = needs_onboarding;
-                if needs_onboarding {
-                    self.settings_tab = SettingsTab::Providers;
-                }
+                // The welcome view offers an explicit setup action. Loading settings must not
+                // interrupt the user's typing or move focus into an unexpected modal.
                 self.apply_settings_preferences();
                 self.apply_settings_budget();
                 WorkbenchEffect::REPAINT
@@ -5939,6 +6313,7 @@ impl WorkbenchState {
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::Agent { session_id, event } => {
+                self.keep_live_transcript(&session_id);
                 self.ensure_state(&session_id);
                 let active = self.active_session_id.as_ref() == Some(&session_id);
                 let usage = matches!(&event, AgentEvent::UsageUpdated { .. });
@@ -5965,6 +6340,7 @@ impl WorkbenchState {
                 profile_id,
                 models,
                 error,
+                ..
             } => {
                 self.fetching_models = false;
                 self.fetched_models_error = error;
@@ -6092,8 +6468,7 @@ impl WorkbenchState {
             }
             BridgeEvent::WorkerTranscriptLoaded { meta, records } => {
                 let state = AppState::from_meta_and_records(&meta, &records);
-                self.inspected_worker =
-                    Some((meta, std::sync::Arc::unwrap_or_clone(state.items.rows)));
+                self.inspected_worker = Some((meta, state.items));
                 self.drawer_open = true;
                 self.drawer_tab = WorkDrawerTab::Subagents;
                 WorkbenchEffect::REPAINT
@@ -6480,10 +6855,24 @@ impl WorkbenchState {
             .states
             .get_mut(&session_id)?
             .submit_user_message_with_images(text, images)?;
+        self.keep_live_transcript(&session_id);
         self.refresh_title(&session_id, text);
+        let (agent_mode, permission_mode) = self
+            .session_execution_settings
+            .get(&session_id)
+            .copied()
+            .unwrap_or((self.settings.agent_mode, self.settings.permission_mode));
         Some(BridgeCommand::SendAgentCommand {
             session_id,
             command,
+            resume: Some(crate::bridge::DesktopResumeConfig {
+                agent_mode,
+                permission_mode,
+                model: self
+                    .settings
+                    .active_profile()
+                    .map(|profile| profile.model.clone()),
+            }),
         })
     }
 
@@ -6534,6 +6923,7 @@ impl WorkbenchState {
         Some(BridgeCommand::SendAgentCommand {
             session_id,
             command,
+            resume: None,
         })
     }
 
@@ -6683,6 +7073,128 @@ mod tests {
     }
 
     #[test]
+    fn browsed_transcript_cache_weights_payloads_and_preserves_live_state() {
+        let mut w = WorkbenchState::new("C:/alpha", "m");
+        let a = meta("session-cache-a", "C:/alpha", 1);
+        let b = meta("session-cache-b", "C:/alpha", 2);
+        let c = meta("session-cache-c", "C:/alpha", 3);
+        w.sessions = vec![a.clone(), b.clone(), c.clone()];
+        let prepared = |m: &SessionMeta| {
+            AppState::from_meta_and_records(
+                m,
+                &[SessionRecord::UserMessage {
+                    timestamp_ms: 1,
+                    turn_id: 1,
+                    content: "saved view".into(),
+                    images: vec!["A".repeat(16 * 1024)],
+                }],
+            )
+        };
+        let weight = prepared(&a).cached_transcript_bytes();
+        assert!(weight >= 16 * 1024);
+        w.select_session(&a.id);
+        w.save_draft_text(&a.id, "retain draft".into());
+        assert!(
+            w.install_browsed_transcript(a.id.clone(), prepared(&a), 40 * 1024 * 1024)
+                .is_none()
+        );
+        w.select_session(&b.id);
+        assert!(
+            w.install_browsed_transcript(b.id.clone(), prepared(&b), 64 * 1024 * 1024)
+                .is_none()
+        );
+        assert_eq!(w.prune_browsed_transcripts().len(), 1);
+        assert!(!w.states.contains_key(&a.id));
+        assert_eq!(w.draft_text_for(&a.id), "retain draft");
+        assert!(w.active_state().is_some());
+        // A stale result cannot install A over B.
+        assert!(
+            w.install_browsed_transcript(a.id.clone(), prepared(&a), weight)
+                .is_some()
+        );
+        let _ = w.set_agent_mode(AgentMode::Plan);
+        let _ = w.set_permission_mode(PermissionMode::Ask);
+        w.settings.agent_mode = AgentMode::Agent;
+        assert!(matches!(
+            w.submit_user_message("start a real turn"),
+            Some(BridgeCommand::SendAgentCommand {
+                resume: Some(crate::bridge::DesktopResumeConfig {
+                    agent_mode: AgentMode::Plan,
+                    permission_mode: PermissionMode::Ask,
+                    ..
+                }),
+                ..
+            }),
+        ));
+        w.select_session(&c.id);
+        assert!(w.prune_browsed_transcripts().is_empty());
+        assert!(
+            matches!(w.states.get(&b.id).and_then(|state| state.items.get(1)),
+            Some(TimelineItem::UserMessage { text, .. }) if text == "start a real turn")
+        );
+    }
+
+    #[test]
+    fn browsed_transcript_cache_has_a_count_limit_and_refreshes_lru() {
+        let mut w = WorkbenchState::new("C:/alpha", "m");
+        let sessions = (0..9)
+            .map(|i| meta(&format!("session-cache-{i}"), "C:/alpha", i))
+            .collect::<Vec<_>>();
+        w.sessions = sessions.clone();
+        for session in &sessions[..8] {
+            w.select_session(&session.id);
+            assert!(
+                w.install_browsed_transcript(
+                    session.id.clone(),
+                    AppState::from_meta_and_records(session, &[]),
+                    1
+                )
+                .is_none()
+            );
+        }
+        w.select_session(&sessions[0].id); // warm access makes first newest
+        w.select_session(&sessions[8].id);
+        assert!(
+            w.install_browsed_transcript(
+                sessions[8].id.clone(),
+                AppState::from_meta_and_records(&sessions[8], &[]),
+                1
+            )
+            .is_none()
+        );
+        assert_eq!(w.prune_browsed_transcripts().len(), 1);
+        assert_eq!(w.states.len(), 8);
+        assert!(w.states.contains_key(&sessions[0].id));
+        assert!(!w.states.contains_key(&sessions[1].id));
+    }
+
+    #[test]
+    fn replay_builds_full_large_history_and_can_cancel() {
+        let session = meta("session-canonical-scale", "C:/alpha", 0);
+        let records = (0..50_000)
+            .map(|index| SessionRecord::UserMessage {
+                timestamp_ms: index,
+                turn_id: index,
+                content: format!("line {index}"),
+                images: vec![],
+            })
+            .collect::<Vec<_>>();
+        let replayed = AppState::from_meta_and_records(&session, &records);
+        assert_eq!(replayed.items.len(), 50_000);
+        assert_eq!(replayed.items.blocks().len(), 50_000);
+        assert_eq!(replayed.transcript_row(49_999), Some(49_999));
+        let checks = std::cell::Cell::new(0);
+        assert!(
+            AppState::from_records_while(&session, &records, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() <= 100
+            })
+            .is_none()
+        );
+        assert_eq!(checks.get(), 101);
+    }
+
+    #[test]
     fn file_hits_need_a_query_long_enough_to_be_useful() {
         let mut workbench = WorkbenchState::new("C:/alpha", "m");
         workbench.file_hits = vec!["stale.rs".to_string()];
@@ -6779,7 +7291,7 @@ mod tests {
         assert_eq!(w.draft_text_for(&b.id), "");
         assert_eq!(w.draft_text_for(&a.id), "original voice");
         assert!(
-            matches!(w.next_queued_command(&a.id),Some(BridgeCommand::SendAgentCommand{session_id,command:UserCommand::SendMessage{content,..}}) if session_id==a.id && content=="next")
+            matches!(w.next_queued_command(&a.id),Some(BridgeCommand::SendAgentCommand{session_id,command:UserCommand::SendMessage{content,..},..}) if session_id==a.id && content=="next")
         );
         assert!(w.next_queued_command(&a.id).is_none());
         assert!(w.active_state().unwrap().items.is_empty());
@@ -7528,7 +8040,8 @@ mod tests {
             w.submit_user_message_with_images("continue", Vec::new()),
             Some(BridgeCommand::SendAgentCommand {
                 session_id,
-                command: UserCommand::SendMessage { content, images }
+                command: UserCommand::SendMessage { content, images },
+                ..
             }) if session_id == session.id && content == "continue" && images.is_empty()
         ));
         assert_eq!(w.draft_text_for(&session.id), "unsent composer draft");
@@ -7829,16 +8342,25 @@ mod workbench_tests {
             },
         ];
         let mut replay = AppState::from_meta_and_records(&meta("a", "test"), &records);
-        assert_eq!(live.items.as_slice(), replay.items.as_slice());
+        assert!(live.items.iter().eq(replay.items.iter()));
         assert!(matches!(&live.items[0],TimelineItem::UserMessage{images,..} if images.len()==1));
         assert_eq!(replay.transcript_block(0), None);
         assert_eq!(replay.transcript_block(1), Some(0));
         let original = replay.items.clone();
         assert!(std::ptr::eq(original.blocks(), replay.items.blocks()));
-        assert!(std::ptr::eq(original.as_slice(), replay.items.as_slice()));
+        assert!(std::ptr::eq(&original[0], &replay.items[0]));
+        assert_eq!(original.turn_positions().as_ref(), &[(0, 0)]);
+        assert!(std::sync::Arc::ptr_eq(
+            &original.turn_positions(),
+            &replay.items.turn_positions()
+        ));
         replay.push_notice(NoticeLevel::Info, "changed");
         assert_eq!(original.blocks().len(), 1);
         assert_eq!(replay.items.blocks().len(), 2);
+        let user = original[0].clone();
+        replay.items.push(user);
+        assert_eq!(original.turn_positions().as_ref(), &[(0, 0)]);
+        assert_eq!(replay.items.turn_positions().as_ref(), &[(0, 0), (2, 2)]);
     }
 
     #[test]
@@ -8356,7 +8878,7 @@ mod workbench_tests {
     }
 
     #[test]
-    fn settings_loaded_applies_the_active_budget_and_opens_onboarding() {
+    fn settings_loaded_applies_the_active_budget_without_interrupting_the_user() {
         let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
         let mut settings = AppSettings::default();
         assert!(settings.needs_onboarding());
@@ -8364,7 +8886,7 @@ mod workbench_tests {
             settings: settings.clone(),
             needs_onboarding: true,
         });
-        assert!(workbench.settings_open);
+        assert!(!workbench.settings_open);
         assert!(workbench.settings_onboarding);
         assert_eq!(
             workbench.active_context_window_tokens,
@@ -9693,6 +10215,7 @@ mod plan_panel_tests {
         wb.apply_bridge_event(BridgeEvent::ProviderModelsFetched {
             profile_id: "p1".into(),
             models: vec!["gpt-4o".into(), "o3-mini".into()],
+            metadata: Default::default(),
             error: None,
         });
         assert_eq!(
@@ -9802,6 +10325,95 @@ mod plan_panel_tests {
     }
 
     #[test]
+    fn paged_timeline_keeps_order_at_page_and_double_ended_boundaries() {
+        for len in [0, 1, 63, 64, 65, 127, 128, 129] {
+            let mut items = TimelineItems::default();
+            for id in 0..len {
+                items.push(assistant_row(id, id, "正文", false));
+            }
+            assert_eq!(items.len(), len as usize);
+            assert!(items.iter().map(TimelineItem::id).eq(0..len));
+            assert!(items.iter().rev().map(TimelineItem::id).eq((0..len).rev()));
+            assert!(items.get(len as usize).is_none());
+            assert_eq!(items.last().map(TimelineItem::id), len.checked_sub(1));
+            assert_eq!(items.blocks().len(), len as usize);
+        }
+    }
+
+    #[test]
+    fn one_hundred_thousand_history_rows_are_not_copied_by_live_deltas() {
+        let mut state = AppState::new("workspace", "model");
+        for turn in 0..50_000 {
+            state.items.push(TimelineItem::UserMessage {
+                id: 2 * turn,
+                text: "查看历史".to_owned(),
+                images: Vec::new(),
+            });
+            state
+                .items
+                .push(assistant_row(2 * turn + 1, turn, "历史正文", false));
+        }
+        state
+            .items
+            .push(assistant_row(100_000, 50_000, "开始", true));
+        let old = state.items.clone();
+        assert_eq!(old.turn_positions().last(), Some(&(99_998, 99_998)));
+        for _ in 0..64 {
+            let before_frame = state.items.clone();
+            state.apply_event(AgentEvent::TextDelta {
+                turn_id: 50_000,
+                delta: "继续".into(),
+            });
+            assert!(std::ptr::eq(before_frame.blocks(), state.items.blocks()));
+        }
+        for index in [0, 63, 64, 49_999, 50_000, 99_999] {
+            assert!(std::ptr::eq(&old[index], &state.items[index]));
+        }
+        assert!(!std::ptr::eq(&old[100_000], &state.items[100_000]));
+        assert_eq!(old[100_000].as_assistant().unwrap().1, "开始");
+        assert_eq!(
+            state.items[100_000]
+                .as_assistant()
+                .unwrap()
+                .1
+                .matches("继续")
+                .count(),
+            64
+        );
+    }
+
+    #[test]
+    fn notice_after_a_stream_does_not_leave_an_old_streaming_row_open() {
+        let mut state = AppState::new("workspace", "model");
+        state.apply_event(AgentEvent::TextDelta {
+            turn_id: 1,
+            delta: "active".into(),
+        });
+        state.push_notice(NoticeLevel::Warning, "between deltas");
+        assert!(state.seal_streaming());
+        assert_eq!(
+            state.items[0]
+                .as_assistant()
+                .map(|(_, _, streaming)| streaming),
+            Some(false)
+        );
+        assert!(!state.seal_streaming());
+    }
+
+    #[test]
+    fn huge_unicode_thinking_suffix_matches_short_reference() {
+        let text = format!("{}　\t🙂 β  回答\r\n  尾巴", "旧".repeat(100_000));
+        let reference = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for max in [0, 1, 4, 7, 32, 100_030] {
+            let expected = match reference.char_indices().rev().nth(max) {
+                Some((index, ch)) => format!("…{}", &reference[index + ch.len_utf8()..]),
+                None => reference.clone(),
+            };
+            assert_eq!(thinking_excerpt(&text, max), expected);
+        }
+    }
+
+    #[test]
     fn large_tool_history_is_shared_and_streaming_keeps_the_same_groups() {
         let mut state = AppState::new("workspace", "model");
         state.apply_event(AgentEvent::StateChanged {
@@ -9819,7 +10431,7 @@ mod plan_panel_tests {
         assert_eq!(previous.blocks().len(), 1);
         for _ in 0..100 {
             let snapshot = state.items.clone();
-            assert!(std::ptr::eq(previous.as_slice(), snapshot.as_slice()));
+            assert!(std::ptr::eq(&previous[0], &snapshot[0]));
             assert!(std::ptr::eq(previous.blocks(), snapshot.blocks()));
         }
         state.apply_event(AgentEvent::TextDelta {

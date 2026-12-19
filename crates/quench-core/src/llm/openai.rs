@@ -301,6 +301,7 @@ pub struct OpenAiCompatibleProvider {
     api_key: String,
     retry: RetryPolicy,
     headers: Vec<(String, String)>,
+    model_policy: crate::settings::ModelRequestPolicy,
 }
 
 impl fmt::Debug for OpenAiCompatibleProvider {
@@ -335,6 +336,7 @@ impl OpenAiCompatibleProvider {
             retry: RetryPolicy::default(),
             headers: Vec::new(),
             config_error: None,
+            model_policy: crate::settings::ModelRequestPolicy::default(),
         })
     }
 
@@ -452,13 +454,18 @@ impl From<&crate::config::AgentConfig> for OpenAiCompatibleProvider {
     fn from(config: &crate::config::AgentConfig) -> Self {
         Self::new(config.api_base.clone(), config.api_key.clone())
             .and_then(|provider| provider.with_proxy(&config.proxy))
-            .map(|provider| provider.with_headers(config.headers.clone()))
+            .map(|provider| {
+                let mut provider = provider.with_headers(config.headers.clone());
+                provider.model_policy = config.model_request_policy.clone();
+                provider
+            })
             .unwrap_or_else(|_| Self {
                 client: reqwest::Client::new(),
                 chat_url: chat_completions_url(&config.api_base),
                 api_key: config.api_key.clone(),
                 retry: RetryPolicy::default(),
                 headers: config.headers.clone(),
+                model_policy: config.model_request_policy.clone(),
                 config_error: Some(
                     "HTTP client configuration failed; check the network/proxy settings".into(),
                 ),
@@ -475,6 +482,9 @@ pub fn build_body(request: &LlmRequest) -> Value {
         "stream": true,
         "stream_options": { "include_usage": true },
     });
+    if let Some(limit) = request.max_output_tokens.filter(|tokens| *tokens > 0) {
+        body["max_tokens"] = json!(limit);
+    }
     if let Some(effort) = request.thinking_level.openai_effort() {
         body["reasoning_effort"] = Value::String(effort.to_string());
     }
@@ -495,6 +505,54 @@ pub fn build_body(request: &LlmRequest) -> Value {
             .collect();
         body["tools"] = Value::Array(tools);
         body["tool_choice"] = json!("auto");
+    }
+    body
+}
+
+/// The native OpenAI hostname uses the modern completion limit; compatible
+/// gateways retain the widely implemented Chat Completions max_tokens spelling.
+fn build_provider_body(request: &LlmRequest, chat_url: &str) -> Value {
+    let mut body = build_body(request);
+    let endpoint = reqwest::Url::parse(chat_url).ok();
+    if endpoint
+        .as_ref()
+        .is_some_and(|url| url.scheme() == "https" && url.host_str() == Some("api.openai.com"))
+        && let Some(limit) = body
+            .as_object_mut()
+            .and_then(|obj| obj.remove("max_tokens"))
+    {
+        body["max_completion_tokens"] = limit;
+    }
+    // DeepSeek's first-party Chat API enables thinking by default. Its explicit
+    // opt-out is a protocol extension, not valid for arbitrary compatible relays.
+    if request.thinking_level == crate::config::ThinkingLevel::Off
+        && endpoint.as_ref().is_some_and(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some("api.deepseek.com")
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && matches!(
+                    url.path().trim_end_matches('/'),
+                    "/chat/completions" | "/v1/chat/completions"
+                )
+        })
+    {
+        body["thinking"] = json!({ "type": "disabled" });
+    }
+    body
+}
+
+fn build_provider_body_with_policy(
+    request: &LlmRequest,
+    chat_url: &str,
+    policy: &crate::settings::ModelRequestPolicy,
+) -> Value {
+    let mut body = build_provider_body(request, chat_url);
+    if !policy.sends_reasoning_effort(&request.model)
+        && let Some(object) = body.as_object_mut()
+    {
+        object.remove("reasoning_effort");
     }
     body
 }
@@ -591,7 +649,7 @@ fn backoff_delay(policy: &RetryPolicy, attempt: u32) -> Duration {
 impl LlmProvider for OpenAiCompatibleProvider {
     async fn stream(
         &self,
-        request: LlmRequest,
+        mut request: LlmRequest,
         cancel: CancellationToken,
         sink: mpsc::UnboundedSender<LlmStreamEvent>,
     ) -> Result<(), LlmError> {
@@ -603,7 +661,8 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 "QUENCH_API_KEY is not set; export it before starting Quench".into(),
             ));
         }
-        let body = build_body(&request);
+        request.apply_model_policy(&self.model_policy);
+        let body = build_provider_body_with_policy(&request, &self.chat_url, &self.model_policy);
         let response = self.send_with_retry(&body, &cancel, &sink).await?;
 
         let mut stream = response.bytes_stream();
@@ -646,6 +705,120 @@ impl LlmProvider for OpenAiCompatibleProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_openai_wire_preserves_each_enabled_effort() {
+        use crate::config::ThinkingLevel::{High, Low, Max, Medium, Minimal, Off, XHigh};
+        use crate::settings::ModelRequestPolicy;
+        let endpoint = "https://relay.example/v1/chat/completions";
+        let policy = ModelRequestPolicy::default();
+        for (level, wire) in [
+            (Minimal, "minimal"),
+            (Low, "low"),
+            (Medium, "medium"),
+            (High, "high"),
+            (XHigh, "xhigh"),
+            (Max, "max"),
+        ] {
+            let request =
+                LlmRequest::new("fixture", Vec::new(), Vec::new()).with_thinking_level(level);
+            let body = build_provider_body_with_policy(&request, endpoint, &policy);
+            assert_eq!(body["reasoning_effort"], wire);
+            assert!(body.get("thinking").is_none());
+        }
+        let off = LlmRequest::new("fixture", Vec::new(), Vec::new()).with_thinking_level(Off);
+        let body = build_provider_body_with_policy(&off, endpoint, &policy);
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn deepseek_off_is_only_sent_to_the_direct_chat_endpoint() {
+        use crate::config::ThinkingLevel::{Max, Off};
+        let off = LlmRequest::new("fixture", Vec::new(), Vec::new()).with_thinking_level(Off);
+        for endpoint in [
+            "https://api.deepseek.com/chat/completions",
+            "https://api.deepseek.com/v1/chat/completions",
+            "https://api.deepseek.com:443/v1/chat/completions",
+        ] {
+            let body = build_provider_body(&off, endpoint);
+            assert_eq!(body["thinking"], json!({"type": "disabled"}), "{endpoint}");
+            assert!(body.get("reasoning_effort").is_none());
+        }
+        for endpoint in [
+            "https://relay.example/v1/chat/completions",
+            "https://api.deepseek.com.example/v1/chat/completions",
+            "https://api.deepseek.com@example.test/v1/chat/completions",
+            "http://api.deepseek.com/v1/chat/completions",
+            "https://api.deepseek.com:8443/v1/chat/completions",
+            "https://api.deepseek.com/custom/v1/chat/completions",
+        ] {
+            let body = build_provider_body(&off, endpoint);
+            assert!(body.get("thinking").is_none(), "{endpoint}");
+        }
+        let body = build_provider_body(
+            &off.with_thinking_level(Max),
+            "https://api.deepseek.com/chat/completions",
+        );
+        assert_eq!(body["reasoning_effort"], "max");
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn model_override_wire_reasoning_effort_is_independent_of_logical_tier() {
+        use crate::config::ThinkingLevel;
+        use crate::settings::{ModelRequestPolicy, ProviderModelOverride};
+        let policy = ModelRequestPolicy {
+            overrides: std::collections::BTreeMap::from([(
+                "fixture".into(),
+                ProviderModelOverride {
+                    supports_reasoning_effort: Some(false),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let mut request = LlmRequest::new("fixture", vec![Message::user("hi")], Vec::new())
+            .with_thinking_level(ThinkingLevel::High);
+        request.apply_model_policy(&policy);
+        assert_eq!(request.thinking_level, ThinkingLevel::High);
+        let body = build_provider_body_with_policy(
+            &request,
+            "http://127.0.0.1/v1/chat/completions",
+            &policy,
+        );
+        assert!(body.get("reasoning_effort").is_none());
+        request.model = "different-exact-model".into();
+        let body = build_provider_body_with_policy(
+            &request,
+            "http://127.0.0.1/v1/chat/completions",
+            &policy,
+        );
+        assert_eq!(body["reasoning_effort"], "high");
+        let body = crate::llm::anthropic::build_request_body(
+            &request.with_thinking_level(ThinkingLevel::Low),
+            4096,
+        );
+        assert_eq!(body["thinking"]["budget_tokens"], 2048);
+    }
+
+    #[test]
+    fn model_discovery_openai_caps_are_explicit_and_protocol_appropriate() {
+        use crate::config::ThinkingLevel;
+        let request = LlmRequest::new("fixture", vec![Message::user("hi")], Vec::new())
+            .with_thinking_level(ThinkingLevel::Low);
+        let no_cap = build_provider_body(&request, "http://127.0.0.1:9090/v1/chat/completions");
+        assert!(no_cap.get("max_tokens").is_none());
+        assert!(no_cap.get("max_completion_tokens").is_none());
+        let request = request.with_max_output_tokens(Some(1550));
+        let mock = build_provider_body(&request, "http://127.0.0.1:9090/v1/chat/completions");
+        assert_eq!(mock["max_tokens"], 1550);
+        assert_eq!(mock["reasoning_effort"], "low");
+        assert!(mock.get("max_completion_tokens").is_none());
+        let native = build_provider_body(&request, "https://api.openai.com/v1/chat/completions");
+        assert_eq!(native["max_completion_tokens"], 1550);
+        assert!(native.get("max_tokens").is_none());
+    }
     use quench_tools::ToolSpec;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

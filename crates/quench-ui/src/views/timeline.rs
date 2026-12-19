@@ -15,26 +15,31 @@ use crate::bridge::TurnAction;
 use gpui_kit::AnimationExt as _;
 use gpui_kit::StyledImage as _;
 use gpui_kit::prelude::FluentBuilder as _;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::timeline_scroll::{self, MessageScrollerState};
+use gpui_kit::base::motion::{MotionStatus, Transition, transition_with_status};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
-    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div, px, rems,
+    App, AppContext as _, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div,
+    px, rems,
 };
 
 use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
 use crate::state::{
     FileTouchKind, LiveActivity, LiveActivityKind, NoticeLevel, ProcessDisclosure, TimelineBlock,
-    TimelineItem, TimelineItems, ToolCardStatus, TurnOutcome, TurnPresentation, is_final_answer,
+    TimelineItem, TimelineItems, ToolCardStatus, TurnOutcome, TurnPresentation,
     is_intermediate_assistant, subagent_workers, thinking_excerpt, turn_modified_files,
 };
 use crate::theme::{
@@ -62,10 +67,10 @@ pub fn console_text<'a>(command_output: &'a str, output: &'a str) -> &'a str {
 
 /// Clamps a tool payload for display, appending a marker when it had to shrink.
 pub fn clamp_for_display(text: &str, locale: Locale) -> String {
-    if text.chars().count() <= MAX_RENDERED_OUTPUT_CHARS {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(MAX_RENDERED_OUTPUT_CHARS).collect();
+    let Some((end, _)) = text.char_indices().nth(MAX_RENDERED_OUTPUT_CHARS) else {
+        return text.to_owned();
+    };
+    let kept = &text[..end];
     format!("{kept}\n… {}", i18n::t(locale, TextKey::DisplayTruncated))
 }
 
@@ -268,6 +273,72 @@ pub enum FailureAction {
     Continue,
 }
 
+// Keep recently read rich documents warm through a direction reversal. This
+// cache is bounded independently of history length. Streaming rows retain
+// the native incremental parser; large bodies never pin the whole cache.
+const RICH_CACHE_ROWS: usize = 96;
+const RICH_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const RICH_CACHE_MAX_SOURCE: usize = 128 * 1024;
+
+#[derive(Default)]
+struct RichCache {
+    scope: u64,
+    cost: usize,
+    entries: VecDeque<CachedDocument>,
+}
+
+struct CachedDocument {
+    row: std::sync::Weak<TimelineItem>,
+    id: crate::state::ItemId,
+    source_cost: usize,
+    state: Entity<TextViewState>,
+}
+
+impl RichCache {
+    fn view(
+        &mut self,
+        scope: u64,
+        id: crate::state::ItemId,
+        row: &Arc<TimelineItem>,
+        text: &str,
+        cx: &mut App,
+    ) -> TextView {
+        if self.scope != scope {
+            *self = Self {
+                scope,
+                ..Self::default()
+            };
+        }
+        if let Some(position) = self.entries.iter().position(|entry| entry.id == id)
+            && let Some(entry) = self.entries.remove(position)
+        {
+            if entry.row.as_ptr() == Arc::as_ptr(row) {
+                let view = TextView::new(&entry.state);
+                self.entries.push_back(entry);
+                return view;
+            }
+            self.cost -= entry.source_cost;
+        }
+        let state = cx.new(|cx| TextViewState::markdown(text, cx));
+        let source_cost = text.len().saturating_add(256);
+        while self.entries.len() >= RICH_CACHE_ROWS || self.cost + source_cost > RICH_CACHE_BYTES {
+            let Some(old) = self.entries.pop_front() else {
+                break;
+            };
+            self.cost -= old.source_cost;
+        }
+        self.cost += source_cost;
+        let view = TextView::new(&state);
+        self.entries.push_back(CachedDocument {
+            row: Arc::downgrade(row),
+            id,
+            source_cost,
+            state,
+        });
+        view
+    }
+}
+
 struct TimelineRenderCtx<'a> {
     locale: Locale,
     model_name: &'a str,
@@ -289,9 +360,13 @@ struct TimelineRenderCtx<'a> {
     on_failure: &'a FailureFn,
     continuable_failure: Option<crate::state::ItemId>,
     copied_code_key: Option<&'a str>,
-    snapshot: &'a [TimelineItem],
+    snapshot: &'a TimelineItems,
+    scroller: &'a Entity<MessageScrollerState>,
+    rich_cache: &'a RefCell<RichCache>,
+    rich_style: &'a gpui_kit::component::text::TextViewStyle,
     context_readout: Option<(f32, bool)>,
     disclosures: &'a HashMap<ProcessDisclosure, bool>,
+    motion_scope: u64,
     reveal: Option<usize>,
     auto_collapse_thinking: bool,
     command_first: bool,
@@ -306,6 +381,29 @@ struct TimelineRenderCtx<'a> {
 impl TimelineRenderCtx<'_> {
     fn disclosure_open(&self, key: ProcessDisclosure, automatic: bool) -> bool {
         self.disclosures.get(&key).copied().unwrap_or(automatic)
+    }
+
+    fn message_markdown(
+        &self,
+        index: usize,
+        id: crate::state::ItemId,
+        text: &str,
+        streaming: bool,
+        cx: &mut App,
+    ) -> TextView {
+        if !streaming
+            && text.len() <= RICH_CACHE_MAX_SOURCE
+            && let Some(row) = self.snapshot.row_handle(index)
+        {
+            return self
+                .rich_cache
+                .borrow_mut()
+                .view(self.motion_scope, id, row, text, cx);
+        }
+        TextView::markdown(
+            ElementId::Name(format!("transcript-{}-{id}", self.motion_scope).into()),
+            text.to_owned(),
+        )
     }
 
     fn route_message_links(&self, view: TextView) -> TextView {
@@ -333,7 +431,7 @@ impl TimelineRenderCtx<'_> {
 
 /// Renders the centered virtualized conversation stream with PI-Desktop `ProcessActivityGroup`s.
 #[allow(clippy::too_many_arguments)]
-pub fn render(
+pub(crate) fn render(
     locale: Locale,
     model_name: String,
     font_scale: FontScale,
@@ -368,8 +466,11 @@ pub fn render(
     on_preview_code: impl Fn(String, String, &mut Window, &mut App) + Send + Sync + 'static,
     on_inspect_subagent: impl Fn(&mut Window, &mut App) + 'static,
     on_open: impl Fn(String, Option<u32>, &mut Window, &mut App) + 'static,
+    motion_scope: u64,
     tokens: &ThemeTokens,
     gpui_theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     let open_image: CopyFn = std::rc::Rc::new(on_image);
     let on_failure: FailureFn = std::rc::Rc::new(on_failure);
@@ -395,8 +496,15 @@ pub fn render(
         })
         .flatten();
     let turn_action: TurnFn = std::rc::Rc::new(on_turn);
-    let turns = turn_positions(&snapshot, blocks);
-    let nav = turn_rail(&turns, &snapshot, state.clone(), tokens);
+    let turns = snapshot.turn_positions();
+    let nav = turn_rail(
+        &snapshot,
+        turns.clone(),
+        state.clone(),
+        motion_scope,
+        tokens,
+    );
+    let nested_scroller = state.clone();
     let toggle: ToggleFn = std::rc::Rc::new(on_toggle);
     let toggle_group: ToggleGroupFn = std::rc::Rc::new(on_toggle_group);
     let copy: CopyFn = std::rc::Rc::new(on_copy);
@@ -406,6 +514,13 @@ pub fn render(
     let inspect_subagent: InspectSubagentFn = std::rc::Rc::new(on_inspect_subagent);
     let tokens = tokens.clone();
     let gpui_theme = gpui_theme.clone();
+    let rich_style = text_view_style(&tokens, &gpui_theme);
+    let rich_cache = window
+        .use_keyed_state("timeline-rich-documents", cx, |_, _| {
+            Rc::new(RefCell::new(RichCache::default()))
+        })
+        .read(cx)
+        .clone();
 
     div()
         .flex()
@@ -414,8 +529,11 @@ pub fn render(
         .size_full()
         .min_h(px(0.0))
         .relative()
-        .child(
-            MessageScroller::new("timeline", state, move |block_idx, window, cx| {
+        .child(timeline_scroll::render(
+            state,
+            motion_scope as usize,
+            i18n::t(locale, TextKey::ScrollToBottom),
+            move |block_idx, window, cx| {
                 if Some(block_idx) == live_block {
                     let Some(live) = live.as_ref() else {
                         return div().into_any_element();
@@ -442,8 +560,12 @@ pub fn render(
                         continuable_failure,
                         copied_code_key: copied_code_key.as_deref(),
                         snapshot: &snapshot,
+                        scroller: &nested_scroller,
+                        rich_cache: &rich_cache,
+                        rich_style: &rich_style,
                         context_readout,
                         disclosures: &disclosures,
+                        motion_scope,
                         reveal,
                         auto_collapse_thinking,
                         command_first,
@@ -484,6 +606,7 @@ pub fn render(
                     continuable_failure,
                     copied_code_key: copied_code_key.as_deref(),
                     disclosures: &disclosures,
+                    motion_scope,
                     reveal,
                     auto_collapse_thinking,
                     command_first,
@@ -494,6 +617,9 @@ pub fn render(
                     tokens: &tokens,
                     gpui_theme: &gpui_theme,
                     snapshot: &snapshot,
+                    scroller: &nested_scroller,
+                    rich_cache: &rich_cache,
+                    rich_style: &rich_style,
                     context_readout,
                 };
                 let row = match block {
@@ -528,88 +654,81 @@ pub fn render(
                 } else {
                     row
                 }
-            })
-            .scrollbar(true)
-            .jump_button(true)
-            .with_jump_button_renderer(move |button| {
-                button
-                    .xsmall()
-                    .label(i18n::t(locale, TextKey::ScrollToBottom))
-            }),
-        )
+            },
+            window,
+            cx,
+        ))
         .children(nav)
         .into_any_element()
 }
 
-fn turn_positions(items: &[TimelineItem], blocks: &[TimelineBlock]) -> Vec<(usize, usize)> {
-    blocks
-        .iter()
-        .enumerate()
-        .filter_map(|(block, b)| match b {
-            TimelineBlock::Single(i)
-                if matches!(items.get(*i), Some(TimelineItem::UserMessage { .. })) =>
-            {
-                Some((block, *i))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
+/// A scrollable rail whose rendered control count depends on viewport height,
+/// not how many messages are in history. Preserve original scroller row indices.
 fn turn_rail(
-    turns: &[(usize, usize)],
-    items: &[TimelineItem],
+    items: &TimelineItems,
+    turns: crate::state::TurnPositions,
     state: Entity<MessageScrollerState>,
+    scope: u64,
     tokens: &ThemeTokens,
 ) -> Option<impl IntoElement + use<>> {
-    if turns.len() < 3 || tokens.column_width < 500. {
+    if tokens.column_width < 500. {
         return None;
     }
-    let mut rail = div()
-        .id("turn-rail")
-        .min_h(px(0.))
-        .w(px(23.))
-        .flex()
-        .flex_col()
-        .overflow_y_scroll();
-    for (ordinal, &(block, index)) in turns.iter().enumerate() {
-        let TimelineItem::UserMessage { text, .. } = &items[index] else {
-            continue;
-        };
-        let label = format!(
-            "{}  {}",
-            ordinal + 1,
-            text.chars().take(90).collect::<String>()
-        );
-        let scroller = state.clone();
-        let accent = tokens.accent;
-        rail = rail.child(
-            div()
-                .id(("turn-marker", block))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(22.))
-                .h(px(15.))
-                .cursor_pointer()
-                .group("turn-marker")
-                .tooltip(move |w, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
-                })
-                .on_click(move |_, _, cx| {
-                    scroller.update(cx, |s, cx| s.scroll_to_item(block, cx));
-                })
-                .child(
-                    div()
-                        .w(px(10.))
-                        .h(px(2.))
-                        .rounded_full()
-                        .bg(tokens.text_muted)
-                        .group_hover("turn-marker", move |s| s.w(px(19.)).h(px(3.)).bg(accent)),
-                ),
-        );
+    let count = turns.len();
+    if count < 3 {
+        return None;
     }
+    let items = items.clone();
+    let accent = tokens.accent;
+    let muted = tokens.text_muted;
+    let rail = gpui_kit::uniform_list(("turn-rail", scope as usize), count, move |range, _, _| {
+        range
+            .map(|ordinal| {
+                let (block, index) = turns[ordinal];
+                // Only the hovered row needs to be held by tooltip state,
+                // never the entire transcript after switching sessions.
+                let item = items.row_handle(index).cloned();
+                let scroller = state.clone();
+                div()
+                    .id(("turn-marker", block))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(22.))
+                    .h(px(15.))
+                    .cursor_pointer()
+                    .group("turn-marker")
+                    .tooltip(move |w, cx| {
+                        let text = match item.as_deref() {
+                            Some(TimelineItem::UserMessage { text, .. }) => text.as_str(),
+                            _ => "",
+                        };
+                        let end = text.char_indices().nth(90).map_or(text.len(), |(i, _)| i);
+                        gpui_kit::component::tooltip::Tooltip::new(format!(
+                            "{}  {}",
+                            ordinal + 1,
+                            &text[..end]
+                        ))
+                        .build(w, cx)
+                    })
+                    .on_click(move |_, _, cx| {
+                        scroller.update(cx, |s, cx| s.scroll_to_item(block, cx));
+                    })
+                    .child(
+                        div()
+                            .w(px(10.))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(muted)
+                            .group_hover("turn-marker", move |s| s.w(px(19.)).h(px(3.)).bg(accent)),
+                    )
+            })
+            .collect()
+    })
+    .w(px(23.))
+    .min_h(px(0.))
+    .h(px(count as f32 * 15.));
     Some(
         div()
             .absolute()
@@ -620,7 +739,7 @@ fn turn_rail(
             .flex()
             .flex_col()
             .justify_center()
-            .child(rail.max_h(px((turns.len() * 15) as f32))),
+            .child(rail),
     )
 }
 
@@ -673,17 +792,136 @@ fn render_assistant_turn(
             Some(TimelineItem::AssistantMessage { text, reasoning, streaming: true, .. })
                 if text.trim().is_empty() && !reasoning.trim().is_empty()
         );
-    let mut parts: Vec<Vec<ProcessPart>> = Vec::new();
+    let key = ProcessDisclosure::Turn(turn_id);
+    let open = reveal_turn || ctx.disclosure_open(key, active);
+    let summary = summarize_turn(
+        ctx.snapshot,
+        indices.clone(),
+        final_index,
+        ctx.show_thinking,
+        thinking_now,
+    );
+    let mut stack = div().w_full().flex().flex_col().gap(px(6.0));
+    ctx.embedded_assistant = true;
+    ctx.process_running = active;
+    if summary.has_process {
+        let (label, color) = match known.outcome {
+            Some(TurnOutcome::Failed) => (ProcessLabel::Failed, ctx.tokens.status_error),
+            Some(TurnOutcome::Stopped) => (ProcessLabel::Stopped, ctx.tokens.text_muted),
+            _ if active && summary.approval => (ProcessLabel::Approval, ctx.tokens.status_approval),
+            _ if thinking_now => (ProcessLabel::Thinking, ctx.tokens.status_running),
+            _ if active => (ProcessLabel::Running, ctx.tokens.status_running),
+            _ if summary.pending || (known.outcome.is_none() && final_index.is_none()) => {
+                (ProcessLabel::Unsettled, ctx.tokens.status_approval)
+            }
+            _ => (ProcessLabel::Completed, ctx.tokens.text_secondary),
+        };
+        let duration = format_duration(if active { elapsed } else { known.elapsed_ms });
+        let mut title = label.text(ctx.locale).to_string();
+        if summary.count > 0 {
+            title.push_str(" · ");
+            title.push_str(&process_tool_count(ctx.locale, summary.count));
+        }
+        if !duration.is_empty() {
+            title.push_str(" · ");
+            title.push_str(&duration);
+        }
+        let header_id = format!("turn-process-{turn_id}");
+        let motion = ProcessMotion::sample(ctx.motion_scope, &header_id, open, window, cx);
+        let mut process = div().w_full().flex().flex_col().child(process_header(
+            ctx.tokens,
+            header_id,
+            title,
+            color,
+            open,
+            motion.fraction,
+            key,
+            ctx.toggle_group.clone(),
+        ));
+        let body = open.then(|| {
+            let mut body = process_indented(ctx.tokens);
+            for part in collect_process_parts(&ctx, indices, final_index, thinking_now) {
+                if let [ProcessPart::Narration(i)] = part.as_slice() {
+                    body = body.child(render_item(&ctx.snapshot[*i], *i, &ctx, window, cx));
+                } else {
+                    let owns_tail = active
+                        && part.last().is_some_and(|p| p.index() == tail)
+                        && final_index.is_none();
+                    body = body.child(render_activity_group(
+                        &part,
+                        owns_tail,
+                        thinking_now.then_some(tail),
+                        &ctx,
+                        window,
+                        cx,
+                    ));
+                }
+            }
+            body.into_any_element()
+        });
+        process = process.children(motion.body(body, 6., ctx.tokens));
+        stack = stack.child(process);
+    }
+    if let Some(i) = final_index {
+        stack = stack.child(render_item(&ctx.snapshot[i], i, &ctx, window, cx));
+    }
+    centered_row(ctx.tokens, first, px(5.0), px(5.0), stack).into_any_element()
+}
+
+#[derive(Default)]
+struct ProcessSummary {
+    count: usize,
+    has_process: bool,
+    pending: bool,
+    approval: bool,
+}
+
+fn summarize_turn(
+    items: &TimelineItems,
+    indices: std::ops::Range<usize>,
+    final_index: Option<usize>,
+    show_thinking: bool,
+    thinking_now: bool,
+) -> ProcessSummary {
+    let mut summary = ProcessSummary::default();
+    let tail = indices.end.saturating_sub(1);
+    for i in indices {
+        match &items[i] {
+            TimelineItem::AssistantMessage {
+                text, reasoning, ..
+            } => {
+                summary.has_process |= (Some(i) != final_index && !text.trim().is_empty())
+                    || ((show_thinking || (thinking_now && i == tail))
+                        && !reasoning.trim().is_empty());
+            }
+            TimelineItem::ToolCallCard { status, .. } => {
+                summary.has_process = true;
+                summary.count += 1;
+                summary.pending |= status.is_pending();
+                summary.approval |= *status == ToolCardStatus::PendingApproval;
+            }
+            _ => {}
+        }
+    }
+    summary
+}
+
+fn collect_process_parts(
+    ctx: &TimelineRenderCtx<'_>,
+    indices: std::ops::Range<usize>,
+    final_index: Option<usize>,
+    thinking_now: bool,
+) -> Vec<Vec<ProcessPart>> {
+    let tail = indices.end.saturating_sub(1);
+    let mut parts = Vec::new();
     let mut batch: Vec<ProcessPart> = Vec::new();
-    let mut count = 0;
-    let mut pending = false;
-    let mut approval = false;
     for i in indices {
         match &ctx.snapshot[i] {
             TimelineItem::AssistantMessage {
                 text, reasoning, ..
             } => {
-                if !reasoning.trim().is_empty() && (ctx.show_thinking || thinking_now && i == tail)
+                if (ctx.show_thinking || (thinking_now && i == tail))
+                    && !reasoning.trim().is_empty()
                 {
                     if batch.first().is_some_and(|p| p.is_delegation(ctx.snapshot)) {
                         parts.push(std::mem::take(&mut batch));
@@ -697,9 +935,7 @@ fn render_assistant_turn(
                     parts.push(vec![ProcessPart::Narration(i)]);
                 }
             }
-            TimelineItem::ToolCallCard {
-                tool_name, status, ..
-            } => {
+            TimelineItem::ToolCallCard { tool_name, .. } => {
                 append_process_tool(
                     &mut parts,
                     &mut batch,
@@ -708,9 +944,6 @@ fn render_assistant_turn(
                     tool_name,
                     ctx.command_first,
                 );
-                count += 1;
-                pending |= status.is_pending();
-                approval |= *status == ToolCardStatus::PendingApproval;
             }
             _ => {}
         }
@@ -718,68 +951,7 @@ fn render_assistant_turn(
     if !batch.is_empty() {
         parts.push(batch);
     }
-
-    let mut stack = div().w_full().flex().flex_col().gap(px(6.0));
-    ctx.embedded_assistant = true;
-    ctx.process_running = active;
-    if !parts.is_empty() {
-        let key = ProcessDisclosure::Turn(turn_id);
-        let open = reveal_turn || ctx.disclosure_open(key, active);
-        let (label, color) = match known.outcome {
-            Some(TurnOutcome::Failed) => (ProcessLabel::Failed, ctx.tokens.status_error),
-            Some(TurnOutcome::Stopped) => (ProcessLabel::Stopped, ctx.tokens.text_muted),
-            _ if active && approval => (ProcessLabel::Approval, ctx.tokens.status_approval),
-            _ if thinking_now => (ProcessLabel::Thinking, ctx.tokens.status_running),
-            _ if active => (ProcessLabel::Running, ctx.tokens.status_running),
-            _ if pending || (known.outcome.is_none() && final_index.is_none()) => {
-                (ProcessLabel::Unsettled, ctx.tokens.status_approval)
-            }
-            _ => (ProcessLabel::Completed, ctx.tokens.text_secondary),
-        };
-        let duration = format_duration(if active { elapsed } else { known.elapsed_ms });
-        let mut title = label.text(ctx.locale).to_string();
-        if count > 0 {
-            title.push_str(" · ");
-            title.push_str(&process_tool_count(ctx.locale, count));
-        }
-        if !duration.is_empty() {
-            title.push_str(" · ");
-            title.push_str(&duration);
-        }
-        stack = stack.child(process_header(
-            ctx.tokens,
-            format!("turn-process-{turn_id}"),
-            title,
-            color,
-            open,
-            key,
-            ctx.toggle_group.clone(),
-        ));
-        if open {
-            let mut body = process_indented(ctx.tokens);
-            for part in parts {
-                if let [ProcessPart::Narration(i)] = part.as_slice() {
-                    body = body.child(render_item(&ctx.snapshot[*i], *i, &ctx, window, cx));
-                } else {
-                    let owns_tail = active
-                        && part.last().is_some_and(|p| p.index() == tail)
-                        && final_index.is_none();
-                    body = body.child(render_activity_group(
-                        &part,
-                        owns_tail,
-                        thinking_now.then_some(tail),
-                        &ctx,
-                        window,
-                    ));
-                }
-            }
-            stack = stack.child(body);
-        }
-    }
-    if let Some(i) = final_index {
-        stack = stack.child(render_item(&ctx.snapshot[i], i, &ctx, window, cx));
-    }
-    centered_row(ctx.tokens, first, px(5.0), px(5.0), stack).into_any_element()
+    parts
 }
 
 #[derive(Clone, Copy)]
@@ -792,7 +964,7 @@ enum ProcessPart {
 fn append_process_tool(
     parts: &mut Vec<Vec<ProcessPart>>,
     batch: &mut Vec<ProcessPart>,
-    items: &[TimelineItem],
+    items: &(impl crate::state::TimelineRows + ?Sized),
     index: usize,
     name: &str,
     command_first: bool,
@@ -817,7 +989,7 @@ impl ProcessPart {
         }
     }
 
-    fn is_delegation(self, items: &[TimelineItem]) -> bool {
+    fn is_delegation(self, items: &(impl crate::state::TimelineRows + ?Sized)) -> bool {
         matches!(self, Self::Tool(i) if matches!(&items[i],
             TimelineItem::ToolCallCard { tool_name, .. } if crate::state::is_subagent_tool(tool_name)))
     }
@@ -835,23 +1007,111 @@ fn process_indented(tokens: &ThemeTokens) -> gpui_kit::Div {
         .border_color(tokens.border_subtle)
 }
 
+/// A disclosure animates its real measured vertical allocation, not a fixed row
+/// estimate. Once closed, controls are immediately gone from the tree: only a
+/// noninteractive guide fades while the following content moves into place.
+struct ProcessMotion {
+    natural_height: Rc<Cell<f32>>,
+    fraction: f32,
+    moving: bool,
+}
+
+impl ProcessMotion {
+    fn sample(scope: u64, id: &str, open: bool, window: &mut Window, cx: &mut App) -> Self {
+        let natural_height = window
+            .use_keyed_state(
+                ElementId::Name(format!("process-measure-{scope}-{id}").into()),
+                cx,
+                |_, _| Rc::new(Cell::new(0.)),
+            )
+            .read(cx)
+            .clone();
+        let value = transition_with_status(
+            ElementId::Name(format!("process-progress-{scope}-{id}").into()),
+            if open { 1_f32 } else { 0_f32 },
+            Transition::new(Duration::from_millis(crate::motion::NORMAL_MS))
+                .ease(|p| p * p * (3. - 2. * p)),
+            window,
+            cx,
+        );
+        Self {
+            natural_height,
+            fraction: value.value.clamp(0., 1.),
+            moving: matches!(value.status, MotionStatus::Delayed | MotionStatus::Running),
+        }
+    }
+
+    fn body(
+        self,
+        content: Option<gpui_kit::AnyElement>,
+        leading: f32,
+        tokens: &ThemeTokens,
+    ) -> Option<gpui_kit::AnyElement> {
+        let height = px(self.natural_height.get() * self.fraction);
+        if let Some(content) = content {
+            let natural_height = self.natural_height;
+            return Some(
+                div()
+                    .w_full()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .when(self.moving, |el| el.max_h(height).opacity(self.fraction))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .flex_none()
+                            .pt(px(leading))
+                            .child(content)
+                            .child(
+                                gpui_kit::canvas(
+                                    move |bounds, _, _| {
+                                        natural_height.set(f32::from(bounds.size.height));
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .left_0(),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        (self.moving && f32::from(height) > 0.).then(|| {
+            div()
+                .h(height)
+                .w_full()
+                .ml(px(8.))
+                .border_l_1()
+                .border_color(tokens.border_subtle.opacity(self.fraction))
+                .into_any_element()
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_header(
     tokens: &ThemeTokens,
     id: String,
     title: String,
     color: gpui_kit::Hsla,
     open: bool,
+    fraction: f32,
     key: ProcessDisclosure,
     toggle: ToggleGroupFn,
 ) -> impl IntoElement {
     Button::new(SharedString::from(id))
         .ghost()
         .small()
-        .icon(if open {
-            Icons::chevron_down(13.0, color)
-        } else {
+        .icon(
             Icons::chevron_right(13.0, color)
-        })
+                .rotate(gpui_kit::radians(std::f32::consts::FRAC_PI_2 * fraction)),
+        )
         .label(SharedString::from(title))
         .toggled(open)
         .text_color(color)
@@ -1153,7 +1413,8 @@ fn render_activity_group(
     owns_tail: bool,
     active_thinking: Option<usize>,
     ctx: &TimelineRenderCtx<'_>,
-    window: &Window,
+    window: &mut Window,
+    cx: &mut App,
 ) -> gpui_kit::AnyElement {
     let snapshot = ctx.snapshot;
     let locale = ctx.locale;
@@ -1171,7 +1432,7 @@ fn render_activity_group(
         .collect();
     let any_running = ctx.process_running && indices.iter().any(|&i|
         matches!(&snapshot[i], TimelineItem::ToolCallCard { status, .. } if status.is_pending()));
-    let mut stack = div().flex().flex_col().gap(px(4.0)).w_full();
+    let mut stack = div().flex().flex_col().w_full();
     let key = ProcessDisclosure::Activity(first_id);
     let grouped = parts.len() > 1;
     let open = !grouped
@@ -1179,7 +1440,10 @@ fn render_activity_group(
             .reveal
             .is_some_and(|row| parts.iter().any(|p| p.index() == row))
         || ctx.disclosure_open(key, owns_tail || any_running);
-    if grouped {
+    let header_id = format!("activity-group-{first_id}");
+    let motion =
+        grouped.then(|| ProcessMotion::sample(ctx.motion_scope, &header_id, open, window, cx));
+    if let Some(motion) = &motion {
         let mut buckets: Vec<(&'static str, usize)> = Vec::new();
         for &i in &indices {
             if let TimelineItem::ToolCallCard {
@@ -1216,7 +1480,7 @@ fn render_activity_group(
         }
         stack = stack.child(process_header(
             tokens,
-            format!("activity-group-{first_id}"),
+            header_id,
             title,
             if any_running {
                 tokens.status_running
@@ -1224,12 +1488,15 @@ fn render_activity_group(
                 tokens.text_secondary
             },
             open,
+            motion.fraction,
             key,
             ctx.toggle_group.clone(),
         ));
     }
     if !open {
-        return stack.into_any_element();
+        return stack
+            .children(motion.and_then(|motion| motion.body(None, 4., tokens)))
+            .into_any_element();
     }
     let mut body = if grouped {
         process_indented(tokens)
@@ -1247,11 +1514,13 @@ fn render_activity_group(
                     window,
                 ))
             }
-            ProcessPart::Tool(i) => body = body.child(render_tool_step(&snapshot[i], i, ctx)),
+            ProcessPart::Tool(i) => {
+                body = body.child(render_tool_step(&snapshot[i], i, ctx, window, cx))
+            }
             ProcessPart::Narration(_) => {}
         }
     }
-    stack = stack.child(body);
+    let mut body = div().flex().flex_col().gap(px(4.)).w_full().child(body);
 
     // Inline subagent topology: one row per worker so fan-out is visible in the flow.
     let workers = subagent_workers(snapshot, &indices);
@@ -1334,7 +1603,7 @@ fn render_activity_group(
                     ),
             );
         }
-        stack = stack.child(
+        body = body.child(
             div()
                 .flex()
                 .flex_col()
@@ -1419,7 +1688,7 @@ fn render_activity_group(
                         ),
                 );
             }
-            stack = stack.child(
+            body = body.child(
                 div()
                     .flex()
                     .flex_col()
@@ -1471,7 +1740,12 @@ fn render_activity_group(
         }
     }
 
-    stack.into_any_element()
+    match motion {
+        Some(motion) => stack
+            .children(motion.body(Some(body.into_any_element()), 4., tokens))
+            .into_any_element(),
+        None => stack.child(body).into_any_element(),
+    }
 }
 
 /// Dispatches one non-tool timeline row to its specialised renderer.
@@ -1482,16 +1756,6 @@ fn render_item(
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::AnyElement {
-    let hover = window.use_keyed_state(("message-hover", index), cx, |_, _| false);
-    let hovered = *hover.read(cx);
-    let update_hover = move |entered: &bool, _: &mut Window, cx: &mut App| {
-        hover.update(cx, |value, cx| {
-            if *value != *entered {
-                *value = *entered;
-                cx.notify();
-            }
-        });
-    };
     let locale = ctx.locale;
     let body_px = TEXT_BODY_PX * ctx.typography.prompt;
     let toggle = ctx.toggle.clone();
@@ -1499,7 +1763,7 @@ fn render_item(
     let on_code_copied = ctx.on_code_copied.clone();
     let copied_code_key = ctx.copied_code_key.map(str::to_string);
     let tokens = ctx.tokens;
-    let rich_style = text_view_style(tokens, ctx.gpui_theme);
+    let rich_style = ctx.rich_style.clone();
 
     match item.clone() {
         TimelineItem::UserMessage { id, text, images } => {
@@ -1581,12 +1845,9 @@ fn render_item(
                             .text_color(tokens.text_primary)
                             .child(
                                 ctx.route_message_links(
-                                    TextView::markdown(
-                                        ElementId::Name(format!("user-{id}").into()),
-                                        text,
-                                    )
-                                    .style(rich_style)
-                                    .selectable(true),
+                                    ctx.message_markdown(index, id, &text, false, cx)
+                                        .style(rich_style)
+                                        .selectable(true),
                                 ),
                             ),
                     )
@@ -1599,7 +1860,7 @@ fn render_item(
                 .gap(px(4.0))
                 .w_full()
                 .id(("user-message", index))
-                .on_hover(update_hover)
+                .group("timeline-message")
                 .child(bubble)
                 .child(
                     div()
@@ -1622,17 +1883,8 @@ fn render_item(
                                 .tooltip(i18n::t(locale, TextKey::Copy))
                                 .on_click(move |_, _, cx| copy_action(value.clone(), cx)),
                         )
-                        .with_animation(
-                            ("user-actions", hovered as usize),
-                            crate::motion::enter(crate::motion::FAST_MS),
-                            move |el, p| {
-                                el.opacity(if hovered {
-                                    crate::motion::lerp(0.55, 1., p)
-                                } else {
-                                    0.55
-                                })
-                            },
-                        ),
+                        .opacity(0.55)
+                        .group_hover("timeline-message", |style| style.opacity(1.)),
                 );
 
             centered_row(
@@ -1661,8 +1913,8 @@ fn render_item(
             let text_primary = tokens.text_primary;
             let accent = tokens.accent;
             let status_ok = tokens.status_ok;
-            let final_answer = is_final_answer(ctx.snapshot, index);
             let intermediate = is_intermediate_assistant(ctx.snapshot, index);
+            let final_answer = !streaming && !text.trim().is_empty() && !intermediate;
             let text_tone = if intermediate {
                 text_secondary
             } else {
@@ -1674,19 +1926,16 @@ fn render_item(
             let on_preview_code = ctx.on_preview_code.clone();
             let mut view = ctx
                 .route_message_links(
-                    TextView::markdown(
-                        ElementId::Name(format!("assistant-{id}").into()),
-                        text.clone(),
-                    )
-                    .style({
-                        let mut style = rich_style;
-                        if let Some(family) = ctx.code_font_family {
-                            style.code_block.text.font_family =
-                                Some(SharedString::from(family.to_owned()));
-                        }
-                        style
-                    })
-                    .selectable(true),
+                    ctx.message_markdown(index, id, &text, streaming, cx)
+                        .style({
+                            let mut style = rich_style;
+                            if let Some(family) = ctx.code_font_family {
+                                style.code_block.text.font_family =
+                                    Some(SharedString::from(family.to_owned()));
+                            }
+                            style
+                        })
+                        .selectable(true),
                 )
                 .code_block_actions(move |code_block, _window, _cx| {
                     let lang = code_block
@@ -1698,7 +1947,7 @@ fn render_item(
                         lang_lower.as_str(),
                         "mermaid" | "html" | "svg" | "latex" | "math"
                     );
-                    let snippet = code_block.code().to_string();
+                    let snippet = code_block.code();
                     let preview_src = snippet.clone();
                     let preview_cb = on_preview_code.clone();
                     let block_key = format!("code-{id}-{}", snippet.len());
@@ -1750,7 +1999,7 @@ fn render_item(
                                         move |_, window, cx| {
                                             preview_cb(
                                                 preview_lang.clone(),
-                                                preview_src.clone(),
+                                                preview_src.to_string(),
                                                 window,
                                                 cx,
                                             );
@@ -1778,7 +2027,7 @@ fn render_item(
                                         })
                                         .on_click(move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
-                                                snippet.clone(),
+                                                snippet.to_string(),
                                             ));
                                             notify_copy(block_key.clone(), cx);
                                         }),
@@ -1792,7 +2041,7 @@ fn render_item(
 
             let mut body = div()
                 .id(("assistant-message", index))
-                .on_hover(update_hover)
+                .group("timeline-message")
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -1870,17 +2119,8 @@ fn render_item(
                             .tooltip(i18n::t(locale, TextKey::Copy))
                             .on_click(move |_, _, cx| copy_msg(value.clone(), cx)),
                     )
-                    .with_animation(
-                        SharedString::from(format!("assistant-actions-{index}-{hovered}")),
-                        crate::motion::enter(crate::motion::FAST_MS),
-                        move |el, p| {
-                            el.opacity(if hovered {
-                                crate::motion::lerp(0.55, 1., p)
-                            } else {
-                                0.55
-                            })
-                        },
-                    );
+                    .opacity(0.55)
+                    .group_hover("timeline-message", |style| style.opacity(1.));
                 body = body.child(
                     div()
                         .flex()
@@ -1999,7 +2239,7 @@ fn render_item(
             index,
             px(2.0),
             px(2.0),
-            render_tool_step(item, index, ctx),
+            render_tool_step(item, index, ctx, window, cx),
         )
         .into_any_element(),
         TimelineItem::ContextCompacted {
@@ -2065,6 +2305,8 @@ fn render_tool_step(
     item: &TimelineItem,
     index: usize,
     ctx: &TimelineRenderCtx<'_>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> gpui_kit::AnyElement {
     let TimelineItem::ToolCallCard {
         call_id,
@@ -2089,7 +2331,7 @@ fn render_tool_step(
     let toggle = ctx.toggle.clone();
     let open = ctx.open.clone();
     let tokens = ctx.tokens;
-    let rich_style = text_view_style(tokens, ctx.gpui_theme);
+    let rich_style = ctx.rich_style.clone();
 
     let (verb, target) = tool_verb_and_target(locale, &tool_name, &summary);
     let stale = !ctx.process_running && status.is_pending();
@@ -2301,6 +2543,8 @@ fn render_tool_step(
         .child(step_bar);
 
     if expanded {
+        let details_owner = ctx.scroller.clone();
+        let console_owner = ctx.scroller.clone();
         let source = if arguments_pretty.trim().is_empty() {
             "{}".to_string()
         } else {
@@ -2311,6 +2555,14 @@ fn render_tool_step(
         } else {
             tokens.border_subtle
         };
+        let detail_scroll = window
+            .use_keyed_state(
+                SharedString::from(format!("details-scroll-{}-{index}", ctx.motion_scope)),
+                cx,
+                |_, _| gpui_kit::ScrollHandle::new(),
+            )
+            .read(cx)
+            .clone();
         let mut details = div()
             .id(SharedString::from(format!("tool-detail-{call_id}")))
             .flex()
@@ -2319,6 +2571,7 @@ fn render_tool_step(
             .ml(px(18.0))
             .max_h(px(TOOL_DRAWER_MAX_HEIGHT))
             .overflow_y_scroll()
+            .track_scroll(&detail_scroll)
             .p(px(10.0))
             .rounded(px(ITEM_RADIUS))
             .bg(tokens.surface_deep)
@@ -2349,6 +2602,28 @@ fn render_tool_step(
 
         let streamed = clamp_for_display(console_text(&command_output, &output), locale);
         if !streamed.trim().is_empty() {
+            let console_scroll = window
+                .use_keyed_state(
+                    SharedString::from(format!("console-scroll-{}-{index}", ctx.motion_scope)),
+                    cx,
+                    |_, _| gpui_kit::ScrollHandle::new(),
+                )
+                .read(cx)
+                .clone();
+            let console = div()
+                .id(SharedString::from(format!("console-{call_id}")))
+                .w_full()
+                .max_h(px(TOOL_CONSOLE_MAX_HEIGHT))
+                .overflow_y_scroll()
+                .track_scroll(&console_scroll)
+                .p(px(8.0))
+                .rounded(px(ITEM_RADIUS))
+                .bg(tokens.canvas)
+                .text_size(px(mono_px))
+                .line_height(rems(MONO_LINE_HEIGHT_REMS))
+                .text_color(tokens.text_muted)
+                .whitespace_normal()
+                .child(SharedString::from(streamed));
             details = details.child(
                 div()
                     .flex()
@@ -2361,19 +2636,13 @@ fn render_tool_step(
                             .text_color(tokens.text_muted),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!("console-{call_id}")))
-                            .w_full()
-                            .max_h(px(TOOL_CONSOLE_MAX_HEIGHT))
-                            .overflow_y_scroll()
-                            .p(px(8.0))
-                            .rounded(px(ITEM_RADIUS))
-                            .bg(tokens.canvas)
-                            .text_size(px(mono_px))
-                            .line_height(rems(MONO_LINE_HEIGHT_REMS))
-                            .text_color(tokens.text_muted)
-                            .whitespace_normal()
-                            .child(SharedString::from(streamed)),
+                        gpui_kit::base::ScrollBounce::new(
+                            ("tool-console-wheel", index),
+                            &console_scroll,
+                            console,
+                        )
+                        .enabled(false)
+                        .on_scroll(move |_, cx| console_owner.read(cx).cancel_wheel()),
                     ),
             );
         }
@@ -2401,11 +2670,17 @@ fn render_tool_step(
             );
         }
 
-        container = container.child(details.with_animation(
-            "details-in",
-            crate::motion::surface_in(),
-            |el, p| el.opacity(p),
-        ));
+        container = container.child(
+            gpui_kit::base::ScrollBounce::new(
+                ("tool-detail-wheel", index),
+                &detail_scroll,
+                details.with_animation("details-in", crate::motion::surface_in(), |el, p| {
+                    el.opacity(p)
+                }),
+            )
+            .enabled(false)
+            .on_scroll(move |_, cx| details_owner.read(cx).cancel_wheel()),
+        );
     }
 
     container.into_any_element()
@@ -2647,6 +2922,32 @@ fn code_header_width(tokens: &ThemeTokens) -> f32 {
     (column - 2.0 * CONTENT_PX - 16.0).max(120.0)
 }
 
+/// The first-token wait has its own continuous visual; the fixed-size dot lane
+/// never changes the virtual row's height or pushes on the input below it.
+fn generation_wait_dots(color: gpui_kit::Hsla) -> impl IntoElement {
+    let mut row = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(3.))
+        .h(px(12.));
+    for i in 0..3 {
+        row = row.child(
+            div()
+                .flex_none()
+                .size(px(4.))
+                .rounded_full()
+                .bg(color)
+                .with_animation(
+                    ("first-token-dot", i),
+                    crate::motion::generation_wait_cycle(),
+                    move |el, phase| el.opacity(crate::motion::generation_dot_opacity(phase, i)),
+                ),
+        );
+    }
+    row
+}
+
 /// Renders the current work phase; waiting for a user or stopping remains visibly still.
 fn render_live_activity(
     live: &LiveActivity,
@@ -2671,13 +2972,7 @@ fn render_live_activity(
         }
     };
     let badge = match live.kind {
-        LiveActivityKind::Thinking => div()
-            .flex_none()
-            .child(Icons::sparkles(12.0, tokens.accent))
-            .with_animation("live-activity-pulse", crate::motion::pulse(), |el, p| {
-                el.opacity(p)
-            })
-            .into_any_element(),
+        LiveActivityKind::Thinking => generation_wait_dots(tokens.accent).into_any_element(),
         LiveActivityKind::ExecutingTool => {
             Icons::clock(12.0, tokens.status_running).into_any_element()
         }

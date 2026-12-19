@@ -324,8 +324,12 @@ impl TurnRunner {
                 first.content = self.system_prompt.clone();
             }
             let active_specs = lazy_tools.active_specs(&all_tool_specs);
-            let request = LlmRequest::new(self.config.model.clone(), messages, active_specs)
-                .with_thinking_level(self.config.thinking_level);
+            let mut request = LlmRequest::new(self.config.model.clone(), messages, active_specs)
+                .with_thinking_level(self.config.effective_thinking_level())
+                .with_max_output_tokens(self.config.effective_max_output_tokens());
+            if !self.config.allows_model_image_input() {
+                request.omit_image_parts();
+            }
             let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
             let provider = self.llm.clone();
             let llm_cancel = self.cancel.clone();
@@ -534,8 +538,11 @@ impl TurnRunner {
     async fn maybe_auto_compact(&mut self) {
         let messages = { self.conversation.lock().await.snapshot() };
         let last_usage = *self.last_usage.lock().await;
-        let budget =
-            estimate_context_budget(&messages, last_usage, self.config.context_window_tokens);
+        let budget = estimate_context_budget(
+            &messages,
+            last_usage,
+            self.config.effective_context_window_tokens(),
+        );
         if budget.ratio < self.config.auto_compact_ratio {
             return;
         }
@@ -1189,6 +1196,9 @@ impl AgentRuntime {
                     );
                     return;
                 }
+                if self.reject_unsupported_image_turn(&images) {
+                    return;
+                }
                 if self.active.is_some() {
                     tracing::debug!("queueing message behind the running turn");
                     self.pending_messages.push_back((content, images));
@@ -1408,6 +1418,20 @@ impl AgentRuntime {
         );
     }
 
+    fn reject_unsupported_image_turn(&self, images: &[String]) -> bool {
+        if images.is_empty() || self.config.allows_model_image_input() {
+            return false;
+        }
+        emit(
+            &self.events,
+            AgentEvent::Error {
+                turn_id: None,
+                message: "The selected model is configured not to accept image attachments. Switch models or remove the images before sending.".into(),
+            },
+        );
+        true
+    }
+
     async fn start_turn(&mut self, content: String, images: Vec<String>) {
         self.next_turn_id += 1;
         let turn_id = self.next_turn_id;
@@ -1482,8 +1506,12 @@ impl AgentRuntime {
                 );
             }
         }
-        if let Some((next, next_images)) = self.pending_messages.pop_front() {
-            self.start_turn(next, next_images).await;
+        while let Some((next, next_images)) = self.pending_messages.pop_front() {
+            // A queued turn may have been composed before a model change.
+            if !self.reject_unsupported_image_turn(&next_images) {
+                self.start_turn(next, next_images).await;
+                break;
+            }
         }
     }
 

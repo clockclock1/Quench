@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
@@ -1231,116 +1230,6 @@ pub fn render_external_sessions_and_export(
         .w_full()
         .child(scan_card)
         .child(export_card)
-}
-
-/// Renders encrypted S3/R2 Cloud Sync.
-pub fn render_cloud_sync(
-    locale: Locale,
-    s3_feedback: Option<&(bool, String)>,
-    inputs: &SettingsInputs,
-    actions: &Rc<SettingsActions>,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let zh = is_zh(locale);
-    let a_push = actions.clone();
-    let a_pull = actions.clone();
-
-    settings_card(tokens)
-        .child(
-            Label::new(if zh {
-                "S3 / Cloudflare R2 连接"
-            } else {
-                "S3 / Cloudflare R2 connection"
-            })
-            .id("s3-sync-heading")
-            .text_size(px(TEXT_UI_PX))
-            .text_color(tokens.text_primary),
-        )
-        .child(Label::new(if zh {
-            "手动上传或恢复一份加密设置备份，不同步源代码或会话。恢复会替换本机匹配的设置；没有后台同步。"
-        } else {
-            "Manually upload or restore an encrypted settings backup. No source files or conversations are shared. Restore applies the saved settings locally; there is no background sync."
-        })
-            .text_size(px(TEXT_SMALL_PX))
-            .text_color(tokens.text_muted))
-        .children(status_banner("s3-sync-fb", s3_feedback, tokens))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(field(
-                    "s3_endpoint",
-                    "Endpoint URL",
-                    &inputs.s3_endpoint,
-                    tokens,
-                ))
-                .child(field("s3_region", "Region", &inputs.s3_region, tokens)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(field("s3_bucket", "Bucket", &inputs.s3_bucket, tokens))
-                .child(field("s3_key", "Object Key", &inputs.s3_object_key, tokens)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(field(
-                    "s3_access",
-                    "Access Key ID",
-                    &inputs.s3_access_key,
-                    tokens,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(
-                            Label::new("Secret Access Key")
-                                .id("s3-secret-lbl")
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(tokens.text_secondary),
-                        )
-                        .child(Input::new(&inputs.s3_secret_key).mask_toggle()),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .gap(px(8.0))
-                .child(
-                    Button::new("s3-pull-btn")
-                        .label(if zh {
-                            "恢复云端备份"
-                        } else {
-                            "Restore from S3"
-                        })
-                        .small()
-                        .outline()
-                        .on_click(move |_, window, cx| call(&a_pull.s3_sync_pull, window, cx)),
-                )
-                .child(
-                    Button::new("s3-push-btn")
-                        .label(if zh {
-                            "上传加密备份"
-                        } else {
-                            "Upload encrypted backup"
-                        })
-                        .small()
-                        .primary()
-                        .on_click(move |_, window, cx| call(&a_push.s3_sync_push, window, cx)),
-                ),
-        )
 }
 
 /// Renders the local installation's data directory relocation controls.

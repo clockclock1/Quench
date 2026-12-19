@@ -81,9 +81,12 @@ fn open_desktop_log(root: &std::path::Path) -> std::io::Result<std::fs::File> {
 
 fn run_workbench() -> anyhow::Result<()> {
     let config = AgentConfig::from_env();
-    let _single_instance = quench_core::data_root()
+    let single_instance = quench_core::data_root()
         .ok()
         .map(|root| quench_ui::tray::SingleInstanceGuard::acquire(&root));
+    let allow_placeholder_cleanup = single_instance
+        .as_ref()
+        .is_some_and(quench_ui::tray::SingleInstanceGuard::owns_data_directory);
     let crash_sentinel = quench_core::data_root()
         .ok()
         .and_then(|root| quench_core::CrashSentinel::acquire(&root).ok());
@@ -110,7 +113,9 @@ fn run_workbench() -> anyhow::Result<()> {
             let window_config = config.clone();
             if let Err(error) =
                 gpui_kit::open_window(quench_ui::window_options(), app, move |window, cx| {
-                    cx.new(|cx| QuenchApp::new(window_config, window, cx))
+                    cx.new(|cx| {
+                        QuenchApp::new(window_config, allow_placeholder_cleanup, window, cx)
+                    })
                 })
             {
                 tracing::error!(%error, "failed to open quench-ui window");

@@ -3,6 +3,7 @@
 //! Settings live in a single `settings.json` file. API keys are persisted so a desktop
 //! app keeps working across restarts, but every `Debug` implementation masks them.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -146,6 +147,316 @@ impl ProviderProfile {
             .filter(|(name, value)| !name.trim().is_empty() && !value.trim().is_empty())
             .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
             .collect()
+    }
+}
+
+/// Explicit metadata advertised by a provider for one exact model ID.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProviderModelMetadata {
+    /// Advertised context window; absent when the endpoint does not disclose it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u32>,
+    /// Advertised output limit, never inferred from context size alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    /// Whether the endpoint explicitly identifies the model as reasoning-capable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    /// Explicitly advertised tiers understood by Quench; unknown is not an empty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_levels: Option<Vec<ThinkingLevel>>,
+    /// Server default for an enabled reasoning mode, when it is explicitly disclosed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_level: Option<ThinkingLevel>,
+    /// Whether the endpoint explicitly supports image inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    /// Whether an OpenAI-compatible endpoint accepts explicit reasoning_effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning_effort: Option<bool>,
+}
+
+impl ProviderModelMetadata {
+    /// Fills missing valid fields with the pinned exact provider/model snapshot.
+    ///
+    /// A provider's explicit reasoning capability or tier list wins over the
+    /// snapshot. The result is temporary; do not store it as live discovery.
+    pub fn with_catalog_fallback(mut self, catalog: Option<Self>) -> Self {
+        let Some(catalog) = catalog else {
+            return self;
+        };
+        let live_window = self.context_window_tokens;
+        let live_output = self.max_output_tokens;
+        self.context_window_tokens =
+            bounded_token_override(live_window, catalog.context_window_tokens, 1024);
+        self.max_output_tokens = bounded_token_override(live_output, catalog.max_output_tokens, 1);
+        self.supports_vision = self.supports_vision.or(catalog.supports_vision);
+
+        // Off is always a valid choice; it doesn't claim provider reasoning support.
+        let tier_support = self
+            .reasoning_levels
+            .as_ref()
+            .map(|levels| levels.iter().any(|level| *level != ThinkingLevel::Off));
+        let endpoint_disables =
+            self.supports_reasoning == Some(false) || tier_support == Some(false);
+        let endpoint_enables = self.supports_reasoning == Some(true) || tier_support == Some(true);
+        let contradicts_catalog = endpoint_enables && catalog.supports_reasoning == Some(false);
+        if endpoint_disables {
+            self.supports_reasoning = Some(false);
+            if let Some(levels) = &mut self.reasoning_levels {
+                levels.retain(|level| *level == ThinkingLevel::Off);
+            }
+        } else if !contradicts_catalog {
+            self.supports_reasoning = self
+                .supports_reasoning
+                .or(tier_support)
+                .or(catalog.supports_reasoning);
+            if self.supports_reasoning != Some(false) {
+                self.reasoning_levels = self.reasoning_levels.or(catalog.reasoning_levels);
+            }
+            self.supports_reasoning_effort = self
+                .supports_reasoning_effort
+                .or(catalog.supports_reasoning_effort);
+        } else {
+            self.supports_reasoning = self.supports_reasoning.or(tier_support);
+        }
+        if !contradicts_catalog {
+            self.default_reasoning_level = self
+                .default_reasoning_level
+                .or(catalog.default_reasoning_level);
+        }
+        self.retain_supported_default_reasoning();
+        self
+    }
+
+    fn retain_supported_default_reasoning(&mut self) {
+        self.default_reasoning_level = self.default_reasoning_level.filter(|level| {
+            *level != ThinkingLevel::Off
+                && self.supports_reasoning != Some(false)
+                && self
+                    .reasoning_levels
+                    .as_ref()
+                    .is_some_and(|levels| levels.contains(level))
+        });
+    }
+}
+
+/// User-owned settings for one exact model ID within one provider. This does not
+/// rename the API model ID, and fetching the provider catalog does not modify it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProviderModelOverride {
+    /// Custom display label; it is never sent as the model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Explicit context budget, replacing advertised or inferred values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u32>,
+    /// Explicit completion cap, replacing advertised values and bounded by context size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    /// Restriction of selectable/requestable reasoning tiers. Empty disables them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_levels: Option<Vec<ThinkingLevel>>,
+    /// Initial reasoning tier when no explicit session selection is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking_level: Option<ThinkingLevel>,
+    /// Explicit image-input setting for this exact ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    /// OpenAI-compatible wire option, independent of logical reasoning tiers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning_effort: Option<bool>,
+}
+
+fn bounded_token_override(
+    override_value: Option<u32>,
+    advertised: Option<u32>,
+    minimum: u32,
+) -> Option<u32> {
+    let valid = |value: &u32| (minimum..=16_000_000).contains(value);
+    override_value
+        .filter(valid)
+        .or_else(|| advertised.filter(valid))
+}
+
+fn merge_model_metadata(
+    automatic: Option<&ProviderModelMetadata>,
+    manual: Option<&ProviderModelOverride>,
+    live: Option<&ProviderModelMetadata>,
+) -> ProviderModelMetadata {
+    let mut result = automatic.cloned().unwrap_or_default();
+    if let Some(manual) = manual {
+        result.context_window_tokens = bounded_token_override(
+            manual.context_window_tokens,
+            result.context_window_tokens,
+            1024,
+        );
+        result.max_output_tokens =
+            bounded_token_override(manual.max_output_tokens, result.max_output_tokens, 1).map(
+                |limit| {
+                    result
+                        .context_window_tokens
+                        .map_or(limit, |window| limit.min(window - 1))
+                },
+            );
+        if let Some(levels) = &manual.reasoning_levels {
+            // An exact correction can replace the offline snapshot. An actual
+            // endpoint's explicit limits remain authoritative.
+            let constrained: Vec<_> = ThinkingLevel::ALL
+                .into_iter()
+                .filter(|level| {
+                    levels.contains(level)
+                        && live
+                            .and_then(|record| record.reasoning_levels.as_ref())
+                            .is_none_or(|advertised| advertised.contains(level))
+                })
+                .collect();
+            result.supports_reasoning = Some(
+                live.and_then(|record| record.supports_reasoning) != Some(false)
+                    && constrained.iter().any(|level| *level != ThinkingLevel::Off),
+            );
+            result.reasoning_levels = Some(constrained);
+        }
+        result.supports_vision = manual.supports_vision.or(result.supports_vision);
+        result.supports_reasoning_effort =
+            match live.and_then(|facts| facts.supports_reasoning_effort) {
+                Some(false) => Some(false),
+                _ => manual
+                    .supports_reasoning_effort
+                    .or(result.supports_reasoning_effort),
+            };
+        result.retain_supported_default_reasoning();
+    }
+    result
+}
+
+/// A provider listing, preserving compatibility with endpoints that only return IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProviderModelCatalog {
+    /// Sorted, deduplicated identifiers.
+    pub models: Vec<String>,
+    /// Only exact identifiers with explicitly advertised metadata.
+    pub metadata: BTreeMap<String, ProviderModelMetadata>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct ModelRequestPolicy {
+    pub context_ceiling: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    pub default_thinking: Option<ThinkingLevel>,
+    pub advertised: BTreeMap<String, ProviderModelMetadata>,
+    /// Endpoint-based identity used for a lazy lookup after a session switches models.
+    pub catalog_api_base: Option<String>,
+    pub overrides: BTreeMap<String, ProviderModelOverride>,
+}
+
+impl ModelRequestPolicy {
+    pub(crate) fn context_window(&self, model: &str, fallback: u32) -> u32 {
+        let Some(profile_ceiling) = self.context_ceiling else {
+            return fallback;
+        };
+        let explicit = self
+            .metadata(model)
+            .context_window_tokens
+            .filter(|tokens| *tokens >= 1024);
+        let exact_override = self
+            .overrides
+            .get(model)
+            .and_then(|model| model.context_window_tokens)
+            .is_some_and(|tokens| (1024..=16_000_000).contains(&tokens));
+        if let Some(window) = explicit {
+            if exact_override || profile_ceiling == crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS {
+                // The implicit baseline is a fallback, not a ceiling on disclosed capacity.
+                return window;
+            }
+            return window.min(profile_ceiling).max(1024);
+        }
+        crate::models::context_window_or(model, 0)
+            .min(profile_ceiling)
+            .max(1024)
+    }
+
+    pub(crate) fn output_limit(&self, model: &str) -> Option<u32> {
+        let limit = self.unbounded_output_limit(model)?;
+        // Leave room for input, even when the fallback is a profile-wide limit.
+        self.context_ceiling.map_or(Some(limit), |fallback| {
+            let available = self.context_window(model, fallback).saturating_sub(1);
+            (available > 0).then_some(limit.min(available))
+        })
+    }
+
+    fn unbounded_output_limit(&self, model: &str) -> Option<u32> {
+        let advertised = self
+            .metadata(model)
+            .max_output_tokens
+            .filter(|tokens| *tokens > 0);
+        if self
+            .overrides
+            .get(model)
+            .and_then(|value| value.max_output_tokens)
+            .is_some_and(|tokens| (1..=16_000_000).contains(&tokens))
+        {
+            return advertised;
+        }
+        let manual = self
+            .max_output_tokens
+            .filter(|tokens| (1..=16_000_000).contains(tokens));
+        match (manual, advertised) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => manual.or(advertised),
+        }
+    }
+
+    fn metadata(&self, model: &str) -> ProviderModelMetadata {
+        let catalog = self
+            .catalog_api_base
+            .as_deref()
+            .and_then(|api_base| crate::model_catalog::catalog_model_metadata(api_base, model));
+        let automatic = self
+            .advertised
+            .get(model)
+            .cloned()
+            .unwrap_or_default()
+            .with_catalog_fallback(catalog);
+        merge_model_metadata(
+            Some(&automatic),
+            self.overrides.get(model),
+            self.advertised.get(model),
+        )
+    }
+
+    pub(crate) fn requested_default_thinking(&self, model: &str) -> Option<ThinkingLevel> {
+        self.overrides
+            .get(model)
+            .and_then(|manual| manual.default_thinking_level)
+            .or(self.default_thinking)
+    }
+
+    pub(crate) fn supports_vision(&self, model: &str) -> Option<bool> {
+        self.metadata(model).supports_vision
+    }
+
+    pub(crate) fn sends_reasoning_effort(&self, model: &str) -> bool {
+        self.metadata(model).supports_reasoning_effort != Some(false)
+    }
+
+    pub(crate) fn thinking_level(&self, model: &str, requested: ThinkingLevel) -> ThinkingLevel {
+        if requested == ThinkingLevel::Off {
+            return requested;
+        }
+        let metadata = self.metadata(model);
+        if metadata.supports_reasoning == Some(false)
+            || metadata
+                .reasoning_levels
+                .as_ref()
+                .is_some_and(|levels| !levels.contains(&requested))
+            || (self.catalog_api_base.is_some()
+                && metadata.reasoning_levels.is_none()
+                && !ThinkingLevel::LEGACY.contains(&requested))
+        {
+            return ThinkingLevel::Off;
+        }
+        requested
     }
 }
 
@@ -440,6 +751,12 @@ pub struct AppSettings {
     /// Per-provider output limit / temperature / thinking defaults keyed by profile id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub provider_tuning: std::collections::BTreeMap<String, ModelTuningConfig>,
+    /// Exact provider profile ID and model ID to last accepted advertised metadata.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_model_metadata: BTreeMap<String, BTreeMap<String, ProviderModelMetadata>>,
+    /// User overrides are separate from advertisements, keyed by exact provider and model IDs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_model_overrides: BTreeMap<String, BTreeMap<String, ProviderModelOverride>>,
     /// Multi-account OAuth vendor connections.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vendor_accounts: Vec<VendorAccount>,
@@ -639,7 +956,12 @@ impl AppSettings {
             .max_subagent_depth
             .unwrap_or(DEFAULT_MAX_SUBAGENT_DEPTH);
         let mut config = match self.active_profile() {
-            Some(profile) => profile.to_agent_config(workspace),
+            Some(profile) => {
+                let mut config = profile.to_agent_config(workspace);
+                config.model_request_policy = self.model_request_policy(profile);
+                config.context_window_tokens = config.effective_context_window_tokens();
+                config
+            }
             None => AgentConfig::new(workspace),
         };
         let text = self.global_instructions.trim();
@@ -651,10 +973,12 @@ impl AppSettings {
             config.system_prompt.push_str("\n\n[User Instructions]\n");
             config.system_prompt.push_str(&text[..end]);
         }
+        // This is the app-wide fallback. An explicit session selection goes through
+        // AgentConfig::with_thinking_level and can intentionally select Off.
+        config.thinking_level = self.thinking_level;
         config
             .with_max_subagent_depth(max_depth)
             .with_tool_permissions(self.tool_permissions.clone())
-            .with_thinking_level(self.thinking_level)
             .with_disabled_skills(self.disabled_skills.clone())
             .with_disabled_plugins(self.disabled_plugins.clone())
             .with_proxy(self.proxy.clone())
@@ -662,6 +986,129 @@ impl AppSettings {
             .with_tool_budget(self.tool_budget.clone())
             .with_turn_permission_ceiling(self.turn_permission_ceiling)
             .with_web_search_backend(self.web_search_backend.clone())
+    }
+
+    fn model_request_policy(&self, profile: &ProviderProfile) -> ModelRequestPolicy {
+        ModelRequestPolicy {
+            context_ceiling: Some(profile.context_window_tokens),
+            max_output_tokens: self
+                .provider_tuning
+                .get(&profile.id)
+                .and_then(|t| t.max_output_tokens),
+            catalog_api_base: Some(profile.api_base.clone()),
+            default_thinking: self
+                .provider_tuning
+                .get(&profile.id)
+                .and_then(|t| t.default_thinking),
+            advertised: self
+                .provider_model_metadata
+                .get(&profile.id)
+                .cloned()
+                .unwrap_or_default(),
+            overrides: self
+                .provider_model_overrides
+                .get(&profile.id)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Raw user override, independent of provider discovery.
+    pub fn provider_model_override(
+        &self,
+        profile_id: &str,
+        model: &str,
+    ) -> Option<&ProviderModelOverride> {
+        self.provider_model_overrides.get(profile_id)?.get(model)
+    }
+
+    /// Resolves available automatic facts for an exact model without per-model overrides.
+    ///
+    /// Live provider facts win field by field. An unsaved endpoint change never
+    /// inherits the saved provider's discovery.
+    pub fn automatic_model_metadata(
+        &self,
+        profile: &ProviderProfile,
+        model: &str,
+    ) -> ProviderModelMetadata {
+        let stored = self
+            .profiles
+            .iter()
+            .find(|candidate| candidate.id == profile.id);
+        let same_endpoint = stored.is_some_and(|candidate| {
+            candidate.kind == profile.kind
+                && candidate.api_base.trim().trim_end_matches('/')
+                    == profile.api_base.trim().trim_end_matches('/')
+        });
+        let live = same_endpoint
+            .then(|| self.provider_model_metadata.get(&profile.id))
+            .flatten()
+            .and_then(|models| models.get(model))
+            .cloned()
+            .unwrap_or_default();
+        live.with_catalog_fallback(crate::model_catalog::catalog_model_metadata(
+            &profile.api_base,
+            model,
+        ))
+    }
+
+    /// Applies exact model overrides on top of live/snapshot facts.
+    pub fn effective_model_metadata(&self, profile_id: &str, model: &str) -> ProviderModelMetadata {
+        let automatic = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .map(|profile| self.automatic_model_metadata(profile, model))
+            .or_else(|| {
+                self.provider_model_metadata
+                    .get(profile_id)
+                    .and_then(|models| models.get(model))
+                    .cloned()
+            });
+        merge_model_metadata(
+            automatic.as_ref(),
+            self.provider_model_override(profile_id, model),
+            self.provider_model_metadata
+                .get(profile_id)
+                .and_then(|models| models.get(model)),
+        )
+    }
+
+    /// Initial thinking tier for one model, with the same validation as runtime requests.
+    pub fn resolved_model_default_thinking(
+        &self,
+        profile: &ProviderProfile,
+        model: &str,
+    ) -> ThinkingLevel {
+        let policy = self.model_request_policy(profile);
+        policy.thinking_level(
+            model,
+            policy
+                .requested_default_thinking(model)
+                .unwrap_or(self.thinking_level),
+        )
+    }
+
+    /// Resolves an explicit image override or disclosure before the historical profile fallback.
+    pub fn resolved_model_supports_vision(&self, profile: &ProviderProfile, model: &str) -> bool {
+        self.effective_model_metadata(&profile.id, model)
+            .supports_vision
+            .unwrap_or_else(|| profile.supports_vision || crate::models::supports_vision(model))
+    }
+
+    /// Effective explicit output limit matching the wire request, including context constraints.
+    pub fn resolved_model_output_limit(
+        &self,
+        profile: &ProviderProfile,
+        model: &str,
+    ) -> Option<u32> {
+        self.model_request_policy(profile).output_limit(model)
+    }
+
+    /// Effective context capacity for this profile's exact model, matching the runtime.
+    pub fn resolved_model_context_window(&self, profile: &ProviderProfile, model: &str) -> u32 {
+        self.model_request_policy(profile)
+            .context_window(model, profile.context_window_tokens)
     }
 
     /// Returns the active profile when [`Self::active_profile_id`] resolves to one.
@@ -1076,6 +1523,14 @@ pub async fn fetch_provider_models(
     profile: &ProviderProfile,
     cancel: CancellationToken,
 ) -> Result<Vec<String>, LlmError> {
+    Ok(fetch_provider_model_catalog(profile, cancel).await?.models)
+}
+
+/// Fetches available model identifiers and explicitly disclosed metadata from `GET /models`.
+pub async fn fetch_provider_model_catalog(
+    profile: &ProviderProfile,
+    cancel: CancellationToken,
+) -> Result<ProviderModelCatalog, LlmError> {
     let base = profile.api_base.trim().trim_end_matches('/').to_string();
     if base.is_empty() {
         return Err(LlmError::Config("api base url is empty".to_string()));
@@ -1109,7 +1564,7 @@ pub async fn fetch_provider_models(
         }
         request.send().await
     };
-    let response = tokio::select! {
+    let mut response = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(LlmError::Cancelled),
         result = fetch => result.map_err(|error| LlmError::Api(format!("request to {models_url} failed: {error}")))?,
@@ -1121,47 +1576,191 @@ pub async fn fetch_provider_models(
             status.as_u16()
         )));
     }
-    let body = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-        result = response.text() => result.map_err(|error| LlmError::Api(format!("failed reading {models_url}: {error}")))?,
-    };
-    parse_model_list(&body)
+    // Catalog responses are untrusted; bound memory while streaming, before parsing.
+    const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+    let mut body = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+            result = response.chunk() => result.map_err(|error| LlmError::Api(format!("failed reading {models_url}: {error}")))?,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if body.len().saturating_add(chunk.len()) > MAX_CATALOG_BYTES {
+            return Err(LlmError::Api("provider model catalog exceeds 4 MiB".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    std::str::from_utf8(&body)
+        .ok()
+        .and_then(parse_provider_model_catalog)
         .ok_or_else(|| LlmError::Api(format!("unexpected JSON payload from {models_url}")))
 }
 
-/// Extracts sorted, deduplicated model IDs from an OpenAI / Anthropic / Ollama `/models` JSON body.
+/// Extracts sorted, deduplicated model IDs from an OpenAI / Anthropic / Ollama listing.
 pub fn parse_model_list(raw: &str) -> Option<Vec<String>> {
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let mut ids = Vec::new();
-    if let Some(items) = value.get("data").and_then(serde_json::Value::as_array) {
-        for item in items {
-            if let Some(id) = item.get("id").and_then(serde_json::Value::as_str) {
-                let trimmed = id.trim();
-                if !trimmed.is_empty() {
-                    ids.push(trimmed.to_string());
-                }
-            }
-        }
-    } else {
-        let items = value.get("models").and_then(serde_json::Value::as_array)?;
-        for item in items {
-            let candidate = item
-                .get("id")
-                .or_else(|| item.get("name"))
-                .and_then(serde_json::Value::as_str);
-            if let Some(id) = candidate {
-                let trimmed = id.trim();
-                if !trimmed.is_empty() {
-                    ids.push(trimmed.to_string());
-                }
-            }
-        }
+    Some(parse_provider_model_catalog(raw)?.models)
+}
+
+/// Parses model identities and explicitly labelled limits/capabilities. Missing,
+/// malformed, and unrecognized metadata never imply a capability.
+pub fn parse_provider_model_catalog(raw: &str) -> Option<ProviderModelCatalog> {
+    use serde_json::Value;
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let (items, allow_name) = match value.get("data").and_then(Value::as_array) {
+        Some(data) => (data, false),
+        None => (value.get("models").and_then(Value::as_array)?, true),
+    };
+    let mut parsed = BTreeMap::new();
+    for item in items {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                allow_name
+                    .then(|| item.get("name").and_then(Value::as_str))
+                    .flatten()
+            })
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control))
+        else {
+            continue;
+        };
+        // Prefer the first row for repeated exact IDs instead of blending contradictory
+        // properties from separate providers that happen to advertise the same ID.
+        parsed
+            .entry(id.to_owned())
+            .or_insert_with(|| parse_model_metadata(item));
     }
-    ids.sort();
-    ids.dedup();
-    ids.truncate(MAX_FETCHED_MODELS);
-    Some(ids)
+    let mut result = ProviderModelCatalog::default();
+    for (id, metadata) in parsed.into_iter().take(MAX_FETCHED_MODELS) {
+        if metadata != ProviderModelMetadata::default() {
+            result.metadata.insert(id.clone(), metadata);
+        }
+        result.models.push(id);
+    }
+    Some(result)
+}
+
+fn parse_model_metadata(item: &serde_json::Value) -> ProviderModelMetadata {
+    use serde_json::Value;
+    fn token_value(value: &Value, minimum: u32) -> Option<u32> {
+        let tokens = u32::try_from(value.as_u64()?).ok()?;
+        (minimum..=16_000_000).contains(&tokens).then_some(tokens)
+    }
+    let limits = item.get("limits");
+    let top = item.get("top_provider");
+    let capabilities = item.get("capabilities");
+    let context_window_tokens =
+        [Some(item), limits, top]
+            .into_iter()
+            .flatten()
+            .find_map(|record| {
+                ["context_window_tokens", "context_window", "context_length"]
+                    .iter()
+                    .find_map(|key| record.get(key).and_then(|value| token_value(value, 1024)))
+            });
+    let max_output_tokens = [Some(item), limits, top]
+        .into_iter()
+        .flatten()
+        .find_map(|record| {
+            ["max_output_tokens", "max_completion_tokens"]
+                .iter()
+                .find_map(|key| record.get(key).and_then(|value| token_value(value, 1)))
+        })
+        .filter(|tokens| context_window_tokens.is_none_or(|window| *tokens <= window));
+    let supports_reasoning = [Some(item), capabilities]
+        .into_iter()
+        .flatten()
+        .find_map(|record| {
+            ["supports_reasoning", "reasoning"]
+                .iter()
+                .find_map(|key| record.get(key).and_then(Value::as_bool))
+        });
+    fn effort_levels(list: &Value) -> Option<Vec<ThinkingLevel>> {
+        let values = list.as_array()?;
+        // Mixed values or whitespace-only entries do not form a valid disclosure.
+        let values = values
+            .iter()
+            .map(|value| value.as_str().map(str::trim))
+            .collect::<Option<Vec<_>>>()?;
+        if values.iter().any(|value| value.is_empty()) {
+            return None;
+        }
+        // A valid explicit list is authoritative even if we implement none of its
+        // tiers: never replace unknown provider choices with catalog guesses.
+        Some(
+            ThinkingLevel::ALL
+                .into_iter()
+                .filter(|level| {
+                    values
+                        .iter()
+                        .any(|candidate| ThinkingLevel::parse_id(candidate) == Some(*level))
+                })
+                .collect(),
+        )
+    }
+    let nested_effort = [Some(item), capabilities]
+        .into_iter()
+        .flatten()
+        .filter_map(|object| object.get("effort"))
+        .find_map(|record| {
+            let supported = effort_levels(record.get("supported_levels")?)?;
+            let default = record
+                .get("default_level")
+                .and_then(Value::as_str)
+                .and_then(ThinkingLevel::parse_id)
+                .filter(|level| *level != ThinkingLevel::Off && supported.contains(level));
+            Some((supported, default))
+        });
+    let flat_levels = [Some(item), capabilities]
+        .into_iter()
+        .flatten()
+        .find_map(|record| {
+            [
+                "reasoning_levels",
+                "supported_reasoning_levels",
+                "reasoning_effort_levels",
+            ]
+            .iter()
+            .find_map(|key| effort_levels(record.get(key)?))
+        });
+    // If a gateway discloses both its accepted effort values and the
+    // upstream model's list, only use choices accepted by both.
+    let reasoning_levels = match (flat_levels, nested_effort.as_ref()) {
+        (Some(mut flat), Some((nested, _))) => {
+            flat.retain(|level| nested.contains(level));
+            Some(flat)
+        }
+        (Some(flat), None) => Some(flat),
+        (None, Some((nested, _))) => Some(nested.clone()),
+        (None, None) => None,
+    };
+    let default_reasoning_level = nested_effort
+        .and_then(|(_, default)| default)
+        .filter(|level| {
+            supports_reasoning != Some(false)
+                && reasoning_levels
+                    .as_ref()
+                    .is_some_and(|levels| levels.contains(level))
+        });
+    let explicit_flag = |key: &str| {
+        [Some(item), capabilities]
+            .into_iter()
+            .flatten()
+            .find_map(|record| record.get(key).and_then(Value::as_bool))
+    };
+    ProviderModelMetadata {
+        context_window_tokens,
+        max_output_tokens,
+        supports_reasoning,
+        reasoning_levels,
+        default_reasoning_level,
+        supports_vision: explicit_flag("supports_vision"),
+        supports_reasoning_effort: explicit_flag("supports_reasoning_effort"),
+    }
 }
 
 #[cfg(test)]
@@ -1477,6 +2076,8 @@ mod tests {
             voice: crate::voice::VoiceConfig::default(),
             provider_tls: std::collections::BTreeMap::new(),
             provider_tuning: std::collections::BTreeMap::new(),
+            provider_model_metadata: BTreeMap::new(),
+            provider_model_overrides: BTreeMap::new(),
             vendor_accounts: Vec::new(),
             s3_sync: crate::config_sync::S3SyncConfig::default(),
             ui_font_family: None,
@@ -1801,6 +2402,613 @@ mod tests {
     }
 
     #[test]
+    fn model_discovery_distinguishes_no_unsupported_and_unrecognized_metadata() {
+        let raw = r#"{
+            "data": [
+                {"id":"z-legacy"}, {"id":"exact-v1","context_length":256000,
+                    "top_provider":{"max_completion_tokens":48000},
+                    "capabilities":{"supports_reasoning":true,"reasoning_levels":["high","low","xhigh","high"]}},
+                {"id":"explicit-no","context_window_tokens":8192,"max_output_tokens":4096,
+                    "supports_reasoning":false,"reasoning_levels":[]},
+                {"id":"unknown-only","reasoning_levels":["ultra"]},
+                {"id":"bad","context_window":0,"max_output_tokens":"1024","supports_reasoning":"false"},
+                {"id":"bad-cap","context_window_tokens":1024,"max_output_tokens":2048},
+                {"id":"exact-v1","context_length":1},
+                {"id":" \n "},
+                {"id":"embedded\nline"}
+            ]}"#;
+        let parsed = parse_provider_model_catalog(raw).unwrap();
+        assert_eq!(
+            parsed.models,
+            vec![
+                "bad",
+                "bad-cap",
+                "exact-v1",
+                "explicit-no",
+                "unknown-only",
+                "z-legacy"
+            ]
+        );
+        assert!(!parsed.metadata.contains_key("z-legacy"));
+        assert_eq!(
+            parsed.metadata["unknown-only"].reasoning_levels,
+            Some(Vec::new())
+        );
+        assert!(!parsed.metadata.contains_key("bad"));
+        assert_eq!(parsed.metadata["bad-cap"].max_output_tokens, None);
+        assert_eq!(
+            parsed.metadata["exact-v1"],
+            ProviderModelMetadata {
+                context_window_tokens: Some(256_000),
+                max_output_tokens: Some(48_000),
+                supports_reasoning: Some(true),
+                reasoning_levels: Some(vec![
+                    ThinkingLevel::Low,
+                    ThinkingLevel::High,
+                    ThinkingLevel::XHigh
+                ]),
+                ..ProviderModelMetadata::default()
+            }
+        );
+        assert_eq!(
+            parsed.metadata["explicit-no"].supports_reasoning,
+            Some(false)
+        );
+        assert_eq!(
+            parsed.metadata["explicit-no"].reasoning_levels,
+            Some(Vec::new())
+        );
+        assert_eq!(parse_model_list(raw).unwrap(), parsed.models);
+
+        let ollama = parse_provider_model_catalog(
+            r#"{"models":[{"name":"case:tag","limits":{"context_window":16384}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ollama.metadata["case:tag"].context_window_tokens,
+            Some(16_384)
+        );
+    }
+
+    #[test]
+    fn reasoning_tiers_model_discovery_accepts_only_disclosed_deepseek_effort() {
+        let response = r#"{
+            "data": [
+                {"id":"deepseek-flash", "effort":{"supported_levels":["low","high","max"],"default_level":"high"}},
+                {"id":"future", "effort":{"supported_levels":["ultra"],"default_level":"ultra"}},
+                {"id":"exact", "effort":{"supported_levels":["minimal","xhigh","max"],"default_level":"xhigh"}},
+                {"id":"bad-default", "effort":{"supported_levels":["high"],"default_level":"max"}},
+                {"id":"gateway", "reasoning_levels":["low","xhigh","max"],
+                    "effort":{"supported_levels":["high","max"],"default_level":"high"}}
+            ]}"#;
+        let listing = parse_provider_model_catalog(response).unwrap();
+        let flash = &listing.metadata["deepseek-flash"];
+        assert_eq!(
+            flash.reasoning_levels,
+            Some(vec![
+                ThinkingLevel::Low,
+                ThinkingLevel::High,
+                ThinkingLevel::Max
+            ])
+        );
+        assert_eq!(flash.default_reasoning_level, Some(ThinkingLevel::High));
+        assert_eq!(
+            listing.metadata["future"].reasoning_levels,
+            Some(Vec::new())
+        );
+        assert_eq!(
+            listing.metadata["exact"].default_reasoning_level,
+            Some(ThinkingLevel::XHigh)
+        );
+        assert_eq!(
+            listing.metadata["bad-default"].default_reasoning_level,
+            None
+        );
+        assert_eq!(
+            listing.metadata["gateway"].reasoning_levels,
+            Some(vec![ThinkingLevel::Max])
+        );
+        assert_eq!(listing.metadata["gateway"].default_reasoning_level, None);
+
+        let bundled = ProviderModelMetadata {
+            reasoning_levels: Some(vec![
+                ThinkingLevel::Minimal,
+                ThinkingLevel::Medium,
+                ThinkingLevel::XHigh,
+            ]),
+            ..Default::default()
+        };
+        let automatic = flash.clone().with_catalog_fallback(Some(bundled));
+        assert_eq!(automatic.reasoning_levels, flash.reasoning_levels);
+        let manual = ProviderModelOverride {
+            reasoning_levels: Some(vec![ThinkingLevel::XHigh, ThinkingLevel::Max]),
+            supports_reasoning_effort: Some(true),
+            ..Default::default()
+        };
+        let explicit_live = ProviderModelMetadata {
+            supports_reasoning_effort: Some(false),
+            ..flash.clone()
+        };
+        let effective = merge_model_metadata(Some(&automatic), Some(&manual), Some(&explicit_live));
+        assert_eq!(effective.reasoning_levels, Some(vec![ThinkingLevel::Max]));
+        assert_eq!(effective.default_reasoning_level, None);
+        assert_eq!(effective.supports_reasoning_effort, Some(false));
+    }
+
+    #[test]
+    fn reasoning_tiers_unknown_profiles_keep_legacy_without_blocking_explicit_overrides() {
+        let model = "unlisted-test-model";
+        let mut policy = ModelRequestPolicy {
+            catalog_api_base: Some("http://127.0.0.1:13000/v1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.thinking_level(model, ThinkingLevel::High),
+            ThinkingLevel::High
+        );
+        for expanded in [
+            ThinkingLevel::Minimal,
+            ThinkingLevel::XHigh,
+            ThinkingLevel::Max,
+        ] {
+            assert_eq!(policy.thinking_level(model, expanded), ThinkingLevel::Off);
+            assert_eq!(
+                ModelRequestPolicy::default().thinking_level(model, expanded),
+                expanded
+            );
+        }
+        policy.overrides.insert(
+            model.into(),
+            ProviderModelOverride {
+                reasoning_levels: Some(vec![ThinkingLevel::Max]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            policy.thinking_level(model, ThinkingLevel::Max),
+            ThinkingLevel::Max
+        );
+        policy.advertised.insert(
+            model.into(),
+            ProviderModelMetadata {
+                reasoning_levels: Some(vec![ThinkingLevel::High]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            policy.thinking_level(model, ThinkingLevel::Max),
+            ThinkingLevel::Off
+        );
+    }
+
+    #[tokio::test]
+    async fn model_discovery_preserves_auth_header_and_path_on_loopback() {
+        let server = scripted_server(vec![
+            (200, r#"{"data":[{"id":"one","context_length":256000}]}"#),
+            (200, r#"{"data":[{"id":"two","supports_reasoning":false}]}"#),
+        ])
+        .await;
+        let mut profile = profile_with_key("fixture-only");
+        profile.api_base = server.base_url.clone();
+        profile
+            .headers
+            .insert("x-mock-routing".into(), "fixture".into());
+        let found = fetch_provider_model_catalog(&profile, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(found.metadata["one"].context_window_tokens, Some(256_000));
+        profile.kind = ProviderKind::Anthropic;
+        let found = fetch_provider_model_catalog(&profile, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(found.metadata["two"].supports_reasoning, Some(false));
+        let requests = server.requests.lock().unwrap();
+        assert!(requests.iter().all(|r| r.starts_with("GET /v1/models")));
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.to_ascii_lowercase().contains("x-mock-routing: fixture"))
+        );
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer fixture-only")
+        );
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("x-api-key: fixture-only")
+        );
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("anthropic-version: 2023-06-01")
+        );
+    }
+
+    #[test]
+    fn model_discovery_resolved_runtime_uses_active_profile_model_and_manual_ceilings() {
+        let mut profile = profile_with_key("");
+        profile.model = "large-fixture".into();
+        profile.context_window_tokens = crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS;
+        let profile_id = profile.id.clone();
+        let mut settings = AppSettings {
+            thinking_level: ThinkingLevel::High,
+            active_profile_id: Some(profile_id.clone()),
+            profiles: vec![profile],
+            ..AppSettings::default()
+        };
+        let models = BTreeMap::from([
+            (
+                "large-fixture".into(),
+                ProviderModelMetadata {
+                    context_window_tokens: Some(240_000),
+                    max_output_tokens: Some(22_000),
+                    supports_reasoning: Some(true),
+                    reasoning_levels: Some(vec![ThinkingLevel::Low]),
+                    ..ProviderModelMetadata::default()
+                },
+            ),
+            (
+                "small-fixture".into(),
+                ProviderModelMetadata {
+                    context_window_tokens: Some(8_192),
+                    max_output_tokens: Some(512),
+                    supports_reasoning: Some(false),
+                    reasoning_levels: None,
+                    ..ProviderModelMetadata::default()
+                },
+            ),
+        ]);
+        settings
+            .provider_model_metadata
+            .insert(profile_id.clone(), models);
+        let mut config = settings.to_agent_config(".");
+        assert_eq!(config.effective_context_window_tokens(), 240_000);
+        assert_eq!(config.effective_max_output_tokens(), Some(22_000));
+        assert_eq!(config.effective_thinking_level(), ThinkingLevel::Off);
+        config.thinking_level = ThinkingLevel::Low;
+        assert_eq!(config.effective_thinking_level(), ThinkingLevel::Low);
+        config.model = "small-fixture".into();
+        assert_eq!(config.effective_context_window_tokens(), 8_192);
+        assert_eq!(config.effective_max_output_tokens(), Some(512));
+        assert_eq!(config.effective_thinking_level(), ThinkingLevel::Off);
+        config.model = "unlisted-fixture".into();
+        assert_eq!(
+            config.effective_context_window_tokens(),
+            crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS
+        );
+        assert_eq!(config.effective_max_output_tokens(), None);
+        assert_eq!(config.effective_thinking_level(), ThinkingLevel::Low);
+
+        settings.profiles[0].context_window_tokens = 32_768;
+        settings.provider_tuning.insert(
+            profile_id,
+            ModelTuningConfig {
+                max_output_tokens: Some(2_048),
+                ..ModelTuningConfig::default()
+            },
+        );
+        let saved = serde_json::to_vec(&settings).unwrap();
+        let loaded: AppSettings = serde_json::from_slice(&saved).unwrap();
+        let config = loaded.to_agent_config(".");
+        assert_eq!(config.effective_context_window_tokens(), 32_768);
+        assert_eq!(config.effective_max_output_tokens(), Some(2_048));
+        assert_eq!(
+            loaded.resolved_model_context_window(&loaded.profiles[0], "small-fixture"),
+            8_192
+        );
+        assert_eq!(loaded.profiles[0].context_window_tokens, 32_768);
+        assert!(
+            serde_json::from_str::<AppSettings>("{}")
+                .unwrap()
+                .provider_model_metadata
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn automatic_model_catalog_endpoint_metadata_wins_without_contradictory_reasoning() {
+        let offline = ProviderModelMetadata {
+            context_window_tokens: Some(400_000),
+            max_output_tokens: Some(48_000),
+            supports_reasoning: Some(true),
+            reasoning_levels: Some(vec![ThinkingLevel::Low, ThinkingLevel::High]),
+            default_reasoning_level: None,
+            supports_vision: Some(true),
+            supports_reasoning_effort: Some(true),
+        };
+        let live = ProviderModelMetadata {
+            context_window_tokens: Some(210_000),
+            supports_reasoning: Some(false),
+            supports_vision: Some(false),
+            ..Default::default()
+        };
+        let combined = live.with_catalog_fallback(Some(offline.clone()));
+        assert_eq!(combined.context_window_tokens, Some(210_000));
+        assert_eq!(combined.max_output_tokens, Some(48_000));
+        assert_eq!(combined.supports_reasoning, Some(false));
+        assert_eq!(combined.reasoning_levels, None);
+        assert_eq!(combined.supports_vision, Some(false));
+        assert_eq!(combined.supports_reasoning_effort, None);
+
+        let explicit_level = ProviderModelMetadata {
+            reasoning_levels: Some(vec![ThinkingLevel::Medium]),
+            ..Default::default()
+        };
+        let combined = explicit_level.with_catalog_fallback(Some(offline.clone()));
+        assert_eq!(combined.reasoning_levels, Some(vec![ThinkingLevel::Medium]));
+        let combined = ProviderModelMetadata {
+            reasoning_levels: Some(Vec::new()),
+            ..Default::default()
+        }
+        .with_catalog_fallback(Some(offline));
+        assert_eq!(combined.reasoning_levels, Some(Vec::new()));
+        assert_eq!(combined.supports_reasoning, Some(false));
+
+        let combined = ProviderModelMetadata {
+            supports_reasoning: Some(true),
+            ..Default::default()
+        }
+        .with_catalog_fallback(Some(ProviderModelMetadata {
+            supports_reasoning: Some(false),
+            supports_reasoning_effort: Some(false),
+            ..Default::default()
+        }));
+        assert_eq!(combined.supports_reasoning, Some(true));
+        assert_eq!(combined.reasoning_levels, None);
+        assert_eq!(combined.supports_reasoning_effort, None);
+    }
+
+    #[test]
+    fn automatic_model_catalog_manual_reasoning_can_correct_snapshot_not_live_capability() {
+        let snapshot = ProviderModelMetadata {
+            supports_reasoning: Some(false),
+            ..Default::default()
+        };
+        let manual = ProviderModelOverride {
+            reasoning_levels: Some(vec![ThinkingLevel::High]),
+            ..Default::default()
+        };
+        let combined = merge_model_metadata(Some(&snapshot), Some(&manual), None);
+        assert_eq!(combined.supports_reasoning, Some(true));
+        assert_eq!(combined.reasoning_levels, Some(vec![ThinkingLevel::High]));
+        let combined = merge_model_metadata(Some(&snapshot), Some(&manual), Some(&snapshot));
+        assert_eq!(combined.supports_reasoning, Some(false));
+        let live = ProviderModelMetadata {
+            reasoning_levels: Some(vec![ThinkingLevel::Low]),
+            ..Default::default()
+        };
+        let combined = merge_model_metadata(Some(&snapshot), Some(&manual), Some(&live));
+        assert_eq!(combined.supports_reasoning, Some(false));
+        assert_eq!(combined.reasoning_levels, Some(Vec::new()));
+    }
+
+    #[test]
+    fn automatic_model_catalog_offline_runtime_and_ceiling_respect_saved_endpoint_and_model() {
+        let mut profile = profile_with_key("");
+        profile.api_base = "https://api.openai.com/v1".into();
+        profile.model = "gpt-5.2".into();
+        profile.context_window_tokens = crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS;
+        let mut settings = AppSettings {
+            active_profile_id: Some(profile.id.clone()),
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        };
+        let facts = settings.automatic_model_metadata(&profile, &profile.model);
+        assert!(
+            facts.context_window_tokens.unwrap() > crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS
+        );
+        assert!(facts.max_output_tokens.is_some_and(|tokens| tokens > 1000));
+        assert_eq!(facts.supports_reasoning, Some(true));
+        let config = settings.to_agent_config(".");
+        assert_eq!(
+            config.effective_context_window_tokens(),
+            facts.context_window_tokens.unwrap()
+        );
+        assert_eq!(
+            config.effective_max_output_tokens(),
+            facts.max_output_tokens
+        );
+        assert_eq!(config.effective_thinking_level(), ThinkingLevel::Off);
+        // Models picked after an existing configuration is built use their own exact row.
+        let unknown = config.clone().with_model("gpt-5.2-other-not-in-snapshot");
+        assert_eq!(unknown.effective_max_output_tokens(), None);
+
+        settings.profiles[0].context_window_tokens = 48_000;
+        settings.provider_tuning.insert(
+            profile.id.clone(),
+            ModelTuningConfig {
+                max_output_tokens: Some(2_400),
+                default_thinking: Some(ThinkingLevel::Low),
+                ..Default::default()
+            },
+        );
+        let config = settings.to_agent_config(".");
+        assert_eq!(config.effective_context_window_tokens(), 48_000);
+        assert_eq!(config.effective_max_output_tokens(), Some(2_400));
+        assert_eq!(config.effective_thinking_level(), ThinkingLevel::Low);
+        assert_eq!(
+            config
+                .clone()
+                .with_thinking_level(ThinkingLevel::Off)
+                .effective_thinking_level(),
+            ThinkingLevel::Off
+        );
+
+        settings.provider_model_metadata.insert(
+            profile.id.clone(),
+            BTreeMap::from([(
+                profile.model.clone(),
+                ProviderModelMetadata {
+                    context_window_tokens: Some(24_000),
+                    supports_reasoning: Some(false),
+                    ..Default::default()
+                },
+            )]),
+        );
+        let cfg = settings.to_agent_config(".");
+        assert_eq!(cfg.effective_context_window_tokens(), 24_000);
+        assert_eq!(cfg.effective_max_output_tokens(), Some(2_400));
+        assert_eq!(cfg.effective_thinking_level(), ThinkingLevel::Off);
+        assert_eq!(
+            settings
+                .automatic_model_metadata(&profile, &profile.model)
+                .max_output_tokens,
+            facts.max_output_tokens
+        );
+        let mut new_endpoint = profile.clone();
+        new_endpoint.api_base = "https://catalog-fixture.invalid/v1".into();
+        assert_eq!(
+            settings.automatic_model_metadata(&new_endpoint, &profile.model),
+            ProviderModelMetadata::default()
+        );
+
+        // A user's exact manual correction still overrides both automatic sources.
+        settings
+            .provider_model_overrides
+            .entry(profile.id.clone())
+            .or_default()
+            .insert(
+                profile.model.clone(),
+                ProviderModelOverride {
+                    context_window_tokens: Some(50_000),
+                    max_output_tokens: Some(3_200),
+                    ..Default::default()
+                },
+            );
+        let cfg = settings.to_agent_config(".");
+        assert_eq!(cfg.effective_context_window_tokens(), 50_000);
+        assert_eq!(cfg.effective_max_output_tokens(), Some(3_200));
+        assert_eq!(
+            settings
+                .automatic_model_metadata(&profile, &profile.model)
+                .context_window_tokens,
+            Some(24_000)
+        );
+    }
+
+    #[test]
+    fn model_override_resolves_each_exact_provider_and_model_and_roundtrips() {
+        let mut first = profile_with_key("");
+        first.model = "fixture-a".into();
+        let mut second = first.clone();
+        second.id = "secondary".into();
+        let id = first.id.clone();
+        let mut settings = AppSettings {
+            active_profile_id: Some(id.clone()),
+            profiles: vec![first, second],
+            thinking_level: ThinkingLevel::High,
+            ..AppSettings::default()
+        };
+        settings.provider_tuning.insert(
+            id.clone(),
+            ModelTuningConfig {
+                max_output_tokens: Some(750),
+                ..Default::default()
+            },
+        );
+        settings.provider_model_metadata.insert(
+            id.clone(),
+            BTreeMap::from([(
+                "fixture-a".into(),
+                ProviderModelMetadata {
+                    context_window_tokens: Some(64_000),
+                    max_output_tokens: Some(16_000),
+                    supports_reasoning: Some(true),
+                    reasoning_levels: Some(vec![ThinkingLevel::Low, ThinkingLevel::High]),
+                    ..Default::default()
+                },
+            )]),
+        );
+        settings.provider_model_overrides.insert(
+            id.clone(),
+            BTreeMap::from([(
+                "fixture-a".into(),
+                ProviderModelOverride {
+                    alias: Some("Human-only alias".into()),
+                    context_window_tokens: Some(40_000),
+                    max_output_tokens: Some(3_000),
+                    reasoning_levels: Some(vec![ThinkingLevel::Low, ThinkingLevel::Medium]),
+                    default_thinking_level: Some(ThinkingLevel::Low),
+                    supports_vision: Some(false),
+                    supports_reasoning_effort: Some(false),
+                },
+            )]),
+        );
+        let saved = serde_json::to_vec(&settings).unwrap();
+        let settings: AppSettings = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            settings
+                .provider_model_override(&id, "fixture-a")
+                .unwrap()
+                .alias
+                .as_deref(),
+            Some("Human-only alias")
+        );
+        let cfg = settings.to_agent_config(".");
+        assert_eq!(cfg.model, "fixture-a");
+        assert_eq!(cfg.effective_context_window_tokens(), 40_000);
+        assert_eq!(cfg.effective_max_output_tokens(), Some(3_000));
+        assert_eq!(cfg.effective_thinking_level(), ThinkingLevel::Low);
+        assert!(!cfg.allows_model_image_input());
+        assert_eq!(
+            cfg.clone()
+                .with_thinking_level(ThinkingLevel::Off)
+                .effective_thinking_level(),
+            ThinkingLevel::Off
+        );
+        assert_eq!(
+            cfg.clone()
+                .with_thinking_level(ThinkingLevel::Medium)
+                .effective_thinking_level(),
+            ThinkingLevel::Off
+        );
+        assert_eq!(
+            settings
+                .effective_model_metadata(&id, "fixture-a")
+                .reasoning_levels,
+            Some(vec![ThinkingLevel::Low])
+        );
+        assert!(!settings.resolved_model_supports_vision(&settings.profiles[0], "fixture-a"));
+        let different_model = cfg.clone().with_model("Fixture-A");
+        assert_eq!(different_model.effective_context_window_tokens(), 8_192);
+        assert_eq!(different_model.effective_max_output_tokens(), Some(750));
+        assert_eq!(
+            different_model.effective_thinking_level(),
+            ThinkingLevel::High
+        );
+        assert!(different_model.allows_model_image_input());
+        assert_eq!(
+            settings.effective_model_metadata("secondary", "fixture-a"),
+            ProviderModelMetadata::default()
+        );
+
+        let mut changed = settings;
+        let manual = changed
+            .provider_model_overrides
+            .get_mut(&id)
+            .unwrap()
+            .get_mut("fixture-a")
+            .unwrap();
+        manual.context_window_tokens = Some(128_000);
+        manual.max_output_tokens = Some(170_000);
+        let corrected = changed.to_agent_config(".");
+        assert_eq!(corrected.effective_context_window_tokens(), 128_000);
+        assert_eq!(corrected.effective_max_output_tokens(), Some(127_999));
+        assert_eq!(
+            changed.resolved_model_output_limit(&changed.profiles[0], "fixture-a"),
+            Some(127_999)
+        );
+        assert!(
+            serde_json::from_str::<AppSettings>("{}")
+                .unwrap()
+                .provider_model_overrides
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn thinking_level_maps_to_provider_request_bodies() {
         use crate::conversation::Message;
         use crate::llm::{LlmRequest, anthropic, openai};
@@ -1817,7 +3025,11 @@ mod tests {
         assert_eq!(openai::build_body(&high)["reasoning_effort"], "high");
         let ant = anthropic::build_request_body(&high, 4096);
         assert_eq!(ant["thinking"]["type"], "enabled");
+        assert_eq!(ant["thinking"]["budget_tokens"], 3_072);
+        assert_eq!(ant["max_tokens"], 4_096);
+
+        let ant = anthropic::build_request_body(&high, 24_576);
         assert_eq!(ant["thinking"]["budget_tokens"], 16_384);
-        assert!(ant["max_tokens"].as_u64().unwrap_or(0) >= 20_480);
+        assert_eq!(ant["max_tokens"], 24_576);
     }
 }

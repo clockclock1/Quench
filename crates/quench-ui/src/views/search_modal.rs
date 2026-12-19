@@ -141,21 +141,10 @@ const SETTING_FIELDS: &[(SettingsTab, &[TextKey])] = &[
             SettingsReplySize,
             SettingsPromptTextSize,
             SettingsSidebarRecentCount,
-            SettingsSidebarRunningBadge,
             SettingsSidebarIndicators,
             SettingsSidebarTimestamps,
             SettingsSidebarModules,
             ImportSession,
-            SettingsSidebarModuleNewTask,
-            SettingsSidebarModuleScheduled,
-            SettingsSidebarModulePluginMarket,
-            SettingsSidebarModulePinned,
-            SettingsSidebarModuleRecent,
-            SettingsSidebarModuleRecentSort,
-            SettingsSidebarModuleRecentNew,
-            SettingsSidebarModuleProjects,
-            SettingsSidebarModuleProjectsAdd,
-            SettingsSidebarModuleProjectNew,
             SettingsSidebarModuleVersion,
             SettingsSidebarModuleReset,
         ],
@@ -245,11 +234,6 @@ const SETTING_FIELDS: &[(SettingsTab, &[TextKey])] = &[
             NotificationsTitle,
         ],
     ),
-    (
-        SettingsTab::CloudSync,
-        &[EncryptedSyncTitle, SyncPathLabel, SyncPassphraseLabel],
-    ),
-    (SettingsTab::RemoteHosts, &[RemoteHostsTitle, AddRemoteHost]),
     (SettingsTab::Info, &[UpdatesTitle, CheckUpdatesBtn]),
     (SettingsTab::Automation, &[ScheduledTasksTitle]),
     (SettingsTab::Editor, &[EditorCommandLabel]),
@@ -486,7 +470,7 @@ pub(crate) fn render(
                 )
                 .child(body)
                 .with_animation("palette-in", crate::motion::surface_in(), |el, p| {
-                    el.opacity(p).mt(px(-8. * (1. - p)))
+                    el.opacity(crate::motion::settle_opacity(p))
                 }),
         )
 }
@@ -551,11 +535,57 @@ mod tests {
             (Locale::ZhCn, CheckUpdatesBtn, SettingsTab::Info),
             (Locale::De, ProxyUrlLabel, SettingsTab::Network),
             (Locale::Fr, VoiceSttModelLabel, SettingsTab::Voice),
-            (Locale::ZhCn, SyncPassphraseLabel, SettingsTab::CloudSync),
         ] {
             assert!(matching_settings_destinations(t(locale, key), locale).contains(&tab));
         }
         assert!(matching_settings_destinations("qq-no-matching-setting", Locale::ZhCn).is_empty());
+    }
+
+    #[test]
+    fn retired_pages_and_fields_do_not_appear_in_either_settings_search() {
+        for retired in [
+            SettingsSidebarModuleRecentNew,
+            SettingsSidebarModuleNewTask,
+            SettingsSidebarModuleScheduled,
+            SettingsSidebarModulePluginMarket,
+            SettingsSidebarModuleProjects,
+            SettingsSidebarModuleProjectsAdd,
+            SettingsSidebarModuleProjectNew,
+        ] {
+            assert!(
+                !SETTING_FIELDS
+                    .iter()
+                    .any(|(_, keys)| keys.contains(&retired))
+            );
+        }
+        for locale in [Locale::En, Locale::ZhCn] {
+            let mut state = WorkbenchState::new("project", "model");
+            state.locale = locale;
+            state.toggle_search();
+            for key in [
+                SettingsCloudSync,
+                SettingsRemoteHosts,
+                EncryptedSyncTitle,
+                SyncPassphraseLabel,
+                AddRemoteHost,
+                SettingsSidebarRunningBadge,
+                SettingsSidebarModulePinned,
+                SettingsSidebarModuleRecentSort,
+            ] {
+                let query = t(locale, key);
+                assert!(
+                    matching_settings_destinations(query, locale).is_empty(),
+                    "{query}"
+                );
+                state.set_search_query(query);
+                assert!(
+                    !rows(&state)
+                        .into_iter()
+                        .any(|row| matches!(row.target, Target::Setting(..))),
+                    "{query}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -565,8 +595,6 @@ mod tests {
         state.locale = Locale::ZhCn;
         for (query, tab, key) in [
             ("Whisper", SettingsTab::Voice, SettingsVoice),
-            ("SSH", SettingsTab::RemoteHosts, SettingsRemoteHosts),
-            ("S3", SettingsTab::CloudSync, SettingsCloudSync),
             (
                 "show thinking",
                 SettingsTab::Conversation,

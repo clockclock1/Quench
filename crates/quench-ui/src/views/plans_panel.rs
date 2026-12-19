@@ -14,6 +14,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -316,7 +317,10 @@ pub fn render(
                         .w_full()
                         .child(div().flex_none().w(px(LIST_WIDTH)).child(list))
                         .child(preview),
-                ),
+                )
+                .with_animation("plans-sheet-in", crate::motion::surface_in(), |el, p| {
+                    el.opacity(crate::motion::settle_opacity(p))
+                }),
         )
 }
 

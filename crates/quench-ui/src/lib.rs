@@ -23,6 +23,7 @@ pub mod notify;
 pub mod shortcuts;
 pub mod state;
 pub mod theme;
+mod timeline_scroll;
 pub mod tray;
 pub mod views;
 

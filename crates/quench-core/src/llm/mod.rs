@@ -112,6 +112,8 @@ pub struct LlmRequest {
     pub tools: Vec<ToolSpec>,
     /// Requested reasoning effort for thinking-capable models.
     pub thinking_level: crate::config::ThinkingLevel,
+    /// Optional explicit hard ceiling for generated tokens.
+    pub max_output_tokens: Option<u32>,
 }
 
 impl LlmRequest {
@@ -122,13 +124,43 @@ impl LlmRequest {
             messages,
             tools,
             thinking_level: crate::config::ThinkingLevel::Off,
+            max_output_tokens: None,
         }
+    }
+
+    /// Applies an explicit output ceiling if it is positive.
+    pub fn with_max_output_tokens(mut self, limit: Option<u32>) -> Self {
+        self.max_output_tokens = limit.filter(|tokens| *tokens > 0);
+        self
     }
 
     /// Builder helper: sets the requested reasoning effort.
     pub fn with_thinking_level(mut self, level: crate::config::ThinkingLevel) -> Self {
         self.thinking_level = level;
         self
+    }
+    pub(crate) fn apply_model_policy(&mut self, policy: &crate::settings::ModelRequestPolicy) {
+        let limit = policy.output_limit(&self.model);
+        self.max_output_tokens = match (self.max_output_tokens, limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => self.max_output_tokens.or(limit),
+        };
+        self.thinking_level = policy.thinking_level(&self.model, self.thinking_level);
+        if policy.supports_vision(&self.model) == Some(false) {
+            self.omit_image_parts();
+        }
+    }
+
+    /// Omit historical image bytes for a text-only model without mutating stored history.
+    pub(crate) fn omit_image_parts(&mut self) {
+        for message in &mut self.messages {
+            if !message.images.is_empty() {
+                message.images.clear();
+                if message.content.trim().is_empty() {
+                    message.content = "[Image attachment unavailable for this model]".into();
+                }
+            }
+        }
     }
 }
 

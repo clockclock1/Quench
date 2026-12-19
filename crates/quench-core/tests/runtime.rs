@@ -29,6 +29,8 @@ struct ScriptedProvider {
     responses: Mutex<VecDeque<Vec<LlmStreamEvent>>>,
     requests: Mutex<Vec<Vec<String>>>,
     models: Mutex<Vec<String>>,
+    image_counts: Mutex<Vec<usize>>,
+    model_budget: Mutex<Vec<(Option<u32>, quench_core::ThinkingLevel)>>,
     stall: Mutex<bool>,
 }
 
@@ -38,6 +40,8 @@ impl ScriptedProvider {
             responses: Mutex::new(responses.into()),
             requests: Mutex::new(Vec::new()),
             models: Mutex::new(Vec::new()),
+            image_counts: Mutex::new(Vec::new()),
+            model_budget: Mutex::new(Vec::new()),
             stall: Mutex::new(false),
         }
     }
@@ -72,6 +76,14 @@ impl LlmProvider for ScriptedProvider {
             .lock()
             .expect("lock")
             .push(request.model.clone());
+        self.image_counts
+            .lock()
+            .expect("lock")
+            .push(request.messages.iter().map(|m| m.images.len()).sum());
+        self.model_budget
+            .lock()
+            .expect("lock")
+            .push((request.max_output_tokens, request.thinking_level));
         if *self.stall.lock().expect("lock") {
             cancel.cancelled().await;
             return Err(LlmError::Cancelled);
@@ -1137,6 +1149,166 @@ async fn auto_permission_executes_diffs_and_commands_without_prompt() {
     assert_eq!(
         std::fs::read_to_string(harness.temp.path().join("full_auto.txt")).expect("full_auto"),
         "all auto\n"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn model_override_image_gate_rejects_new_images_and_omits_history_on_model_switch() {
+    use quench_core::{AppSettings, ProviderModelOverride};
+    fn config(workspace: &std::path::Path, model: &str) -> AgentConfig {
+        let mut profile = AppSettings::preset_templates().remove(0);
+        profile.model = model.into();
+        let id = profile.id.clone();
+        let mut settings = AppSettings {
+            active_profile_id: Some(id.clone()),
+            profiles: vec![profile],
+            ..Default::default()
+        };
+        settings
+            .provider_model_overrides
+            .entry(id)
+            .or_default()
+            .insert(
+                "text-only".into(),
+                ProviderModelOverride {
+                    supports_vision: Some(false),
+                    ..Default::default()
+                },
+            );
+        settings.to_agent_config(workspace)
+    }
+    let scripted = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            LlmStreamEvent::TextDelta("first".into()),
+            LlmStreamEvent::Done,
+        ],
+        vec![
+            LlmStreamEvent::TextDelta("second".into()),
+            LlmStreamEvent::Done,
+        ],
+    ]));
+    let mut harness = Harness::start_with(scripted.clone(), |workspace| {
+        config(workspace, "image-enabled")
+    });
+    let images = vec!["data:image/png;base64,AA==".into()];
+    harness.send(UserCommand::SendMessage {
+        content: "first question".into(),
+        images: images.clone(),
+    });
+    harness
+        .until(
+            Duration::from_secs(3),
+            |event| matches!(event, AgentEvent::TextDelta { delta, .. } if delta == "first"),
+        )
+        .await;
+    harness
+        .until(Duration::from_secs(3), |event| {
+            matches!(
+                event,
+                AgentEvent::StateChanged {
+                    state: AgentState::Idle
+                }
+            )
+        })
+        .await;
+    harness.send(UserCommand::UpdateConfig {
+        config: config(&harness.path(""), "text-only"),
+    });
+    harness.send(UserCommand::SendMessage {
+        content: "should be blocked".into(),
+        images,
+    });
+    harness.until(Duration::from_secs(3), |event| matches!(
+        event, AgentEvent::Error { message, .. } if message.contains("not to accept image attachments")
+    )).await;
+    assert_eq!(*scripted.image_counts.lock().unwrap(), vec![1]);
+    harness.send(UserCommand::SendMessage {
+        content: "plain text".into(),
+        images: Vec::new(),
+    });
+    harness
+        .until(
+            Duration::from_secs(3),
+            |event| matches!(event, AgentEvent::TextDelta { delta, .. } if delta == "second"),
+        )
+        .await;
+    assert_eq!(*scripted.image_counts.lock().unwrap(), vec![1, 0]);
+    assert!(
+        !scripted.requests()[1]
+            .iter()
+            .any(|part| part == "should be blocked")
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn automatic_model_catalog_applies_to_real_agent_request_without_fetch() {
+    use quench_core::{AppSettings, ThinkingLevel};
+    fn config(workspace: &std::path::Path, model: &str) -> AgentConfig {
+        let mut profile = AppSettings::preset_templates().remove(0);
+        profile.api_base = "https://api.openai.com/v1".into();
+        profile.model = model.into();
+        let settings = AppSettings {
+            active_profile_id: Some(profile.id.clone()),
+            profiles: vec![profile],
+            thinking_level: ThinkingLevel::Medium,
+            ..Default::default()
+        };
+        assert!(settings.provider_model_metadata.is_empty());
+        settings.to_agent_config(workspace)
+    }
+    let mock = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            LlmStreamEvent::TextDelta("known".into()),
+            LlmStreamEvent::Done,
+        ],
+        vec![
+            LlmStreamEvent::TextDelta("unknown".into()),
+            LlmStreamEvent::Done,
+        ],
+    ]));
+    let mut harness = Harness::start_with(mock.clone(), |root| config(root, "gpt-5.2"));
+    harness.send(UserCommand::SendMessage {
+        content: "first".into(),
+        images: Vec::new(),
+    });
+    harness
+        .until(
+            Duration::from_secs(3),
+            |event| matches!(event, AgentEvent::TextDelta { delta, .. } if delta == "known"),
+        )
+        .await;
+    harness
+        .until(Duration::from_secs(3), |event| {
+            matches!(
+                event,
+                AgentEvent::StateChanged {
+                    state: AgentState::Idle
+                }
+            )
+        })
+        .await;
+    harness.send(UserCommand::UpdateConfig {
+        config: config(&harness.path(""), "gpt-5.2-unlisted-custom"),
+    });
+    harness.send(UserCommand::SendMessage {
+        content: "second".into(),
+        images: Vec::new(),
+    });
+    harness
+        .until(
+            Duration::from_secs(3),
+            |event| matches!(event, AgentEvent::TextDelta { delta, .. } if delta == "unknown"),
+        )
+        .await;
+    assert_eq!(mock.models(), ["gpt-5.2", "gpt-5.2-unlisted-custom"]);
+    assert_eq!(
+        *mock.model_budget.lock().unwrap(),
+        [
+            (Some(128_000), ThinkingLevel::Medium),
+            (None, ThinkingLevel::Medium)
+        ]
     );
     harness.shutdown().await;
 }

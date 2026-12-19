@@ -7,6 +7,8 @@
 
 use std::rc::Rc;
 
+use super::settings_controls::AnimatedSwitch;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
@@ -47,303 +49,172 @@ fn provider_monogram(name: &str) -> String {
         .unwrap_or_else(|| "A".to_string())
 }
 
-/// Renders the PI-Desktop style Default Model card + AI Services stacked cards + `+ Add Service` presets.
+/// Renders the saved services overview, plus Quench's working default-model control.
+#[allow(clippy::too_many_arguments)]
 pub fn render_providers_studio_header_and_cards(
     locale: Locale,
     settings: &AppSettings,
     editing_profile_id: Option<&str>,
     provider_editor_open: bool,
+    initial_setup: bool,
     show_presets: bool,
+    show_default_models: bool,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let active_id = settings.active_profile_id.clone();
     let active_profile = settings.active_profile();
 
-    // 1. Default Model top summary card (matches PI-Desktop `model_zh.webp`).
+    // Keep Quench's existing chat default distinct from image generation.
     let default_label = match active_profile {
         Some(p) => format!("{} · {}", p.name, p.model),
         None => "—".to_string(),
     };
-    let default_card = settings_card(tokens).child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .min_w(px(0.0))
-                    .flex_1()
-                    .child(
-                        Label::new(t(locale, TextKey::DefaultModelTitle))
-                            .id("studio-default-model-title")
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_muted),
-                    )
-                    .child(
-                        Label::new(SharedString::from(default_label))
-                            .id("studio-default-model-value")
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_size(px(TEXT_UI_PX))
-                            .text_color(tokens.text_primary),
-                    ),
-            )
-            .child({
-                let actions_ref = actions.clone();
-                Button::new("studio-toggle-editor")
-                    .icon(Icons::pencil(12.0, tokens.text_secondary))
-                    .label(t(locale, TextKey::EditServiceTitle))
-                    .small()
-                    .outline()
-                    .on_click(move |_, window, cx| {
-                        call(&actions_ref.toggle_provider_editor, window, cx)
-                    })
-            }),
-    );
-
-    // 2. AI Services list card with monogram avatars, model counts, reorder, default, edit, test, delete.
-    let mut service_rows = div().flex().flex_col().gap(px(8.0)).w_full();
-    let total = settings.profiles.len();
-    for (idx, profile) in settings.profiles.iter().enumerate() {
-        let is_active = active_id.as_ref() == Some(&profile.id);
-        let is_selected = editing_profile_id == Some(profile.id.as_str());
-        let model_count = profile.available_models.len().max(1);
-        let meta_line = format!(
-            "{} · {model_count} {}",
-            profile.kind.as_str(),
-            t(locale, TextKey::ModelsConfiguredSuffix)
-        );
-        let row_bg = if is_selected && provider_editor_open {
-            tokens.active
-        } else {
-            tokens.surface_deep
-        };
-        let row_border = if is_selected && provider_editor_open {
-            tokens.accent
-        } else {
-            tokens.border_subtle
-        };
-
-        let pid_select = profile.id.clone();
-        let pid_default = profile.id.clone();
-        let pid_up = profile.id.clone();
-        let pid_down = profile.id.clone();
-        let pid_edit = profile.id.clone();
-        let pid_del = profile.id.clone();
-        let a_select = actions.clone();
-        let a_default = actions.clone();
-        let a_up = actions.clone();
-        let a_down = actions.clone();
-        let a_edit = actions.clone();
-        let a_del = actions.clone();
-
-        service_rows = service_rows.child(
+    let default_card = settings_card(tokens)
+        .child(
             div()
-                .id(SharedString::from(format!(
-                    "studio-service-row-{}",
-                    profile.id
-                )))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
-                .w_full()
-                .px(px(12.0))
-                .py(px(10.0))
-                .rounded(px(ITEM_RADIUS))
-                .bg(row_bg)
-                .border_1()
-                .border_color(row_border)
-                .cursor_pointer()
-                .on_click(move |_, window, cx| {
-                    if let Some(cb) = &a_select.select_profile {
-                        cb(pid_select.clone(), window, cx);
-                    }
-                })
                 .child(
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
+                        .flex_col()
+                        .gap(px(2.0))
                         .min_w(px(0.0))
                         .flex_1()
                         .child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .w(px(32.0))
-                                .h(px(32.0))
-                                .rounded(px(ITEM_RADIUS))
-                                .bg(tokens.tile_deep)
-                                .border_1()
-                                .border_color(tokens.border_subtle)
-                                .child(
-                                    Label::new(SharedString::from(provider_monogram(
-                                        &profile.name,
-                                    )))
-                                    .id(SharedString::from(format!(
-                                        "studio-monogram-{}",
-                                        profile.id
-                                    )))
-                                    .text_size(px(TEXT_UI_PX))
-                                    .text_color(tokens.text_primary),
-                                ),
+                            Label::new(t(locale, TextKey::DefaultModelTitle))
+                                .id("studio-default-model-title")
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_muted),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            Label::new(SharedString::from(profile.name.clone()))
-                                                .id(SharedString::from(format!(
-                                                    "studio-svc-name-{}",
-                                                    profile.id
-                                                )))
-                                                .whitespace_nowrap()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .text_size(px(TEXT_UI_PX))
-                                                .text_color(tokens.text_primary),
-                                        )
-                                        .children(is_active.then(|| {
-                                            div()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(PILL_RADIUS))
-                                                .bg(tokens.diff_add_bg)
-                                                .child(
-                                                    Label::new(t(locale, TextKey::DefaultBadge))
-                                                        .id(SharedString::from(format!(
-                                                            "studio-svc-def-{}",
-                                                            profile.id
-                                                        )))
-                                                        .text_size(px(TEXT_MICRO_PX))
-                                                        .text_color(tokens.diff_add_fg),
-                                                )
-                                        })),
-                                )
-                                .child(
-                                    Label::new(SharedString::from(format!(
-                                        "{} · {meta_line}",
-                                        profile.model
-                                    )))
-                                    .id(SharedString::from(format!(
-                                        "studio-svc-meta-{}",
-                                        profile.id
-                                    )))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .text_size(px(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted),
-                                ),
+                            Label::new(SharedString::from(default_label))
+                                .id("studio-default-model-value")
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_UI_PX))
+                                .text_color(tokens.text_primary),
                         ),
                 )
-                .child(
+                .child({
+                    let actions_ref = actions.clone();
+                    Button::new("studio-toggle-default-models")
+                        .icon(Icons::chevron_down(12.0, tokens.text_secondary))
+                        .label(super::settings::model_copy(
+                            locale,
+                            "Choose model",
+                            "选择模型",
+                            "選擇模型",
+                        ))
+                        .tab_stop(true)
+                        .small()
+                        .outline()
+                        .on_click(move |_, window, cx| {
+                            call(&actions_ref.toggle_default_provider_model, window, cx)
+                        })
+                }),
+        )
+        .children(show_default_models.then(|| {
+            let mut choices = div()
+                .id("settings-default-provider-model-options")
+                .max_h(px(250.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(4.));
+            for provider in &settings.profiles {
+                choices = choices.child(
                     div()
-                        .flex()
-                        .flex_none()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .children((!is_active).then(|| {
-                            Button::new(SharedString::from(format!("studio-set-def-{idx}")))
-                                .label(t(locale, TextKey::SetAsDefault))
-                                .xsmall()
-                                .ghost()
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(cb) = &a_default.activate_profile_id {
-                                        cb(pid_default.clone(), window, cx);
-                                    }
-                                })
-                        }))
-                        .children((idx > 0).then(|| {
-                            Button::new(SharedString::from(format!("studio-up-{idx}")))
-                                .icon(Icons::arrow_up(12.0, tokens.text_secondary))
-                                .xsmall()
-                                .ghost()
-                                .tooltip(t(locale, TextKey::MoveUp))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(cb) = &a_up.move_profile {
-                                        cb(pid_up.clone(), -1, window, cx);
-                                    }
-                                })
-                        }))
-                        .children((idx + 1 < total).then(|| {
-                            Button::new(SharedString::from(format!("studio-down-{idx}")))
-                                .icon(Icons::arrow_down(12.0, tokens.text_secondary))
-                                .xsmall()
-                                .ghost()
-                                .tooltip(t(locale, TextKey::MoveDown))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(cb) = &a_down.move_profile {
-                                        cb(pid_down.clone(), 1, window, cx);
-                                    }
-                                })
-                        }))
-                        .child(
-                            Button::new(SharedString::from(format!("studio-edit-{idx}")))
-                                .icon(Icons::pencil(12.0, tokens.text_secondary))
-                                .xsmall()
-                                .ghost()
-                                .tooltip(t(locale, TextKey::EditServiceTitle))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(cb) = &a_edit.select_profile {
-                                        cb(pid_edit.clone(), window, cx);
-                                    }
-                                }),
-                        )
-                        .children((total > 1).then(|| {
-                            Button::new(SharedString::from(format!("studio-del-{idx}")))
-                                .icon(Icons::trash(12.0, tokens.status_error))
-                                .xsmall()
-                                .ghost()
-                                .tooltip(t(locale, TextKey::Delete))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(cb) = &a_del.delete_profile_by_id {
-                                        cb(pid_del.clone(), window, cx);
-                                    }
-                                })
-                        })),
-                ),
-        );
-    }
+                        .px(px(6.))
+                        .py(px(3.))
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted)
+                        .child(SharedString::from(provider.name.clone())),
+                );
+                let mut ids = provider.available_models.iter().collect::<Vec<_>>();
+                if !ids.contains(&&provider.model) {
+                    ids.insert(0, &provider.model);
+                }
+                for (index, model) in ids.into_iter().enumerate() {
+                    let id = provider.id.clone();
+                    let model = model.clone();
+                    let label = SharedString::from(model.clone());
+                    let actions = actions.clone();
+                    let selected = active_id.as_ref() == Some(&id) && provider.model == model;
+                    if !model.is_empty() {
+                        choices = choices.child(
+                            Button::new(SharedString::from(format!(
+                                "default-provider-model-{id}-{index}"
+                            )))
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .tab_stop(true)
+                            .selected(selected)
+                            .accessibility_label(label.clone())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(label),
+                            )
+                            .on_click(move |_, window, cx| {
+                                if let Some(select) = &actions.set_default_provider_model {
+                                    select(id.clone(), model.clone(), window, cx);
+                                }
+                            }),
+                        );
+                    }
+                }
+            }
+            choices
+        }));
+
+    let total = settings.profiles.len();
+    let service_rows = settings.profiles.iter().enumerate().fold(
+        div().flex().flex_col().gap(px(6.)).w_full(),
+        |rows, (index, profile)| {
+            rows.child(service_overview_row(
+                locale,
+                profile,
+                active_id.as_ref() == Some(&profile.id),
+                provider_editor_open && editing_profile_id == Some(profile.id.as_str()),
+                index,
+                total,
+                actions,
+                tokens,
+            ))
+        },
+    );
 
     let mut presets = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
-    for template in AppSettings::preset_templates() {
+    let mut templates = AppSettings::preset_templates();
+    if let Some(mut custom) = templates.first().cloned() {
+        custom.id = "custom".into();
+        custom.name =
+            super::settings::model_copy(locale, "Custom endpoint", "自定义端点", "自訂端點").into();
+        custom.api_base.clear();
+        custom.model.clear();
+        templates.push(custom);
+    }
+    for template in templates {
         let actions_ref = actions.clone();
         let tpl = template.clone();
         presets = presets.child(
             Button::new(SharedString::from(format!("preset-{}", template.id)))
-                .label(SharedString::from(format!("+ {}", template.name)))
-                .xsmall()
+                .label(SharedString::from(template.name.clone()))
+                .small()
+                .tab_stop(true)
                 .outline()
-                .rounded(px(PILL_RADIUS))
+                .rounded(px(10.))
                 .on_click(move |_, window, cx| {
                     if let Some(action) = &actions_ref.add_template {
                         action(tpl.clone(), window, cx);
@@ -359,7 +230,8 @@ pub fn render_providers_studio_header_and_cards(
         locale,
         actions,
         tokens,
-    );
+    )
+    .tab_stop(true);
     let services = div()
         .flex()
         .flex_col()
@@ -372,14 +244,27 @@ pub fn render_providers_studio_header_and_cards(
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(TEXT_UI_PX))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(tokens.ui_text(TEXT_UI_PX))
                         .text_color(tokens.text_primary)
-                        .child(t(locale, TextKey::AiServicesTitle)),
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(t(locale, TextKey::AiServicesTitle))
+                        .children((total > 0).then(|| {
+                            div()
+                                .rounded(px(PILL_RADIUS))
+                                .px(px(6.))
+                                .bg(tokens.tile_deep)
+                                .text_color(tokens.text_muted)
+                                .text_size(tokens.ui_text(10.5))
+                                .child(SharedString::from(total.to_string()))
+                        })),
                 )
                 .child(add_service),
         )
         .children(show_presets.then_some(presets))
-        .children((total == 0).then(|| {
+        .children((total == 0 && !initial_setup).then(|| {
             super::settings::catalog_empty(
                 Icons::layers(16., tokens.text_muted),
                 match locale {
@@ -405,10 +290,219 @@ pub fn render_providers_studio_header_and_cards(
     div()
         .flex()
         .flex_col()
-        .gap(px(14.))
+        .gap(px(20.))
         .w_full()
         .child(services)
         .children(active_profile.is_some().then_some(default_card))
+}
+
+/// A provider uses a single borderless tile: an accessible edit target and a separate menu.
+#[allow(clippy::too_many_arguments)]
+fn service_overview_row(
+    locale: Locale,
+    profile: &ProviderProfile,
+    active: bool,
+    editing: bool,
+    index: usize,
+    total: usize,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let name = SharedString::from(profile.name.clone());
+    let id = profile.id.clone();
+    let count = profile.available_models.len()
+        + usize::from(
+            !profile.model.is_empty() && !profile.available_models.contains(&profile.model),
+        );
+    let mut metadata = format!("{count} {}", t(locale, TextKey::ModelsConfiguredSuffix));
+    if let Some(host) = service_endpoint_host(&profile.api_base) {
+        metadata = format!("{host} · {metadata}");
+    }
+    let row_edit = actions.select_profile.clone();
+    let row_edit_id = id.clone();
+    let fill = if editing {
+        tokens.tile_hover
+    } else {
+        tokens.tile
+    };
+    let more = SharedString::from(format!("{}: {}", t(locale, TextKey::MoreActionsTip), name));
+    let menu_actions = actions.clone();
+    let options = Button::new(SharedString::from(format!("studio-service-options-{id}")))
+        .icon(Icons::ellipsis(16., tokens.text_secondary))
+        .accessibility_label(more)
+        .ghost()
+        .tab_stop(true)
+        .w(px(28.))
+        .h(px(28.))
+        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
+            let edit = menu_actions.select_profile.clone();
+            let edit_id = id.clone();
+            menu = menu.item(
+                PopupMenuItem::new(t(locale, TextKey::EditServiceTitle)).on_click(
+                    move |_, window, cx| {
+                        if let Some(edit) = &edit {
+                            edit(edit_id.clone(), window, cx);
+                        }
+                    },
+                ),
+            );
+            if !active {
+                let activate = menu_actions.activate_profile_id.clone();
+                let activate_id = id.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(t(locale, TextKey::SetAsDefault)).on_click(
+                        move |_, window, cx| {
+                            if let Some(activate) = &activate {
+                                activate(activate_id.clone(), window, cx);
+                            }
+                        },
+                    ),
+                );
+            }
+            for (can_move, distance, title) in [
+                (index > 0, -1, TextKey::MoveUp),
+                (index + 1 < total, 1, TextKey::MoveDown),
+            ] {
+                if can_move {
+                    let reorder = menu_actions.move_profile.clone();
+                    let reorder_id = id.clone();
+                    menu = menu.item(PopupMenuItem::new(t(locale, title)).on_click(
+                        move |_, window, cx| {
+                            if let Some(reorder) = &reorder {
+                                reorder(reorder_id.clone(), distance, window, cx);
+                            }
+                        },
+                    ));
+                }
+            }
+            if total > 1 {
+                let delete = menu_actions.delete_profile_by_id.clone();
+                let delete_id = id.clone();
+                menu =
+                    menu.separator()
+                        .item(PopupMenuItem::new(t(locale, TextKey::Delete)).on_click(
+                            move |_, window, cx| {
+                                if let Some(delete) = &delete {
+                                    delete(delete_id.clone(), window, cx);
+                                }
+                            },
+                        ));
+            }
+            menu
+        });
+
+    div()
+        .id(SharedString::from(format!(
+            "studio-service-row-{}",
+            profile.id
+        )))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .w_full()
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(px(14.))
+        .bg(fill)
+        .hover(|this| this.bg(tokens.tile_hover))
+        .child(
+            Button::new(SharedString::from(format!(
+                "studio-service-edit-{}",
+                profile.id
+            )))
+            .ghost()
+            .tab_stop(true)
+            .accessibility_label(name.clone())
+            .h_auto()
+            .min_w(px(0.))
+            .flex_1()
+            .p(px(0.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .min_w(px(0.))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .size(px(28.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(CARD_RADIUS))
+                            .bg(tokens.tile_deep)
+                            .text_color(tokens.text_secondary)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .child(SharedString::from(provider_monogram(&profile.name))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.))
+                            .gap(px(3.))
+                            .flex_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .overflow_hidden()
+                                            .text_color(tokens.text_primary)
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_size(tokens.ui_text(TEXT_UI_PX))
+                                            .child(name),
+                                    )
+                                    .children(active.then(|| {
+                                        div()
+                                            .flex_none()
+                                            .rounded(px(PILL_RADIUS))
+                                            .px(px(6.))
+                                            .bg(tokens.tile_deep)
+                                            .text_color(tokens.text_secondary)
+                                            .text_size(tokens.ui_text(10.5))
+                                            .child(t(locale, TextKey::DefaultBadge))
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .text_color(tokens.text_muted)
+                                    .text_size(tokens.ui_text(10.5))
+                                    .child(SharedString::from(metadata)),
+                            ),
+                    ),
+            )
+            .on_click(move |_, window, cx| {
+                if let Some(edit) = &row_edit {
+                    edit(row_edit_id.clone(), window, cx);
+                }
+            }),
+        )
+        .child(options)
+}
+
+/// Show only the authority; never echo a provider URL's path, query, or user information.
+fn service_endpoint_host(base: &str) -> Option<&str> {
+    let (scheme, suffix) = base.trim().split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let authority = suffix.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    (!host.is_empty() && !host.chars().any(char::is_whitespace)).then_some(host)
 }
 
 /// Renders profile capabilities, ModelTuningConfig, ProviderTlsConfig, and VendorAccounts cards.
@@ -832,14 +926,15 @@ pub fn render_ai_tab(
     ]
     .map(|(mode, key)| (mode, SharedString::from(t(locale, key))))
     .to_vec();
-    let thinking = [
-        (ThinkingLevel::Off, TextKey::ThinkingOff),
-        (ThinkingLevel::Low, TextKey::ThinkingLow),
-        (ThinkingLevel::Medium, TextKey::ThinkingMedium),
-        (ThinkingLevel::High, TextKey::ThinkingHigh),
-    ]
-    .map(|(level, key)| (level, SharedString::from(t(locale, key))))
-    .to_vec();
+    let thinking = ThinkingLevel::ALL
+        .into_iter()
+        .map(|level| {
+            (
+                level,
+                SharedString::from(t(locale, crate::i18n::thinking_level_key(level))),
+            )
+        })
+        .collect::<Vec<_>>();
     // A saved 90-day value stays readable until explicitly changed.
     let archive = [None, Some(7), Some(14), Some(30)]
         .into_iter()
@@ -1060,17 +1155,12 @@ pub fn render_ai_tab(
                         .text_color(tokens.text_primary),
                 )
                 .child(
-                    Button::new("studio-tb-toggle")
-                        .label(if budget_on {
-                            t(locale, TextKey::EnabledLabel)
-                        } else {
-                            t(locale, TextKey::DisabledLabel)
-                        })
-                        .small()
-                        .outline()
-                        .on_click(move |_, window, cx| {
+                    AnimatedSwitch::new("studio-tb-toggle")
+                        .accessibility_label(t(locale, TextKey::ToolBudgetTitle))
+                        .checked(budget_on)
+                        .on_change(move |next, window, cx| {
                             if let Some(cb) = &a_budget.toggle_tool_budget {
-                                cb(!budget_on, window, cx);
+                                cb(*next, window, cx);
                             }
                         }),
                 ),
@@ -1180,23 +1270,21 @@ pub fn render_voice(
                         .text_color(tokens.text_primary),
                 )
                 .child(
-                    Button::new("studio-voice-local-toggle")
-                        .label(SharedString::from(format!(
-                            "{}: {}",
-                            t(locale, TextKey::VoiceUseLocalLabel),
-                            if use_local {
-                                t(locale, TextKey::EnabledLabel)
-                            } else {
-                                t(locale, TextKey::DisabledLabel)
-                            }
-                        )))
-                        .small()
-                        .outline()
-                        .on_click(move |_, window, cx| {
-                            if let Some(cb) = &a_whisper.toggle_local_whisper {
-                                cb(!use_local, window, cx);
-                            }
-                        }),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(t(locale, TextKey::VoiceUseLocalLabel))
+                        .child(
+                            AnimatedSwitch::new("studio-voice-local-toggle")
+                                .accessibility_label(t(locale, TextKey::VoiceUseLocalLabel))
+                                .checked(use_local)
+                                .on_change(move |next, window, cx| {
+                                    if let Some(cb) = &a_whisper.toggle_local_whisper {
+                                        cb(*next, window, cx);
+                                    }
+                                }),
+                        ),
                 ),
         )
         .child(
@@ -1526,4 +1614,24 @@ pub fn render_import_tab(
                     .on_click(move |_, window, cx| call(&a_import.open_import_dialog, window, cx)),
             ),
         )
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::service_endpoint_host;
+
+    #[test]
+    fn endpoint_preview_does_not_show_url_credentials_or_request_path() {
+        assert_eq!(
+            service_endpoint_host(
+                "https://test-user:fake-value@models.example:9443/v1?private=test"
+            ),
+            Some("models.example:9443"),
+        );
+        assert_eq!(
+            service_endpoint_host("http://[::1]:8080/v1"),
+            Some("[::1]:8080")
+        );
+        assert_eq!(service_endpoint_host("incomplete.example"), None);
+    }
 }

@@ -229,6 +229,22 @@ impl SessionMeta {
         }
     }
 
+    /// A default desktop session that has not been renamed, used, archived
+    /// or attached to a worker/worktree. Callers also need to rule out
+    /// transcript records and any in-memory drafts before reusing it.
+    pub fn is_pristine_desktop_placeholder(&self) -> bool {
+        self.title == DEFAULT_SESSION_TITLE
+            && self.updated_at_ms == self.created_at_ms
+            && self.prompt_tokens == 0
+            && self.completion_tokens == 0
+            && !self.archived
+            && self.parent_session_id.is_none()
+            && self.worktree_branch.is_none()
+            && self.worktree_path.is_none()
+            && self.worktree_base_branch.is_none()
+            && self.workspace == self.primary_workspace
+    }
+
     /// Points the session at an isolated worktree while keeping the main repository as primary.
     pub fn with_worktree(&mut self, info: &WorktreeInfo) {
         self.workspace = info.path.clone();
@@ -650,6 +666,32 @@ pub trait SessionStore: Send + Sync {
     /// Loads a session's transcript in append order.
     fn load_records(&self, id: &SessionId) -> Result<Vec<SessionRecord>, CoreError>;
 
+    /// Loads a transcript while the caller still wants it; cancellation is not an error.
+    /// File-backed storage checks at JSONL record boundaries. Other stores opt into the
+    /// cancellation granularity they can provide.
+    fn load_records_while(
+        &self,
+        id: &SessionId,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<SessionRecord>>, CoreError> {
+        if !keep_going() {
+            return Ok(None);
+        }
+        let records = self.load_records(id)?;
+        Ok(keep_going().then_some(records))
+    }
+
+    /// Whether the transcript is empty; file stores can avoid parsing it.
+    fn is_transcript_empty(&self, id: &SessionId) -> Result<bool, CoreError> {
+        self.load_records(id).map(|records| records.is_empty())
+    }
+
+    /// At desktop startup only, retire duplicate pristine placeholders per
+    /// workspace. Stores without an atomic registry update leave them intact.
+    fn prune_pristine_placeholders(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
+
     /// Renames a session and returns the refreshed metadata.
     fn rename_session(&self, id: &SessionId, title: &str) -> Result<SessionMeta, CoreError>;
 
@@ -916,26 +958,58 @@ impl FileSessionStore {
     }
 
     fn read_records(&self, id: &SessionId) -> Result<Vec<SessionRecord>, CoreError> {
+        Ok(
+            Self::read_record_snapshot(self.open_record_snapshot(id)?, &|| true)?
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Open the append-only file and capture its committed length while the store is locked.
+    fn open_record_snapshot(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<(PathBuf, fs::File, u64)>, CoreError> {
         let path = self.records_path(id);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(&path).map_err(io_error)?;
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(error)),
+        };
+        let committed_len = file.metadata().map_err(io_error)?.len();
+        Ok(Some((path, file, committed_len)))
+    }
+
+    fn read_record_snapshot(
+        snapshot: Option<(PathBuf, fs::File, u64)>,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<SessionRecord>>, CoreError> {
+        use std::io::{BufRead, Read};
+        let Some((path, file, committed_len)) = snapshot else {
+            return Ok(keep_going().then_some(Vec::new()));
+        };
+        let mut reader = std::io::BufReader::new(file.take(committed_len));
         let mut records = Vec::new();
-        for (index, line) in raw.lines().enumerate() {
+        let mut line = String::new();
+        let mut line_number = 0usize;
+        while keep_going() {
+            line.clear();
+            if reader.read_line(&mut line).map_err(io_error)? == 0 {
+                return Ok(keep_going().then_some(records));
+            }
+            line_number += 1;
             if line.trim().is_empty() {
                 continue;
             }
-            let record = serde_json::from_str::<SessionRecord>(line).map_err(|error| {
+            let record = serde_json::from_str::<SessionRecord>(&line).map_err(|error| {
                 CoreError::Session(format!(
                     "could not parse `{}` line {}: {error}",
                     path.display(),
-                    index + 1
+                    line_number
                 ))
             })?;
             records.push(record);
         }
-        Ok(records)
+        Ok(None)
     }
 }
 
@@ -1015,6 +1089,68 @@ impl SessionStore for FileSessionStore {
         validate_session_id(id.as_str())?;
         let _guard = self.guard()?;
         self.read_records(id)
+    }
+
+    fn load_records_while(
+        &self,
+        id: &SessionId,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<SessionRecord>>, CoreError> {
+        validate_session_id(id.as_str())?;
+        if !keep_going() {
+            return Ok(None);
+        }
+        let snapshot = {
+            let _guard = self.guard()?;
+            self.open_record_snapshot(id)?
+        };
+        // Reading a huge history no longer holds the lock used by other agent turns,
+        // appends or metadata updates. Ignore records appended after this snapshot.
+        Self::read_record_snapshot(snapshot, keep_going)
+    }
+
+    fn is_transcript_empty(&self, id: &SessionId) -> Result<bool, CoreError> {
+        validate_session_id(id.as_str())?;
+        match fs::symlink_metadata(self.records_path(id)) {
+            Ok(meta) => Ok(meta.file_type().is_file() && meta.len() == 0),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(err) => Err(io_error(err)),
+        }
+    }
+
+    fn prune_pristine_placeholders(&self) -> Result<(), CoreError> {
+        let _guard = self.guard()?;
+        let mut sessions = self.read_index()?;
+        let parents: HashSet<_> = sessions
+            .iter()
+            .filter_map(|meta| meta.parent_session_id.clone())
+            .collect();
+        let mut order: Vec<_> = sessions.iter().collect();
+        order.sort_unstable_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+        let mut workspace_seen = HashSet::new();
+        let mut redundant = HashSet::new();
+        for meta in order {
+            if !meta.is_pristine_desktop_placeholder()
+                || parents.contains(&meta.id)
+                || !self.is_transcript_empty(&meta.id).unwrap_or(false)
+            {
+                continue;
+            }
+            if !workspace_seen.insert(meta.primary_workspace.clone()) {
+                redundant.insert(meta.id.clone());
+            }
+        }
+        if redundant.is_empty() {
+            return Ok(());
+        }
+        // Remove only index rows under the append/index lock. Never unlink
+        // journals, attachments or worktree files during automatic cleanup.
+        sessions.retain(|meta| !redundant.contains(&meta.id));
+        self.write_index(&sessions)
     }
 
     fn rename_session(&self, id: &SessionId, title: &str) -> Result<SessionMeta, CoreError> {
@@ -1107,6 +1243,117 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FileSessionStore::open(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn startup_prunes_only_redundant_pristine_empty_sessions_per_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSessionStore::open(dir.path()).unwrap();
+        let specs = [
+            ("older-empty", "a", DEFAULT_SESSION_TITLE, false, 5),
+            ("newer-empty", "a", DEFAULT_SESSION_TITLE, false, 10),
+            ("other-project", "b", DEFAULT_SESSION_TITLE, false, 9),
+            ("renamed", "a", "Keep / title", false, 1),
+            ("archived", "a", DEFAULT_SESSION_TITLE, true, 2),
+            ("has-record", "a", DEFAULT_SESSION_TITLE, false, 4),
+            ("worker-parent", "a", DEFAULT_SESSION_TITLE, false, 3),
+            ("worker-child", "a", DEFAULT_SESSION_TITLE, false, 8),
+        ];
+        for (id, path, title, archived, time) in specs {
+            let mut meta = SessionMeta::new(SessionId::new(id).unwrap(), title, path, "m");
+            meta.created_at_ms = time;
+            meta.updated_at_ms = time;
+            meta.archived = archived;
+            if id == "worker-child" {
+                meta = meta.with_parent(&SessionId::new("worker-parent").unwrap());
+            }
+            store.save_meta(&meta).unwrap();
+            if id == "has-record" {
+                let path = store.records_path(&meta.id);
+                // Conservatively preserve even an unreadable non-empty transcript.
+                fs::write(path, b"nonempty").unwrap();
+            }
+        }
+        store.prune_pristine_placeholders().unwrap();
+        store.prune_pristine_placeholders().unwrap();
+        let remaining = store.list_sessions().unwrap();
+        assert_eq!(remaining.len(), 7);
+        assert!(
+            !remaining
+                .iter()
+                .any(|meta| meta.id.as_str() == "older-empty")
+        );
+        assert!(
+            remaining
+                .iter()
+                .any(|meta| meta.id.as_str() == "has-record")
+        );
+    }
+
+    #[test]
+    fn transcript_read_can_cancel_before_a_later_bad_line() {
+        let (_dir, store) = temp_store();
+        let id = SessionId::new("session-cancel").unwrap();
+        let valid = serde_json::to_string(&SessionRecord::UserMessage {
+            timestamp_ms: 1,
+            turn_id: 1,
+            content: "first".into(),
+            images: vec![],
+        })
+        .unwrap();
+        fs::write(
+            store.records_path(&id),
+            format!("{valid}\n\ninvalid JSON\n"),
+        )
+        .unwrap();
+        let checks = std::cell::Cell::new(0);
+        let cancelled = store
+            .load_records_while(&id, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() <= 2
+            })
+            .unwrap();
+        assert!(cancelled.is_none());
+        assert_eq!(checks.get(), 3);
+        assert!(
+            store
+                .load_records(&id)
+                .unwrap_err()
+                .to_string()
+                .contains("line 3")
+        );
+        fs::write(store.records_path(&id), format!("{valid}\r\n\r\n{valid}")).unwrap();
+        assert_eq!(store.load_records(&id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn transcript_preview_does_not_block_a_concurrent_append_or_include_it() {
+        let (_dir, store) = temp_store();
+        let id = SessionId::new("session-snapshot").unwrap();
+        let record = SessionRecord::UserMessage {
+            timestamp_ms: 1,
+            turn_id: 1,
+            content: "one".into(),
+            images: vec![],
+        };
+        store
+            .save_meta(&SessionMeta::new(id.clone(), "test", ".", "m"))
+            .unwrap();
+        store.append_record(&id, &record).unwrap();
+        let checks = std::cell::Cell::new(0);
+        // Enter the reader's first record pass after its snapshot has been opened.
+        let original = store
+            .load_records_while(&id, &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() == 2 {
+                    store.append_record(&id, &record).unwrap();
+                }
+                true
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.len(), 1);
+        assert_eq!(store.load_records(&id).unwrap().len(), 2);
     }
 
     #[test]

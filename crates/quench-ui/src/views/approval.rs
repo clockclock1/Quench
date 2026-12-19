@@ -7,12 +7,12 @@
 //! - 48px compact single-line footer: borderless `Reject with feedback (optional)...` input on the
 //!   left, `Deny` (`outline`) and `Allow` (`primary` terracotta) buttons on the right.
 
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::theme::Theme;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement as _, Styled, Window, div, px, rems,
@@ -135,16 +135,17 @@ fn parse_hunk_starts(header: &str) -> (Option<usize>, Option<usize>) {
 
 /// Total line counts of a diff, used for the `+n -m` badge.
 pub fn diff_counts(diff: &str) -> (usize, usize) {
-    let lines = parse_unified_diff(diff);
-    let added = lines
+    counts_for_lines(&parse_unified_diff(diff))
+}
+
+fn counts_for_lines(lines: &[DiffLine]) -> (usize, usize) {
+    lines
         .iter()
-        .filter(|line| line.kind == DiffLineKind::Added)
-        .count();
-    let removed = lines
-        .iter()
-        .filter(|line| line.kind == DiffLineKind::Removed)
-        .count();
-    (added, removed)
+        .fold((0, 0), |(added, removed), line| match line.kind {
+            DiffLineKind::Added => (added + 1, removed),
+            DiffLineKind::Removed => (added, removed + 1),
+            _ => (added, removed),
+        })
 }
 
 /// `+3 -1` style badge.
@@ -205,10 +206,11 @@ fn render_diff_line(
 
 /// Renders the inline centered approval card above the composer.
 #[allow(clippy::too_many_arguments)]
-pub fn render(
+pub(crate) fn render(
     locale: Locale,
     request: &ApprovalRequest,
     reason_input: Entity<InputState>,
+    frame: &crate::motion::ApprovalFrame,
     on_approve: impl Fn(&mut Window, &mut App) + 'static,
     on_reject: impl Fn(&mut Window, &mut App) + 'static,
     on_approve_for_session: impl Fn(&mut Window, &mut App) + 'static,
@@ -218,13 +220,17 @@ pub fn render(
     gpui_theme: &Theme,
 ) -> impl IntoElement {
     let rich_style = text_view_style(tokens, gpui_theme);
+    let interactive = frame.interactive;
 
     let (action_kind_label, header_detail, counts_badge, open_target, body) = match &request.kind {
         ApprovalKind::Diff { tool_name, preview } => {
-            let parsed = parse_unified_diff(&preview.unified_diff);
-            let numbered = number_diff_lines(&parsed);
+            let (parsed, (added, removed)) = frame.display.diff.get_or_init(|| {
+                let lines = parse_unified_diff(&preview.unified_diff);
+                let counts = counts_for_lines(&lines);
+                (lines, counts)
+            });
+            let numbered = number_diff_lines(parsed);
             let display_path = preview.display_path.clone();
-            let (added, removed) = diff_counts(&preview.unified_diff);
             let total = numbered.len();
 
             let mut list = div()
@@ -260,7 +266,7 @@ pub fn render(
             (
                 op_label,
                 display_path.clone(),
-                Some((added, removed)),
+                Some((*added, *removed)),
                 Some(display_path),
                 div()
                     .id("approval-diff-scroll")
@@ -276,8 +282,15 @@ pub fn render(
             summary,
             arguments,
         } => {
-            let pretty =
-                serde_json::to_string_pretty(arguments).unwrap_or_else(|_| arguments.to_string());
+            let markdown = frame
+                .display
+                .json
+                .get_or_init(|| {
+                    let pretty = serde_json::to_string_pretty(arguments)
+                        .unwrap_or_else(|_| arguments.to_string());
+                    SharedString::from(format!("```json\n{pretty}\n```"))
+                })
+                .clone();
             let op_label = if tool_name == "run_command" {
                 i18n::t(locale, TextKey::RunCommandTitle)
             } else {
@@ -315,10 +328,10 @@ pub fn render(
                     .child(
                         TextView::markdown(
                             ElementId::Name(SharedString::from("approval-args")),
-                            format!("```json\n{pretty}\n```"),
+                            markdown,
                         )
                         .style(rich_style)
-                        .selectable(true),
+                        .selectable(interactive),
                     )
                     .into_any_element(),
             )
@@ -406,6 +419,8 @@ pub fn render(
                                 .gap(px(4.0))
                                 .children(open_target.map(|path| {
                                     Button::new("open-diff-editor")
+                                        .disabled(!interactive)
+                                        .tab_stop(interactive)
                                         .icon(Icons::external_link(12.0, tokens.text_secondary))
                                         .label(i18n::t(locale, TextKey::OpenInEditor))
                                         .small()
@@ -416,6 +431,8 @@ pub fn render(
                                 }))
                                 .child(
                                     Button::new("cancel-turn")
+                                        .disabled(!interactive)
+                                        .tab_stop(interactive)
                                         .icon(Icons::stop(10.0, tokens.text_secondary))
                                         .small()
                                         .ghost()
@@ -444,6 +461,7 @@ pub fn render(
                                 .bg(tokens.canvas)
                                 .child(
                                     Input::new(&reason_input)
+                                        .disabled(!interactive)
                                         .small()
                                         .appearance(false)
                                         .bordered(false),
@@ -451,6 +469,8 @@ pub fn render(
                         )
                         .child(
                             Button::new("reject")
+                                .disabled(!interactive)
+                                .tab_stop(interactive)
                                 .label(i18n::t(locale, TextKey::Deny))
                                 .small()
                                 .outline()
@@ -458,6 +478,8 @@ pub fn render(
                         )
                         .child(
                             Button::new("approve-session")
+                                .disabled(!interactive)
+                                .tab_stop(interactive)
                                 .label(i18n::t(locale, TextKey::AllowForSession))
                                 .small()
                                 .outline()
@@ -465,6 +487,8 @@ pub fn render(
                         )
                         .child(
                             Button::new("approve")
+                                .disabled(!interactive)
+                                .tab_stop(interactive)
                                 .label(i18n::t(locale, TextKey::Allow))
                                 .small()
                                 .primary()
@@ -473,7 +497,9 @@ pub fn render(
                 ),
         );
 
-    div()
+    let measured = frame.natural_height.clone();
+    let content = div()
+        .relative()
         .flex_none()
         .flex()
         .flex_col()
@@ -481,12 +507,42 @@ pub fn render(
         .w_full()
         .pb(px(10.0))
         .child(
+            gpui_kit::canvas(
+                move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .left_0(),
+        )
+        .child(
             div()
                 .w_full()
                 .max_w(px(CONTENT_MAX_WIDTH))
                 .px(px(CONTENT_PX))
                 .child(card),
-        )
+        );
+    let outer = div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_h(px(0.))
+        .overflow_hidden()
+        .opacity(if frame.moving {
+            0.25 + 0.75 * frame.visible
+        } else {
+            1.
+        });
+    if frame.moving {
+        outer
+            .max_h(px(frame.natural_height.get() * frame.visible))
+            .child(content)
+    } else {
+        outer.child(content)
+    }
 }
 
 #[cfg(test)]

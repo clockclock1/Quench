@@ -347,6 +347,8 @@ pub struct AnthropicProvider {
     messages_url: String,
     api_key: String,
     max_tokens: u32,
+    catalog_max_tokens: bool,
+    model_policy: crate::settings::ModelRequestPolicy,
     headers: Vec<(String, String)>,
     retry: RetryPolicy,
 }
@@ -382,6 +384,8 @@ impl AnthropicProvider {
             messages_url: messages_url(&api_base),
             api_key: api_key.into(),
             max_tokens: crate::models::DEFAULT_CAPABILITIES.max_output_tokens,
+            catalog_max_tokens: false,
+            model_policy: crate::settings::ModelRequestPolicy::default(),
             headers: Vec::new(),
             config_error: None,
             retry: RetryPolicy::default(),
@@ -416,6 +420,7 @@ impl AnthropicProvider {
     /// `0` is rejected by the API, so the value is clamped to at least one token.
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = max_tokens.max(1);
+        self.catalog_max_tokens = false;
         self
     }
 
@@ -514,18 +519,22 @@ impl AnthropicProvider {
 
 impl From<&crate::config::AgentConfig> for AnthropicProvider {
     fn from(config: &crate::config::AgentConfig) -> Self {
-        let max_tokens = crate::models::resolve(&config.model).max_output_tokens;
         match Self::new(config.api_base.clone(), config.api_key.clone())
             .and_then(|provider| provider.with_proxy(&config.proxy))
         {
-            Ok(provider) => provider
-                .with_headers(config.headers.clone())
-                .with_max_tokens(max_tokens),
+            Ok(provider) => {
+                let mut provider = provider.with_headers(config.headers.clone());
+                provider.catalog_max_tokens = true;
+                provider.model_policy = config.model_request_policy.clone();
+                provider
+            }
             Err(_) => Self {
                 client: reqwest::Client::new(),
                 messages_url: messages_url(&config.api_base),
                 api_key: config.api_key.clone(),
-                max_tokens: max_tokens.max(1),
+                max_tokens: crate::models::DEFAULT_CAPABILITIES.max_output_tokens,
+                catalog_max_tokens: true,
+                model_policy: config.model_request_policy.clone(),
                 headers: config.headers.clone(),
                 config_error: Some(
                     "HTTP client configuration failed; check the network/proxy settings".into(),
@@ -541,11 +550,25 @@ impl From<&crate::config::AgentConfig> for AnthropicProvider {
 /// The whole transcript is folded into a top-level `system` string plus a `messages` array
 /// whose entries alternate between `user` and `assistant`.
 pub fn build_request_body(request: &LlmRequest, max_tokens: u32) -> Value {
-    let thinking_budget = request.thinking_level.anthropic_budget_tokens();
-    let effective_max_tokens = match thinking_budget {
-        Some(budget) => max_tokens.max(budget.saturating_add(4_096)),
-        None => max_tokens,
-    };
+    const MIN_THINKING_TOKENS: u32 = 1_024;
+    const PREFERRED_REPLY_ROOM: u32 = 1_024;
+    let effective_max_tokens = request
+        .max_output_tokens
+        .filter(|tokens| *tokens > 0)
+        .unwrap_or(max_tokens.max(1));
+    // This is manual Extended Thinking for Messages providers that accept it,
+    // not adaptive effort. Never raise the configured/model output ceiling.
+    // Leave room for the answer; with a tiny ceiling keep a valid minimal budget
+    // only if at least one response token fits.
+    let reply_room = effective_max_tokens
+        .saturating_sub(MIN_THINKING_TOKENS)
+        .clamp(1, PREFERRED_REPLY_ROOM);
+    let budget_ceiling = effective_max_tokens.saturating_sub(reply_room);
+    let thinking_budget = request
+        .thinking_level
+        .anthropic_budget_tokens()
+        .map(|budget| budget.min(budget_ceiling))
+        .filter(|budget| *budget >= MIN_THINKING_TOKENS);
     let mut body = json!({
         "model": request.model,
         "max_tokens": effective_max_tokens,
@@ -785,7 +808,7 @@ fn backoff_delay(policy: &RetryPolicy, attempt: u32) -> Duration {
 impl LlmProvider for AnthropicProvider {
     async fn stream(
         &self,
-        request: LlmRequest,
+        mut request: LlmRequest,
         cancel: CancellationToken,
         sink: mpsc::UnboundedSender<LlmStreamEvent>,
     ) -> Result<(), LlmError> {
@@ -797,7 +820,13 @@ impl LlmProvider for AnthropicProvider {
                 "QUENCH_API_KEY is not set; export it before starting Quench".into(),
             ));
         }
-        let body = build_request_body(&request, self.max_tokens);
+        request.apply_model_policy(&self.model_policy);
+        let default_max_tokens = if self.catalog_max_tokens {
+            crate::models::resolve(&request.model).max_output_tokens
+        } else {
+            self.max_tokens
+        };
+        let body = build_request_body(&request, default_max_tokens);
         let response = self.send_with_retry(&body, &cancel, &sink).await?;
 
         let mut stream = response.bytes_stream();
@@ -843,6 +872,50 @@ impl LlmProvider for AnthropicProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_discovery_anthropic_reasoning_never_expands_explicit_output_ceiling() {
+        use crate::config::ThinkingLevel;
+        let request = LlmRequest::new("fixture", vec![Message::user("hi")], Vec::new())
+            .with_thinking_level(ThinkingLevel::High)
+            .with_max_output_tokens(Some(4_096));
+        let body = build_request_body(&request, 22_000);
+        assert_eq!(body["max_tokens"], 4_096);
+        assert_eq!(body["thinking"]["budget_tokens"], 3_072);
+        let request = request.with_thinking_level(ThinkingLevel::Low);
+        let body = build_request_body(&request, 22_000);
+        assert_eq!(body["max_tokens"], 4_096);
+        assert_eq!(body["thinking"]["budget_tokens"], 2_048);
+    }
+    #[test]
+    fn manual_thinking_budgets_are_distinct_with_room_and_bounded_under_tight_caps() {
+        use crate::config::ThinkingLevel::{High, Low, Max, Medium, Minimal, Off, XHigh};
+        let request = LlmRequest::new("fixture", Vec::new(), Vec::new());
+        let mut previous = 0;
+        for level in [Minimal, Low, Medium, High, XHigh, Max] {
+            let request = request.clone().with_thinking_level(level);
+            let body = build_request_body(&request, 128_000);
+            let budget = body["thinking"]["budget_tokens"]
+                .as_u64()
+                .expect("thinking");
+            assert_eq!(body["max_tokens"], 128_000);
+            assert_eq!(body["thinking"]["type"], "enabled");
+            assert!(
+                budget >= 1_024 && budget > previous && budget < 128_000,
+                "{level:?}: {budget}"
+            );
+            previous = budget;
+
+            let tight = build_request_body(&request, 2_048);
+            assert_eq!(tight["max_tokens"], 2_048);
+            assert_eq!(tight["thinking"]["budget_tokens"], 1_024);
+            let too_small = build_request_body(&request, 1_024);
+            assert!(too_small.get("thinking").is_none());
+        }
+        let off = build_request_body(&request.with_thinking_level(Off), 128_000);
+        assert!(off.get("thinking").is_none());
+    }
+
     use quench_tools::ToolSpec;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

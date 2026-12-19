@@ -21,22 +21,22 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::timeline_scroll::MessageScrollerState;
 use gpui_kit::AnimationExt as _;
 use gpui_kit::StyledImage as _;
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::message_scroller::MessageScrollerState;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate,
-    KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
-    Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Unbind,
-    WeakEntity, Window, WindowOptions, actions, div, px,
+    Action, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate, KeystrokeEvent,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Render,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Unbind, WeakEntity,
+    Window, WindowOptions, actions, div, px,
 };
 
 use crate::bridge::{BridgeCommand, BridgeEvent, TokioAgentBridge};
@@ -46,7 +46,7 @@ use crate::state::PaletteTarget as Target;
 use crate::state::{
     CommandAction, ComposerCompletion, NoticeLevel, SettingsTab, UiThemeMode, WorkDrawerTab,
     WorkbenchEffect, WorkbenchState, apply_at_mention, extract_at_mention,
-    matching_slash_commands_for_locale, session_touched_files, welcome_suggestions_for_locale,
+    matching_slash_commands_for_locale, welcome_suggestions_for_locale,
 };
 use crate::theme::{
     AppearanceTypography, FontScale, PILL_RADIUS, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens,
@@ -92,13 +92,8 @@ pub const WINDOW_HEIGHT: f32 = 780.0;
 /// Window title.
 pub const WINDOW_TITLE: &str = "Quench";
 
-/// How often the event pump polls the bridge receiver.
-const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(16);
-
-/// Idle composer placeholder rotates through three hints, matching pi-desktop's 4s cadence.
-const PLACEHOLDER_ROTATE_INTERVAL: Duration = Duration::from_millis(4000);
-/// Number of distinct idle placeholder hints.
-const PLACEHOLDER_HINTS: usize = 3;
+/// Bound a single foreground update during a burst of bridge events.
+const BRIDGE_EVENTS_PER_SLICE: usize = 8;
 
 /// Maximum images a single message may carry.
 ///
@@ -112,6 +107,36 @@ pub(crate) const MAX_PENDING_IMAGES: usize = 6;
 const COMPOSER_COMPACT_WIDTH: f32 = 560.0;
 
 /// Live navigation never overwrites an address the user is still editing.
+fn same_provider_discovery(requested: &ProviderProfile, current: &ProviderProfile) -> bool {
+    current.id == requested.id
+        && current.kind == requested.kind
+        && current.api_base == requested.api_base
+        && current.api_key == requested.api_key
+        && current.headers == requested.headers
+}
+
+fn set_saved_default_model(
+    settings: &mut quench_core::AppSettings,
+    provider_id: &str,
+    model: &str,
+) -> bool {
+    let Some(provider) = settings
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.id == provider_id)
+    else {
+        return false;
+    };
+    if model.is_empty()
+        || (model != provider.model && !provider.available_models.iter().any(|id| id == model))
+    {
+        return false;
+    }
+    provider.model = model.to_string();
+    settings.active_profile_id = Some(provider_id.to_string());
+    true
+}
+
 fn browser_can_mirror_address(focused: bool, input: &str, baseline: &str) -> bool {
     !focused || input == baseline
 }
@@ -177,16 +202,6 @@ const APPENDED: WorkbenchEffect = WorkbenchEffect {
     active_appended: true,
     active_updated_last: false,
 };
-
-/// Idle composer placeholder text for one rotation slot.
-fn idle_placeholder(locale: crate::i18n::Locale, slot: usize) -> &'static str {
-    let key = match slot % PLACEHOLDER_HINTS {
-        1 => TextKey::ComposerPlaceholderHint,
-        2 => TextKey::ComposerPlaceholderShortcut,
-        _ => TextKey::ComposerPlaceholder,
-    };
-    t(locale, key)
-}
 
 /// Milliseconds since the Unix epoch, used for the plan panel's relative ages.
 ///
@@ -276,15 +291,27 @@ pub fn init(cx: &mut App) {
 
 /// Window options for the workbench: 1160 脳 780, titled `Quench`.
 pub fn window_options() -> WindowOptions {
+    // The marker is process-local and only set by the isolated QA launcher.
+    // An optimized preview can therefore be identified without changing normal titles.
+    let title = match std::env::var("QUENCH_DEBUG_PREVIEW").as_deref() {
+        Ok("1") => "Quench · 调试预览",
+        Ok("menu") => "Quench · 菜单调试预览",
+        Ok("projects") => "Quench · 项目调试预览",
+        _ => WINDOW_TITLE,
+    };
     WindowOptions {
         window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
             origin: Default::default(),
             size: gpui_kit::size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)),
         })),
         titlebar: Some(gpui_kit::TitlebarOptions {
-            title: Some(SharedString::from(WINDOW_TITLE)),
+            title: Some(SharedString::from(title)),
             ..TitleBar::title_bar_options()
         }),
+        // Animate on the display's native clock even when this window is visible but
+        // unfocused. A settled UI requests no new animation frames; retain the framework's
+        // separate limits under low power or thermal pressure.
+        inactive_frame_interval: None,
         ..TitleBar::window_options()
     }
 }
@@ -355,8 +382,6 @@ pub struct QuenchApp {
     workbench: WorkbenchState,
     /// Kernel bridge; `None` when the runtime is not running.
     bridge: Option<TokioAgentBridge>,
-    /// Bridge event stream drained by the pump task.
-    events: Option<tokio::sync::mpsc::UnboundedReceiver<BridgeEvent>>,
     /// Virtual list powering the timeline.
     scroller: Entity<MessageScrollerState>,
     /// Multiline composer input.
@@ -389,6 +414,9 @@ pub struct QuenchApp {
     layout: crate::motion::Layout,
     left_dock: crate::motion::Dock,
     right_dock: crate::motion::Dock,
+    approval_motion: crate::motion::ApprovalMotion,
+    motion_trace: Option<crate::motion::DockRenderTrace>,
+    approval_trace: Option<crate::motion::DockRenderTrace>,
     palette_scroll: gpui_kit::ScrollHandle,
     lookup_task: Option<Task<()>>,
     settings_focus: crate::views::settings::SettingsFocus,
@@ -399,6 +427,10 @@ pub struct QuenchApp {
     filter_input: Entity<InputState>,
     /// Provider-profile fields bound by the settings panel.
     settings_inputs: SettingsInputs,
+    provider_setup_test: Option<(String, ProviderProfile)>,
+    provider_model_request: Option<(String, ProviderProfile)>,
+    provider_save_pending: Option<ProviderProfile>,
+    provider_setup_test_serial: u64,
     editing_subagent: Option<String>,
     editing_mcp_server: Option<String>,
     mcp_editor_http: bool,
@@ -433,6 +465,10 @@ pub struct QuenchApp {
     _settings_search_subscription: Subscription,
     _project_query_subscription: Subscription,
     _catalog_query_subscriptions: [Subscription; 3],
+    _provider_model_search_subscription: Subscription,
+    _provider_secondary_search_subscriptions: Vec<Subscription>,
+    _provider_discovery_input_subscriptions: Vec<Subscription>,
+    _provider_manual_model_subscription: Subscription,
     catalog_queries: [String; 3],
     catalog_editor: Option<SettingsTab>,
     project_add_serial: u64,
@@ -454,17 +490,20 @@ pub struct QuenchApp {
     /// Kept alive so the composer autocomplete panel owns arrow/Tab/Enter/Esc keys.
     _key_interceptor: Subscription,
     /// Index of the idle composer placeholder hint currently shown.
-    placeholder_hint: usize,
     /// Background event pump.
     pump: Option<Task<()>>,
     /// Number of timeline items the scroller currently knows about.
     rendered_items: usize,
+    /// Which session the virtual list currently describes, even between
+    /// a reducer changing the selection and its subsequent layout reset.
+    scroller_session: Option<SessionId>,
     /// Startup failure rendered above the timeline, if any.
     startup_error: Option<String>,
     /// Whether the initial `SessionsLoaded` was already turned into an open session.
     initial_sessions_loaded: bool,
     /// Deferred sync of settings inputs when settings arrive before a `Window` is in hand.
     pending_settings_sync: bool,
+    pending_provider_setup_saved_focus: bool,
     /// Deferred default commit message fill when opening the worktree panel.
     /// Deferred placeholder refresh once the persisted language has been applied.
     pending_placeholder_sync: bool,
@@ -475,6 +514,9 @@ pub struct QuenchApp {
     sync_draft: bool,
     session_epoch: u64,
     switching: Option<SessionId>,
+    session_preview_serial: u64,
+    failed_session_previews: std::collections::HashSet<SessionId>,
+    session_scroll_anchors: Vec<(SessionId, gpui_kit::ListOffset)>,
     loading: bool,
     pending_worktree_msg_sync: bool,
     pending_memory_sync: bool,
@@ -488,7 +530,12 @@ pub struct QuenchApp {
 
 impl QuenchApp {
     /// Builds the workbench, starting the agent bridge for `config` and loading the sessions.
-    pub fn new(config: AgentConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        config: AgentConfig,
+        allow_placeholder_cleanup: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let workbench = WorkbenchState::new(config.workspace.clone(), config.model.clone());
         apply_to_gpui(workbench.theme_mode, cx);
         let (bridge, events, startup_error) = match TokioAgentBridge::start(config.clone()) {
@@ -499,7 +546,12 @@ impl QuenchApp {
                 if let Err(error) = bridge.send(BridgeCommand::LoadProjects) {
                     tracing::warn!(%error, "failed to request projects");
                 }
-                if let Err(error) = bridge.send(BridgeCommand::LoadSessions) {
+                let load_sessions = if allow_placeholder_cleanup {
+                    BridgeCommand::LoadDesktopSessions
+                } else {
+                    BridgeCommand::LoadSessions
+                };
+                if let Err(error) = bridge.send(load_sessions) {
                     tracing::warn!(%error, "failed to request the session list");
                 }
                 (Some(bridge), Some(events), None)
@@ -557,7 +609,9 @@ impl QuenchApp {
                 match event {
                     SliderEvent::Change(_) => cx.notify(),
                     SliderEvent::Release(SliderValue::Single(value)) => {
-                        if let Some(level) = ThinkingLevel::ALL.get(value.round() as usize) {
+                        if let Some(level) = crate::views::composer::LEGACY_THINKING_LEVELS
+                            .get(value.round() as usize)
+                        {
                             this.choose_thinking_level(*level, cx);
                         }
                     }
@@ -572,7 +626,7 @@ impl QuenchApp {
         let composer_permission_focus = cx.focus_handle();
         let composer_permission_rows = std::array::from_fn(|_| cx.focus_handle());
         let filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(locale, TextKey::FilterChatsPlaceholder))
+            InputState::new(window, cx).placeholder(t(locale, TextKey::FilterProjectsPlaceholder))
         });
         let filter_subscription = cx.subscribe_in(
             &filter_input,
@@ -700,6 +754,81 @@ impl QuenchApp {
                 },
             )
         });
+        let provider_model_search_subscription = cx.subscribe_in(
+            &settings_inputs.provider_model_search,
+            window,
+            |this: &mut Self, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.settings_inputs.provider_model_filter = state.read(cx).value().to_string();
+                    this.settings_inputs
+                        .provider_catalog_scroll
+                        .set_offset(Default::default());
+                    cx.notify();
+                }
+            },
+        );
+        let provider_secondary_search_subscriptions = [
+            (&settings_inputs.provider_chosen_search, false),
+            (&settings_inputs.provider_preset_search, true),
+        ]
+        .into_iter()
+        .map(|(field, is_preset)| {
+            cx.subscribe_in(
+                field,
+                window,
+                move |this: &mut Self, state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let value = state.read(cx).value().to_string();
+                        if is_preset {
+                            this.settings_inputs.provider_preset_query = value;
+                        } else {
+                            this.settings_inputs.provider_chosen_query = value;
+                            this.settings_inputs
+                                .provider_configured_scroll
+                                .set_offset(Default::default());
+                        }
+                        cx.notify();
+                    }
+                },
+            )
+        })
+        .collect();
+        let provider_discovery_input_subscriptions =
+            [&settings_inputs.api_base, &settings_inputs.api_key]
+                .into_iter()
+                .map(|field| {
+                    cx.subscribe_in(
+                        field,
+                        window,
+                        |this: &mut Self, _, event: &InputEvent, _, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                this.clear_provider_discovery();
+                                this.settings_inputs.provider_enrolled_metadata.clear();
+                                this.settings_inputs.provider_catalog_base = this
+                                    .settings_inputs
+                                    .api_base
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_owned();
+                                cx.notify();
+                            }
+                        },
+                    )
+                })
+                .collect();
+        let provider_manual_model_subscription = cx.subscribe_in(
+            &settings_inputs.provider_manual_model,
+            window,
+            |this: &mut Self, _state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && this.workbench.settings_open
+                    && this.workbench.settings_tab == SettingsTab::Providers
+                {
+                    this.add_provider_manual_model(window, cx);
+                }
+            },
+        );
         let settings_search_subscription = cx.subscribe_in(
             &settings_inputs.settings_search,
             window,
@@ -715,7 +844,6 @@ impl QuenchApp {
         let mut app = Self {
             workbench,
             bridge,
-            events,
             scroller,
             textarea,
             reason_input,
@@ -743,6 +871,9 @@ impl QuenchApp {
             layout: Default::default(),
             left_dock: Default::default(),
             right_dock: Default::default(),
+            approval_motion: Default::default(),
+            motion_trace: crate::motion::DockRenderTrace::from_env(),
+            approval_trace: crate::motion::DockRenderTrace::for_surface("approval"),
             palette_scroll: Default::default(),
             lookup_task: None,
             settings_focus: Default::default(),
@@ -751,6 +882,10 @@ impl QuenchApp {
             unavailable_workspace: None,
             filter_input,
             settings_inputs,
+            provider_setup_test: None,
+            provider_model_request: None,
+            provider_save_pending: None,
+            provider_setup_test_serial: 0,
             editing_subagent: None,
             editing_mcp_server: None,
             mcp_editor_http: false,
@@ -775,6 +910,10 @@ impl QuenchApp {
             _settings_search_subscription: settings_search_subscription,
             _project_query_subscription: project_query_subscription,
             _catalog_query_subscriptions: catalog_query_subscriptions,
+            _provider_model_search_subscription: provider_model_search_subscription,
+            _provider_secondary_search_subscriptions: provider_secondary_search_subscriptions,
+            _provider_discovery_input_subscriptions: provider_discovery_input_subscriptions,
+            _provider_manual_model_subscription: provider_manual_model_subscription,
             catalog_queries: Default::default(),
             catalog_editor: None,
             project_add_serial: 0,
@@ -788,6 +927,7 @@ impl QuenchApp {
             relocate_destination: None,
             pump: None,
             rendered_items: 0,
+            scroller_session: None,
             startup_error,
             initial_sessions_loaded: false,
             browser_host_visible: None,
@@ -795,8 +935,8 @@ impl QuenchApp {
             browser_synced_url: None,
             browser_address_baseline: String::new(),
             pending_settings_sync: false,
+            pending_provider_setup_saved_focus: false,
             pending_placeholder_sync: false,
-            placeholder_hint: 0,
             pending_worktree_msg_sync: false,
             pending_memory_sync: false,
             pending_preview_url: None,
@@ -806,6 +946,9 @@ impl QuenchApp {
             sync_draft: false,
             session_epoch: 0,
             switching: None,
+            session_preview_serial: 0,
+            failed_session_previews: Default::default(),
+            session_scroll_anchors: Vec::new(),
             loading: false,
             pending_hit: None,
             highlighted_block: None,
@@ -820,105 +963,45 @@ impl QuenchApp {
         if let Some(parent) = native_hwnd {
             app.dispatch(BridgeCommand::BrowserReparent { parent }, cx);
         }
-        app.spawn_pump(cx);
-        app.spawn_placeholder_rotation(window, cx);
+        if let Some(events) = events {
+            app.spawn_pump(events, cx);
+        }
         app
     }
 
-    /// Spawns the kernel event pump on the GPUI foreground executor.
-    fn spawn_pump(&mut self, cx: &mut Context<Self>) {
-        if self.events.is_none() {
-            self.pump = None;
-            return;
-        }
+    /// Wait for real bridge work instead of polling at an unrelated 16 ms cadence.
+    /// Small ordered batches and a cooperative pause under backlog leave room for input
+    /// dispatch and for GPUI's native display-paced animation requests.
+    fn spawn_pump(
+        &mut self,
+        mut events: tokio::sync::mpsc::UnboundedReceiver<BridgeEvent>,
+        cx: &mut Context<Self>,
+    ) {
         self.pump = Some(cx.spawn(async move |this, cx| {
-            Self::pump_events(this, cx).await;
-        }));
-    }
-    /// Rotates the idle composer placeholder hint every 4s while the draft is empty and no turn runs.
-    fn spawn_placeholder_rotation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let executor = cx.background_executor().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                executor.timer(PLACEHOLDER_ROTATE_INTERVAL).await;
-                let applied = this.update_in(cx, |app, window, cx| {
-                    let busy = app
-                        .workbench
-                        .active_state()
-                        .is_some_and(|state| state.is_busy());
-                    let empty = app.textarea.read(cx).value().is_empty();
-                    if busy || !empty {
-                        return false;
-                    }
-                    app.placeholder_hint = (app.placeholder_hint + 1) % PLACEHOLDER_HINTS;
-                    let locale = app.workbench.locale;
-                    let text = idle_placeholder(locale, app.placeholder_hint);
-                    let textarea = app.textarea.clone();
-                    textarea.update(cx, |state, cx| {
-                        state.set_placeholder(text, window, cx);
-                    });
-                    cx.notify();
-                    true
-                });
-                if applied.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Drains the bridge receiver until the kernel goes away.
-    ///
-    /// Uses a short timer instead of `recv().await` so the future stays `Send` on every platform
-    /// and GPUI can repaint between batches.
-    async fn pump_events(this: WeakEntity<Self>, cx: &mut AsyncApp) {
-        loop {
-            let alive = match this.read_with(cx, |app, _| app.events.is_some()) {
-                Ok(alive) => alive,
-                Err(_) => return,
-            };
-            if !alive {
-                return;
-            }
-            match this.update(cx, |app, cx| app.drain_events(cx)) {
-                Ok(DrainOutcome::Open) => {}
-                Ok(DrainOutcome::Closed) => {
-                    let _ = this.update(cx, |app, cx| app.on_runtime_closed(cx));
+            let mut batch = Vec::with_capacity(BRIDGE_EVENTS_PER_SLICE);
+            while events.recv_many(&mut batch, BRIDGE_EVENTS_PER_SLICE).await != 0 {
+                if this
+                    .update(cx, |app, cx| {
+                        for event in batch.drain(..) {
+                            app.apply_bridge_event(event, cx);
+                        }
+                    })
+                    .is_err()
+                {
                     return;
                 }
-                Err(_) => return,
+                if !events.is_empty() {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1))
+                        .await;
+                }
             }
-            cx.background_executor().timer(EVENT_POLL_INTERVAL).await;
-        }
-    }
-
-    /// Pulls every buffered event out of the receiver and reduces it.
-    fn drain_events(&mut self, cx: &mut Context<Self>) -> DrainOutcome {
-        let mut batch = Vec::new();
-        let mut closed = false;
-        if let Some(receiver) = self.events.as_mut() {
-            while let Ok(event) = receiver.try_recv() {
-                batch.push(event);
-            }
-            closed = receiver.is_closed();
-        }
-        if batch.is_empty() && !closed {
-            return DrainOutcome::Open;
-        }
-        for event in batch {
-            self.apply_bridge_event(event, cx);
-        }
-        if closed {
-            DrainOutcome::Closed
-        } else {
-            DrainOutcome::Open
-        }
+            let _ = this.update(cx, |app, cx| app.on_runtime_closed(cx));
+        }));
     }
 
     /// Records that the kernel runtime went away.
     fn on_runtime_closed(&mut self, cx: &mut Context<Self>) {
-        self.events = None;
         self.pump = None;
         let locale = self.workbench.locale;
         if self.startup_error.is_none()
@@ -951,8 +1034,130 @@ impl QuenchApp {
     }
 
     /// Reduces one bridge event into the workbench and keeps the scroller in step.
-    pub fn apply_bridge_event(&mut self, event: BridgeEvent, cx: &mut Context<Self>) {
+    pub fn apply_bridge_event(&mut self, mut event: BridgeEvent, cx: &mut Context<Self>) {
+        if let BridgeEvent::ConnectionTestFinished { profile_id, .. } = &mut event
+            && profile_id.starts_with("quench-setup-test:")
+        {
+            if !self
+                .provider_setup_test
+                .as_ref()
+                .is_some_and(|(id, _)| id == profile_id)
+            {
+                return;
+            }
+            let (_, tested) = self.provider_setup_test.take().expect("matched setup test");
+            let current = self.composed_profile(cx).0;
+            if !self.workbench.settings_open || current != tested {
+                self.workbench.connection_test = crate::state::ConnectionTestState::Idle;
+                cx.notify();
+                return;
+            }
+            *profile_id = tested.id;
+        }
+        if let BridgeEvent::ProviderModelsFetched {
+            profile_id,
+            models,
+            metadata,
+            error,
+        } = &event
+            && profile_id.starts_with("quench-model-fetch:")
+        {
+            if !self
+                .provider_model_request
+                .as_ref()
+                .is_some_and(|(id, _)| id == profile_id)
+            {
+                return;
+            }
+            let (_, requested) = self
+                .provider_model_request
+                .take()
+                .expect("matched model fetch");
+            let (current, _) = self.composed_profile(cx);
+            self.workbench.fetching_models = false;
+            if self.workbench.settings_open
+                && self.workbench.settings_tab == SettingsTab::Providers
+                && same_provider_discovery(&requested, &current)
+            {
+                self.workbench.fetched_models_error.clone_from(error);
+                self.settings_inputs
+                    .provider_discovered_models
+                    .clone_from(models);
+                self.settings_inputs
+                    .provider_discovered_metadata
+                    .clone_from(metadata);
+                let inputs = &mut self.settings_inputs;
+                if error.is_none()
+                    && inputs.provider_model_draft.is_empty()
+                    && let Some(first) = models.first()
+                {
+                    inputs.provider_editor_default_model.clone_from(first);
+                    inputs.provider_model_draft.push(first.clone());
+                }
+                for id in &inputs.provider_model_draft {
+                    if let Some(detail) = metadata.get(id) {
+                        inputs
+                            .provider_enrolled_metadata
+                            .insert(id.clone(), detail.clone());
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
         match event {
+            BridgeEvent::DesktopSessionReused { session_id } => {
+                self.select_session(session_id, cx);
+                return;
+            }
+            BridgeEvent::SessionPreview {
+                session_id,
+                request,
+                result,
+            } => {
+                if self.session_preview_serial != request
+                    || self.switching.as_ref() != Some(&session_id)
+                    || self.workbench.active_session_id.as_ref() != Some(&session_id)
+                {
+                    // A very long completed history can still be in flight while selection
+                    // changes. Free it off the GUI thread instead of stalling the new view.
+                    cx.background_executor()
+                        .spawn(async move {
+                            drop(result);
+                        })
+                        .detach();
+                    return;
+                }
+                self.switching = None;
+                self.loading = false;
+                match result {
+                    Ok(prepared) => {
+                        let mut retired = self
+                            .workbench
+                            .install_browsed_transcript(
+                                session_id.clone(),
+                                prepared.state,
+                                prepared.estimated_bytes,
+                            )
+                            .into_iter()
+                            .collect::<Vec<_>>();
+                        retired.extend(self.workbench.prune_browsed_transcripts());
+                        self.release_transcripts(retired, cx);
+                        self.finish_session_selection(&session_id, cx);
+                        self.reveal_hit(&session_id, cx);
+                    }
+                    Err(message) => {
+                        self.failed_session_previews.insert(session_id.clone());
+                        let effect = self.workbench.apply_bridge_event(BridgeEvent::Error {
+                            session_id: Some(session_id),
+                            message,
+                        });
+                        self.sync_scroller(effect, cx);
+                    }
+                }
+                cx.notify();
+                return;
+            }
             BridgeEvent::FileChangeReady(change) => {
                 if self.workbench.accepts_file_request(&change.request) {
                     self.pending_file_prompt = Some(change);
@@ -974,6 +1179,7 @@ impl QuenchApp {
                 self.notify_error_text(message.clone(), cx);
             }
             BridgeEvent::SettingsSaveFailed { ref message } if self.workbench.settings_open => {
+                self.provider_save_pending = None;
                 self.mcp_editor_pending = None;
                 self.settings_error = Some((self.workbench.settings_tab, message.clone()));
                 cx.notify();
@@ -1078,12 +1284,6 @@ impl QuenchApp {
                 cx.notify();
                 return;
             }
-            BridgeEvent::Error { ref session_id, .. }
-                if self.switching.as_ref() == session_id.as_ref() =>
-            {
-                self.switching = None;
-                self.loading = false;
-            }
             BridgeEvent::GenerativePreviewReady { ref url } => {
                 self.pending_preview_url = Some(url.clone());
             }
@@ -1136,8 +1336,14 @@ impl QuenchApp {
         }
         let loaded = matches!(&event, BridgeEvent::SessionsLoaded { .. });
         let created = matches!(&event, BridgeEvent::SessionCreated { .. });
+        if created {
+            self.remember_session_scroll(cx);
+        }
         let deleted_active = if let BridgeEvent::SessionDeleted { session_id } = &event {
             self.image_drafts.remove(session_id);
+            self.session_scroll_anchors
+                .retain(|(id, _)| id != session_id);
+            self.failed_session_previews.remove(session_id);
             self.workbench.active_session_id.as_ref() == Some(session_id)
         } else {
             false
@@ -1148,6 +1354,9 @@ impl QuenchApp {
         };
         let settings_loaded = matches!(&event, BridgeEvent::SettingsLoaded { .. });
         let settings_saved = matches!(&event, BridgeEvent::SettingsSaved { .. });
+        let was_onboarding = self.workbench.settings_onboarding;
+        let provider_saved = matches!(&event, BridgeEvent::SettingsSaved { settings }
+            if self.provider_save_pending.as_ref().is_some_and(|p| settings.profiles.contains(p)));
         if matches!(&event, BridgeEvent::SettingsSaveFailed { .. }) {
             self.composer_model_save = None;
         } else if let BridgeEvent::SettingsSaved { settings } = &event
@@ -1233,8 +1442,7 @@ impl QuenchApp {
             _ => None,
         };
         if opened.is_some() && opened == self.switching {
-            self.switching = None;
-            self.loading = false;
+            self.cancel_session_preview();
         }
         if let BridgeEvent::WorkspaceSkillEditLoaded {
             workspace,
@@ -1253,6 +1461,24 @@ impl QuenchApp {
             }
         }
         let effect = self.workbench.apply_bridge_event(event);
+        if provider_saved {
+            self.provider_save_pending = None;
+            self.clear_provider_setup_draft();
+            self.workbench.provider_editor_open = false;
+            self.settings_focus = Default::default();
+            self.pending_settings_sync = true;
+        }
+        if settings_saved
+            && was_onboarding
+            && !self.workbench.settings_onboarding
+            && self.workbench.settings_open
+            && self.workbench.settings_tab == SettingsTab::Providers
+        {
+            // The save control disappears when the first model becomes active. Move focus to a
+            // surviving Settings entry so Escape still closes the dialog instead of being lost.
+            self.pending_provider_setup_saved_focus = true;
+            self.clear_provider_setup_draft();
+        }
         let preview_scope_changed = self.workbench.sync_preview_scope();
         if self.composer_controls_blocked()
             && (self.workbench.model_menu_open || self.workbench.permission_menu_open)
@@ -1366,12 +1592,7 @@ impl QuenchApp {
             .find(|m| !m.archived)
             .map(|meta| meta.id.clone())
         {
-            Some(id) => {
-                if let Some(command) = self.workbench.select_session(&id) {
-                    self.dispatch(command, cx);
-                }
-                self.sync_scroller(WorkbenchEffect::RESET, cx);
-            }
+            Some(id) => self.select_session(id, cx),
             None => {
                 let workspace = self.workbench.active_base_workspace_path();
                 self.create_session(workspace, false, cx);
@@ -1392,7 +1613,10 @@ impl QuenchApp {
                     + usize::from(crate::state::visible_live_activity(state).is_some())
             })
             .unwrap_or(0);
-        if effect.active_scroller_reset {
+        if effect.active_scroller_reset || self.scroller_session != self.workbench.active_session_id
+        {
+            self.scroller_session
+                .clone_from(&self.workbench.active_session_id);
             self.rendered_items = wanted;
             self.scroller
                 .update(cx, |scroller, cx| scroller.reset(wanted, cx));
@@ -1406,21 +1630,12 @@ impl QuenchApp {
             }
             return;
         }
-        if wanted > self.rendered_items && effect.active_appended {
-            let delta = wanted - self.rendered_items;
-            let appended = self
-                .scroller
-                .update(cx, |scroller, cx| scroller.append(delta, cx));
-            self.rendered_items = wanted;
-            if !appended {
-                self.scroller
-                    .update(cx, |scroller, cx| scroller.reset(wanted, cx));
-            }
-            return;
-        }
+        // Other reducer effects only append rows or replace the live tail.
+        // Starting the spinner, receiving the first token and finishing a
+        // turn must not rebuild the list or yank a reader back to the bottom.
         self.rendered_items = wanted;
         self.scroller
-            .update(cx, |scroller, cx| scroller.reset(wanted, cx));
+            .update(cx, |scroller, cx| scroller.update_tail(wanted, cx));
     }
 
     /// Sends one bridge command, surfacing bridge failures as a timeline notice.
@@ -1463,16 +1678,60 @@ impl QuenchApp {
 
     /// The bridge validates the selected directory before creating a session.
     fn create_session(&mut self, workspace: PathBuf, use_worktree: bool, cx: &mut Context<Self>) {
+        self.remember_session_scroll(cx);
         self.workbench.scheduled_page_open = false;
         self.scheduled_create_open = false;
-        self.dispatch(
-            BridgeCommand::CreateSession {
-                workspace,
-                title: None,
-                use_worktree,
-            },
-            cx,
-        );
+        if use_worktree {
+            self.dispatch(
+                BridgeCommand::CreateSession {
+                    workspace,
+                    title: None,
+                    use_worktree,
+                },
+                cx,
+            );
+        } else {
+            let current = self.workbench.active_session_id.clone();
+            let protected = self
+                .workbench
+                .sessions
+                .iter()
+                .filter_map(|meta| {
+                    let id = &meta.id;
+                    let local = !self.workbench.draft_text_for(id).is_empty()
+                        || self
+                            .workbench
+                            .attached_files
+                            .get(id)
+                            .is_some_and(|paths| !paths.is_empty())
+                        || self
+                            .workbench
+                            .queued_prompts
+                            .get(id)
+                            .is_some_and(|queue| !queue.is_empty())
+                        || self
+                            .image_drafts
+                            .get(id)
+                            .is_some_and(|images| !images.is_empty())
+                        || (self.draft_owner.as_ref() == Some(id)
+                            && !self.pending_images.is_empty())
+                        || self.workbench.states.get(id).is_some_and(|state| {
+                            state.is_busy()
+                                || !state.items.is_empty()
+                                || state.pending_approval.is_some()
+                        });
+                    local.then(|| id.clone())
+                })
+                .collect();
+            self.dispatch(
+                BridgeCommand::CreateOrReuseDesktopSession {
+                    workspace,
+                    current,
+                    protected,
+                },
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -1590,7 +1849,12 @@ impl QuenchApp {
             return;
         }
         let unsupported = !self.pending_images.is_empty() && !self.active_profile_accepts_images();
-        if unsupported || self.workbench.active_state().is_none() {
+        let preview_failed = self
+            .workbench
+            .active_session_id
+            .as_ref()
+            .is_some_and(|id| self.failed_session_previews.contains(id));
+        if unsupported || self.workbench.active_state().is_none() || preview_failed {
             if let Some(id) = self.workbench.active_session_id.clone() {
                 self.workbench.save_draft_text(&id, text);
                 self.sync_draft = true;
@@ -1663,9 +1927,10 @@ impl QuenchApp {
         match self.workbench.settings.active_profile() {
             // A persisted capability flag wins; otherwise the built-in model catalog decides,
             // so a fresh profile for a vision model works without hand-editing settings.json.
-            Some(profile) => {
-                profile.supports_vision || quench_core::supports_vision(&profile.model)
-            }
+            Some(profile) => self
+                .workbench
+                .settings
+                .resolved_model_supports_vision(profile, &profile.model),
             None => true,
         }
     }
@@ -1982,9 +2247,6 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| app.choose_thinking_level(level, cx));
                 }
             })),
-            switch_workspace: Some(callback(weak.clone(), |app, window, cx| {
-                app.switch_workspace(window, cx)
-            })),
             toggle_context_inspector: Some(callback(weak.clone(), |app, _window, cx| {
                 app.workbench.toggle_context_inspector();
                 cx.notify();
@@ -2086,6 +2348,19 @@ impl QuenchApp {
             return;
         }
         if self.workbench.settings_open {
+            if self.workbench.settings_tab == SettingsTab::Providers
+                && !self.workbench.settings_onboarding
+                && (self.workbench.provider_editor_open
+                    || self.catalog_editor == Some(SettingsTab::Providers))
+            {
+                if self.settings_focus.advanced {
+                    self.settings_focus.advanced = false;
+                    cx.notify();
+                } else {
+                    self.cancel_provider_editor(window, cx);
+                }
+                return;
+            }
             if self.catalog_editor == Some(SettingsTab::Mcp)
                 && self.workbench.settings_tab == SettingsTab::Mcp
             {
@@ -2137,6 +2412,10 @@ impl QuenchApp {
             };
             self.workbench.close_all_composer_popovers();
             window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+        if self.workbench.sidebar_project_menu.take().is_some() {
             cx.notify();
             return;
         }
@@ -2237,6 +2516,17 @@ impl QuenchApp {
                 self.set_settings_tab(tab, cx);
                 self.ensure_settings_open(window, cx);
                 self.settings_focus.reveal(key, window, cx);
+                if tab == SettingsTab::Providers && key != TextKey::SettingsModels {
+                    self.workbench.provider_editor_open = true;
+                    self.settings_focus.advanced = matches!(
+                        key,
+                        TextKey::MaxStepsLabel
+                            | TextKey::ContextWindowLabel
+                            | TextKey::AutoCompactPctLabel
+                            | TextKey::ProviderHeadersLabel
+                            | TextKey::McpServersLabel
+                    );
+                }
                 let revision = self.workbench.search_revision;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
@@ -2346,11 +2636,20 @@ impl QuenchApp {
         }
     }
 
-    /// Inserts a welcome suggestion prompt into the composer textarea and focuses it.
+    /// Draft starters never send a message or overwrite existing input.
     fn fill_suggestion(&mut self, text: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         self.textarea.update(cx, |state, cx| {
-            state.set_value(text, window, cx);
-            state.focus(window, cx);
+            if state.value().trim().is_empty() {
+                state.set_value(text, window, cx);
+                let last_line = text.split('\n').count().saturating_sub(1) as u32;
+                state.set_cursor_position(
+                    gpui_kit::component::input::Position::new(last_line, u32::MAX),
+                    window,
+                    cx,
+                );
+            } else {
+                state.focus(window, cx);
+            }
         });
         cx.notify();
     }
@@ -2457,7 +2756,7 @@ impl QuenchApp {
             } else {
                 Some(ComposerModelSource::Recent)
             };
-            let current = ThinkingLevel::ALL
+            let current = crate::views::composer::LEGACY_THINKING_LEVELS
                 .iter()
                 .position(|level| *level == self.workbench.thinking_level)
                 .unwrap_or(0);
@@ -2493,6 +2792,16 @@ impl QuenchApp {
         };
         window.focus(focus, cx);
         cx.notify();
+    }
+
+    fn dismiss_composer_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.workbench.permission_menu_open {
+            return false;
+        }
+        self.workbench.close_all_composer_popovers();
+        window.focus(&self.composer_permission_focus, cx);
+        cx.notify();
+        true
     }
 
     fn toggle_composer_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2640,6 +2949,9 @@ impl QuenchApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.session_preview_pending() {
+            return false;
+        }
         if self.workbench.search_open
             && self
                 .search_input
@@ -2739,7 +3051,7 @@ impl QuenchApp {
         });
         let filter_input = self.filter_input.clone();
         filter_input.update(cx, |state, cx| {
-            state.set_placeholder(t(locale, TextKey::FilterChatsPlaceholder), window, cx);
+            state.set_placeholder(t(locale, TextKey::FilterProjectsPlaceholder), window, cx);
         });
         self.composer_model_search.update(cx, |state, cx| {
             state.set_placeholder(t(locale, TextKey::ComposerFindModel), window, cx);
@@ -3054,30 +3366,13 @@ impl QuenchApp {
         cx.notify();
     }
 
-    /// Switches the wire protocol of the profile being edited and persists it.
+    /// Changes the protocol of the current draft only.
     fn set_provider_kind(&mut self, kind: ProviderKind, cx: &mut Context<Self>) {
-        let Some(id) = self
-            .workbench
-            .editing_profile_id
-            .clone()
-            .or_else(|| self.workbench.settings.active_profile_id.clone())
-        else {
-            return;
-        };
-        let mut settings = self.workbench.settings.clone();
-        let Some(profile) = settings
-            .profiles
-            .iter_mut()
-            .find(|profile| profile.id == id)
-        else {
-            return;
-        };
-        if profile.kind == kind {
-            return;
-        }
-        profile.kind = kind;
-        self.workbench.settings = settings.clone();
-        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        self.settings_inputs.provider_kind_draft = Some(kind);
+        self.clear_provider_discovery();
+        self.settings_inputs.provider_enrolled_metadata.clear();
+        self.workbench.connection_test = crate::state::ConnectionTestState::Idle;
+        self.provider_setup_test = None;
         cx.notify();
     }
 
@@ -3282,101 +3577,6 @@ impl QuenchApp {
         let prevent_system_sleep = settings.keep_awake_while_app_running
             || (settings.keep_awake && self.workbench.states.values().any(|state| state.is_busy()));
         crate::tray::set_idle_blockers(prevent_system_sleep, settings.prevent_screen_sleep);
-    }
-
-    fn add_remote_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self
-            .settings_inputs
-            .remote_name
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let host = self
-            .settings_inputs
-            .remote_host
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if name.is_empty() || host.is_empty() {
-            self.notify_error_text("A display name and SSH host are required".into(), cx);
-            return;
-        }
-        let user = self
-            .settings_inputs
-            .remote_user
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let port_input = self
-            .settings_inputs
-            .remote_port
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let port = if port_input.is_empty() {
-            22
-        } else {
-            match port_input.parse::<u16>() {
-                Ok(port) if port > 0 => port,
-                _ => {
-                    self.notify_error_text("Enter an SSH port between 1 and 65535".into(), cx);
-                    return;
-                }
-            }
-        };
-        let remote_path = self
-            .settings_inputs
-            .remote_workspace
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if (!remote_path.is_empty() && !remote_path.starts_with('/'))
-            || remote_path.chars().any(char::is_control)
-        {
-            self.notify_error_text(
-                "Use an absolute remote workspace path or leave it blank".into(),
-                cx,
-            );
-            return;
-        }
-        let id = format!("host-{}", quench_core::now_epoch_ms());
-        let remote = quench_core::RemoteHost {
-            id,
-            name,
-            host,
-            port,
-            user,
-            remote_path,
-        };
-        if let Err(error) = remote.validate_destination() {
-            self.notify_error_text(error.to_string(), cx);
-            return;
-        }
-        let mut settings = self.workbench.settings.clone();
-        settings.remote_hosts.push(remote);
-        self.workbench.settings = settings.clone();
-        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
-        self.settings_inputs
-            .remote_name
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.settings_inputs
-            .remote_host
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.settings_inputs
-            .remote_user
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.settings_inputs
-            .remote_port
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.settings_inputs
-            .remote_workspace
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        cx.notify();
     }
 
     fn save_global_instructions(&mut self, cx: &mut Context<Self>) {
@@ -3690,74 +3890,6 @@ impl QuenchApp {
         cx.notify();
     }
 
-    fn trigger_sync_push(&mut self, cx: &mut Context<Self>) {
-        let path_str = self
-            .settings_inputs
-            .sync_path
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let passphrase = self
-            .settings_inputs
-            .sync_passphrase
-            .read(cx)
-            .value()
-            .to_string();
-        if path_str.is_empty() || passphrase.trim().is_empty() {
-            self.workbench.sync_feedback =
-                Some((false, "Enter sync file path and passphrase".into()));
-            cx.notify();
-            return;
-        }
-        let mut settings = self.workbench.settings.clone();
-        settings.sync_path = Some(path_str.clone());
-        self.workbench.settings = settings.clone();
-        self.dispatch(
-            BridgeCommand::SaveSettings {
-                settings: settings.clone(),
-            },
-            cx,
-        );
-        self.dispatch(
-            BridgeCommand::SyncPush {
-                settings,
-                path: PathBuf::from(path_str),
-                passphrase,
-            },
-            cx,
-        );
-    }
-
-    fn trigger_sync_pull(&mut self, cx: &mut Context<Self>) {
-        let path_str = self
-            .settings_inputs
-            .sync_path
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let passphrase = self
-            .settings_inputs
-            .sync_passphrase
-            .read(cx)
-            .value()
-            .to_string();
-        if path_str.is_empty() || passphrase.trim().is_empty() {
-            self.workbench.sync_feedback =
-                Some((false, "Enter sync file path and passphrase".into()));
-            cx.notify();
-            return;
-        }
-        self.dispatch(
-            BridgeCommand::SyncPull {
-                path: PathBuf::from(path_str),
-                passphrase,
-            },
-            cx,
-        );
-    }
-
     fn reset_skill_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_workspace_skill = None;
         self.pending_skill_edit = None;
@@ -3962,26 +4094,346 @@ impl QuenchApp {
 
     /// Fetches live models from `GET <api_base>/models` for the profile currently in Settings.
     fn fetch_provider_models(&mut self, cx: &mut Context<Self>) {
-        let (profile, _) = self.composed_profile(cx);
+        let (mut profile, _) = self.composed_profile(cx);
+        if self.workbench.fetching_models {
+            return;
+        }
+        if self.bridge.is_none() {
+            return;
+        }
+        self.clear_provider_discovery();
+        self.provider_setup_test_serial = self.provider_setup_test_serial.wrapping_add(1);
+        let request_id = format!("quench-model-fetch:{}", self.provider_setup_test_serial);
+        self.provider_model_request = Some((request_id.clone(), profile.clone()));
+        profile.id = request_id;
         self.workbench.fetching_models = true;
         self.workbench.fetched_models_error = None;
         self.dispatch(BridgeCommand::FetchProviderModels { profile }, cx);
         cx.notify();
     }
 
-    /// Applies one fetched model ID inside Settings -> Providers.
+    fn clear_provider_discovery(&mut self) {
+        self.settings_inputs.provider_discovered_models.clear();
+        self.settings_inputs
+            .provider_catalog_scroll
+            .set_offset(Default::default());
+        self.settings_inputs.provider_discovered_metadata.clear();
+        self.provider_model_request = None;
+        self.workbench.fetching_models = false;
+        self.workbench.fetched_models_error = None;
+    }
+
+    fn toggle_discovered_model(
+        &mut self,
+        model: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workbench.fetching_models
+            && self
+                .settings_inputs
+                .provider_discovered_models
+                .contains(&model)
+        {
+            self.pick_fetched_model(model, window, cx);
+        }
+    }
+
+    fn select_visible_provider_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.fetching_models {
+            return;
+        }
+        let query = self
+            .settings_inputs
+            .provider_model_filter
+            .trim()
+            .to_lowercase();
+        let matching = self
+            .settings_inputs
+            .provider_discovered_models
+            .iter()
+            .filter(|id| query.is_empty() || id.to_lowercase().contains(&query))
+            .cloned()
+            .collect::<Vec<_>>();
+        let clear = matching
+            .iter()
+            .all(|id| self.settings_inputs.provider_model_draft.contains(id));
+        for id in matching {
+            if self.settings_inputs.provider_model_draft.contains(&id) == clear {
+                self.pick_fetched_model(id, window, cx);
+            }
+        }
+    }
+
+    fn toggle_model_advanced(
+        &mut self,
+        model: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_inputs.provider_model_draft.contains(&model) {
+            return;
+        }
+        if self.settings_inputs.provider_expanded_model.as_deref() == Some(&model) {
+            self.settings_inputs.provider_expanded_model = None;
+        } else {
+            let inputs = &mut self.settings_inputs;
+            if !inputs.provider_model_fields.contains_key(&model) {
+                let config = inputs
+                    .provider_model_overrides
+                    .get(&model)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut fields = crate::views::settings::ProviderModelFields::new(
+                    self.workbench.locale,
+                    &config,
+                    window,
+                    cx,
+                );
+                fields.subscriptions = fields
+                    .inputs()
+                    .iter()
+                    .map(|field| {
+                        let model = model.clone();
+                        cx.subscribe_in(
+                            field,
+                            window,
+                            move |app: &mut Self, _, event: &InputEvent, _, cx| {
+                                if !matches!(event, InputEvent::Change) {
+                                    return;
+                                }
+                                let inputs = &mut app.settings_inputs;
+                                if let Some(fields) = inputs.provider_model_fields.get(&model) {
+                                    let mut draft = inputs
+                                        .provider_model_overrides
+                                        .get(&model)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if fields.read_into(&mut draft, cx).is_ok() {
+                                        inputs
+                                            .provider_model_overrides
+                                            .insert(model.clone(), draft);
+                                        cx.notify();
+                                    }
+                                }
+                            },
+                        )
+                    })
+                    .collect();
+                inputs.provider_model_fields.insert(model.clone(), fields);
+            }
+            inputs.provider_expanded_model = Some(model);
+        }
+        cx.notify();
+    }
+
+    fn change_model_advanced(
+        &mut self,
+        model: String,
+        change: crate::views::settings::ModelAdvancedChange,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views::settings::ModelAdvancedChange;
+        if self.settings_inputs.provider_expanded_model.as_deref() != Some(&model) {
+            return;
+        }
+        let inputs = &mut self.settings_inputs;
+        let requested_level = match change {
+            ModelAdvancedChange::ToggleThinking(level) => Some(level),
+            ModelAdvancedChange::DefaultThinking(level) => level,
+            _ => None,
+        };
+        if requested_level.is_some_and(|level| {
+            !crate::views::settings::service_permits_thinking_level(
+                inputs.provider_enrolled_metadata.get(&model),
+                level,
+            )
+        }) {
+            return;
+        }
+        let published = inputs.automatic_model_facts(&model, true).0;
+        let draft = inputs
+            .provider_model_overrides
+            .entry(model.clone())
+            .or_default();
+        match change {
+            ModelAdvancedChange::ToggleThinking(level) => {
+                let mut levels = crate::views::settings::provider_model_draft_thinking(
+                    Some(draft),
+                    published.as_ref(),
+                );
+                if levels.contains(&level) {
+                    levels.retain(|candidate| *candidate != level);
+                } else {
+                    levels.push(level);
+                }
+                if draft
+                    .default_thinking_level
+                    .is_some_and(|level| level != ThinkingLevel::Off && !levels.contains(&level))
+                {
+                    draft.default_thinking_level = None;
+                }
+                draft.reasoning_levels = Some(levels);
+            }
+            ModelAdvancedChange::DefaultThinking(level) => {
+                inputs.provider_touched_thinking_defaults.insert(model);
+                draft.default_thinking_level = level;
+            }
+            ModelAdvancedChange::ReasoningEffort(value) => draft.supports_reasoning_effort = value,
+            ModelAdvancedChange::Vision(value) => draft.supports_vision = value,
+            ModelAdvancedChange::ContextWindow(value) => draft.context_window_tokens = value,
+            ModelAdvancedChange::MaxOutput(value) => draft.max_output_tokens = value,
+        }
+        cx.notify();
+    }
+
+    /// Enrolls/removes a model in this provider draft; never applies it directly.
     fn pick_fetched_model(
         &mut self,
         model_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_inputs.model.update(cx, |state, cx| {
-            state.set_value(model_id.clone(), window, cx);
-        });
-        let (mut profile, _) = self.composed_profile(cx);
-        profile.model = model_id;
-        self.persist_profile(profile, false, cx);
+        let current = self.settings_inputs.provider_editor_default_model.clone();
+        if let Some(index) = self
+            .settings_inputs
+            .provider_model_draft
+            .iter()
+            .position(|id| id == &model_id)
+        {
+            self.settings_inputs.provider_model_draft.remove(index);
+            if self.settings_inputs.provider_expanded_model.as_deref() == Some(&model_id) {
+                self.settings_inputs.provider_expanded_model = None;
+            }
+            self.settings_inputs
+                .provider_enrolled_metadata
+                .remove(&model_id);
+            if model_id == current {
+                let next = self
+                    .settings_inputs
+                    .provider_model_draft
+                    .first()
+                    .cloned()
+                    .unwrap_or_default();
+                self.choose_provider_default_model(next, window, cx);
+            }
+        } else if self.settings_inputs.provider_model_draft.len() < 512 {
+            self.settings_inputs
+                .provider_model_draft
+                .push(model_id.clone());
+            if let Some(detail) = self
+                .settings_inputs
+                .provider_discovered_metadata
+                .get(&model_id)
+            {
+                self.settings_inputs
+                    .provider_enrolled_metadata
+                    .insert(model_id.clone(), detail.clone());
+            }
+            if current.trim().is_empty() {
+                self.choose_provider_default_model(model_id, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn choose_provider_default_model(
+        &mut self,
+        model_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_inputs
+            .provider_editor_default_model
+            .clone_from(&model_id);
+        self.settings_inputs
+            .model
+            .update(cx, |state, cx| state.set_value(model_id, window, cx));
+        cx.notify();
+    }
+
+    fn add_provider_manual_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self
+            .settings_inputs
+            .provider_manual_model
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if model.is_empty() || model.len() > 512 || model.chars().any(char::is_whitespace) {
+            self.provider_editor_error(
+                "Enter a model ID without whitespace.",
+                "请输入不含空格的模型 ID。",
+                "請輸入不含空格的模型 ID。",
+                cx,
+            );
+            return;
+        }
+        if self
+            .settings_inputs
+            .provider_model_draft
+            .iter()
+            .any(|id| id == &model)
+        {
+            self.provider_editor_error(
+                "That model is already configured.",
+                "该模型已配置。",
+                "該模型已設定。",
+                cx,
+            );
+            return;
+        }
+        if self.settings_inputs.provider_model_draft.len() >= 512 {
+            self.provider_editor_error(
+                "This provider already has 512 models.",
+                "此服务已配置 512 个模型。",
+                "此服務已設定 512 個模型。",
+                cx,
+            );
+            return;
+        }
+        self.settings_error = None;
+        self.pick_fetched_model(model, window, cx);
+        self.settings_inputs
+            .provider_manual_model
+            .update(cx, |state, cx| state.set_value("", window, cx));
+    }
+
+    fn provider_editor_error(
+        &mut self,
+        en: &'static str,
+        zh: &'static str,
+        tw: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_error = Some((
+            SettingsTab::Providers,
+            crate::views::settings::model_copy(self.workbench.locale, en, zh, tw).to_string(),
+        ));
+        cx.notify();
+    }
+
+    fn cancel_provider_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.provider_save_pending.is_some() {
+            return;
+        }
+        if self.workbench.settings_onboarding {
+            self.dismiss_settings(window, cx);
+            return;
+        }
+        if self.catalog_editor == Some(SettingsTab::Providers)
+            && self.workbench.provider_editor_open
+        {
+            self.catalog_editor = None;
+            cx.notify();
+            return;
+        }
+        self.catalog_editor = None;
+        self.workbench.provider_editor_open = false;
+        self.workbench.editing_profile_id = self.workbench.settings.active_profile_id.clone();
+        self.settings_focus = Default::default();
+        self.settings_error = None;
+        self.load_settings_fields(window, cx);
     }
 
     /// Toggles whether collapsible thinking blocks appear in the timeline.
@@ -4377,6 +4829,13 @@ impl QuenchApp {
 
     /// The composer's primary button: Send while idle, queue the draft while a turn runs.
     fn primary_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dismiss_composer_permission(window, cx) || self.session_preview_pending() {
+            return;
+        }
+        if self.workbench.settings_onboarding {
+            self.open_settings_at(SettingsTab::Providers, window, cx);
+            return;
+        }
         let text = self.textarea.read(cx).value().to_string();
         self.textarea.update(cx, |state, cx| {
             state.set_value("", window, cx);
@@ -4386,11 +4845,22 @@ impl QuenchApp {
         cx.notify();
     }
 
+    fn approval_scope_is_current(&self, scope: &crate::motion::ApprovalScope) -> bool {
+        scope.matches(
+            self.workbench.active_session_id.as_ref(),
+            self.workbench
+                .active_state()
+                .and_then(|state| state.pending_approval.as_ref()),
+        )
+    }
+
     /// Approves the active session's pending request.
     fn approve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(command) = self.workbench.approve_pending() {
             self.dispatch(command, cx);
             self.sync_scroller(APPENDED, cx);
+            self.textarea
+                .update(cx, |input, cx| input.focus(window, cx));
         }
         self.clear_reason_input(window, cx);
     }
@@ -4400,6 +4870,8 @@ impl QuenchApp {
         if let Some(command) = self.workbench.approve_pending_for_session() {
             self.dispatch(command, cx);
             self.sync_scroller(APPENDED, cx);
+            self.textarea
+                .update(cx, |input, cx| input.focus(window, cx));
         }
         self.clear_reason_input(window, cx);
     }
@@ -4415,6 +4887,8 @@ impl QuenchApp {
         if let Some(command) = self.workbench.reject_pending(reason) {
             self.dispatch(command, cx);
             self.sync_scroller(APPENDED, cx);
+            self.textarea
+                .update(cx, |input, cx| input.focus(window, cx));
         }
         self.clear_reason_input(window, cx);
     }
@@ -4479,8 +4953,7 @@ impl QuenchApp {
         self.workbench.close_search();
         self.sync_draft = true;
         self.session_epoch = self.session_epoch.wrapping_add(1);
-        self.loading = false;
-        self.switching = None;
+        self.cancel_session_preview();
     }
 
     /// Switches the visible session and resumes its runtime.
@@ -4523,41 +4996,149 @@ impl QuenchApp {
         .detach();
     }
 
+    /// Keystrokes and actions can still edit the draft while a cold history loads,
+    /// but it must not be sent until that history is attached to the target session.
+    pub(crate) fn session_preview_pending(&self) -> bool {
+        self.switching.is_some()
+    }
+
+    fn cancel_session_preview(&mut self) {
+        if self.switching.take().is_some() {
+            if let Some(bridge) = self.bridge.as_ref() {
+                bridge.preview_session(None);
+            }
+        }
+        self.loading = false;
+    }
+
+    fn release_transcripts(&self, retired: Vec<crate::state::AppState>, cx: &mut Context<Self>) {
+        if !retired.is_empty() {
+            cx.background_executor()
+                .spawn(async move {
+                    drop(retired);
+                })
+                .detach();
+        }
+    }
+
+    fn remember_session_scroll(&mut self, cx: &App) {
+        let Some(id) = self.workbench.active_session_id.clone() else {
+            return;
+        };
+        if self.scroller_session.as_ref() != Some(&id)
+            || self.workbench.active_state().is_none()
+            || self.switching.is_some()
+        {
+            return;
+        }
+        self.session_scroll_anchors
+            .retain(|(saved, _)| saved != &id);
+        let scroller = self.scroller.read(cx);
+        if !scroller.is_following_tail() {
+            self.session_scroll_anchors
+                .push((id, scroller.logical_scroll_top()));
+            if self.session_scroll_anchors.len() > 128 {
+                self.session_scroll_anchors.remove(0);
+            }
+        }
+    }
+
+    fn finish_session_selection(&mut self, id: &SessionId, cx: &mut Context<Self>) {
+        self.workbench.restore_session_drawer_tab(id);
+        self.sync_scroller(WorkbenchEffect::RESET, cx);
+        if let Some((_, offset)) = self
+            .session_scroll_anchors
+            .iter()
+            .find(|(saved, _)| saved == id)
+        {
+            let offset = *offset;
+            self.scroller.update(cx, |scroller, cx| {
+                scroller.scroll_to_offset(offset, cx);
+            });
+        }
+        if self.workbench.drawer_open {
+            self.dispatch(
+                BridgeCommand::LoadTurnSnapshots {
+                    session_id: id.clone(),
+                },
+                cx,
+            );
+            match self.workbench.drawer_tab {
+                WorkDrawerTab::Worktree => {
+                    self.pending_worktree_msg_sync = true;
+                    self.refresh_worktree_diff(cx);
+                }
+                WorkDrawerTab::Review => self.refresh_workspace_review(cx),
+                WorkDrawerTab::Files => self.refresh_workspace_tree(cx),
+                WorkDrawerTab::Home | WorkDrawerTab::Subagents | WorkDrawerTab::Browser => {}
+            }
+        }
+    }
+
     fn select_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        if self.workbench.session_meta(&session_id).is_none() {
+            return;
+        }
         self.workbench.scheduled_page_open = false;
         self.scheduled_create_open = false;
+        if self.workbench.active_session_id.as_ref() == Some(&session_id)
+            && self.scroller_session.as_ref() == Some(&session_id)
+            && !self.failed_session_previews.contains(&session_id)
+            && (self.workbench.active_state().is_some()
+                || self.switching.as_ref() == Some(&session_id))
+        {
+            self.workbench.close_session_menu();
+            cx.notify();
+            return;
+        }
         self.pending_hit = None;
         self.highlighted_block = None;
-        self.switching = None;
-        self.loading = false;
-        if let Some(command) = self.workbench.select_session(&session_id) {
-            self.sync_draft_owner();
-            if let Some(cached) = self.workbench.active_state() {
-                // A reopened transcript would discard live deltas or a pending approval.
-                let running = cached.is_busy();
-                self.sync_scroller(WorkbenchEffect::RESET, cx);
-                if !running {
-                    self.dispatch(command, cx);
-                }
-                cx.notify();
-                return;
-            }
+        self.remember_session_scroll(cx);
+        self.cancel_session_preview();
+        if self.failed_session_previews.remove(&session_id)
+            && self.workbench.states.get(&session_id).is_some_and(|state| {
+                !state.is_busy()
+                    && state
+                        .items
+                        .iter()
+                        .all(|item| matches!(item, crate::state::TimelineItem::SystemNotice { .. }))
+            })
+        {
+            self.workbench.states.remove(&session_id);
+        }
+        let old_workspace = self.workbench.active_workspace_path();
+        let _ = self.workbench.select_session(&session_id);
+        self.sync_draft_owner();
+        let retired = self.workbench.prune_browsed_transcripts();
+        self.release_transcripts(retired, cx);
+        let workspace = self.workbench.active_workspace_path();
+        if workspace != old_workspace {
+            self.workbench.worktree_available = false;
+        }
+        self.dispatch(BridgeCommand::ProbeWorkspaceGit { workspace }, cx);
+        if self.workbench.active_state().is_some() {
+            self.finish_session_selection(&session_id, cx);
+        } else if let Some(bridge) = self.bridge.as_ref() {
+            self.session_preview_serial = self.session_preview_serial.wrapping_add(1);
+            let request = self.session_preview_serial;
             self.switching = Some(session_id.clone());
+            bridge.preview_session(Some((session_id.clone(), request)));
+            self.sync_scroller(WorkbenchEffect::RESET, cx);
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(180))
+                    .timer(crate::motion::SESSION_PREVIEW_INDICATOR_DELAY)
                     .await;
                 let _ = this.update(cx, |app, cx| {
-                    if app.switching.as_ref() == Some(&session_id) {
+                    if app.session_preview_serial == request
+                        && app.switching.as_ref() == Some(&session_id)
+                    {
                         app.loading = true;
                         cx.notify();
                     }
                 });
             })
             .detach();
-            self.dispatch(command, cx);
         }
-        self.sync_scroller(WorkbenchEffect::RESET, cx);
         cx.notify();
     }
 
@@ -4735,6 +5316,7 @@ impl QuenchApp {
         }
         let showing = self.workbench.browser_panel_visible()
             && !self.right_dock.moving()
+            && !self.workbench.permission_menu_open
             && !self.workbench.settings_open
             && !self.workbench.search_open
             && !self.workbench.shortcuts_open
@@ -5012,9 +5594,17 @@ impl QuenchApp {
         self.settings_error = None;
         self.workbench.toggle_settings();
         self.load_settings_fields(window, cx);
-        self.settings_inputs
-            .settings_search
-            .update(cx, |input, cx| input.focus(window, cx));
+        if self.workbench.settings_onboarding
+            && self.workbench.settings_tab == SettingsTab::Providers
+        {
+            self.settings_inputs
+                .name
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.settings_inputs
+                .settings_search
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
         self.dispatch(BridgeCommand::LoadProjects, cx);
         self.dispatch(BridgeCommand::LoadPluginConsents, cx);
         cx.notify();
@@ -5026,8 +5616,19 @@ impl QuenchApp {
             self.dismiss_mcp_editor(window, cx);
             return;
         }
+        if self.workbench.settings_tab == SettingsTab::Providers
+            && self.workbench.provider_editor_open
+            && !self.workbench.settings_onboarding
+        {
+            self.cancel_provider_editor(window, cx);
+            return;
+        }
         self.settings_inputs.dismiss_project_actions(cx);
         self.settings_inputs.dismiss_appearance_picker(cx);
+        if self.catalog_editor == Some(SettingsTab::Providers) {
+            self.catalog_editor = None;
+        }
+        self.clear_provider_setup_draft();
         self.workbench.settings_open = false;
         self.expanded_project_card = None;
         self.workbench.set_settings_search(String::new());
@@ -5041,8 +5642,37 @@ impl QuenchApp {
         cx.notify();
     }
 
+    fn clear_provider_setup_draft(&mut self) {
+        self.settings_inputs.provider_kind_draft = None;
+        self.settings_inputs.provider_preset_draft = None;
+        self.settings_inputs.provider_model_draft.clear();
+        self.settings_inputs.provider_catalog_base.clear();
+        self.settings_inputs.provider_initial_models.clear();
+        self.settings_inputs
+            .provider_touched_thinking_defaults
+            .clear();
+        self.settings_inputs.provider_model_fields.clear();
+        self.settings_inputs.provider_model_overrides.clear();
+        self.settings_inputs.provider_expanded_model = None;
+        self.clear_provider_discovery();
+        self.settings_inputs.provider_enrolled_metadata.clear();
+        self.settings_inputs.provider_model_filter.clear();
+        self.settings_inputs
+            .provider_configured_scroll
+            .set_offset(Default::default());
+        self.settings_inputs.provider_default_picker_open = false;
+        self.settings_inputs.provider_connection_open = false;
+        self.settings_inputs.provider_manual_entry_open = false;
+        self.settings_inputs.provider_editor_default_model.clear();
+        if self.workbench.settings_onboarding || self.provider_setup_test.is_some() {
+            self.workbench.connection_test = crate::state::ConnectionTestState::Idle;
+        }
+        self.provider_setup_test = None;
+    }
+
     /// Copies the profile under edit into the panel's input entities.
     fn load_settings_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_provider_setup_draft();
         let profile = self.stored_profile().unwrap_or_else(|| ProviderProfile {
             id: "default".to_string(),
             name: "Default".to_string(),
@@ -5060,12 +5690,33 @@ impl QuenchApp {
             available_models: Vec::new(),
         });
         self.workbench.editing_profile_id = Some(profile.id.clone());
+        self.seed_provider_model_draft(&profile, window, cx);
+        self.settings_inputs.provider_initial_models = self
+            .settings_inputs
+            .provider_model_draft
+            .iter()
+            .cloned()
+            .collect();
         self.settings_inputs.load(
             &profile,
             self.workbench.settings.editor_command.as_deref(),
             window,
             cx,
         );
+        self.settings_inputs.provider_enrolled_metadata = self
+            .workbench
+            .settings
+            .provider_model_metadata
+            .get(&profile.id)
+            .cloned()
+            .unwrap_or_default();
+        self.settings_inputs.provider_model_overrides = self
+            .workbench
+            .settings
+            .provider_model_overrides
+            .get(&profile.id)
+            .cloned()
+            .unwrap_or_default();
         self.settings_inputs
             .load_mcp_servers(&self.workbench.settings, window, cx);
         self.settings_inputs
@@ -5082,17 +5733,6 @@ impl QuenchApp {
         });
         self.settings_inputs.proxy_no_proxy.update(cx, |s, cx| {
             s.set_value(self.workbench.settings.proxy.no_proxy.clone(), window, cx);
-        });
-        self.settings_inputs.sync_path.update(cx, |s, cx| {
-            s.set_value(
-                self.workbench
-                    .settings
-                    .sync_path
-                    .clone()
-                    .unwrap_or_default(),
-                window,
-                cx,
-            );
         });
         self.settings_inputs.project_memory.update(cx, |s, cx| {
             s.set_value(self.workbench.project_memory_loaded.clone(), window, cx);
@@ -5113,6 +5753,41 @@ impl QuenchApp {
         cx.notify();
     }
 
+    fn seed_provider_model_draft(
+        &mut self,
+        profile: &ProviderProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_inputs
+            .provider_catalog_base
+            .clone_from(&profile.api_base);
+        self.settings_inputs
+            .provider_editor_default_model
+            .clone_from(&profile.model);
+        self.settings_inputs
+            .provider_model_draft
+            .clone_from(&profile.available_models);
+        if !profile.model.is_empty()
+            && !self
+                .settings_inputs
+                .provider_model_draft
+                .contains(&profile.model)
+        {
+            self.settings_inputs
+                .provider_model_draft
+                .insert(0, profile.model.clone());
+        }
+        for field in [
+            &self.settings_inputs.provider_manual_model,
+            &self.settings_inputs.provider_model_search,
+            &self.settings_inputs.provider_chosen_search,
+            &self.settings_inputs.provider_preset_search,
+        ] {
+            field.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+    }
+
     /// The stored profile the panel edits: the selected one, else the active one.
     fn stored_profile(&self) -> Option<ProviderProfile> {
         crate::views::settings::editing_profile(
@@ -5123,24 +5798,41 @@ impl QuenchApp {
 
     /// The stored profile + editor command with the edited fields folded in.
     fn composed_profile(&self, cx: &Context<Self>) -> (ProviderProfile, Option<String>) {
-        let mut profile = self.stored_profile().unwrap_or_else(|| ProviderProfile {
-            id: "default".to_string(),
-            name: "Default".to_string(),
-            kind: quench_core::ProviderKind::OpenAi,
-            api_base: quench_core::DEFAULT_API_BASE.to_string(),
-            model: quench_core::DEFAULT_MODEL.to_string(),
-            api_key: String::new(),
-            max_steps: quench_core::DEFAULT_MAX_STEPS,
-            context_window_tokens: quench_core::DEFAULT_CONTEXT_WINDOW_TOKENS,
-            auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
-            headers: Default::default(),
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: false,
-            available_models: Vec::new(),
-        });
+        let mut profile = self
+            .settings_inputs
+            .provider_preset_draft
+            .clone()
+            .or_else(|| self.stored_profile())
+            .unwrap_or_else(|| ProviderProfile {
+                id: "default".to_string(),
+                name: "Default".to_string(),
+                kind: quench_core::ProviderKind::OpenAi,
+                api_base: quench_core::DEFAULT_API_BASE.to_string(),
+                model: quench_core::DEFAULT_MODEL.to_string(),
+                api_key: String::new(),
+                max_steps: quench_core::DEFAULT_MAX_STEPS,
+                context_window_tokens: quench_core::DEFAULT_CONTEXT_WINDOW_TOKENS,
+                auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
+                headers: Default::default(),
+                supports_vision: true,
+                supports_tools: true,
+                supports_reasoning: false,
+                available_models: Vec::new(),
+            });
         let mut editor = self.workbench.settings.editor_command.clone();
         self.settings_inputs.apply(&mut profile, &mut editor, cx);
+        profile
+            .model
+            .clone_from(&self.settings_inputs.provider_editor_default_model);
+        if let Some(kind) = self.settings_inputs.provider_kind_draft {
+            profile.kind = kind;
+        }
+        profile
+            .available_models
+            .clone_from(&self.settings_inputs.provider_model_draft);
+        if !profile.model.is_empty() && !profile.available_models.contains(&profile.model) {
+            profile.available_models.insert(0, profile.model.clone());
+        }
         (profile, editor)
     }
 
@@ -5151,6 +5843,37 @@ impl QuenchApp {
         activate: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.provider_save_pending.is_some() {
+            return;
+        }
+        if profile.name.is_empty()
+            || profile.model.is_empty()
+            || profile.model.chars().any(char::is_whitespace)
+        {
+            self.provider_editor_error(
+                "Enter a service name and a valid default model ID.",
+                "请输入服务名称和有效的默认模型 ID。",
+                "請輸入服務名稱與有效的預設模型 ID。",
+                cx,
+            );
+            return;
+        }
+        let authority = profile
+            .api_base
+            .strip_prefix("https://")
+            .or_else(|| profile.api_base.strip_prefix("http://"))
+            .and_then(|url| url.split(['/', '?', '#']).next());
+        if authority.is_none_or(|host| host.is_empty() || host.contains('@'))
+            || profile.api_base.chars().any(char::is_whitespace)
+        {
+            self.provider_editor_error(
+                "Enter an HTTP or HTTPS base URL without embedded credentials.",
+                "请输入不含账号密码的 HTTP 或 HTTPS API 地址。",
+                "請輸入不含帳號密碼的 HTTP 或 HTTPS API 位址。",
+                cx,
+            );
+            return;
+        }
         let mut settings = self.workbench.settings.clone();
         self.settings_error = None;
         match settings
@@ -5161,12 +5884,73 @@ impl QuenchApp {
             Some(index) => settings.profiles[index] = profile.clone(),
             None => settings.profiles.push(profile.clone()),
         }
+        let mut metadata = self.settings_inputs.provider_enrolled_metadata.clone();
+        if let Some(detail) = self
+            .settings_inputs
+            .provider_discovered_metadata
+            .get(&profile.model)
+        {
+            metadata.insert(profile.model.clone(), detail.clone());
+        }
+        metadata.retain(|id, _| profile.available_models.contains(id));
+        if metadata.is_empty() {
+            settings.provider_model_metadata.remove(&profile.id);
+        } else {
+            settings
+                .provider_model_metadata
+                .insert(profile.id.clone(), metadata);
+        }
+        let mut overrides = self.settings_inputs.provider_model_overrides.clone();
+        for (id, fields) in &self.settings_inputs.provider_model_fields {
+            if !profile.available_models.contains(id) {
+                continue;
+            }
+            if fields
+                .read_into(overrides.entry(id.clone()).or_default(), cx)
+                .is_err()
+            {
+                let message = crate::views::settings::model_copy(
+                    self.workbench.locale,
+                    "Use an alias up to 100 characters, a context window of at least 1024, and a positive output limit that does not exceed the context window. Leave a limit empty for Auto.",
+                    "别名最多 100 个字符；上下文至少为 1024，最大输出须为正整数且不超过上下文。留空则自动。",
+                    "別名最多 100 個字元；上下文至少為 1024，最大輸出須為正整數且不超過上下文。留空則自動。",
+                );
+                self.settings_error = Some((SettingsTab::Providers, format!("{id}: {message}")));
+                self.settings_inputs.provider_expanded_model = Some(id.clone());
+                cx.notify();
+                return;
+            }
+        }
+        for model in &profile.available_models {
+            let published = self.settings_inputs.automatic_model_facts(model, true).0;
+            if let Some(level) = self
+                .settings_inputs
+                .new_model_default_thinking(model, published.as_ref())
+            {
+                overrides
+                    .entry(model.clone())
+                    .or_default()
+                    .default_thinking_level
+                    .get_or_insert(level);
+            }
+        }
+        overrides.retain(|id, value| {
+            profile.available_models.contains(id) && *value != Default::default()
+        });
+        if overrides.is_empty() {
+            settings.provider_model_overrides.remove(&profile.id);
+        } else {
+            settings
+                .provider_model_overrides
+                .insert(profile.id.clone(), overrides);
+        }
         if activate || settings.active_profile_id.is_none() {
             settings.active_profile_id = Some(profile.id.clone());
         }
         self.settings_inputs
             .apply_provider_studio(&mut settings, &profile.id, cx);
-        self.workbench.editing_profile_id = Some(profile.id);
+        self.workbench.editing_profile_id = Some(profile.id.clone());
+        self.provider_save_pending = Some(profile);
         self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
         cx.notify();
     }
@@ -5187,7 +5971,9 @@ impl QuenchApp {
                 }
             }
             _ => {
-                self.persist_profile(profile, false, cx);
+                let activate = self.workbench.settings_onboarding
+                    && self.workbench.settings_tab == SettingsTab::Providers;
+                self.persist_profile(profile, activate, cx);
                 return;
             }
         }
@@ -5200,16 +5986,22 @@ impl QuenchApp {
         self.persist_profile(profile, true, cx);
     }
 
-    /// Appends a preset provider profile with a fresh id and switches the panel to it.
+    /// Opens a new provider draft; choosing a template does not save or activate it.
     fn add_settings_template(
         &mut self,
         mut profile: ProviderProfile,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut settings = self.workbench.settings.clone();
+        let settings = self.workbench.settings.clone();
+        let existing_draft_id = (self.workbench.provider_editor_open
+            && self.catalog_editor == Some(SettingsTab::Providers))
+        .then(|| self.workbench.editing_profile_id.clone())
+        .flatten();
         let base_id = profile.id.clone();
-        if settings.profiles.iter().any(|known| known.id == base_id) {
+        if let Some(id) = existing_draft_id {
+            profile.id = id;
+        } else if settings.profiles.iter().any(|known| known.id == base_id) {
             let mut suffix = 2usize;
             while settings
                 .profiles
@@ -5222,19 +6014,24 @@ impl QuenchApp {
             profile.name = format!("{} ({suffix})", profile.name);
         }
         let id = profile.id.clone();
-        if settings.active_profile_id.is_none() {
-            settings.active_profile_id = Some(id.clone());
-        }
-        settings.profiles.push(profile);
-        if self.catalog_editor == Some(SettingsTab::Providers) {
-            self.catalog_editor = None;
-        }
+        self.clear_provider_setup_draft();
+        self.catalog_editor = None;
+        self.settings_error = None;
         self.workbench.provider_editor_open = true;
-        self.workbench.editing_profile_id = Some(id);
-        self.workbench.connection_test = crate::state::ConnectionTestState::Idle;
-        self.workbench.settings = settings.clone();
-        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
-        self.load_settings_fields(window, cx);
+        self.workbench.editing_profile_id = Some(id.clone());
+        self.set_provider_kind(profile.kind, cx);
+        self.seed_provider_model_draft(&profile, window, cx);
+        self.settings_inputs
+            .load(&profile, settings.editor_command.as_deref(), window, cx);
+        // A newly selected service starts with its own connection material, even
+        // when replacing an existing service by stable ID.
+        self.settings_inputs
+            .load_studio(&settings, None, window, cx);
+        self.settings_inputs.provider_preset_draft = Some(profile);
+        self.settings_inputs
+            .name
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
     }
 
     /// Removes the profile on screen; the last remaining profile is kept.
@@ -5247,6 +6044,8 @@ impl QuenchApp {
             return;
         }
         settings.profiles.retain(|known| known.id != id);
+        settings.provider_model_metadata.remove(&id);
+        settings.provider_model_overrides.remove(&id);
         if settings.active_profile_id.as_deref() == Some(id.as_str()) {
             settings.active_profile_id = settings.profiles.first().map(|known| known.id.clone());
         }
@@ -5261,7 +6060,17 @@ impl QuenchApp {
 
     /// Probes the profile on screen; the key itself stays on the background thread.
     fn test_connection(&mut self, cx: &mut Context<Self>) {
-        let (profile, _) = self.composed_profile(cx);
+        if matches!(
+            self.workbench.connection_test,
+            crate::state::ConnectionTestState::Testing
+        ) {
+            return;
+        }
+        let (mut profile, _) = self.composed_profile(cx);
+        self.provider_setup_test_serial = self.provider_setup_test_serial.wrapping_add(1);
+        let request = format!("quench-setup-test:{}", self.provider_setup_test_serial);
+        self.provider_setup_test = Some((request.clone(), profile.clone()));
+        profile.id = request;
         self.workbench.connection_test = crate::state::ConnectionTestState::Testing;
         self.dispatch(BridgeCommand::TestConnection { profile }, cx);
         cx.notify();
@@ -5419,55 +6228,21 @@ impl QuenchApp {
 
         let hover_weak = weak.clone();
         SidebarActions {
-            view: Rc::new({
+            toggle_archived: Rc::new({
                 let weak = weak.clone();
-                move |action, cx| {
+                move |cx| {
                     let _ = weak.update(cx, |app, cx| {
-                        use crate::views::sidebar::SidebarViewAction::*;
-                        match action {
-                            LoadMore => {
-                                app.workbench.sidebar_global_pages =
-                                    app.workbench.sidebar_global_pages.saturating_add(1)
-                            }
-                            ToggleRecent => {
-                                app.workbench.sidebar_recents_folded =
-                                    !app.workbench.sidebar_recents_folded
-                            }
-                            ToggleSort => {
-                                app.workbench.sidebar_sort_menu = !app.workbench.sidebar_sort_menu
-                            }
-                            Sort(order) => {
-                                app.workbench.settings.sidebar_sort = Some(order.as_str().into());
-                                app.persist_layout(cx);
-                                app.workbench.sidebar_sort_menu = false;
-                            }
-                            ShowArchived => {
-                                app.workbench.settings.sidebar_show_archived = Some(
-                                    !app.workbench
-                                        .settings
-                                        .sidebar_show_archived
-                                        .unwrap_or(false),
-                                );
-                                app.persist_layout(cx);
-                                app.workbench.sidebar_sort_menu = false;
-                            }
-                        }
+                        app.workbench.settings.sidebar_show_archived = Some(
+                            !app.workbench
+                                .settings
+                                .sidebar_show_archived
+                                .unwrap_or(false),
+                        );
                         app.workbench.close_session_menu();
+                        app.persist_layout(cx);
                         cx.notify();
                     });
                 }
-            }),
-            scheduled: plain(weak.clone(), |app, window, cx| {
-                app.workbench.close_all_composer_popovers();
-                app.workbench.close_session_menu();
-                app.workbench.close_context_inspector();
-                if app.workbench.drawer_open {
-                    app.toggle_drawer(cx);
-                }
-                app.workbench.scheduled_page_open = true;
-                app.focus_handle.focus(window, cx);
-                app.dispatch(BridgeCommand::LoadScheduledTasks, cx);
-                cx.notify();
             }),
             projects: plain(weak.clone(), |_app, window, cx| {
                 let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -5524,6 +6299,17 @@ impl QuenchApp {
                     });
                 }
             }),
+            dismiss_project_menu: Rc::new({
+                let weak = weak.clone();
+                move |path, _, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.workbench.sidebar_project_menu.as_ref() == Some(&path) {
+                            app.workbench.sidebar_project_menu = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            }),
             project_flags: Rc::new({
                 let weak = weak.clone();
                 move |id, archived, pinned, cx| {
@@ -5569,19 +6355,13 @@ impl QuenchApp {
             }),
             project: std::rc::Rc::new({
                 let weak = weak.clone();
-                move |target, source, cx| {
+                move |target, cx| {
                     let _ = weak.update(cx, |app, cx| {
-                        if let Some(source) = source {
-                            if !app.workbench.reorder_project(&source, &target) {
-                                return;
-                            }
+                        let folded = &mut app.workbench.settings.collapsed_projects;
+                        if let Some(i) = folded.iter().position(|p| p == &target) {
+                            folded.remove(i);
                         } else {
-                            let folded = &mut app.workbench.settings.collapsed_projects;
-                            if let Some(i) = folded.iter().position(|p| p == &target) {
-                                folded.remove(i);
-                            } else {
-                                folded.push(target);
-                            }
+                            folded.push(target);
                         }
                         app.workbench.close_session_menu();
                         app.persist_layout(cx);
@@ -5589,18 +6369,10 @@ impl QuenchApp {
                     });
                 }
             }),
-            create_normal: plain(weak.clone(), |app, _window, cx| {
-                let workspace = app.workbench.active_base_workspace_path();
-                app.create_session(workspace, false, cx);
-            }),
-            create_worktree: plain(weak.clone(), |app, _window, cx| {
-                // Isolate the session the user is actually looking at, not the launch directory:
-                // `primary_workspace` stays at the process start dir until a workspace is picked.
-                let workspace = app.workbench.active_workspace_path();
-                app.create_session(workspace, true, cx);
-            }),
-            select: with(weak.clone(), |app, id, _window, cx| {
-                app.select_session(id, cx);
+            select: with(weak.clone(), |app, id, window, cx| {
+                if !app.dismiss_composer_permission(window, cx) {
+                    app.select_session(id, cx);
+                }
             }),
             hover: std::rc::Rc::new(move |id, entered, _window, cx| {
                 let _ = hover_weak.update(cx, |app, cx| {
@@ -5629,11 +6401,6 @@ impl QuenchApp {
                         cx.notify();
                     });
                 }
-            }),
-            toggle_pin: with(weak.clone(), |app, id, _window, cx| {
-                app.workbench.close_session_menu();
-                app.workbench.toggle_pin_session(&id);
-                cx.notify();
             }),
             start_rename: with(weak.clone(), |app, id, window, cx| {
                 app.workbench.close_session_menu();
@@ -5682,9 +6449,6 @@ impl QuenchApp {
             open_settings: plain(weak.clone(), |app, window, cx| {
                 app.toggle_settings(window, cx)
             }),
-            open_plugins: plain(weak, |app, window, cx| {
-                app.open_settings_at(SettingsTab::Plugins, window, cx)
-            }),
         }
     }
 
@@ -5726,7 +6490,6 @@ impl QuenchApp {
             Preference::SidebarSessionTimestamps => {
                 settings.sidebar_session_timestamps = Some(value)
             }
-            Preference::SidebarRunningBadge => settings.sidebar_running_badge = Some(value),
             Preference::SidebarModule(module) => {
                 if module
                     .parent()
@@ -5735,15 +6498,8 @@ impl QuenchApp {
                     return;
                 }
                 settings.set_sidebar_module(module, value);
-                if !value {
-                    use quench_core::settings::SidebarModule;
-                    match module {
-                        SidebarModule::Recent | SidebarModule::RecentSort => {
-                            self.workbench.sidebar_sort_menu = false
-                        }
-                        SidebarModule::Projects => self.workbench.sidebar_project_menu = None,
-                        _ => {}
-                    }
+                if !value && module == quench_core::settings::SidebarModule::Projects {
+                    self.workbench.sidebar_project_menu = None;
                 }
             }
             Preference::SidebarImport => settings.sidebar_import = Some(value),
@@ -5767,7 +6523,6 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| {
                         app.workbench.settings.sidebar_recent_page_size = Some(count);
                         app.workbench.sidebar_recent_pages.clear();
-                        app.workbench.sidebar_global_pages = 1;
                         app.dispatch(
                             BridgeCommand::SaveSettings {
                                 settings: app.workbench.settings.clone(),
@@ -5931,6 +6686,14 @@ impl QuenchApp {
                 }
                 app.catalog_editor = (!closing).then_some(tab);
                 match tab {
+                    SettingsTab::Providers if !closing => {
+                        app.settings_inputs
+                            .provider_preset_search
+                            .update(cx, |input, cx| {
+                                input.set_value("", window, cx);
+                                input.focus(window, cx);
+                            });
+                    }
                     SettingsTab::Skills => app.reset_skill_form(window, cx),
                     SettingsTab::Subagents => {
                         app.editing_subagent = None;
@@ -6033,8 +6796,96 @@ impl QuenchApp {
             test: Some(callback(weak.clone(), |app, _window, cx| {
                 app.test_connection(cx);
             })),
+            toggle_default_provider_model: Some(callback(weak.clone(), |app, _window, cx| {
+                app.settings_inputs.provider_default_picker_open =
+                    !app.settings_inputs.provider_default_picker_open;
+                cx.notify();
+            })),
+            set_default_provider_model: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |provider_id, model, _window, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let mut settings = app.workbench.settings.clone();
+                        if !set_saved_default_model(&mut settings, &provider_id, &model) {
+                            return;
+                        }
+                        app.settings_inputs.provider_default_picker_open = false;
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            choose_provider_default_model: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |model, window, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.choose_provider_default_model(model, window, cx)
+                    });
+                }
+            })),
+            add_provider_manual_model: Some(callback(weak.clone(), |app, window, cx| {
+                app.add_provider_manual_model(window, cx)
+            })),
+            cancel_provider_editor: Some(callback(weak.clone(), |app, window, cx| {
+                app.cancel_provider_editor(window, cx)
+            })),
             fetch_models: Some(callback(weak.clone(), |app, _window, cx| {
                 app.fetch_provider_models(cx);
+            })),
+            toggle_provider_connection: Some(callback(weak.clone(), |app, _window, cx| {
+                app.settings_inputs.provider_connection_open =
+                    !app.settings_inputs.provider_connection_open;
+                cx.notify();
+            })),
+            toggle_provider_manual_entry: Some(callback(weak.clone(), |app, window, cx| {
+                app.settings_inputs.provider_manual_entry_open =
+                    !app.settings_inputs.provider_manual_entry_open;
+                if app.settings_inputs.provider_manual_entry_open {
+                    let input = app.settings_inputs.provider_manual_model.clone();
+                    cx.on_next_frame(window, move |app, window, cx| {
+                        if app.workbench.settings_open
+                            && app.workbench.settings_tab == SettingsTab::Providers
+                            && app.settings_inputs.provider_manual_entry_open
+                        {
+                            input.update(cx, |state, cx| state.focus(window, cx));
+                        }
+                    });
+                }
+                cx.notify();
+            })),
+            toggle_discovered_model: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |model_id: String, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.toggle_discovered_model(model_id, window, cx)
+                    });
+                }
+            })),
+            select_visible_provider_models: Some(callback(weak.clone(), |app, window, cx| {
+                app.select_visible_provider_models(window, cx);
+            })),
+            change_provider_service: Some(callback(weak.clone(), |app, window, cx| {
+                app.catalog_editor = Some(SettingsTab::Providers);
+                app.settings_focus.advanced = false;
+                app.settings_inputs
+                    .provider_preset_search
+                    .update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.focus(window, cx);
+                    });
+                cx.notify();
+            })),
+            toggle_model_advanced: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id, window, cx| {
+                    let _ = weak.update(cx, |app, cx| app.toggle_model_advanced(id, window, cx));
+                }
+            })),
+            change_model_advanced: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |id, change, _window, cx| {
+                    let _ = weak.update(cx, |app, cx| app.change_model_advanced(id, change, cx));
+                }
             })),
             pick_fetched_model: Some(std::rc::Rc::new({
                 let weak = weak.clone();
@@ -6264,12 +7115,6 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| app.toggle_credential_vault(enabled, cx));
                 }
             })),
-            sync_push: Some(callback(weak.clone(), |app, _window, cx| {
-                app.trigger_sync_push(cx);
-            })),
-            sync_pull: Some(callback(weak.clone(), |app, _window, cx| {
-                app.trigger_sync_pull(cx);
-            })),
             add_scheduled_task: Some(callback(weak.clone(), |app, window, cx| {
                 app.add_scheduled_task(window, cx);
             })),
@@ -6309,38 +7154,6 @@ impl QuenchApp {
             copy_webui_url: Some(std::rc::Rc::new({
                 move |url: String, _window: &mut Window, cx: &mut App| {
                     cx.write_to_clipboard(ClipboardItem::new_string(url));
-                }
-            })),
-            add_remote_host: Some(callback(weak.clone(), |app, window, cx| {
-                app.add_remote_host(window, cx);
-            })),
-            probe_remote_host: Some(std::rc::Rc::new({
-                let weak = weak.clone();
-                move |id: String, _window: &mut Window, cx: &mut App| {
-                    let _ = weak.update(cx, |app, cx| {
-                        if let Some(host) = app
-                            .workbench
-                            .settings
-                            .remote_hosts
-                            .iter()
-                            .find(|h| h.id == id)
-                            .cloned()
-                        {
-                            app.dispatch(BridgeCommand::ProbeRemoteHost { host }, cx);
-                        }
-                    });
-                }
-            })),
-            delete_remote_host: Some(std::rc::Rc::new({
-                let weak = weak.clone();
-                move |id: String, _window: &mut Window, cx: &mut App| {
-                    let _ = weak.update(cx, |app, cx| {
-                        let mut settings = app.workbench.settings.clone();
-                        settings.remote_hosts.retain(|h| h.id != id);
-                        app.workbench.settings = settings.clone();
-                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
-                        cx.notify();
-                    });
                 }
             })),
             toggle_notifications: Some(std::rc::Rc::new({
@@ -6432,10 +7245,6 @@ impl QuenchApp {
                         app.unbind_shortcut(id, cx);
                     });
                 }
-            })),
-            toggle_provider_editor: Some(callback(weak.clone(), |app, _window, cx| {
-                app.workbench.toggle_provider_editor();
-                cx.notify();
             })),
             activate_profile_id: Some(std::rc::Rc::new({
                 let weak = weak.clone();
@@ -6888,14 +7697,7 @@ impl QuenchApp {
                                 };
                                 app.workbench.primary_workspace = path.clone();
                                 app.dismiss_settings(window, cx);
-                                app.dispatch(
-                                    BridgeCommand::CreateSession {
-                                        workspace: path,
-                                        title: None,
-                                        use_worktree: false,
-                                    },
-                                    cx,
-                                );
+                                app.create_session(path, false, cx);
                             });
                         })
                         .detach();
@@ -7093,38 +7895,6 @@ impl QuenchApp {
                         cx,
                     );
                 }
-            })),
-            s3_sync_push: Some(callback(weak.clone(), |app, _window, cx| {
-                let passphrase = app
-                    .settings_inputs
-                    .sync_passphrase
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string();
-                let mut settings = app.workbench.settings.clone();
-                settings.s3_sync = app.settings_inputs.read_s3_config(&settings.s3_sync, cx);
-                app.workbench.settings = settings.clone();
-                app.dispatch(
-                    BridgeCommand::S3SyncPush {
-                        settings,
-                        passphrase,
-                    },
-                    cx,
-                );
-            })),
-            s3_sync_pull: Some(callback(weak.clone(), |app, _window, cx| {
-                let passphrase = app
-                    .settings_inputs
-                    .sync_passphrase
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string();
-                let config = app
-                    .settings_inputs
-                    .read_s3_config(&app.workbench.settings.s3_sync, cx);
-                app.dispatch(BridgeCommand::S3SyncPull { config, passphrase }, cx);
             })),
             choose_relocate_dir: Some(callback(weak.clone(), |_app, window, cx| {
                 let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -7685,12 +8455,10 @@ impl QuenchApp {
                     mcp_editor_http: self.mcp_editor_http,
                     mcp_editor_saving: self.mcp_editor_pending.is_some(),
                     mcp_test_status: &self.workbench.mcp_test_status,
-                    sync_feedback: self.workbench.sync_feedback.as_ref(),
                     scheduled_tasks: &self.workbench.scheduled_tasks,
                     scheduled_runs: &self.workbench.scheduled_runs,
                     webui_status: self.workbench.webui_status.as_ref(),
                     webui_error: self.workbench.webui_error.as_deref(),
-                    remote_probes: &self.workbench.remote_probes,
                     latest_release: self.workbench.latest_release.as_ref(),
                     update_check_error: self.workbench.update_check_error.as_deref(),
                     checking_updates: self.workbench.checking_updates,
@@ -7713,7 +8481,6 @@ impl QuenchApp {
                     discovered_external_sessions: &self.workbench.discovered_external_sessions,
                     external_scan_done: self.workbench.external_scan_done,
                     export_feedback: self.workbench.export_feedback.as_ref(),
-                    s3_feedback: self.workbench.s3_feedback.as_ref(),
                     relocate_feedback: self.workbench.relocate_feedback.as_ref(),
                     relocate_destination: self.relocate_destination.as_deref(),
                     update_download_feedback: self.workbench.update_download_feedback.as_ref(),
@@ -7761,16 +8528,17 @@ impl QuenchApp {
                 feedback: self.workbench.worktree_merge_feedback.clone(),
             })
         });
-        let touched = self
-            .workbench
-            .active_state()
-            .map(|state| session_touched_files(&state.items))
-            .unwrap_or_default();
-        let review_turn_files = self
-            .workbench
-            .active_state()
-            .map(|state| crate::state::turn_modified_files_by_turn(&state.items))
-            .unwrap_or_default();
+        let items = self.workbench.active_state().map(|state| &state.items);
+        let touched = match self.workbench.drawer_tab {
+            WorkDrawerTab::Files => items.map(|items| items.touched_files()).unwrap_or_default(),
+            _ => &[],
+        };
+        let review_turn_files = match self.workbench.drawer_tab {
+            WorkDrawerTab::Review => items
+                .map(|items| items.review_turn_files())
+                .unwrap_or_default(),
+            _ => &[],
+        };
         let workers: Vec<quench_core::SessionMeta> = self
             .workbench
             .sessions
@@ -7796,9 +8564,9 @@ impl QuenchApp {
                 self.workbench.review_selected_file.as_deref(),
                 self.workbench.review_file_diff.as_deref(),
                 self.workbench.review_file_error.as_deref(),
-                &review_turn_files,
+                review_turn_files,
                 self.workbench.review_turn_filter,
-                &touched,
+                touched,
                 &self.workbench.workspace_tree_files,
                 &self.workbench.collapsed_tree_dirs,
                 &workers,
@@ -8038,14 +8806,6 @@ impl QuenchApp {
     }
 }
 
-/// Whether the bridge receiver still has a live sender.
-enum DrainOutcome {
-    /// More events may arrive.
-    Open,
-    /// The sender is gone; the pump must stop.
-    Closed,
-}
-
 impl Render for QuenchApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.show_pending_prompts(window, cx);
@@ -8084,6 +8844,14 @@ impl Render for QuenchApp {
                 }
             }
         }
+        if std::mem::take(&mut self.pending_provider_setup_saved_focus)
+            && self.workbench.settings_open
+            && self.workbench.settings_tab == SettingsTab::Providers
+        {
+            self.settings_inputs
+                .settings_search
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
         let width = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
         let target_layout = crate::motion::Layout::fit(
@@ -8113,7 +8881,11 @@ impl Render for QuenchApp {
         let layout = frame.with_sampled_widths(left, right);
         self.layout = layout;
         let (left, right) = (layout.left, layout.right);
-        if self.left_dock.moving() || self.right_dock.moving() {
+        let dock_moving = self.left_dock.moving() || self.right_dock.moving();
+        if let Some(trace) = self.motion_trace.as_mut() {
+            trace.observe(dock_moving, now);
+        }
+        if dock_moving {
             window.request_animation_frame();
         }
         self.sync_browser_panel(window, cx);
@@ -8188,14 +8960,6 @@ impl Render for QuenchApp {
         let weak = cx.weak_entity();
 
         let active_state = self.workbench.active_state();
-        let workspace_full_path = active_state
-            .map(|state| state.workspace.display().to_string())
-            .or_else(|| {
-                self.workbench
-                    .active_meta()
-                    .map(|meta| meta.workspace.display().to_string())
-            })
-            .unwrap_or_else(|| self.workbench.primary_workspace.display().to_string());
         let workspace_name = self.workbench.active_workspace_name();
         let session_title = self.workbench.active_session_title();
         let model = active_state
@@ -8215,9 +8979,28 @@ impl Render for QuenchApp {
         let items = active_state
             .map(|state| state.items.clone())
             .unwrap_or_default();
-        let pending = active_state.and_then(|state| state.pending_approval.clone());
+        let pending = active_state.and_then(|state| state.pending_approval.as_ref());
+        let approval_frame = self.approval_motion.update(
+            if self.workbench.scheduled_page_open {
+                None
+            } else {
+                self.workbench.active_session_id.as_ref()
+            },
+            pending,
+            now,
+            instant,
+        );
+        let approval_moving = approval_frame.as_ref().is_some_and(|frame| frame.moving);
+        if let Some(trace) = self.approval_trace.as_mut() {
+            trace.observe(approval_moving, now);
+        }
+        if !dock_moving && approval_moving {
+            window.request_animation_frame();
+        }
         let sidebar_visible = left > 0.;
-        let is_empty_welcome = items.is_empty() && pending.is_none();
+        let session_preview_pending = self.session_preview_pending();
+        let is_empty_welcome =
+            !session_preview_pending && items.is_empty() && approval_frame.is_none();
 
         let locale = self.workbench.locale;
         let retry_text = active_state
@@ -8346,11 +9129,11 @@ impl Render for QuenchApp {
                     image_bytes: self.pending_image_bytes(),
                     image_preview_url: self.pending_images.first().map(String::as_str),
                     busy,
+                    session_preview_pending,
                     focused: composer_focused,
+                    needs_model_setup: self.workbench.settings_onboarding,
                     viewport_height: height,
                     viewport_width: width,
-                    workspace_name: &workspace_name,
-                    workspace_full_path: &workspace_full_path,
                     model_name: self
                         .workbench
                         .settings
@@ -8393,7 +9176,8 @@ impl Render for QuenchApp {
                     show_context_pill,
                     context_ratio,
                     retrying: retry_text,
-                    completion_dismissed: self.workbench.completion_dismissed,
+                    completion_dismissed: self.workbench.completion_dismissed
+                        || session_preview_pending,
                     compact_toolbar: layout.column() < COMPOSER_COMPACT_WIDTH,
                     voice_enabled: self.workbench.settings.voice.microphone_enabled,
                     voice_recording: self.workbench.voice_recording,
@@ -8413,10 +9197,28 @@ impl Render for QuenchApp {
                 actions,
                 &tokens,
                 self.left_dock.content_width(),
+                window,
+                cx,
             )
         });
 
         let settings_panel = self.render_settings(width, height, weak.clone(), &tokens);
+        let settings_backdrop_opacity = gpui_kit::base::motion::transition(
+            ("settings-backdrop", "dismiss"),
+            if self.workbench.settings_open { 1. } else { 0. },
+            gpui_kit::base::motion::Transition::new(Duration::from_millis(crate::motion::FAST_MS)),
+            window,
+            cx,
+        );
+        let settings_exit_shade = (!self.workbench.settings_open && settings_backdrop_opacity > 0.)
+            .then(|| {
+                // Exit paint only: the settings inputs and their key handlers
+                // are discarded immediately; the returned view never has a hitbox.
+                gpui_kit::canvas(|_, _, _| {}, |_, _, _, _| {})
+                    .absolute()
+                    .inset_0()
+                    .bg(tokens.scrim.opacity(settings_backdrop_opacity))
+            });
         let shortcuts_overlay = self.render_shortcuts_overlay(weak.clone(), &tokens);
         let search_modal = self.render_search_modal(
             weak.clone(),
@@ -8465,7 +9267,7 @@ impl Render for QuenchApp {
             .into_any_element()
         });
 
-        let main_area = if self.workbench.scheduled_page_open {
+        let scheduled = self.workbench.scheduled_page_open.then(|| {
             let toggle_form = callback(weak.clone(), |app, _, cx| {
                 app.scheduled_create_open = !app.scheduled_create_open;
                 cx.notify();
@@ -8489,40 +9291,127 @@ impl Render for QuenchApp {
                     &tokens,
                 ))
                 .into_any_element()
-        } else if is_empty_welcome {
-            let mut chips = div()
+        });
+        // Keep the viewport and composer siblings: the content can change without
+        // remounting or moving the bottom dock.
+        let conversation = if scheduled.is_some() {
+            div().into_any_element()
+        } else if session_preview_pending {
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
                 .flex()
-                .flex_row()
-                .flex_wrap()
                 .items_center()
                 .justify_center()
-                .gap(px(8.0))
-                .w_full()
-                .max_w(px(WELCOME_MAX_WIDTH));
-            for (idx, suggestion) in welcome_suggestions_for_locale(locale).iter().enumerate() {
-                let fill_h = weak.clone();
-                let hover_bg = tokens.tile_hover;
-                let prompt = *suggestion;
-                chips = chips.child(
+                .children(self.loading.then(|| {
                     div()
-                        .id(SharedString::from(format!("welcome-chip-{idx}")))
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(PILL_RADIUS))
+                        .id("session-loading-indicator")
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .rounded(px(12.))
+                        .bg(tokens.surface)
+                        .border_1()
+                        .border_color(tokens.border_subtle)
+                        .px(px(14.))
+                        .py(px(10.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(Icons::clock(15., tokens.accent))
+                                .with_animation(
+                                    "cold-preview-clock",
+                                    crate::motion::generation_wait_cycle(),
+                                    |icon, phase| {
+                                        icon.opacity(crate::motion::generation_dot_opacity(
+                                            phase, 0,
+                                        ))
+                                    },
+                                ),
+                        )
+                        .child(
+                            Label::new(t(locale, TextKey::LoadingConversation))
+                                .id("session-loading-label")
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary),
+                        )
+                        .with_animation(
+                            crate::motion::scoped_id(
+                                "session-preview-indicator",
+                                self.session_preview_serial,
+                            ),
+                            crate::motion::enter(crate::motion::FAST_MS),
+                            |el, p| el.opacity(p),
+                        )
+                }))
+                .into_any_element()
+        } else if is_empty_welcome {
+            let wide_starters = layout.column().min(tokens.reading_width) >= 656.;
+            let allow_starters = height >= if wide_starters { 480. } else { 570. };
+            let needs_model_setup = self.workbench.settings_onboarding;
+            let configure = weak.clone();
+            let can_insert = draft_text.trim().is_empty();
+            let content_padding = crate::theme::CONTENT_PX;
+            let mut starters = div()
+                .id("welcome-starters")
+                .w_full()
+                .flex()
+                .when(wide_starters, |el| el.flex_row())
+                .when(!wide_starters, |el| el.flex_col())
+                .gap(px(7.0));
+            for (idx, prompt) in welcome_suggestions_for_locale(locale)
+                .into_iter()
+                .enumerate()
+            {
+                let fill_h = weak.clone();
+                let mark = match idx {
+                    0 => Icons::folder(16., tokens.accent),
+                    1 => Icons::check(16., tokens.accent),
+                    _ => Icons::branch(16., tokens.accent),
+                };
+                starters = starters.child(
+                    Button::new(("welcome-starter", idx))
+                        .ghost()
+                        .tab_stop(true)
+                        .accessibility_label(prompt)
+                        .tooltip(if can_insert {
+                            t(locale, TextKey::WelcomeInsertDraft)
+                        } else {
+                            t(locale, TextKey::WelcomeDraftInProgress)
+                        })
+                        .disabled(!can_insert)
+                        .min_w(px(0.))
+                        .flex_1()
+                        .min_h(px(38.))
+                        .px(px(11.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(tokens.border_subtle)
                         .bg(tokens.tile)
-                        .hover(move |s| s.bg(hover_bg))
-                        .cursor_pointer()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .w_full()
+                                .gap(px(8.))
+                                .child(div().flex_none().child(mark))
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                        .text_color(tokens.text_secondary)
+                                        .child(prompt),
+                                ),
+                        )
                         .on_click(move |_, window, cx| {
                             let _ = fill_h.update(cx, |app, cx| {
                                 app.fill_suggestion(prompt, window, cx);
                             });
-                        })
-                        .child(
-                            Label::new(prompt)
-                                .id(SharedString::from(format!("welcome-chip-label-{idx}")))
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(tokens.text_secondary),
-                        ),
+                        }),
                 );
             }
 
@@ -8534,7 +9423,6 @@ impl Render for QuenchApp {
                 .flex_col()
                 .child(
                     div()
-                        .relative()
                         .flex_1()
                         .min_h(px(0.0))
                         .w_full()
@@ -8542,39 +9430,124 @@ impl Render for QuenchApp {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .justify_center()
-                        .px(px(crate::theme::CONTENT_PX))
+                        .justify_end()
+                        .px(px(content_padding))
+                        .pb(px(if height >= 570. { 20. } else { 12. }))
                         .child(
                             div()
-                                .relative()
+                                .id("welcome-workspace")
+                                .w_full()
+                                .max_w(px(WELCOME_MAX_WIDTH.min(tokens.reading_width)))
                                 .flex()
                                 .flex_col()
-                                .items_center()
-                                .gap(px(14.0))
-                                .w_full()
-                                .child(Icons::sparkles(62.0, tokens.text_primary))
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(11.))
+                                        .min_w(px(0.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(32.))
+                                                .rounded(px(9.))
+                                                .bg(tokens.accent_tint)
+                                                .text_size(tokens.ui_text(19.))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(tokens.accent)
+                                                .child("Q"),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                                .text_color(tokens.text_secondary)
+                                                .child(workspace_name.clone()),
+                                        ),
+                                )
                                 .child(
                                     Label::new(t(locale, TextKey::WelcomeTitle))
-                                        .text_size(tokens.ui_text(TEXT_WELCOME_PX + 4.0))
+                                        .id("welcome-title")
+                                        .text_size(tokens.ui_text(if wide_starters {
+                                            TEXT_WELCOME_PX + 7.
+                                        } else {
+                                            TEXT_WELCOME_PX
+                                        }))
                                         .text_color(tokens.text_primary),
                                 )
-                                .when(height >= 560., |el| {
-                                    el.child(
+                                .when(needs_model_setup, |hero| {
+                                    hero.child(
                                         div()
-                                            .absolute()
-                                            .left_0()
-                                            .right_0()
-                                            .top_full()
-                                            .pt(px(16.0))
                                             .flex()
-                                            .justify_center()
-                                            .child(chips),
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .p(px(9.))
+                                            .rounded(px(10.))
+                                            .bg(tokens.accent_tint)
+                                            .child(
+                                                Button::new("welcome-configure-model")
+                                                    .small()
+                                                    .primary()
+                                                    .tab_stop(true)
+                                                    .label(t(
+                                                        locale,
+                                                        TextKey::WelcomeConfigureModel,
+                                                    ))
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = configure.update(cx, |app, cx| {
+                                                            app.open_settings_at(
+                                                                SettingsTab::Providers,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                            .when(height >= 500., |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                                        .text_color(tokens.text_secondary)
+                                                        .child(t(
+                                                            locale,
+                                                            TextKey::WelcomeConfigureHelp,
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .when(allow_starters && !needs_model_setup, |hero| {
+                                    hero.child(
+                                        div()
+                                            .mt(px(4.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(7.))
+                                            .child(
+                                                div()
+                                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                                    .text_color(tokens.text_muted)
+                                                    .child(t(locale, TextKey::WelcomeStartDraft)),
+                                            )
+                                            .child(starters),
                                     )
                                 }),
                         ),
                 )
-                .children(self.render_task_dock(weak.clone(), &tokens))
-                .child(composer)
+                .with_animation(
+                    crate::motion::scoped_id("welcome-in", self.session_epoch),
+                    crate::motion::enter(crate::motion::FAST_MS),
+                    |el, p| el.opacity(p),
+                )
                 .into_any_element()
         } else {
             let image_h = weak.clone();
@@ -8763,36 +9736,63 @@ impl Render for QuenchApp {
                         app.open_in_editor(&path, line, cx);
                     });
                 },
+                self.session_epoch,
                 &tokens,
                 &gpui_theme,
+                window,
+                cx,
             );
 
-            let approval = pending.as_ref().map(|request| {
+            let approval = approval_frame.as_ref().map(|frame| {
                 let approve_handle = weak.clone();
                 let reject_handle = weak.clone();
                 let cancel_handle = weak.clone();
                 let session_handle = weak.clone();
                 let open_handle = weak.clone();
+                let approve_scope = frame.scope.clone();
+                let reject_scope = frame.scope.clone();
+                let cancel_scope = frame.scope.clone();
+                let session_scope = frame.scope.clone();
+                let open_scope = frame.scope.clone();
                 crate::views::approval::render(
                     self.workbench.locale,
-                    request,
+                    &frame.request,
                     self.reason_input.clone(),
+                    frame,
                     move |window: &mut Window, cx: &mut App| {
-                        let _ = approve_handle.update(cx, |app, cx| app.approve(window, cx));
+                        let _ = approve_handle.update(cx, |app, cx| {
+                            if app.approval_scope_is_current(&approve_scope) {
+                                app.approve(window, cx);
+                            }
+                        });
                     },
                     move |window: &mut Window, cx: &mut App| {
-                        let _ = reject_handle.update(cx, |app, cx| app.reject(window, cx));
+                        let _ = reject_handle.update(cx, |app, cx| {
+                            if app.approval_scope_is_current(&reject_scope) {
+                                app.reject(window, cx);
+                            }
+                        });
                     },
                     move |window: &mut Window, cx: &mut App| {
-                        let _ = session_handle
-                            .update(cx, |app, cx| app.approve_for_session(window, cx));
+                        let _ = session_handle.update(cx, |app, cx| {
+                            if app.approval_scope_is_current(&session_scope) {
+                                app.approve_for_session(window, cx);
+                            }
+                        });
                     },
                     move |_window: &mut Window, cx: &mut App| {
-                        let _ = cancel_handle.update(cx, |app, cx| app.request_cancel(cx));
+                        let _ = cancel_handle.update(cx, |app, cx| {
+                            if app.approval_scope_is_current(&cancel_scope) {
+                                app.request_cancel(cx);
+                            }
+                        });
                     },
                     move |path: String, line: Option<u32>, _window: &mut Window, cx: &mut App| {
-                        let _ =
-                            open_handle.update(cx, |app, cx| app.open_in_editor(&path, line, cx));
+                        let _ = open_handle.update(cx, |app, cx| {
+                            if app.approval_scope_is_current(&open_scope) {
+                                app.open_in_editor(&path, line, cx);
+                            }
+                        });
                     },
                     &tokens,
                     &gpui_theme,
@@ -9081,10 +10081,10 @@ impl Render for QuenchApp {
                                                 let _ = exec_h.update(cx, |app, cx| {
                                                     app.choose_agent_mode(AgentMode::Agent, cx);
                                                     app.submit_or_queue(
-                                                        "Proceed and implement the approved plan above."
-                                                            .to_string(),
-                                                        cx,
-                                                    );
+                                                    "Proceed and implement the approved plan above."
+                                                        .to_string(),
+                                                    cx,
+                                                );
                                                 });
                                             }),
                                     ),
@@ -9092,6 +10092,27 @@ impl Render for QuenchApp {
                     )
             });
 
+            let transcript = div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(timeline)
+                // A paint-only canvas cannot capture pointer/focus. The restored
+                // reading position is visible immediately under the brief veil;
+                // neither the list's geometry nor the composer animates.
+                .child(
+                    gpui_kit::canvas(|_, _, _| {}, |_, _, _, _| {})
+                        .absolute()
+                        .inset_0()
+                        .with_animation(
+                            crate::motion::scoped_id("session-ready-veil", self.session_epoch),
+                            crate::motion::enter(crate::motion::FAST_MS),
+                            move |surface, t| surface.bg(tokens.canvas.opacity(0.28 * (1. - t))),
+                        ),
+                );
             div()
                 .flex_1()
                 .min_h(px(0.0))
@@ -9099,28 +10120,27 @@ impl Render for QuenchApp {
                 .flex()
                 .flex_col()
                 .children(goal_bar)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .w_full()
-                        .child(timeline)
-                        .with_animation(
-                            crate::motion::scoped_id("chat-in", self.session_epoch),
-                            crate::motion::surface_in(),
-                            |el, p| el.opacity(p),
-                        ),
-                )
+                .child(transcript)
                 .children(approval)
                 .children(ask_card)
                 .children(plan_bar)
                 .children(todo_strip)
+                .into_any_element()
+        };
+        let main_area = scheduled.unwrap_or_else(|| {
+            div()
+                .id("conversation-shell")
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(conversation)
                 .children(self.render_task_dock(weak.clone(), &tokens))
                 .child(composer)
                 .into_any_element()
-        };
+        });
 
         let overlay_active = layout.overlay && (sidebar.is_some() || worktree_panel.is_some());
         let overlay_scrim = overlay_active.then(|| {
@@ -9275,6 +10295,27 @@ impl Render for QuenchApp {
             .children(sidebar)
             .children(worktree_panel);
 
+        // Complete the click on a topmost transparent shield, rather than merely
+        // reacting to bubbling mouse-down (which children can stop and which can
+        // leave mouse-up free to trigger the underlying control).
+        let permission_backdrop = self.workbench.permission_menu_open.then(|| {
+            let close = weak.clone();
+            gpui_kit::deferred(
+                div()
+                    .id("composer-permission-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let _ = close.update(cx, |app, cx| {
+                            app.dismiss_composer_permission(window, cx);
+                        });
+                    }),
+            )
+            .with_priority(2)
+        });
         let cancel_h = weak.clone();
         let search_h = weak.clone();
         let sidebar_h = weak.clone();
@@ -9384,23 +10425,12 @@ impl Render for QuenchApp {
             .text_color(tokens.text_primary)
             .child(top_bar)
             .child(body_row)
-            .children(self.loading.then(|| {
-                use gpui_kit::AnimationExt as _;
-                div()
-                    .absolute()
-                    .top(px(crate::theme::TOP_BAR_HEIGHT))
-                    .left(px(left))
-                    .right(px(right))
-                    .h(px(2.))
-                    .bg(tokens.accent)
-                    .with_animation("session-loading", crate::motion::pulse(), |el, p| {
-                        el.opacity(p)
-                    })
-            }))
+            .children(permission_backdrop)
             .children(context_popover)
             .children(plans_panel)
             .children(search_modal)
             .children(shortcuts_overlay)
+            .children(settings_exit_shade)
             .children(settings_panel)
             .children(self.workbench.lightbox_image.as_ref().map(|url| {
                 let close_scrim = weak.clone();
@@ -9518,6 +10548,54 @@ mod tests {
     };
     use crate::bridge::BridgeEvent;
     use quench_core::{SessionId, WorktreeMergeResult, worktree::MergeStrategy};
+
+    #[test]
+    fn provider_models_default_accepts_only_models_saved_under_that_provider() {
+        let mut settings = quench_core::AppSettings {
+            profiles: quench_core::AppSettings::preset_templates(),
+            active_profile_id: Some("openai".into()),
+            ..Default::default()
+        };
+        let openai = settings.profiles[0].model.clone();
+        settings.profiles[1].available_models = vec!["manual/reasoner".into()];
+        assert!(!super::set_saved_default_model(
+            &mut settings,
+            "openai",
+            "manual/reasoner"
+        ));
+        assert!(!super::set_saved_default_model(
+            &mut settings,
+            "missing",
+            &openai
+        ));
+        assert!(super::set_saved_default_model(
+            &mut settings,
+            "deepseek",
+            "manual/reasoner"
+        ));
+        assert_eq!(settings.active_profile_id.as_deref(), Some("deepseek"));
+        assert_eq!(settings.profiles[0].model, openai);
+        assert_eq!(settings.profiles[1].model, "manual/reasoner");
+    }
+
+    #[test]
+    fn provider_models_discovery_ignores_selection_but_rejects_endpoint_or_key_changes() {
+        let source = quench_core::AppSettings::preset_templates().remove(0);
+        let mut current = source.clone();
+        current.model = "another-model".into();
+        current.available_models = vec!["a".into(), "b".into()];
+        assert!(super::same_provider_discovery(&source, &current));
+        current.api_base = "http://localhost:8000/v1".into();
+        assert!(!super::same_provider_discovery(&source, &current));
+        current.api_base.clone_from(&source.api_base);
+        current.api_key = "synthetic-test-key".into();
+        assert!(!super::same_provider_discovery(&source, &current));
+        current.api_key.clone_from(&source.api_key);
+        current
+            .headers
+            .insert("X-Synthetic".into(), "changed".into());
+        assert!(!super::same_provider_discovery(&source, &current));
+    }
 
     #[test]
     fn project_cards_expand_only_one_stable_id_and_click_again_closes() {

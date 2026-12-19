@@ -73,56 +73,88 @@ pub enum PermissionMode {
 pub enum ThinkingLevel {
     /// Do not request explicit extended reasoning.
     #[default]
+    #[serde(alias = "none")]
     Off,
+    /// Minimal reasoning when explicitly accepted by the model.
+    Minimal,
     /// Lightweight reasoning budget.
     Low,
     /// Balanced reasoning budget.
     Medium,
     /// Deep reasoning budget for complex tasks.
     High,
+    /// A provider's extra-high tier (distinct from High and Max).
+    #[serde(rename = "xhigh", alias = "x-high")]
+    XHigh,
+    /// The provider's maximum supported thinking tier.
+    Max,
 }
 
 impl ThinkingLevel {
-    /// Every supported thinking level, in display order.
-    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+    /// Supported application tiers in increasing order, not a claim about any one provider.
+    pub const ALL: [Self; 7] = [
+        Self::Off,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+
+    /// Historic app tiers retained when a profile cannot confirm an exact effort list.
+    pub const LEGACY: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
 
     /// Stable lowercase identifier used in settings and UI.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 
-    /// Parses a persisted identifier, falling back to [`Self::Off`].
-    pub fn from_id(value: &str) -> Self {
+    /// Matches a wire or settings identifier without guessing unknown tiers.
+    pub fn parse_id(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "low" => Self::Low,
-            "medium" | "med" => Self::Medium,
-            "high" | "xhigh" => Self::High,
-            _ => Self::Off,
+            "off" | "none" => Some(Self::Off),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "x-high" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            _ => None,
         }
     }
 
-    /// OpenAI-compatible `reasoning_effort` value, or `None` when disabled.
+    /// Parses a persisted identifier, falling back to Off.
+    pub fn from_id(value: &str) -> Self {
+        Self::parse_id(value).unwrap_or_default()
+    }
+
+    /// OpenAI-compatible logical effort; the endpoint controls whether to send it.
     pub const fn openai_effort(self) -> Option<&'static str> {
         match self {
             Self::Off => None,
-            Self::Low => Some("low"),
-            Self::Medium => Some("medium"),
-            Self::High => Some("high"),
+            _ => Some(self.as_str()),
         }
     }
 
-    /// Anthropic Messages `thinking.budget_tokens` value, or `None` when disabled.
+    /// Legacy Anthropic Messages requested thinking budget before protocol output constraints.
     pub const fn anthropic_budget_tokens(self) -> Option<u32> {
         match self {
             Self::Off => None,
+            Self::Minimal => Some(1_024),
             Self::Low => Some(2_048),
             Self::Medium => Some(8_192),
             Self::High => Some(16_384),
+            Self::XHigh => Some(32_768),
+            Self::Max => Some(65_536),
         }
     }
 }
@@ -301,6 +333,8 @@ pub struct AgentConfig {
     pub max_steps: usize,
     /// Assumed context window of the model, in tokens.
     pub context_window_tokens: u32,
+    /// Provider-scoped metadata and tuning, resolved using the current exact model ID.
+    pub(crate) model_request_policy: crate::settings::ModelRequestPolicy,
     /// Fraction of [`Self::context_window_tokens`] that triggers auto-compaction.
     pub auto_compact_ratio: f32,
     /// System prompt prepended to every conversation.
@@ -313,6 +347,8 @@ pub struct AgentConfig {
     pub goal_auto_approve: bool,
     /// Requested reasoning effort for thinking-capable models.
     pub thinking_level: ThinkingLevel,
+    /// An explicit per-session choice wins over the initial per-model default.
+    thinking_level_explicit: bool,
     /// Whether `AGENTS.md` / `CLAUDE.md` / `QUENCH.md` are appended to the system prompt.
     pub project_instructions: bool,
     /// Whether declarative plugins (`~/.quench/plugins`, `.quench/plugins`) contribute their
@@ -393,12 +429,14 @@ impl AgentConfig {
             model: DEFAULT_MODEL.to_string(),
             max_steps: DEFAULT_MAX_STEPS,
             context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+            model_request_policy: crate::settings::ModelRequestPolicy::default(),
             auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             agent_mode: AgentMode::default(),
             permission_mode: PermissionMode::default(),
             goal_auto_approve: true,
             thinking_level: ThinkingLevel::default(),
+            thinking_level_explicit: false,
             project_instructions: true,
             plugins: true,
             custom_mode: None,
@@ -468,6 +506,7 @@ impl AgentConfig {
     /// Builder helper: sets the requested reasoning effort level.
     pub fn with_thinking_level(mut self, level: ThinkingLevel) -> Self {
         self.thinking_level = level;
+        self.thinking_level_explicit = true;
         self
     }
 
@@ -525,9 +564,41 @@ impl AgentConfig {
         self
     }
 
+    /// Effective window of the current model. Switching model IDs recomputes the
+    /// effective capacity using the provider-specific discovery, if one is active.
+    pub fn effective_context_window_tokens(&self) -> u32 {
+        self.model_request_policy
+            .context_window(&self.model, self.context_window_tokens)
+    }
+
+    /// Effective explicit output ceiling for the current model, if configured or disclosed.
+    pub fn effective_max_output_tokens(&self) -> Option<u32> {
+        self.model_request_policy.output_limit(&self.model)
+    }
+
+    /// Requested reasoning tier, suppressed only when this model explicitly rejects it.
+    pub fn effective_thinking_level(&self) -> ThinkingLevel {
+        let level = if self.thinking_level_explicit {
+            self.thinking_level
+        } else {
+            self.model_request_policy
+                .requested_default_thinking(&self.model)
+                .unwrap_or(self.thinking_level)
+        };
+        self.model_request_policy.thinking_level(&self.model, level)
+    }
+
+    /// False only when exact metadata or a user model override explicitly disables images.
+    pub fn allows_model_image_input(&self) -> bool {
+        self.model_request_policy.supports_vision(&self.model) != Some(false)
+    }
+
     /// Builder helper: overrides the context window budget, clamped to at least 1024 tokens.
     pub fn with_context_window_tokens(mut self, tokens: u32) -> Self {
         self.context_window_tokens = tokens.max(1024);
+        if self.model_request_policy.context_ceiling.is_some() {
+            self.model_request_policy.context_ceiling = Some(self.context_window_tokens);
+        }
         self
     }
 
@@ -729,6 +800,35 @@ impl AgentConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reasoning_tiers_roundtrip_without_collapsing_xhigh_or_max() {
+        use super::ThinkingLevel;
+        let ids = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+        for (tier, id) in ThinkingLevel::ALL.into_iter().zip(ids) {
+            assert_eq!(tier.as_str(), id);
+            assert_eq!(ThinkingLevel::parse_id(id), Some(tier));
+            assert_eq!(serde_json::to_value(tier).unwrap(), id);
+            assert_eq!(
+                serde_json::from_value::<ThinkingLevel>(serde_json::json!(id)).unwrap(),
+                tier
+            );
+            if tier != ThinkingLevel::Off {
+                assert_eq!(tier.openai_effort(), Some(id));
+            }
+        }
+        assert_eq!(ThinkingLevel::from_id("xhigh"), ThinkingLevel::XHigh);
+        assert_eq!(ThinkingLevel::parse_id("ultra"), None);
+        assert_eq!(ThinkingLevel::from_id("ultra"), ThinkingLevel::Off);
+        assert_eq!(ThinkingLevel::Off.openai_effort(), None);
+        assert_eq!(
+            ThinkingLevel::ALL
+                .into_iter()
+                .filter_map(ThinkingLevel::anthropic_budget_tokens)
+                .collect::<Vec<_>>(),
+            [1024, 2048, 8192, 16384, 32768, 65536]
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -2,16 +2,17 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use quench_core::settings::SidebarModule;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{Icon, Selectable as _};
-use gpui_kit::{AnimationExt as _, AppContext as _};
 use gpui_kit::{
     App, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
@@ -65,7 +66,7 @@ pub fn row_actions_visible(active: bool, hovered: bool, renaming: bool) -> bool 
 
 /// Callback invoked by sidebar actions that need no session id.
 pub type SidebarCallback = Rc<dyn Fn(&mut Window, &mut App)>;
-type ProjectCallback = Rc<dyn Fn(PathBuf, Option<PathBuf>, &mut App)>;
+type ProjectCallback = Rc<dyn Fn(PathBuf, &mut App)>;
 type LoadMoreCallback = Rc<dyn Fn(PathBuf, &mut App)>;
 
 /// Callback invoked by sidebar rows targeting a specific session.
@@ -80,69 +81,89 @@ pub type OrphanCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 /// Cleanup callback for an orphan row; `true` asks for a forced removal.
 pub type OrphanCleanCallback = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SidebarSort {
-    #[default]
-    Recent,
-    Oldest,
-    Name,
-    Created,
+type ProjectRecord = quench_core::projects::ProjectRecord;
+
+struct RailProject<'a> {
+    workspace: &'a Path,
+    record: Option<&'a ProjectRecord>,
+    sessions: Vec<&'a SessionMeta>,
 }
 
-impl SidebarSort {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Recent => "recent",
-            Self::Oldest => "oldest",
-            Self::Name => "name",
-            Self::Created => "created",
+fn rail_projects<'a>(
+    projects: &'a [ProjectRecord],
+    sessions: &'a [SessionMeta],
+    active: Option<&SessionId>,
+    filter: &str,
+    show_archived: bool,
+) -> Vec<RailProject<'a>> {
+    let query = filter.trim().to_lowercase();
+    let query_path = query.replace('\\', "/");
+    let mut groups: BTreeMap<&Path, RailProject<'_>> = projects
+        .iter()
+        .map(|record| {
+            let workspace = record.path.as_path();
+            (
+                workspace,
+                RailProject {
+                    workspace,
+                    record: Some(record),
+                    sessions: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    for session in sessions {
+        let workspace = session.primary_workspace.as_path();
+        let is_active = active == Some(&session.id);
+        if session.archived && !show_archived && !is_active {
+            continue;
+        }
+        let group = groups.entry(workspace).or_insert_with(|| RailProject {
+            workspace,
+            record: None,
+            sessions: Vec::new(),
+        });
+        if !group.record.is_some_and(|record| record.archived) || show_archived || is_active {
+            group.sessions.push(session);
         }
     }
-    fn from_setting(value: Option<&str>) -> Self {
-        match value {
-            Some("oldest") => Self::Oldest,
-            Some("name") => Self::Name,
-            Some("created") => Self::Created,
-            _ => Self::Recent,
-        }
-    }
-
-    fn sort(self, rows: &mut [&SessionMeta]) {
-        rows.sort_by(|a, b| {
-            match self {
-                Self::Recent => b.updated_at_ms.cmp(&a.updated_at_ms),
-                Self::Oldest => a.updated_at_ms.cmp(&b.updated_at_ms),
-                Self::Name => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-                Self::Created => b.created_at_ms.cmp(&a.created_at_ms),
-            }
-            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
-        });
-        let positions: std::collections::HashMap<_, _> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, row)| (row.id.clone(), i))
-            .collect();
-        rows.sort_by_key(|row| {
-            if let Some(parent_idx) = row
-                .parent_session_id
-                .as_ref()
-                .and_then(|id| positions.get(id))
-            {
-                (*parent_idx, true)
-            } else {
-                (positions[&row.id], false)
-            }
+    let mut groups: Vec<_> = groups
+        .into_values()
+        .filter(|project| {
+            (!project.record.is_some_and(|record| record.archived)
+                || show_archived
+                || !project.sessions.is_empty())
+                && (query.is_empty()
+                    || project
+                        .record
+                        .is_some_and(|record| record.name.to_lowercase().contains(&query))
+                    || project
+                        .workspace
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .replace('\\', "/")
+                        .contains(&query_path))
+        })
+        .collect();
+    for project in &mut groups {
+        project.sessions.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
         });
     }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum SidebarViewAction {
-    LoadMore,
-    ToggleRecent,
-    ToggleSort,
-    Sort(SidebarSort),
-    ShowArchived,
+    groups.sort_by(|a, b| {
+        let last_update = |project: &RailProject<'_>| {
+            project
+                .sessions
+                .first()
+                .map(|session| session.updated_at_ms)
+        };
+        last_update(b)
+            .cmp(&last_update(a))
+            .then_with(|| a.workspace.cmp(b.workspace))
+    });
+    groups
 }
 
 fn rail_label(
@@ -162,7 +183,7 @@ pub(super) fn new_task_label(locale: Locale) -> &'static str {
     rail_label(locale, "New task", "新建任务", "新建任務")
 }
 
-type SidebarViewCallback = Rc<dyn Fn(SidebarViewAction, &mut App)>;
+type ArchiveVisibilityCallback = Rc<dyn Fn(&mut App)>;
 type ProjectRenameCallback = Rc<dyn Fn(String, &mut App)>;
 type ProjectTaskCallback = Rc<dyn Fn(std::path::PathBuf, &mut App)>;
 type ProjectMenuCallback = Rc<dyn Fn(std::path::PathBuf, &mut Window, &mut App)>;
@@ -173,30 +194,24 @@ type SessionMenuCallback = Rc<dyn Fn(SessionId, String, &mut Window, &mut App)>;
 #[derive(Clone)]
 pub struct SidebarActions {
     pub(crate) load_more: LoadMoreCallback,
-    pub(crate) view: SidebarViewCallback,
-    pub(crate) scheduled: SidebarCallback,
+    pub(crate) toggle_archived: ArchiveVisibilityCallback,
     pub(crate) projects: SidebarCallback,
     pub(crate) manage_projects: SidebarCallback,
     pub(crate) project_menu: ProjectMenuCallback,
+    pub(crate) dismiss_project_menu: ProjectMenuCallback,
     pub(crate) project_name_input: Entity<InputState>,
     pub(crate) rename_project: ProjectRenameCallback,
     pub(crate) project_flags: ProjectFlagsCallback,
     pub(crate) updates: SidebarCallback,
     pub(crate) new_project_session: ProjectTaskCallback,
-    /// `+ New chat` — create a session in the primary workspace.
-    pub create_normal: SidebarCallback,
-    /// Fold a group or move the dragged project to this slot.
+    /// Toggle a project group.
     pub project: ProjectCallback,
-    /// Worktree button — create a session on an isolated git worktree.
-    pub create_worktree: SidebarCallback,
     /// Select a session.
     pub select: SessionCallback,
     /// Hover entered/left a row.
     pub hover: HoverCallback,
     /// Open or close the `⋯` / right-click overflow menu for one session.
     pub toggle_menu: SessionMenuCallback,
-    /// Pin or unpin a session row.
-    pub toggle_pin: SessionCallback,
     /// Start editing a session title inline.
     pub start_rename: SessionCallback,
     /// Save the edited title.
@@ -215,8 +230,6 @@ pub struct SidebarActions {
     pub fork: SessionCallback,
     /// Bottom fixed `Settings` footer button.
     pub open_settings: SidebarCallback,
-    /// Bottom fixed `Plugins` shortcut button (opens Settings directly on Plugins Marketplace).
-    pub open_plugins: SidebarCallback,
     /// Bottom `Import session` row: pick a transcript file and import it as a new session.
     pub import_session: SidebarCallback,
     /// Reuse an orphaned worktree (`short_id`) as a new session.
@@ -274,48 +287,18 @@ fn section_header(label: impl Into<SharedString>, tokens: &ThemeTokens) -> impl 
         )
 }
 
-#[derive(Clone)]
-struct ProjectDrag {
-    path: PathBuf,
-    bg: Hsla,
-    fg: Hsla,
-    border: Hsla,
-}
-impl gpui_kit::Render for ProjectDrag {
-    fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(10.))
-            .py(px(5.))
-            .rounded(px(8.))
-            .bg(self.bg)
-            .border_1()
-            .border_color(self.border)
-            .text_color(self.fg)
-            .child(
-                self.path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
-            )
-    }
-}
-
 /// Renders the heading that introduces one repository's sessions.
 fn workspace_header(
     workspace: &std::path::Path,
     project: Option<&quench_core::projects::ProjectRecord>,
-    folded: bool,
+    expansion: f32,
     show_project_new: bool,
     actions: &SidebarActions,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let toggle = actions.project.clone();
-    let reorder = actions.project.clone();
     let path = workspace.to_owned();
-    let target = path.clone();
     let hover = tokens.tile_hover;
-    let accent = tokens.accent.opacity(0.2);
     let name = project.map(|p| p.name.clone()).unwrap_or_else(|| {
         workspace
             .file_name()
@@ -338,25 +321,11 @@ fn workspace_header(
         .cursor_pointer()
         .group("project-heading")
         .hover(move |s| s.bg(hover))
-        .on_drag(
-            ProjectDrag {
-                path: path.clone(),
-                bg: tokens.surface,
-                fg: tokens.text_primary,
-                border: tokens.border_subtle,
-            },
-            |drag, _, _, cx| cx.new(|_| drag.clone()),
-        )
-        .drag_over::<ProjectDrag>(move |style, _, _, _| style.bg(accent))
-        .on_drop(move |drag: &ProjectDrag, _, cx| {
-            reorder(target.clone(), Some(drag.path.clone()), cx)
-        })
-        .on_click(move |_, _, cx| toggle(path.clone(), None, cx))
-        .child(if folded {
+        .on_click(move |_, _, cx| toggle(path.clone(), cx))
+        .child(
             Icons::chevron_right(11., tokens.text_muted)
-        } else {
-            Icons::chevron_down(11., tokens.text_muted)
-        })
+                .rotate(gpui_kit::radians(std::f32::consts::FRAC_PI_2 * expansion)),
+        )
         .child(Icons::folder(12.0, tokens.text_muted))
         .child(
             div().flex_1().min_w(px(0.0)).overflow_hidden().child(
@@ -421,11 +390,8 @@ fn project_menu(
     feedback: Option<&(bool, String)>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let pin = actions.project_flags.clone();
     let archive = actions.project_flags.clone();
-    let pin_id = p.id.clone();
     let archive_id = p.id.clone();
-    let pinned = p.pinned;
     let archived = p.archived;
     let path = p.path.to_string_lossy().into_owned();
     let name = p.name.clone();
@@ -480,18 +446,6 @@ fn project_menu(
                 .tab_stop(true)
                 .label(rail_label(locale, "Manage project", "管理项目", "管理專案"))
                 .on_click(move |_, w, cx| manage(w, cx)),
-        )
-        .child(
-            Button::new("pin")
-                .small()
-                .ghost()
-                .tab_stop(true)
-                .label(if pinned {
-                    rail_label(locale, "Unpin project", "取消置顶项目", "取消釘選專案")
-                } else {
-                    rail_label(locale, "Pin project", "置顶项目", "釘選專案")
-                })
-                .on_click(move |_, _, cx| pin(pin_id.clone(), None, Some(!pinned), cx)),
         )
         .child(
             Button::new("archive")
@@ -574,6 +528,7 @@ fn navigation_button(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     workbench: &WorkbenchState,
     _active_model: &str,
@@ -582,17 +537,24 @@ pub fn render(
     actions: SidebarActions,
     tokens: &ThemeTokens,
     rail_width: f32,
-) -> impl IntoElement {
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
     let locale = workbench.locale;
     let visible = |module| workbench.settings.sidebar_module_visible(module);
-    let sort = SidebarSort::from_setting(workbench.settings.sidebar_sort.as_deref());
     let show_archived = workbench.settings.sidebar_show_archived.unwrap_or(false);
     let active = workbench.active_session_id.clone();
     let hovered = workbench.hovered_session.clone();
     let renaming = workbench.renaming_session.clone();
     let menu_session = workbench.session_menu.clone();
     let dirty = workbench.dirty_delete_prompt.clone();
-    let groups = workbench.session_groups();
+    let groups = rail_projects(
+        &workbench.projects,
+        &workbench.sessions,
+        active.as_ref(),
+        &workbench.sidebar_filter,
+        show_archived,
+    );
 
     let mut list = div()
         .id("session-list")
@@ -602,7 +564,7 @@ pub fn render(
         .size_full()
         .overflow_y_scroll();
 
-    let render_rows = |rows: &[&SessionMeta], place: &str, pinned: bool| {
+    let render_rows = |rows: &[&SessionMeta], place: &str| {
         let mut body = div()
             .id(SharedString::from(place.to_owned()))
             .flex()
@@ -613,7 +575,6 @@ pub fn render(
             let row_view = RowView {
                 active: active.as_ref() == Some(&meta.id),
                 hovered: hovered.as_ref() == Some(&meta.id),
-                pinned,
                 worker: meta.parent_session_id.is_some(),
                 show_running: workbench
                     .settings
@@ -646,169 +607,9 @@ pub fn render(
         body
     };
 
-    let controls = |id: &'static str, label: &'static str, action| {
-        let notify = actions.view.clone();
-        Button::new(id)
-            .label(label)
-            .small()
-            .ghost()
-            .tab_stop(true)
-            .on_click(move |_, _, cx| notify(action, cx))
-    };
-    let mut pinned: Vec<_> = groups
-        .iter()
-        .filter(|g| g.pinned)
-        .flat_map(|g| g.sessions.iter().copied())
-        .collect();
-    let mut recent: Vec<_> = groups
-        .iter()
-        .filter(|g| !g.pinned)
-        .flat_map(|g| g.sessions.iter().copied())
-        .collect();
-    if show_archived {
-        for meta in &workbench.sessions {
-            if meta.archived
-                && !pinned.iter().chain(recent.iter()).any(|m| m.id == meta.id)
-                && workbench.sidebar_filter.trim().is_empty()
-            {
-                if workbench.is_pinned(&meta.id) {
-                    pinned.push(meta);
-                } else {
-                    recent.push(meta);
-                }
-            }
-        }
-    }
-    sort.sort(&mut pinned);
-    sort.sort(&mut recent);
-    if visible(SidebarModule::Pinned) && !pinned.is_empty() {
-        list = list
-            .child(section_header(t(locale, TextKey::Pinned), tokens))
-            .child(render_rows(&pinned, "sidebar-pinned-rows", true));
-    }
-
     let page_size = workbench.settings.recent_session_page_size();
-    if visible(SidebarModule::Recent) {
-        let recent_running = if workbench
-            .settings
-            .sidebar_running_indicators
-            .unwrap_or(true)
-            && workbench.settings.sidebar_running_badge.unwrap_or(false)
-        {
-            workbench
-                .sessions
-                .iter()
-                .filter(|row| {
-                    !row.archived
-                        && matches!(workbench.session_status(&row.id), SidebarStatus::Running)
-                })
-                .count()
-        } else {
-            0
-        };
-        let create = actions.create_normal.clone();
-        list = list.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    controls(
-                        "toggle-recent",
-                        t(locale, TextKey::Recents),
-                        SidebarViewAction::ToggleRecent,
-                    )
-                    .when(recent_running > 0, |button| {
-                        button.label(SharedString::from(format!(
-                            "{} · {recent_running}",
-                            t(locale, TextKey::Recents)
-                        )))
-                    }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .when(visible(SidebarModule::RecentSort), |bar| {
-                            bar.child(controls(
-                                "recent-sort",
-                                rail_label(locale, "Sort", "排序", "排序"),
-                                SidebarViewAction::ToggleSort,
-                            ))
-                        })
-                        .when(visible(SidebarModule::RecentNew), |bar| {
-                            bar.child(
-                                Button::new("recent-add")
-                                    .icon(Icons::plus(14., tokens.text_muted))
-                                    .small()
-                                    .ghost()
-                                    .tab_stop(true)
-                                    .accessibility_label(t(locale, TextKey::NewChat))
-                                    .on_click(move |_, window, cx| create(window, cx)),
-                            )
-                        }),
-                ),
-        );
-
-        if visible(SidebarModule::RecentSort) && workbench.sidebar_sort_menu {
-            for (id, label, order) in [
-                (
-                    "recent-sort-recent",
-                    rail_label(locale, "Recent activity", "最近活动", "最近活動"),
-                    SidebarSort::Recent,
-                ),
-                (
-                    "recent-sort-oldest",
-                    rail_label(locale, "Oldest activity", "最早活动", "最早活動"),
-                    SidebarSort::Oldest,
-                ),
-                (
-                    "recent-sort-name",
-                    rail_label(locale, "Name", "名称", "名稱"),
-                    SidebarSort::Name,
-                ),
-                (
-                    "recent-sort-created",
-                    rail_label(locale, "Recently created", "最近创建", "最近建立"),
-                    SidebarSort::Created,
-                ),
-            ] {
-                list = list.child(
-                    controls(id, label, SidebarViewAction::Sort(order)).selected(sort == order),
-                );
-            }
-            list = list.child(
-                controls(
-                    "show-archived",
-                    rail_label(locale, "Show archived", "显示已归档", "顯示已封存"),
-                    SidebarViewAction::ShowArchived,
-                )
-                .selected(show_archived),
-            );
-        }
-
-        if !workbench.sidebar_recents_folded {
-            let limit = if workbench.sidebar_filter.trim().is_empty() {
-                page_size.saturating_mul(workbench.sidebar_global_pages)
-            } else {
-                recent.len()
-            };
-            list = list.child(render_rows(
-                &recent[..recent.len().min(limit)],
-                "sidebar-recent-rows",
-                false,
-            ));
-            if recent.len() > limit {
-                list = list.child(controls(
-                    "recent-load-more",
-                    t(locale, TextKey::SettingsSidebarLoadMore),
-                    SidebarViewAction::LoadMore,
-                ));
-            }
-        }
-    }
-
-    if visible(SidebarModule::Projects) {
+    let searching = !workbench.sidebar_filter.trim().is_empty();
+    {
         let projects = actions.projects.clone();
         list = list.child(
             div()
@@ -819,77 +620,111 @@ pub fn render(
                     rail_label(locale, "Projects", "项目", "專案"),
                     tokens,
                 ))
-                .when(visible(SidebarModule::ProjectsAdd), |header| {
-                    header.child(
-                        Button::new("sidebar-project-add")
-                            .small()
-                            .ghost()
-                            .tab_stop(true)
-                            .icon(Icons::plus(14., tokens.text_muted))
-                            .accessibility_label(rail_label(
-                                locale,
-                                "Add project",
-                                "添加项目",
-                                "新增專案",
-                            ))
-                            .on_click(move |_, window, cx| projects(window, cx)),
-                    )
-                }),
+                .child({
+                    let toggle = actions.toggle_archived.clone();
+                    Button::new("show-archived")
+                        .small()
+                        .ghost()
+                        .tab_stop(true)
+                        .icon(
+                            Icon::new(IconName::Archive)
+                                .size(px(13.0))
+                                .text_color(tokens.text_muted),
+                        )
+                        .accessibility_label(if show_archived {
+                            rail_label(locale, "Hide archived", "隐藏已归档", "隱藏已封存")
+                        } else {
+                            rail_label(locale, "Show archived", "显示已归档", "顯示已封存")
+                        })
+                        .selected(show_archived)
+                        .on_click(move |_, _, cx| toggle(cx))
+                })
+                .child(
+                    Button::new("sidebar-project-add")
+                        .small()
+                        .ghost()
+                        .tab_stop(true)
+                        .icon(Icons::plus(14., tokens.text_muted))
+                        .accessibility_label(rail_label(
+                            locale,
+                            "Add project",
+                            "添加项目",
+                            "新增專案",
+                        ))
+                        .on_click(move |_, window, cx| projects(window, cx)),
+                ),
         );
-        for group in groups.iter().filter(|g| !g.pinned) {
-            let folded = workbench.sidebar_filter.trim().is_empty()
-                && workbench
-                    .settings
-                    .collapsed_projects
-                    .iter()
-                    .any(|path| path == group.workspace);
-            let registered = workbench
-                .projects
+        for group in &groups {
+            let folded = workbench
+                .settings
+                .collapsed_projects
                 .iter()
-                .find(|p| p.path == group.workspace);
-            list = list.child(workspace_header(
+                .any(|p| p == group.workspace);
+            let expansion = gpui_kit::base::motion::transition(
+                (
+                    SharedString::from(format!("project-chevron-{}", group.workspace.display())),
+                    "direction",
+                ),
+                if folded { 0. } else { 1. },
+                gpui_kit::base::motion::Transition::new(std::time::Duration::from_millis(
+                    crate::motion::FAST_MS,
+                )),
+                window,
+                cx,
+            );
+            let header = workspace_header(
                 group.workspace,
-                registered,
-                folded,
-                visible(SidebarModule::ProjectNew),
+                group.record,
+                expansion,
+                true,
                 &actions,
                 tokens,
-            ));
+            );
             if workbench.sidebar_project_menu.as_deref() == Some(group.workspace)
-                && let Some(project) = workbench
-                    .projects
-                    .iter()
-                    .find(|p| p.path == group.workspace)
+                && let Some(project) = group.record
             {
-                list = list.child(project_menu(
-                    project,
-                    locale,
-                    &actions,
-                    workbench.project_feedback.as_ref(),
-                    tokens,
-                ));
+                let close = actions.dismiss_project_menu.clone();
+                let owner = group.workspace.to_owned();
+                // Capture outside mouse-down even when the target stops bubbling.
+                // Keep both the owner trigger and the editable inline panel inside.
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "project-menu-owner:{}",
+                            project.id
+                        )))
+                        .on_mouse_down_out(move |_, window, cx| close(owner.clone(), window, cx))
+                        .child(header)
+                        .child(project_menu(
+                            project,
+                            locale,
+                            &actions,
+                            workbench.project_feedback.as_ref(),
+                            tokens,
+                        )),
+                );
+            } else {
+                list = list.child(header);
             }
             if folded {
                 continue;
             }
-            let mut rows = group.sessions.clone();
-            sort.sort(&mut rows);
-            let limit = if workbench.sidebar_filter.trim().is_empty() {
-                page_size.saturating_mul(
-                    workbench
-                        .sidebar_recent_pages
-                        .get(group.workspace)
-                        .copied()
-                        .unwrap_or(1),
-                )
-            } else {
-                rows.len()
-            };
-            list = list.child(render_rows(
-                &rows[..rows.len().min(limit)],
-                &format!("sidebar-project:{}", group.workspace.display()),
-                false,
-            ));
+            let rows = &group.sessions;
+            let limit = page_size.saturating_mul(
+                workbench
+                    .sidebar_recent_pages
+                    .get(group.workspace)
+                    .copied()
+                    .unwrap_or(1),
+            );
+            let place = format!("sidebar-project:{}", group.workspace.display());
+            list = list.child(
+                render_rows(&rows[..rows.len().min(limit)], &place).with_animation(
+                    SharedString::from(format!("{place}:session-reveal")),
+                    crate::motion::enter(crate::motion::FAST_MS),
+                    |section, p| section.opacity(crate::motion::settle_opacity(p)),
+                ),
+            );
             if rows.len() > limit {
                 let callback = actions.load_more.clone();
                 let workspace = group.workspace.to_path_buf();
@@ -906,64 +741,24 @@ pub fn render(
                 );
             }
         }
-        for project in &workbench.projects {
-            if !groups
-                .iter()
-                .any(|g| !g.pinned && g.workspace == project.path)
-                && (!project.archived || show_archived)
-                && workbench.sidebar_filter.trim().is_empty()
-            {
-                let folded = workbench
-                    .settings
-                    .collapsed_projects
-                    .contains(&project.path);
-                list = list.child(workspace_header(
-                    &project.path,
-                    Some(project),
-                    folded,
-                    visible(SidebarModule::ProjectNew),
-                    &actions,
-                    tokens,
-                ));
-                if workbench.sidebar_project_menu.as_ref() == Some(&project.path) {
-                    list = list.child(project_menu(
-                        project,
-                        locale,
-                        &actions,
-                        workbench.project_feedback.as_ref(),
-                        tokens,
-                    ));
-                }
-            }
+        if groups.is_empty() {
+            list = list.child(
+                div().px(px(12.0)).py(px(14.0)).child(
+                    Label::new(if searching {
+                        t(locale, TextKey::NoMatchingProjects)
+                    } else {
+                        t(locale, TextKey::NoProjectsInSidebar)
+                    })
+                    .id("sidebar-no-projects")
+                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                    .text_color(tokens.text_muted),
+                ),
+            );
         }
     }
 
-    if visible(SidebarModule::Recent) && workbench.sessions.is_empty() {
-        list = list.child(
-            div().px(px(12.0)).py(px(14.0)).child(
-                Label::new(t(locale, TextKey::NoConversationsYet))
-                    .id("sidebar-empty-chats")
-                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                    .text_color(tokens.text_muted),
-            ),
-        );
-    } else if visible(SidebarModule::Recent) && groups.is_empty() {
-        list = list.child(
-            div().px(px(12.0)).py(px(14.0)).child(
-                Label::new(t(locale, TextKey::NoMatchingChats))
-                    .id("sidebar-no-matches")
-                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                    .text_color(tokens.text_muted),
-            ),
-        );
-    }
-
-    let create_normal = actions.create_normal.clone();
-    let create_worktree = actions.create_worktree.clone();
     let open_settings = actions.open_settings.clone();
-    let open_plugins = actions.open_plugins.clone();
     let import_session = actions.import_session.clone();
-    let worktree_available = workbench.worktree_available;
 
     div()
         .flex_none()
@@ -974,75 +769,31 @@ pub fn render(
         .bg(tokens.workbench_rail())
         .border_r_1()
         .border_color(tokens.border_subtle)
-        .child({
-            let nav = |id, label, icon, cb: SidebarCallback| {
-                navigation_button(id, label, icon, tokens)
-                    .w_full()
-                    .on_click(move |_, window, cx| cb(window, cx))
-            };
-            let mut nav_rows = div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .px(px(8.))
-                .pt(px(8.))
-                .pb(px(6.))
-                .gap(px(1.))
-                .when(visible(SidebarModule::NewTask), |rows| {
-                    rows.child(nav(
-                        "new-session",
-                        new_task_label(locale),
-                        IconName::MessageSquarePlus,
-                        create_normal,
-                    ))
-                })
-                .when(visible(SidebarModule::Scheduled), |rows| {
-                    rows.child(
-                        nav(
-                            "sidebar-scheduled",
-                            rail_label(locale, "Scheduled", "定时任务", "排程任務"),
-                            IconName::Clock,
-                            actions.scheduled.clone(),
-                        )
-                        .selected(workbench.scheduled_page_open),
-                    )
-                });
-            if visible(SidebarModule::PluginMarket) {
-                nav_rows = nav_rows.child(nav(
-                    "sidebar-plugins",
-                    rail_label(locale, "Plugin Market", "插件市场", "外掛市集"),
-                    IconName::Plug,
-                    open_plugins.clone(),
-                ));
-            }
-            nav_rows.when(worktree_available, |s| {
-                s.child(nav(
-                    "new-worktree-session",
-                    t(locale, TextKey::NewWorktreeTip),
-                    IconName::GitBranchPlus,
-                    create_worktree,
-                ))
-            })
-        })
         .child(
-            div().flex_none().w_full().px(px(10.0)).pb(px(6.0)).child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(7.0))
-                    .h(px(SIDEBAR_ROW_HEIGHT))
-                    .px(px(10.0))
-                    .rounded(px(SIDEBAR_ROW_RADIUS))
-                    .bg(tokens.tile)
-                    .child(Icons::search(13.0, tokens.text_muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(Input::new(&filter_input).small().appearance(false)),
-                    ),
-            ),
+            div()
+                .flex_none()
+                .w_full()
+                .px(px(10.0))
+                .pt(px(8.))
+                .pb(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .h(px(SIDEBAR_ROW_HEIGHT))
+                        .px(px(10.0))
+                        .rounded(px(SIDEBAR_ROW_RADIUS))
+                        .bg(tokens.tile)
+                        .child(Icons::search(13.0, tokens.text_muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(Input::new(&filter_input).small().appearance(false)),
+                        ),
+                ),
         )
         .child(
             div()
@@ -1132,7 +883,6 @@ pub fn render(
 struct RowView {
     active: bool,
     hovered: bool,
-    pinned: bool,
     worker: bool,
     show_running: bool,
     show_updated: bool,
@@ -1142,22 +892,49 @@ struct RowView {
     dirty: Option<DirtyDeletePrompt>,
 }
 
+const SESSION_ACTION_SIZE: f32 = 22.;
+const SESSION_ACTION_INSET: f32 = 11.;
+const SESSION_ROW_HEIGHT: f32 = 32.;
+
+fn session_menu_width(font_scale: f32) -> f32 {
+    (164. * font_scale.max(1.)).min(248.)
+}
+
 fn session_menu_item(
     id: SharedString,
     icon: gpui_kit::component::Icon,
     label: &'static str,
     fg: Hsla,
-    _hover_bg: Hsla,
+    font_scale: f32,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     Button::new(id)
         .small()
         .ghost()
         .tab_stop(true)
+        .accessibility_label(label)
         .w_full()
-        .icon(icon)
-        .label(label)
-        .text_color(fg)
+        .h(px(27. * font_scale.max(1.)))
+        .px(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_start()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .text_color(fg)
+                .text_size(px(TEXT_UI_PX * font_scale))
+                .child(icon)
+                .child(
+                    div()
+                        .text_ellipsis()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(label),
+                ),
+        )
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             on_click(window, cx);
@@ -1176,7 +953,6 @@ fn session_row(
     let RowView {
         active,
         hovered,
-        pinned,
         status,
         renaming,
         menu_open,
@@ -1187,16 +963,17 @@ fn session_row(
     } = row_view;
     let id = meta.id.clone();
 
-    let background = if active {
-        tokens.tile_deep
-    } else if status == SidebarStatus::AwaitingApproval {
+    let background = if status == SidebarStatus::AwaitingApproval {
         tokens.status_approval.opacity(0.12)
+    } else if active {
+        tokens.accent_tint
     } else if hovered || menu_open {
         tokens.tile_hover
     } else {
         tokens.sidebar
     };
     let focus_bg = tokens.tile_deep;
+    let focus_border = tokens.border_focus;
     let select = actions.select.clone();
     let select_id = id.clone();
     let hover_cb = actions.hover.clone();
@@ -1212,9 +989,15 @@ fn session_row(
         .w_full()
         .rounded(px(SIDEBAR_ROW_RADIUS))
         .bg(background)
+        .border_1()
+        .border_color(if active {
+            tokens.accent.opacity(0.27)
+        } else {
+            tokens.sidebar.opacity(0.)
+        })
         .focusable()
         .tab_stop(true)
-        .focus_visible(move |s| s.bg(focus_bg))
+        .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
         .active(move |s| s.opacity(0.76))
         .on_hover(move |is_hovered, window, cx| {
             hover_cb(hover_id.clone(), *is_hovered, window, cx);
@@ -1232,7 +1015,7 @@ fn session_row(
         .items_center()
         .gap(px(8.0))
         .w_full()
-        .h(px(32.0))
+        .h(px(SESSION_ROW_HEIGHT))
         .px(px(10.0))
         .overflow_hidden()
         .when(
@@ -1355,18 +1138,26 @@ fn session_row(
                 meta.title
             ));
             trailing = trailing.child(
-                Button::new(SharedString::from(format!("more-{}", meta.id.as_str())))
-                    .small()
-                    .ghost()
-                    .tab_stop(true)
-                    .w(px(22.))
-                    .h(px(22.))
-                    .icon(Icons::ellipsis(13., tokens.text_secondary))
-                    .accessibility_label(action_label)
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        toggle_cb(toggle_id.clone(), toggle_place.clone(), window, cx);
-                    }),
+                div()
+                    .id("session-action-hit")
+                    // Let a second click toggle closed rather than let the
+                    // root dismiss on mouse-down and then reopen on click.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new(SharedString::from(format!("more-{}", meta.id.as_str())))
+                            .small()
+                            .ghost()
+                            .tab_stop(true)
+                            .w(px(SESSION_ACTION_SIZE))
+                            .h(px(SESSION_ACTION_SIZE))
+                            .when(menu_open, |button| button.bg(tokens.active))
+                            .icon(Icons::ellipsis(13., tokens.text_secondary))
+                            .accessibility_label(action_label)
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                toggle_cb(toggle_id.clone(), toggle_place.clone(), window, cx);
+                            }),
+                    ),
             );
         }
         line = line.child(trailing);
@@ -1375,8 +1166,6 @@ fn session_row(
     row = row.child(line);
 
     if menu_open && !renaming {
-        let pin_cb = actions.toggle_pin.clone();
-        let pin_id = id.clone();
         let start = actions.start_rename.clone();
         let start_id = id.clone();
         let fork_cb = actions.fork.clone();
@@ -1386,107 +1175,129 @@ fn session_row(
         let archived_now = meta.archived;
         let delete = actions.delete.clone();
         let delete_id = id.clone();
-        let menu_hover = tokens.tile_hover;
+        let scale = tokens.ui_font_scale;
 
         row = row.relative().child(
-            div().absolute().top(px(30.)).left(px(5.)).child(
-                gpui_kit::deferred(
-                    gpui_kit::anchored().child(
-                        div()
-                            .w(px(208.))
-                            .occlude()
-                            .id(SharedString::from(format!(
-                                "session-menu-{}",
-                                meta.id.as_str()
-                            )))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .mx(px(6.0))
-                            .mb(px(6.0))
-                            .p(px(4.0))
-                            .rounded(px(CARD_RADIUS))
-                            .bg(tokens.surface)
-                            .border_1()
-                            .border_color(tokens.border_subtle)
-                            .shadow(tokens.shadow_popover())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(session_menu_item(
-                                SharedString::from(format!("menu-pin-{}", meta.id.as_str())),
-                                if pinned {
-                                    Icons::pin_off(13.0, tokens.accent)
-                                } else {
-                                    Icons::pin(13.0, tokens.text_secondary)
-                                },
-                                if pinned {
-                                    t(locale, TextKey::UnpinChatTip)
-                                } else {
-                                    t(locale, TextKey::PinChatTip)
-                                },
-                                tokens.text_primary,
-                                menu_hover,
-                                move |window, cx| pin_cb(pin_id.clone(), window, cx),
-                            ))
-                            .child(session_menu_item(
-                                SharedString::from(format!("menu-rename-{}", meta.id.as_str())),
-                                Icons::pencil(13.0, tokens.text_secondary),
-                                t(locale, TextKey::RenameChatTip),
-                                tokens.text_primary,
-                                menu_hover,
-                                move |window, cx| start(start_id.clone(), window, cx),
-                            ))
-                            .child(session_menu_item(
-                                SharedString::from(format!("menu-fork-{}", meta.id.as_str())),
-                                Icons::copy(13.0, tokens.text_secondary),
-                                t(locale, TextKey::ForkChatTip),
-                                tokens.text_primary,
-                                menu_hover,
-                                move |window, cx| fork_cb(fork_id.clone(), window, cx),
-                            ))
-                            .child(session_menu_item(
-                                SharedString::from(format!("menu-archive-{}", meta.id.as_str())),
-                                Icons::layers(
-                                    13.0,
-                                    if archived_now {
-                                        tokens.accent
-                                    } else {
-                                        tokens.text_secondary
-                                    },
+            div()
+                .absolute()
+                .right(px(SESSION_ACTION_INSET))
+                .top(px((SESSION_ROW_HEIGHT - SESSION_ACTION_SIZE) / 2.))
+                .w(px(SESSION_ACTION_SIZE))
+                .h(px(SESSION_ACTION_SIZE))
+                .child(
+                    gpui_kit::deferred(
+                        gpui_kit::anchored()
+                            .position_mode(gpui_kit::AnchoredPositionMode::Local)
+                            .anchor(gpui_kit::Anchor::TopRight)
+                            .attach(
+                                gpui_kit::Bounds::new(
+                                    gpui_kit::point(px(0.), px(0.)),
+                                    gpui_kit::size(
+                                        px(SESSION_ACTION_SIZE),
+                                        px(SESSION_ACTION_SIZE),
+                                    ),
                                 ),
-                                if archived_now {
-                                    t(locale, TextKey::UnarchiveChatTip)
-                                } else {
-                                    t(locale, TextKey::ArchiveChatTip)
-                                },
-                                tokens.text_primary,
-                                menu_hover,
-                                move |window, cx| archive_cb(archive_id.clone(), window, cx),
-                            ))
+                                gpui_kit::Anchor::BottomRight,
+                            )
+                            .offset(gpui_kit::point(px(0.), px(5.)))
+                            .snap_to_window()
                             .child(
                                 div()
-                                    .w_full()
-                                    .h(px(1.0))
-                                    .my(px(2.0))
-                                    .bg(tokens.border_subtle),
-                            )
-                            .child(session_menu_item(
-                                SharedString::from(format!("menu-delete-{}", meta.id.as_str())),
-                                Icons::trash(13.0, tokens.status_error),
-                                t(locale, TextKey::DeleteChatTip),
-                                tokens.status_error,
-                                menu_hover,
-                                move |window, cx| delete(delete_id.clone(), window, cx),
-                            ))
-                            .with_animation(
-                                "session-menu-in",
-                                crate::motion::surface_in(),
-                                |el, p| el.opacity(p).mt(px(-6. * (1. - p))),
+                                    .w(px(session_menu_width(scale)))
+                                    .occlude()
+                                    .id(SharedString::from(format!(
+                                        "session-menu-{}",
+                                        meta.id.as_str()
+                                    )))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .p(px(4.))
+                                    .rounded(px(10.))
+                                    .bg(tokens.surface)
+                                    .border_1()
+                                    .border_color(tokens.border_subtle)
+                                    .shadow(tokens.shadow_popover())
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(session_menu_item(
+                                        SharedString::from(format!(
+                                            "menu-rename-{}",
+                                            meta.id.as_str()
+                                        )),
+                                        Icons::pencil(13.0, tokens.text_secondary),
+                                        t(locale, TextKey::RenameChatTip),
+                                        tokens.text_primary,
+                                        scale,
+                                        move |window, cx| start(start_id.clone(), window, cx),
+                                    ))
+                                    .child(session_menu_item(
+                                        SharedString::from(format!(
+                                            "menu-fork-{}",
+                                            meta.id.as_str()
+                                        )),
+                                        Icons::copy(13.0, tokens.text_secondary),
+                                        t(locale, TextKey::ForkChatTip),
+                                        tokens.text_primary,
+                                        scale,
+                                        move |window, cx| fork_cb(fork_id.clone(), window, cx),
+                                    ))
+                                    .child(session_menu_item(
+                                        SharedString::from(format!(
+                                            "menu-archive-{}",
+                                            meta.id.as_str()
+                                        )),
+                                        Icons::layers(
+                                            13.0,
+                                            if archived_now {
+                                                tokens.accent
+                                            } else {
+                                                tokens.text_secondary
+                                            },
+                                        ),
+                                        if archived_now {
+                                            t(locale, TextKey::UnarchiveChatTip)
+                                        } else {
+                                            t(locale, TextKey::ArchiveChatTip)
+                                        },
+                                        tokens.text_primary,
+                                        scale,
+                                        move |window, cx| {
+                                            archive_cb(archive_id.clone(), window, cx)
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(1.0))
+                                            .my(px(2.0))
+                                            .bg(tokens.border_subtle),
+                                    )
+                                    .child(session_menu_item(
+                                        SharedString::from(format!(
+                                            "menu-delete-{}",
+                                            meta.id.as_str()
+                                        )),
+                                        Icons::trash(13.0, tokens.status_error),
+                                        t(locale, TextKey::DeleteChatTip),
+                                        tokens.status_error,
+                                        scale,
+                                        move |window, cx| delete(delete_id.clone(), window, cx),
+                                    ))
+                                    .with_animation(
+                                        SharedString::from(format!(
+                                            "session-menu-in-{}",
+                                            meta.id.as_str()
+                                        )),
+                                        crate::motion::enter(crate::motion::FAST_MS),
+                                        |el, p| el.opacity(p),
+                                    ),
                             ),
-                    ),
-                )
-                .with_priority(3),
-            ),
+                    )
+                    .with_priority(3),
+                ),
         );
     }
 
@@ -1691,32 +1502,76 @@ mod tests {
     use crate::state::UiThemeMode;
 
     #[test]
-    fn sidebar_sort_modes_choose_distinct_stable_orders() {
+    fn session_actions_fit_compact_sidebar_and_scale_for_text() {
+        assert_eq!(session_menu_width(1.), 164.);
+        assert_eq!(session_menu_width(0.8), 164.);
+        assert_eq!(session_menu_width(1.5), 246.);
+        assert_eq!(session_menu_width(2.), 248.);
+    }
+
+    fn fixture_session(
+        id: &str,
+        project: &str,
+        title: &str,
+        updated: u64,
+        archived: bool,
+    ) -> SessionMeta {
+        serde_json::from_value(serde_json::json!({
+            "id":id,"title":title,"workspace":"checkout","primary_workspace":project,
+            "model":"qa","created_at_ms":1,"updated_at_ms":updated,
+            "prompt_tokens":0,"completion_tokens":0,"archived":archived
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn projects_and_their_rows_sort_by_activity_without_duplicates() {
+        let sessions = [
+            fixture_session("old", "A", "Earlier", 5, false),
+            fixture_session("latest", "B", "Most recent", 25, false),
+            fixture_session("new", "A", "Later", 10, false),
+        ];
+        let groups = rail_projects(&[], &sessions, None, "", false);
         assert_eq!(
-            SidebarSort::from_setting(Some("unknown")),
-            SidebarSort::Recent
+            groups.iter().map(|g| g.workspace).collect::<Vec<_>>(),
+            [Path::new("B"), Path::new("A")]
         );
-        assert_eq!(SidebarSort::from_setting(None), SidebarSort::Recent);
-        let make = |id, title, created, updated| {
-            serde_json::from_value::<SessionMeta>(serde_json::json!({
-                "id":id,"title":title,"workspace":"project","primary_workspace":"project",
-                "model":"qa","created_at_ms":created,"updated_at_ms":updated,"prompt_tokens":0,"completion_tokens":0,"archived":false
-            }))
-            .unwrap()
-        };
-        let a = make("s-a", "Zulu", 20, 30);
-        let b = make("s-b", "Alpha", 10, 10);
-        let c = make("s-c", "Beta", 30, 20);
-        for (sort, first) in [
-            (SidebarSort::Recent, "s-a"),
-            (SidebarSort::Oldest, "s-b"),
-            (SidebarSort::Name, "s-b"),
-            (SidebarSort::Created, "s-c"),
-        ] {
-            let mut rows = vec![&a, &b, &c];
-            sort.sort(&mut rows);
-            assert_eq!(rows[0].id.as_str(), first);
-        }
+        assert_eq!(
+            groups[1]
+                .sessions
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "old"]
+        );
+    }
+
+    #[test]
+    fn project_search_allows_registry_names_and_paths_but_never_session_titles() {
+        let projects = [ProjectRecord::new(
+            "fixture",
+            "Ångström Lab",
+            "labs/angstrom",
+        )];
+        let sessions = [
+            fixture_session("visible", "labs/angstrom", "Not a project name", 2, false),
+            fixture_session("archived", "labs/angstrom", "Hidden", 4, true),
+        ];
+        assert!(rail_projects(&projects, &sessions, None, "not a project", false).is_empty());
+        assert_eq!(
+            rail_projects(&projects, &[], None, "ångström", false).len(),
+            1
+        );
+        let groups = rail_projects(&projects, &sessions, None, "LABS\\ANGSTROM", false);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].sessions.len(), 1);
+        let active = Some(&sessions[1].id);
+        assert_eq!(
+            rail_projects(&projects, &sessions, active, "", false)[0]
+                .sessions
+                .len(),
+            2
+        );
     }
 
     #[test]

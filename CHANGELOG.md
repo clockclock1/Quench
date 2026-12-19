@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-19
+
+- Keep the composer anchored and improve scrolling and switching in long conversations. Refine loading and panel transitions, and add pure black and white themes.
+- Group the sidebar by project, order projects and sessions by recent activity, and reuse empty sessions instead of stacking duplicates. On Windows, clean up unused duplicate placeholders when the desktop owns the data-directory lock.
+- Improve model discovery and multi-select import. Add per-model context, output, and reasoning controls backed by provider metadata and an offline model catalog.
+- Dismiss permission menus without triggering the control behind them. Make project menus dismissible with Escape or an outside click, and keep the custom model entry accessible during first-time setup.
+- Clarify approval and tool outcomes. Remove the Remote Hosts and Cloud Sync settings pages from desktop navigation.
+
 ## [0.6.5] - 2026-12-18
 
 - Refresh the Quench app icon for Windows and Linux. Windows now ships the new artwork at nine sizes for the app, installer, and shortcuts.

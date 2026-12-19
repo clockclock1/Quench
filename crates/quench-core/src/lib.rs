@@ -17,6 +17,7 @@ pub mod llm;
 pub mod marketplace;
 pub mod mcp;
 pub mod media;
+pub mod model_catalog;
 pub mod models;
 pub mod modes;
 pub mod orchestrator;
@@ -165,8 +166,10 @@ pub use session::{
 };
 pub use settings::{
     AppSettings, ConnectionTestResult, CustomSubagent, FileSettingsStore, MAX_FETCHED_MODELS,
-    ModelTuningConfig, ProviderProfile, ProviderTlsConfig, SettingsStore, VendorAccount,
-    fetch_provider_models, mask_api_key, parse_model_list, test_provider_connection,
+    ModelTuningConfig, ProviderModelCatalog, ProviderModelMetadata, ProviderModelOverride,
+    ProviderProfile, ProviderTlsConfig, SettingsStore, VendorAccount, fetch_provider_model_catalog,
+    fetch_provider_models, mask_api_key, parse_model_list, parse_provider_model_catalog,
+    test_provider_connection,
 };
 pub use snapshots::{
     FileSnapshotState, FileTurnSnapshot, MAX_SNAPSHOT_TEXT_BYTES, RollbackOutcome, SnapshotStore,

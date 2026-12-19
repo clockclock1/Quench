@@ -5,6 +5,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -221,6 +222,11 @@ pub fn render(
                                 cb(window, cx);
                             }
                         }),
+                )
+                .with_animation(
+                    "ctx-popover-in",
+                    crate::motion::enter(crate::motion::FAST_MS),
+                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
                 ),
         )
 }

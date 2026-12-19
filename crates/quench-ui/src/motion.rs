@@ -20,6 +20,8 @@ use gpui_kit::*;
 
 /// Duration of hover / press / control feedback transitions.
 pub const FAST_MS: u64 = 150;
+/// Delay the neutral cold-history indicator so brief reads never flash it.
+pub const SESSION_PREVIEW_INDICATOR_DELAY: Duration = Duration::from_millis(180);
 /// Duration of a surface entering or leaving.
 pub const NORMAL_MS: u64 = 200;
 /// Duration of a larger or staggered entrance.
@@ -75,6 +77,12 @@ pub fn fade(progress: f32) -> f32 {
     progress.clamp(0.0, 1.0)
 }
 
+/// Stationary entrance that keeps focused or pointer-addressable content legible
+/// before the first animation frame. Intended for small, already interactive surfaces.
+pub(crate) fn settle_opacity(progress: f32) -> f32 {
+    lerp(0.62, 1.0, progress)
+}
+
 /// Vertical offset in pixels for a surface that slides up while entering.
 pub fn slide_up(progress: f32, distance: f32) -> f32 {
     (1.0 - progress.clamp(0.0, 1.0)) * distance
@@ -97,6 +105,61 @@ pub(crate) fn pulse() -> Animation {
     Animation::new(Duration::from_millis(1100))
         .repeat_synced()
         .with_easing(|p| 0.72 + 0.28 * (p * std::f32::consts::TAU).cos())
+}
+
+/// Only the standalone first-token row runs this repeating animation.
+pub(crate) fn generation_wait_cycle() -> Animation {
+    Animation::new(Duration::from_millis(1100)).repeat_synced()
+}
+
+pub(crate) fn generation_dot_opacity(phase: f32, index: usize) -> f32 {
+    let sweep = (phase - index as f32 * 0.16) * std::f32::consts::TAU;
+    0.28 + 0.72 * (0.5 + 0.5 * sweep.cos()).powi(3)
+}
+
+/// Opt-in, local diagnostics only. Times calls into the root render path during a
+/// dock transition, not DXGI presents, scan-out, or GPU completion.
+pub(crate) struct DockRenderTrace {
+    surface: &'static str,
+    last: Option<std::time::Instant>,
+    micros: Vec<u64>,
+}
+
+impl DockRenderTrace {
+    pub(crate) fn from_env() -> Option<Self> {
+        Self::for_surface("dock")
+    }
+
+    pub(crate) fn for_surface(surface: &'static str) -> Option<Self> {
+        (std::env::var("QUENCH_MOTION_TRACE").as_deref() == Ok("1")).then(|| Self {
+            surface,
+            last: None,
+            micros: Vec::new(),
+        })
+    }
+
+    pub(crate) fn observe(&mut self, moving: bool, now: std::time::Instant) {
+        if let Some(previous) = self.last {
+            if self.micros.len() < 2048 {
+                self.micros
+                    .push(now.duration_since(previous).as_micros() as u64);
+            }
+        }
+        self.last = moving.then_some(now);
+        if !moving && !self.micros.is_empty() {
+            self.micros.sort_unstable();
+            let n = self.micros.len();
+            tracing::info!(
+                target: "quench_ui::motion",
+                samples = n,
+                p50_us = self.micros[(n - 1) / 2],
+                p95_us = self.micros[(n * 95).div_ceil(100).saturating_sub(1)],
+                max_us = self.micros[n - 1],
+                "{} render intervals (CPU entry, not presents)", self.surface
+            );
+            self.micros.clear();
+        }
+    }
 }
 
 const MIN_CHAT_WIDTH: f32 = 444.;
@@ -123,6 +186,12 @@ impl Layout {
         let overlay =
             (right > 0. && room < MIN_DRAWER_WIDTH) || (left > 0. && room < MIN_SIDEBAR_WIDTH);
         if !overlay {
+            if right == 0. && width < 860. {
+                // Reserve space for the composer without rewriting the user's saved rail width.
+                // Fit the rail continuously so crossing the compact threshold does not snap.
+                let compact_limit = 208. + ((width - 760.) / 100.).clamp(0., 1.) * 67.;
+                left = left.min(compact_limit);
+            }
             let left_reserve = if left > 0. { MIN_SIDEBAR_WIDTH } else { 0. };
             right = right.min((room - left_reserve).max(0.));
             left = left.min((room - right).max(0.));
@@ -261,11 +330,188 @@ impl Dock {
     }
 }
 
+/// Stable identity for an approval. Never route a click from an old rendering
+/// to a newer request, even when the same tool is called back-to-back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApprovalScope {
+    pub session: quench_core::SessionId,
+    pub turn: quench_core::TurnId,
+    pub call: String,
+}
+
+impl ApprovalScope {
+    pub fn matches(
+        &self,
+        session: Option<&quench_core::SessionId>,
+        request: Option<&quench_core::ApprovalRequest>,
+    ) -> bool {
+        session == Some(&self.session)
+            && request.is_some_and(|r| r.turn_id == self.turn && r.call_id == self.call)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ApprovalFrame {
+    pub scope: ApprovalScope,
+    pub request: std::sync::Arc<quench_core::ApprovalRequest>,
+    pub natural_height: std::rc::Rc<std::cell::Cell<f32>>,
+    pub display: std::rc::Rc<ApprovalDisplay>,
+    pub visible: f32,
+    pub interactive: bool,
+    pub moving: bool,
+}
+
+/// Preprocessed inspection content for this exact approval request. The live
+/// widget and its visual exit share it; a different request never does.
+#[derive(Default)]
+pub(crate) struct ApprovalDisplay {
+    pub json: std::cell::OnceCell<SharedString>,
+    pub diff: std::cell::OnceCell<(Vec<crate::state::DiffLine>, (usize, usize))>,
+}
+
+/// The visual copy may fade out, but approval authority never lives here.
+/// Keep it only for this session and drop it on task changes or reduced motion.
+#[derive(Default)]
+pub(crate) struct ApprovalMotion {
+    snapshot: Option<ApprovalFrame>,
+    allocation: Dock,
+    measurement_frames: u8,
+}
+
+impl ApprovalMotion {
+    pub fn update(
+        &mut self,
+        session: Option<&quench_core::SessionId>,
+        request: Option<&quench_core::ApprovalRequest>,
+        now: std::time::Instant,
+        snap: bool,
+    ) -> Option<ApprovalFrame> {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|old| session != Some(&old.scope.session))
+        {
+            *self = Self::default();
+        }
+        if let (Some(session), Some(request)) = (session, request)
+            && !self
+                .snapshot
+                .as_ref()
+                .is_some_and(|old| old.scope.matches(Some(session), Some(request)))
+        {
+            // A second request can replace an exiting one in the same session.
+            // Seed its allocation from the last measurement, not a zero-height flash.
+            let last_height = self
+                .snapshot
+                .as_ref()
+                .map_or(0., |f| f.natural_height.get());
+            self.measurement_frames = 0;
+            self.snapshot = Some(ApprovalFrame {
+                scope: ApprovalScope {
+                    session: session.clone(),
+                    turn: request.turn_id,
+                    call: request.call_id.clone(),
+                },
+                request: std::sync::Arc::new(request.clone()),
+                natural_height: std::rc::Rc::new(std::cell::Cell::new(last_height)),
+                display: Default::default(),
+                visible: 0.,
+                interactive: true,
+                moving: false,
+            });
+        }
+        let frame = self.snapshot.as_mut()?;
+        frame.interactive = frame.scope.matches(session, request);
+        let unmeasured = frame.interactive && frame.natural_height.get() <= 0.;
+        // Start the clock only after the cold card has an intrinsic height.
+        // Bound the wait: a renderer unable to measure falls back to a visible card.
+        if unmeasured && !snap && self.measurement_frames < 2 {
+            self.measurement_frames += 1;
+            // On the first pass the card is laid out below a zero-height clip.
+            frame.visible = 0.;
+            frame.moving = true;
+            return self.snapshot.clone();
+        }
+        frame.visible = self.allocation.sample(
+            if frame.interactive { 1. } else { 0. },
+            now,
+            snap || unmeasured,
+        );
+        frame.moving = self.allocation.moving();
+        if !frame.interactive && frame.visible <= 0. {
+            self.snapshot = None;
+            return None;
+        }
+        self.snapshot.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         FAST_MS, NORMAL_MS, SLOW_MS, SURFACE_ENTER_SCALE, ease_in, ease_out, fade, lerp, scoped_id,
+        settle_opacity,
     };
+
+    #[test]
+    fn approval_exit_is_inert_and_session_changes_drop_it() {
+        use quench_core::{ApprovalKind, ApprovalRequest, SessionId};
+        use std::time::{Duration, Instant};
+
+        let session = SessionId("one".into());
+        let another = SessionId("two".into());
+        let request = ApprovalRequest {
+            turn_id: 1,
+            call_id: "read-inventory".into(),
+            kind: ApprovalKind::ToolExecution {
+                tool_name: "mcp_inventory".into(),
+                summary: "Read test item".into(),
+                arguments: serde_json::json!({}),
+            },
+        };
+        let t = Instant::now();
+        let mut motion = super::ApprovalMotion::default();
+        let enter = motion
+            .update(Some(&session), Some(&request), t, false)
+            .unwrap();
+        assert_eq!(enter.visible, 0.);
+        assert!(enter.interactive && enter.moving);
+        // A slow first layout must not consume the transition before it has pixels.
+        let waiting = t + Duration::from_millis(40);
+        assert_eq!(
+            motion
+                .update(Some(&session), Some(&request), waiting, false)
+                .unwrap()
+                .visible,
+            0.
+        );
+        enter.natural_height.set(240.);
+        let started = motion
+            .update(Some(&session), Some(&request), waiting, false)
+            .unwrap();
+        assert_eq!(started.visible, 0.);
+        let end = waiting + Duration::from_millis(NORMAL_MS);
+        let open = motion
+            .update(Some(&session), Some(&request), end, false)
+            .unwrap();
+        assert_eq!(open.visible, 1.);
+        assert!(!open.moving);
+        let exit = motion.update(Some(&session), None, end, false).unwrap();
+        assert_eq!(exit.visible, 1.);
+        assert!(!exit.interactive && exit.moving);
+        let half = end + Duration::from_millis(NORMAL_MS / 2);
+        let fading = motion.update(Some(&session), None, half, false).unwrap();
+        assert!((0. ..1.).contains(&fading.visible));
+        assert!(!fading.scope.matches(Some(&session), None));
+        assert!(motion.update(Some(&another), None, half, false).is_none());
+
+        let calm = motion
+            .update(Some(&session), Some(&request), t, true)
+            .unwrap();
+        assert_eq!(calm.visible, 1.);
+        assert!(!calm.moving);
+        assert!(motion.update(Some(&session), None, t, true).is_none());
+    }
 
     #[test]
     fn docks_preserve_the_chat_column_and_reverse_without_a_jump() {
@@ -288,6 +534,16 @@ mod tests {
         assert!(!dock.moving());
         assert_eq!(dock.sample(274., end, true), 274.);
         assert!(!dock.moving());
+    }
+
+    #[test]
+    fn a_compact_window_gives_more_room_to_the_composer() {
+        let compact = super::Layout::fit(800., 275., 0.);
+        let normal = super::Layout::fit(1160., 275., 0.);
+        assert!(!compact.overlay && compact.left < normal.left);
+        assert!(compact.column() > 540.);
+        assert_eq!(normal.left, 275.);
+        assert_eq!(super::Layout::fit(800., 0., 0.).left, 0.);
     }
 
     #[test]
@@ -381,6 +637,14 @@ mod tests {
             assert!(FAST_MS < NORMAL_MS && NORMAL_MS < SLOW_MS);
             assert!(SURFACE_ENTER_SCALE > 0.9 && SURFACE_ENTER_SCALE < 1.0);
         }
+    }
+
+    #[test]
+    fn stationary_entrance_remains_visible_and_finishes_opaque() {
+        assert_eq!(settle_opacity(-1.0), 0.62);
+        assert!(settle_opacity(0.5) > settle_opacity(0.0));
+        assert_eq!(settle_opacity(1.0), 1.0);
+        assert_eq!(settle_opacity(2.0), 1.0);
     }
 
     #[test]

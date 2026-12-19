@@ -6,6 +6,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -43,7 +44,14 @@ pub fn render(
     let close_btn = actions.close.clone();
     let locale = workbench.locale;
 
-    let mut sections = div().flex().flex_col().gap(px(10.0));
+    let mut sections = div()
+        .id("shortcuts-scroll")
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .overflow_y_scroll();
     for group in SHORTCUT_GROUPS {
         let mut rows = div().flex().flex_col().gap(px(2.0));
         for shortcut in shortcuts_in(group) {
@@ -133,7 +141,9 @@ pub fn render(
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(96.0))
+        .pt(px(40.0))
+        .pb(px(16.0))
+        .px(px(16.0))
         .bg(tokens.scrim)
         .on_click(move |_, window, cx| {
             if let Some(cb) = &close_scrim {
@@ -146,7 +156,10 @@ pub fn render(
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
-                .w(px(520.0))
+                .w_full()
+                .max_w(px(520.0))
+                .max_h_full()
+                .overflow_hidden()
                 .p(px(14.0))
                 .rounded(px(MODAL_RADIUS))
                 .bg(tokens.surface)
@@ -156,6 +169,7 @@ pub fn render(
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -188,6 +202,7 @@ pub fn render(
                 .child(sections)
                 .child(
                     div()
+                        .flex_none()
                         .px(px(10.0))
                         .pt(px(4.0))
                         .border_t_1()
@@ -197,6 +212,11 @@ pub fn render(
                                 .text_size(px(TEXT_MICRO_PX))
                                 .text_color(tokens.text_muted),
                         ),
+                )
+                .with_animation(
+                    "shortcuts-sheet-in",
+                    crate::motion::surface_in(),
+                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
                 ),
         )
 }

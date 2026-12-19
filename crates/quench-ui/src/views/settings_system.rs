@@ -5,11 +5,11 @@ use std::rc::Rc;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::{App, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
 use quench_core::{AppSettings, StorageStats};
 
 use super::settings::{SettingsActions, settings_row};
+use super::settings_controls::AnimatedSwitch;
 use crate::i18n::{Locale, TextKey, t};
 use crate::theme::{TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens};
 
@@ -39,9 +39,10 @@ fn toggle(
     settings_row(
         title,
         Some(detail.into()),
-        Switch::new(id)
+        AnimatedSwitch::new(id)
+            .accessibility_label(title)
             .checked(value)
-            .on_click(move |next, window, cx| {
+            .on_change(move |next, window, cx| {
                 if let Some(cb) = &action {
                     cb(*next, window, cx);
                 }

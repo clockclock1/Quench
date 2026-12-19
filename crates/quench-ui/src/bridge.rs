@@ -14,7 +14,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use quench_core::session::DEFAULT_SESSION_TITLE;
-use quench_core::settings::{SettingsStore, fetch_provider_models, test_provider_connection};
+use quench_core::settings::{
+    SettingsStore, fetch_provider_model_catalog, test_provider_connection,
+};
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, BackgroundTaskInfo,
     BackgroundTaskManager, CoreError, DEFAULT_RELEASE_REPO, DiscoveredExternalSession,
@@ -37,11 +39,11 @@ use quench_core::{
     workspace_fs, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle as TaskHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::state::PlanEntry;
+use crate::state::{AppState, PlanEntry};
 
 /// Desktop sign-in state for one MCP server.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -230,6 +232,15 @@ pub enum BridgeCommand {
     },
     /// List persisted sessions and probe the primary workspace git status.
     LoadSessions,
+    /// First local desktop load: prune legacy pristine duplicate placeholders.
+    LoadDesktopSessions,
+    /// Keep at most one available blank conversation per workspace without
+    /// consuming any UI-owned draft, queued prompt or active turn.
+    CreateOrReuseDesktopSession {
+        workspace: PathBuf,
+        current: Option<SessionId>,
+        protected: Vec<SessionId>,
+    },
     /// Create a fresh session, optionally inside an isolated git worktree.
     CreateSession {
         /// Workspace (repository root) the session operates in.
@@ -250,6 +261,8 @@ pub enum BridgeCommand {
         session_id: SessionId,
         /// Command forwarded to the session runtime.
         command: UserCommand,
+        /// The visible desktop policy and selected model for an unopened runtime.
+        resume: Option<DesktopResumeConfig>,
     },
     /// Rename a session.
     RenameSession {
@@ -855,6 +868,8 @@ pub enum BridgeEvent {
         sessions: Vec<SessionMeta>,
     },
     /// A session was created and saved.
+    /// An existing empty conversation satisfied the new-chat request.
+    DesktopSessionReused { session_id: SessionId },
     SessionCreated {
         /// Metadata of the new session.
         meta: SessionMeta,
@@ -865,6 +880,17 @@ pub enum BridgeEvent {
         meta: SessionMeta,
         /// Persisted transcript records, oldest first.
         records: Vec<SessionRecord>,
+    },
+    /// A latest-wins sidebar transcript read, independent of the agent command queue.
+    SessionPreview {
+        session_id: SessionId,
+        request: u64,
+        result: Result<Box<PreparedSession>, String>,
+    },
+    /// A remote/LAN turn started before a desktop reader loaded this session.
+    RuntimeHistoryPrepared {
+        session_id: SessionId,
+        state: Box<AppState>,
     },
     /// Metadata changed (tokens, title, timestamps).
     SessionUpdated {
@@ -962,6 +988,8 @@ pub enum BridgeEvent {
         profile_id: String,
         /// Sorted model identifiers returned by the endpoint.
         models: Vec<String>,
+        /// Exact model IDs whose provider disclosed optional metadata.
+        metadata: BTreeMap<String, quench_core::ProviderModelMetadata>,
         /// Redacted error message on failure.
         error: Option<String>,
     },
@@ -1386,10 +1414,31 @@ enum ControlFlow {
     Stop,
 }
 
-/// Handle to the background thread plus the event stream it produces.
-///
-/// Dropping the handle stops every session (through [`oneshot`]) and joins the thread.
+/// Configuration captured from the desktop when it submits a prompt to a saved session.
+#[derive(Clone, Debug)]
+pub struct DesktopResumeConfig {
+    pub(crate) agent_mode: AgentMode,
+    pub(crate) permission_mode: PermissionMode,
+    pub(crate) model: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionPreviewRequest {
+    session_id: SessionId,
+    request: u64,
+}
+
+/// An already reduced transcript, built without touching the UI or starting an agent.
+#[derive(Clone, Debug)]
+pub struct PreparedSession {
+    pub(crate) state: AppState,
+    pub(crate) estimated_bytes: usize,
+}
+
+/// Handle to the background thread plus its event stream.
+/// Dropping it stops every session and joins the thread.
 pub struct TokioAgentBridge {
+    preview_tx: watch::Sender<Option<SessionPreviewRequest>>,
     cmd_tx: UnboundedSender<BridgeCommand>,
     thread: Option<JoinHandle<()>>,
     stop_tx: Option<oneshot::Sender<()>>,
@@ -1449,6 +1498,7 @@ impl TokioAgentBridge {
         scheduled_store: Option<ScheduledStore>,
     ) -> anyhow::Result<(Self, UnboundedReceiver<BridgeEvent>)> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (preview_tx, preview_rx) = watch::channel(None);
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (startup_tx, startup_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -1462,6 +1512,7 @@ impl TokioAgentBridge {
                     settings_store,
                     scheduled_store,
                     cmd_rx,
+                    preview_rx,
                     event_tx,
                     startup_tx,
                     stop_rx,
@@ -1473,6 +1524,7 @@ impl TokioAgentBridge {
             Ok(Startup::Ready) => Ok((
                 Self {
                     cmd_tx,
+                    preview_tx,
                     thread: Some(thread),
                     stop_tx: Some(stop_tx),
                 },
@@ -1504,6 +1556,15 @@ impl TokioAgentBridge {
             .map_err(|_| "the agent runtime is no longer running".to_string())
     }
 
+    /// Replace the pending transcript request, or cancel it when selecting a warm session.
+    pub(crate) fn preview_session(&self, request: Option<(SessionId, u64)>) {
+        self.preview_tx
+            .send_replace(request.map(|(session_id, request)| SessionPreviewRequest {
+                session_id,
+                request,
+            }));
+    }
+
     /// Stops every session and waits for the background thread to exit.
     pub fn shutdown(mut self) {
         self.stop_inner();
@@ -1513,6 +1574,7 @@ impl TokioAgentBridge {
     }
 
     fn stop_inner(&mut self) {
+        self.preview_session(None);
         if let Some(stop_tx) = self.stop_tx.take() {
             let _ = stop_tx.send(());
         }
@@ -1556,6 +1618,72 @@ enum Startup {
     Failed(String),
 }
 
+/// At most one disk read/replay; the watch slot retains only the newest target.
+/// New clicks never queue an unbounded set of full transcript allocations.
+async fn read_session_previews(
+    store: Arc<dyn SessionStore>,
+    mut requests: watch::Receiver<Option<SessionPreviewRequest>>,
+    events: UnboundedSender<BridgeEvent>,
+) {
+    while requests.changed().await.is_ok() {
+        let request = requests.borrow_and_update().clone();
+        let Some(request) = request else { continue };
+        let id = request.session_id.clone();
+        let wanted = request.clone();
+        let latest = requests.clone();
+        let result = store_call(store.clone(), move |store| {
+            let is_current =
+                || latest.borrow().as_ref() == Some(&wanted) && latest.has_changed().is_ok();
+            if !is_current() {
+                return Ok(None);
+            }
+            let meta = store
+                .load_meta(&id)?
+                .ok_or_else(|| CoreError::Session("session metadata is missing".into()))?;
+            let Some(records) = store.load_records_while(&id, &is_current)? else {
+                return Ok(None);
+            };
+            if !is_current() {
+                return Ok(None);
+            }
+            let Some(state) = AppState::from_records_while(&meta, &records, &is_current) else {
+                return Ok(None);
+            };
+            let estimated_bytes = state.cached_transcript_bytes();
+            drop(records);
+            // Populate the structural indices here, not in the first UI frame.
+            state.items.blocks();
+            if !is_current() {
+                return Ok(None);
+            }
+            let _ = state.items.turn_positions();
+            Ok(Some(Box::new(PreparedSession {
+                state,
+                estimated_bytes,
+            })))
+        })
+        .await;
+        if requests.borrow().as_ref() != Some(&request) {
+            continue;
+        }
+        let result = match result {
+            Ok(Some(prepared)) => Ok(prepared),
+            Ok(None) => continue,
+            Err(error) => Err(error.to_string()),
+        };
+        if events
+            .send(BridgeEvent::SessionPreview {
+                session_id: request.session_id,
+                request: request.request,
+                result,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_background_thread(
     base_config: AgentConfig,
@@ -1563,6 +1691,7 @@ fn run_background_thread(
     settings_store: Arc<dyn SettingsStore>,
     scheduled_store: Option<ScheduledStore>,
     mut cmd_rx: UnboundedReceiver<BridgeCommand>,
+    preview_rx: watch::Receiver<Option<SessionPreviewRequest>>,
     event_tx: UnboundedSender<BridgeEvent>,
     startup_tx: mpsc::Sender<Startup>,
     stop_rx: oneshot::Receiver<()>,
@@ -1584,6 +1713,11 @@ fn run_background_thread(
         if startup_tx.send(Startup::Ready).is_err() {
             return;
         }
+        tokio::spawn(read_session_previews(
+            store.clone(),
+            preview_rx,
+            event_tx.clone(),
+        ));
         let (webui_chat_tx, mut webui_chat_rx) =
             tokio::sync::mpsc::unbounded_channel::<WebUiChatSubmission>();
         let (scheduled_done_tx, mut scheduled_done_rx) =
@@ -1605,6 +1739,7 @@ fn run_background_thread(
             editor_command: None,
             events: event_tx.clone(),
             sessions: HashMap::new(),
+            pending_session_modes: HashMap::new(),
             mcp: McpToolSet::default(),
             mcp_oauth_tx,
             mcp_oauth_seq: 0,
@@ -1713,6 +1848,8 @@ struct Worker {
     editor_command: Option<String>,
     events: UnboundedSender<BridgeEvent>,
     sessions: HashMap<SessionId, RunningSession>,
+    // A browsed session has no agent yet; retain intentional mode/permission edits for its first command.
+    pending_session_modes: HashMap<SessionId, (AgentMode, PermissionMode)>,
 
     /// MCP tools connected once for the whole app; shared by every session runtime.
     mcp: McpToolSet,
@@ -2085,6 +2222,58 @@ impl Worker {
                 }
             }
             BridgeCommand::LoadSessions => self.load_sessions().await,
+            BridgeCommand::LoadDesktopSessions => {
+                let store = self.store.clone();
+                if let Err(error) =
+                    store_call(store, |store| store.prune_pristine_placeholders()).await
+                {
+                    tracing::warn!(%error, "blank conversation cleanup was skipped");
+                }
+                self.load_sessions().await;
+            }
+            BridgeCommand::CreateOrReuseDesktopSession {
+                workspace,
+                current,
+                protected,
+            } => {
+                let lookup = workspace.clone();
+                let store = self.store.clone();
+                let existing = store_call(store, move |store| {
+                    let all = store.list_sessions()?;
+                    let parents: std::collections::HashSet<_> = all
+                        .iter()
+                        .filter_map(|meta| meta.parent_session_id.clone())
+                        .collect();
+                    let protected: std::collections::HashSet<_> = protected.into_iter().collect();
+                    let mut candidates: Vec<_> = all
+                        .into_iter()
+                        .filter(|meta| {
+                            meta.primary_workspace == lookup
+                                && meta.is_pristine_desktop_placeholder()
+                                && !parents.contains(&meta.id)
+                                && !protected.contains(&meta.id)
+                        })
+                        .collect();
+                    candidates.sort_unstable_by(|a, b| {
+                        (current.as_ref() == Some(&b.id))
+                            .cmp(&(current.as_ref() == Some(&a.id)))
+                            .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+                    });
+                    Ok(candidates
+                        .into_iter()
+                        .find(|meta| store.is_transcript_empty(&meta.id).unwrap_or(false))
+                        .map(|meta| meta.id))
+                })
+                .await;
+                match existing {
+                    Ok(Some(session_id)) => {
+                        self.emit(BridgeEvent::DesktopSessionReused { session_id })
+                    }
+                    Ok(None) => self.create_session(workspace, None, false, None).await,
+                    Err(error) => self.report(None, error.to_string()),
+                }
+            }
             BridgeCommand::CreateSession {
                 workspace,
                 title,
@@ -2105,7 +2294,11 @@ impl Worker {
             BridgeCommand::SendAgentCommand {
                 session_id,
                 command,
-            } => self.send_agent_command(session_id, command).await,
+                resume,
+            } => {
+                self.send_agent_command_with_resume(session_id, command, resume)
+                    .await;
+            }
             BridgeCommand::RenameSession { session_id, title } => {
                 self.rename_session(session_id, title).await;
             }
@@ -2124,7 +2317,16 @@ impl Worker {
                 transcript,
                 workspace,
             } => self.import_transcript(transcript, workspace).await,
-            BridgeCommand::ProbeWorkspaceGit { workspace } => self.probe_git(workspace).await,
+            BridgeCommand::ProbeWorkspaceGit { workspace } => {
+                let events = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    let is_git_repo = worktree::is_git_repo(&workspace);
+                    let _ = events.send(BridgeEvent::WorkspaceGitStatus {
+                        workspace,
+                        is_git_repo,
+                    });
+                });
+            }
             BridgeCommand::QueryWorktreeDiff { session_id } => {
                 self.query_worktree_diff(session_id).await;
             }
@@ -3633,6 +3835,9 @@ impl Worker {
                     config.workspace = session.workspace.clone();
                     self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
                         .await;
+                } else {
+                    self.pending_session_modes
+                        .insert(session_id, (agent_mode, permission_mode));
                 }
             }
             BridgeCommand::SearchFiles {
@@ -4018,7 +4223,17 @@ impl Worker {
         self.probe_git(meta.workspace).await;
     }
 
-    async fn send_agent_command(&mut self, session_id: SessionId, mut command: UserCommand) {
+    async fn send_agent_command(&mut self, session_id: SessionId, command: UserCommand) {
+        self.send_agent_command_with_resume(session_id, command, None)
+            .await;
+    }
+
+    async fn send_agent_command_with_resume(
+        &mut self,
+        session_id: SessionId,
+        mut command: UserCommand,
+        resume: Option<DesktopResumeConfig>,
+    ) {
         // A running automation keeps the explicit settings captured at dispatch.
         if matches!(&command, UserCommand::UpdateConfig { .. })
             && self
@@ -4031,7 +4246,7 @@ impl Worker {
         if !self.sessions.contains_key(&session_id) {
             let store = self.store.clone();
             let id = session_id.clone();
-            let meta = match store_call(store, move |store| store.load_meta(&id)).await {
+            let mut meta = match store_call(store, move |store| store.load_meta(&id)).await {
                 Ok(Some(meta)) => meta,
                 Ok(None) => {
                     self.report(Some(session_id), "session metadata is missing");
@@ -4051,10 +4266,29 @@ impl Worker {
                     return;
                 }
             };
+            let external_prompt =
+                resume.is_none() && matches!(&command, UserCommand::SendMessage { .. });
+            if let Some(resume) = resume {
+                self.pending_session_modes.insert(
+                    session_id.clone(),
+                    (resume.agent_mode, resume.permission_mode),
+                );
+                if let Some(model) = resume.model {
+                    meta.model = model;
+                }
+            }
             self.refresh_plugin_mcp(&meta.primary_workspace).await;
             if let Err(error) = self.spawn_session(&meta, &records) {
                 self.report(Some(session_id), error.to_string());
                 return;
+            }
+            if external_prompt {
+                let state = AppState::from_meta_and_records(&meta, &records);
+                state.items.blocks();
+                self.emit(BridgeEvent::RuntimeHistoryPrepared {
+                    session_id: session_id.clone(),
+                    state: Box::new(state),
+                });
             }
         }
 
@@ -4128,6 +4362,7 @@ impl Worker {
             }
         }
 
+        self.pending_session_modes.remove(&session_id);
         if let Some(session) = self.sessions.remove(&session_id) {
             session.stop().await;
         }
@@ -4259,7 +4494,13 @@ impl Worker {
         let mut config = self.base.clone();
         config.workspace = meta.workspace.clone();
         config.model = meta.model.clone();
-        self.spawn_session_with_config(meta, records, config, None)
+        if let Some(&(agent_mode, permission_mode)) = self.pending_session_modes.get(&meta.id) {
+            config.agent_mode = agent_mode;
+            config.permission_mode = permission_mode;
+        }
+        self.spawn_session_with_config(meta, records, config, None)?;
+        self.pending_session_modes.remove(&meta.id);
+        Ok(())
     }
 
     fn spawn_session_with_config(
@@ -4408,6 +4649,9 @@ impl Worker {
                 let refresh = matches!(
                     &event,
                     AgentEvent::UsageUpdated { .. }
+                        | AgentEvent::StateChanged {
+                            state: quench_core::AgentState::Thinking
+                        }
                         | AgentEvent::TurnCompleted { .. }
                         | AgentEvent::TurnCancelled { .. }
                         | AgentEvent::Error { .. }
@@ -4809,16 +5053,18 @@ impl Worker {
         let profile_id = profile.id.clone();
         let api_key = profile.api_key.clone();
         tokio::spawn(async move {
-            let outcome = fetch_provider_models(&profile, CancellationToken::new()).await;
+            let outcome = fetch_provider_model_catalog(&profile, CancellationToken::new()).await;
             let event = match outcome {
-                Ok(models) => BridgeEvent::ProviderModelsFetched {
+                Ok(catalog) => BridgeEvent::ProviderModelsFetched {
                     profile_id,
-                    models,
+                    models: catalog.models,
+                    metadata: catalog.metadata,
                     error: None,
                 },
                 Err(error) => BridgeEvent::ProviderModelsFetched {
                     profile_id,
                     models: Vec::new(),
+                    metadata: BTreeMap::new(),
                     error: Some(redact_api_key(&error.to_string(), &api_key)),
                 },
             };
@@ -4843,7 +5089,7 @@ impl Worker {
             .get(&session_id)
             .map(|running| running.workspace.clone())
         {
-            let mut config = self.base.clone();
+            let mut config = self.base.clone().with_thinking_level(level);
             config.workspace = workspace;
             self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
                 .await;
@@ -4980,7 +5226,24 @@ impl Worker {
     async fn handle_webui_chat(&mut self, sub: WebUiChatSubmission) {
         let target_id = match sub.session_id {
             Some(id) => SessionId::new(id).ok(),
-            None => self.sessions.keys().next().cloned(),
+            None => match self.sessions.keys().next().cloned() {
+                Some(id) => Some(id),
+                None if sub.action.is_none() => {
+                    // A freshly opened desktop session is a view until its first turn.
+                    // Legacy LAN chat without an explicit target can still continue it.
+                    store_call(self.store.clone(), |store| {
+                        Ok(store
+                            .list_sessions()?
+                            .into_iter()
+                            .find(|meta| !meta.archived && meta.parent_session_id.is_none())
+                            .map(|meta| meta.id))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
+                None => None,
+            },
         };
 
         match sub.action {
@@ -5691,6 +5954,110 @@ mod tests {
     }
 
     #[test]
+    fn session_preview_latest_wins_without_stalling_bridge_commands() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct ControlledStore {
+            slow: SessionId,
+            started: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+            direct_reads: AtomicUsize,
+        }
+        impl SessionStore for ControlledStore {
+            fn list_sessions(&self) -> Result<Vec<SessionMeta>, CoreError> {
+                Ok(vec![])
+            }
+            fn load_meta(&self, id: &SessionId) -> Result<Option<SessionMeta>, CoreError> {
+                Ok(Some(SessionMeta::new(
+                    id.clone(),
+                    "test",
+                    ".",
+                    "test-model",
+                )))
+            }
+            fn save_meta(&self, _: &SessionMeta) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn append_record(&self, _: &SessionId, _: &SessionRecord) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn load_records(&self, _: &SessionId) -> Result<Vec<SessionRecord>, CoreError> {
+                self.direct_reads.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![])
+            }
+            fn load_records_while(
+                &self,
+                id: &SessionId,
+                keep_going: &dyn Fn() -> bool,
+            ) -> Result<Option<Vec<SessionRecord>>, CoreError> {
+                if id == &self.slow {
+                    self.started.send(()).unwrap();
+                    self.release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+                if !keep_going() {
+                    return Ok(None);
+                }
+                Ok(Some(vec![SessionRecord::UserMessage {
+                    timestamp_ms: 1,
+                    turn_id: 1,
+                    content: id.to_string(),
+                    images: vec![],
+                }]))
+            }
+            fn rename_session(&self, id: &SessionId, _: &str) -> Result<SessionMeta, CoreError> {
+                Ok(self.load_meta(id)?.unwrap())
+            }
+            fn delete_session(&self, _: &SessionId) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let slow = SessionId::new("preview-slow").unwrap();
+        let latest = SessionId::new("preview-latest").unwrap();
+        let store = Arc::new(ControlledStore {
+            slow: slow.clone(),
+            started: started_tx,
+            release: Mutex::new(release_rx),
+            direct_reads: AtomicUsize::new(0),
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(temp.path()), store.clone()).unwrap();
+        bridge.preview_session(Some((slow, 1)));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        bridge.send(BridgeCommand::LoadSettings).unwrap();
+        // The UI's next action is serviced even while the previous transcript read is parked.
+        wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SettingsLoaded { .. })
+        });
+        bridge.preview_session(Some((SessionId::new("preview-intermediate").unwrap(), 2)));
+        bridge.preview_session(None); // a warm click cancels the pending intermediate read
+        bridge.preview_session(Some((latest.clone(), 3)));
+        release_tx.send(()).unwrap();
+        let preview = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SessionPreview { .. })
+        });
+        match preview {
+            BridgeEvent::SessionPreview {
+                session_id,
+                request: 3,
+                result: Ok(prepared),
+            } => {
+                assert_eq!(session_id, latest);
+                assert!(matches!(&prepared.state.items[0],
+                    crate::state::TimelineItem::UserMessage { text, .. } if text == latest.as_str()));
+            }
+            other => panic!("stale or failed preview: {other:?}"),
+        }
+        assert_eq!(store.direct_reads.load(Ordering::SeqCst), 0);
+        bridge.shutdown();
+    }
+
+    #[test]
     fn scheduled_task_uses_its_own_session_and_records_runtime_result() {
         use std::io::{BufRead, BufReader, Read, Write};
         let temp = tempfile::tempdir().unwrap();
@@ -5787,6 +6154,44 @@ mod tests {
             BridgeEvent::SessionCreated { meta } => meta,
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn rapid_desktop_new_chat_reuses_empty_session_and_keeps_protected_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(&workspace), store.clone()).unwrap();
+        let create = |protected| BridgeCommand::CreateOrReuseDesktopSession {
+            workspace: workspace.clone(),
+            current: None,
+            protected,
+        };
+        bridge.send(create(Vec::new())).unwrap();
+        bridge.send(create(Vec::new())).unwrap();
+        let first = expect_created(&mut events);
+        let reused = wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::DesktopSessionReused { .. })
+        });
+        assert!(
+            matches!(reused, BridgeEvent::DesktopSessionReused { session_id } if session_id == first.id)
+        );
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+
+        bridge.send(create(vec![first.id.clone()])).unwrap();
+        bridge.send(create(vec![first.id.clone()])).unwrap();
+        let second = expect_created(&mut events);
+        let reused = wait_for(&mut events, |event| {
+            matches!(event, BridgeEvent::DesktopSessionReused { .. })
+        });
+        assert!(
+            matches!(reused, BridgeEvent::DesktopSessionReused { session_id } if session_id == second.id)
+        );
+        assert_ne!(first.id, second.id);
+        assert_eq!(store.list_sessions().unwrap().len(), 2);
+        bridge.shutdown();
     }
 
     #[test]
@@ -6079,6 +6484,7 @@ mod tests {
 
         bridge
             .send(BridgeCommand::SendAgentCommand {
+                resume: None,
                 session_id: first.id.clone(),
                 command: UserCommand::SendMessage {
                     content: "hello".to_string(),

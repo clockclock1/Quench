@@ -552,6 +552,19 @@ impl SingleInstanceGuard {
     pub fn is_secondary_instance(&self) -> bool {
         self.already_running
     }
+
+    /// Auto-cleanup may change the shared JSONL index. Require a held
+    /// per-data-directory desktop lock; unsupported platforms only reuse.
+    pub fn owns_data_directory(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.handle != 0 && !self.already_running
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
 }
 
 impl Drop for SingleInstanceGuard {

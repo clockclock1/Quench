@@ -32,7 +32,7 @@ pub const TOP_BAR_HEIGHT: f32 = 40.0;
 /// Centered reading column width used by the timeline, inline approvals and composer.
 pub const CONTENT_MAX_WIDTH: f32 = 760.0;
 /// Centered composer max width on the empty welcome screen.
-pub const WELCOME_MAX_WIDTH: f32 = 740.0;
+pub const WELCOME_MAX_WIDTH: f32 = 760.0;
 /// Horizontal padding inside the centered column.
 pub const CONTENT_PX: f32 = 24.0;
 /// Vertical gap between distinct user / assistant turns.
@@ -220,68 +220,116 @@ pub struct PaletteHex {
     pub stop_fg: u32,
 }
 
-/// PI-Desktop Neutral Monochrome Dark palette (default: `#181818` canvas, `#0D0D0D` sidebar).
+/// Quench Graphite palette; retains the historical saved theme key.
 pub const PI_DARK_HEX: PaletteHex = PaletteHex {
-    canvas: 0x181818,
-    sidebar: 0x0D0D0D,
-    surface: 0x212121,
-    surface_deep: 0x131313,
-    user_bubble: 0x262626,
-    hover: 0x262626,
-    active: 0x2E2E2E,
-    border: 0x2B2B2B,
-    border_focus: 0x4A4A4A,
-    text_primary: 0xF5F5F5,
-    text_secondary: 0xB3B3B3,
-    text_muted: 0x7A7A7A,
-    accent: 0xEDEDED,
-    accent_hover: 0xFFFFFF,
-    accent_fg: 0x121212,
-    diff_surface: 0x141414,
+    canvas: 0x151923,
+    sidebar: 0x111520,
+    surface: 0x1D2432,
+    surface_deep: 0x101521,
+    user_bubble: 0x25334D,
+    hover: 0x252F42,
+    active: 0x2B3954,
+    border: 0x343F55,
+    border_focus: 0x8FAAFF,
+    text_primary: 0xF0F4FF,
+    text_secondary: 0xB8C4D9,
+    text_muted: 0x92A0BC,
+    accent: 0xA8BFFF,
+    accent_hover: 0xC1D1FF,
+    accent_fg: 0x131E3A,
+    diff_surface: 0x121824,
     diff_add_bg: 0x16291E,
     diff_add_fg: 0x40C977,
     diff_del_bg: 0x2E1A1A,
     diff_del_fg: 0xFF6764,
     diff_hunk_fg: 0x9A9A9A,
-    status_running: 0xEDEDED,
+    status_running: 0xA8BFFF,
     status_approval: 0xFF8549,
     status_error: 0xFF6764,
     status_idle: 0x6E6E6E,
     status_ok: 0x40C977,
-    stop_bg: 0x2E2E2E,
-    stop_fg: 0xF5F5F5,
+    stop_bg: 0x2D3A51,
+    stop_fg: 0xF0F4FF,
 };
 
-/// PI-Desktop Crisp Neutral Light palette (`#FFFFFF` canvas, `#F7F7F8` sidebar).
+/// Quench Daylight palette; retains the historical saved theme key.
 pub const PI_LIGHT_HEX: PaletteHex = PaletteHex {
-    canvas: 0xFFFFFF,
-    sidebar: 0xF7F7F8,
+    canvas: 0xF6F8FC,
+    sidebar: 0xEBF0FA,
     surface: 0xFFFFFF,
-    surface_deep: 0xF4F4F5,
-    user_bubble: 0xF0F0F2,
-    hover: 0xEFEFF1,
-    active: 0xE6E6EA,
-    border: 0xE5E5E8,
-    border_focus: 0xB8B8C0,
-    text_primary: 0x181818,
-    text_secondary: 0x5C5C62,
-    text_muted: 0x8E8E95,
-    accent: 0x181818,
-    accent_hover: 0x303030,
+    surface_deep: 0xEEF2FA,
+    user_bubble: 0xE5EDFF,
+    hover: 0xE5ECF8,
+    active: 0xD7E3FC,
+    border: 0xD4DEED,
+    border_focus: 0x4561AF,
+    text_primary: 0x172340,
+    text_secondary: 0x415372,
+    text_muted: 0x526587,
+    accent: 0x3856A8,
+    accent_hover: 0x29468F,
     accent_fg: 0xFFFFFF,
-    diff_surface: 0xF6F6F7,
+    diff_surface: 0xF1F4FA,
     diff_add_bg: 0xE6F4EA,
     diff_add_fg: 0x1E7E46,
     diff_del_bg: 0xFCE8E6,
     diff_del_fg: 0xC83A3A,
     diff_hunk_fg: 0x5C5C62,
-    status_running: 0x181818,
+    status_running: 0x3856A8,
     status_approval: 0xC86B1A,
     status_error: 0xC83A3A,
     status_idle: 0x8E8E95,
     status_ok: 0x1E7E46,
-    stop_bg: 0xE6E6EA,
-    stop_fg: 0x181818,
+    stop_bg: 0xE5ECF8,
+    stop_fg: 0x172340,
+};
+
+/// Pure black canvas and rails. Slightly lifted neutrals distinguish editable surfaces.
+pub const PURE_BLACK_HEX: PaletteHex = PaletteHex {
+    canvas: 0x000000,
+    sidebar: 0x000000,
+    surface: 0x141414,
+    surface_deep: 0x0A0A0A,
+    user_bubble: 0x202020,
+    hover: 0x242424,
+    active: 0x303030,
+    border: 0x383838,
+    border_focus: 0xB2B2B2,
+    text_primary: 0xF3F3F3,
+    text_secondary: 0xC1C1C1,
+    text_muted: 0xA0A0A0,
+    accent: 0xECECEC,
+    accent_hover: 0xFFFFFF,
+    accent_fg: 0x101010,
+    diff_surface: 0x101010,
+    status_running: 0xA8BFFF,
+    stop_bg: 0x292929,
+    stop_fg: 0xF4F4F4,
+    ..PI_DARK_HEX
+};
+
+/// Pure white canvas and rails, with restrained gray controls and dark ink.
+pub const PURE_WHITE_HEX: PaletteHex = PaletteHex {
+    canvas: 0xFFFFFF,
+    sidebar: 0xFFFFFF,
+    surface: 0xFFFFFF,
+    surface_deep: 0xF5F5F5,
+    user_bubble: 0xF0F0F0,
+    hover: 0xF1F1F1,
+    active: 0xE6E6E6,
+    border: 0xD6D6D6,
+    border_focus: 0x646464,
+    text_primary: 0x141414,
+    text_secondary: 0x404040,
+    text_muted: 0x5A5A5A,
+    accent: 0x242424,
+    accent_hover: 0x000000,
+    accent_fg: 0xFFFFFF,
+    diff_surface: 0xF8F8F8,
+    status_running: 0x3856A8,
+    stop_bg: 0xE9E9E9,
+    stop_fg: 0x161616,
+    ..PI_LIGHT_HEX
 };
 
 /// Warm Charcoal Dark palette (Claude Dark).
@@ -450,14 +498,9 @@ impl ThemeTokens {
         }
     }
 
-    /// The main navigation rail is black in PI Dark; keep the separate
-    /// modal navigation tone and other palettes unchanged.
+    /// Navigation is a same-family inset surface rather than pure black.
     pub fn workbench_rail(&self) -> Hsla {
-        if self.mode == UiThemeMode::PiDark {
-            rgb(0x000000).into()
-        } else {
-            self.sidebar
-        }
+        self.sidebar
     }
 
     /// Semantic interface typography, separate from reply/code sizing.
@@ -591,6 +634,8 @@ pub const fn palette_hex(mode: UiThemeMode) -> PaletteHex {
         UiThemeMode::PiLight => PI_LIGHT_HEX,
         UiThemeMode::WarmDark => WARM_DARK_HEX,
         UiThemeMode::WarmLight => WARM_LIGHT_HEX,
+        UiThemeMode::PureBlack => PURE_BLACK_HEX,
+        UiThemeMode::PureWhite => PURE_WHITE_HEX,
     }
 }
 
@@ -812,6 +857,19 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn pure_palettes_keep_exact_canvas_and_round_trip_their_saved_keys() {
+        assert_eq!(palette_hex(UiThemeMode::PureBlack).canvas, 0x000000);
+        assert_eq!(palette_hex(UiThemeMode::PureWhite).canvas, 0xFFFFFF);
+        assert_eq!(palette_hex(UiThemeMode::PureBlack).sidebar, 0x000000);
+        assert_eq!(palette_hex(UiThemeMode::PureWhite).sidebar, 0xFFFFFF);
+        for mode in UiThemeMode::ALL {
+            assert_eq!(UiThemeMode::from_setting(Some(mode.as_str())), mode);
+            assert_eq!(mode.toggled().toggled(), mode);
+            assert_ne!(mode.is_dark(), mode.toggled().is_dark());
+        }
+    }
+
+    #[test]
     fn appearance_typography_preserves_old_axes_and_inherits_for_fresh_profiles() {
         use quench_core::AppSettings;
         let fresh = AppearanceTypography::from_settings(&AppSettings::default());
@@ -946,17 +1004,41 @@ mod tests {
     }
 
     #[test]
-    fn pi_dark_and_light_palettes_match_neutral_spec() {
-        let dark = palette_hex(UiThemeMode::PiDark);
-        assert_eq!(dark.canvas, 0x181818);
-        assert_eq!(dark.sidebar, 0x0D0D0D);
-        assert_eq!(dark.surface, 0x212121);
-        assert_eq!(dark.accent, 0xEDEDED);
-
-        let light = palette_hex(UiThemeMode::PiLight);
-        assert_eq!(light.canvas, 0xFFFFFF);
-        assert_eq!(light.sidebar, 0xF7F7F8);
-        assert_eq!(light.accent, 0x181818);
+    fn quench_palettes_keep_default_and_active_text_legible() {
+        fn luminance(hex: u32) -> f64 {
+            let channel = |shift: u32| {
+                let value = f64::from((hex >> shift) & 255) / 255.;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            channel(16) * 0.2126 + channel(8) * 0.7152 + channel(0) * 0.0722
+        }
+        let contrast = |a, b| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for mode in [
+            UiThemeMode::PiDark,
+            UiThemeMode::PiLight,
+            UiThemeMode::PureBlack,
+            UiThemeMode::PureWhite,
+        ] {
+            let p = palette_hex(mode);
+            if matches!(mode, UiThemeMode::PureBlack | UiThemeMode::PureWhite) {
+                assert_eq!(p.sidebar, p.canvas);
+            } else {
+                assert_ne!(p.sidebar, p.canvas);
+            }
+            for bg in [p.canvas, p.sidebar, p.surface] {
+                for fg in [p.text_primary, p.text_secondary, p.text_muted, p.accent] {
+                    assert!(contrast(fg, bg) >= 4.5, "{mode:?}: {fg:06X} on {bg:06X}");
+                }
+            }
+            assert!(contrast(p.accent, p.accent_fg) >= 4.5);
+        }
     }
 
     #[test]
