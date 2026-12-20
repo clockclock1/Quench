@@ -4,11 +4,12 @@
 //! in-memory copy held by `WorkbenchState::settings` and persists via `BridgeCommand::SaveSettings`
 //! on the background Tokio thread.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use gpui_kit::AnimationExt as _;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::base::slider::{
     Slider, SliderEvent, SliderIndicator, SliderState, SliderThumb, SliderTrack, SliderValue,
 };
@@ -404,6 +405,15 @@ pub(crate) fn provider_model_draft_thinking(
 
 /// Input entities bound by the Settings modal.
 pub struct SettingsInputs {
+    settings_scope: FocusHandle,
+    rail_scroll: gpui_kit::ScrollHandle,
+    rail_focus: [FocusHandle; SettingsTab::ALL.len()],
+    rail_last_reveal: Cell<Option<(usize, f32)>>,
+    provider_scope: FocusHandle,
+    pub(crate) provider_form_scroll: gpui_kit::ScrollHandle,
+    pub(crate) provider_advanced_scope: FocusHandle,
+    pub(crate) provider_advanced_trigger: FocusHandle,
+    mcp_scope: FocusHandle,
     appearance_pickers: AppearancePickers,
     project_actions_menu: AppearancePicker,
     ui_scale_slider: Entity<AppearanceScaleSlider>,
@@ -696,13 +706,30 @@ impl SettingsInputs {
     /// Creates every field entity for the settings panel.
     pub fn new(locale: Locale, window: &mut Window, cx: &mut App) -> Self {
         Self {
+            settings_scope: cx.focus_handle(),
+            rail_scroll: gpui_kit::ScrollHandle::new(),
+            rail_focus: std::array::from_fn(|_| cx.focus_handle()),
+            rail_last_reveal: Cell::new(None),
+            provider_scope: cx.focus_handle(),
+            provider_form_scroll: gpui_kit::ScrollHandle::new(),
+            provider_advanced_scope: cx.focus_handle(),
+            provider_advanced_trigger: cx.focus_handle(),
+            mcp_scope: cx.focus_handle(),
             appearance_pickers: AppearancePickers::default(),
             project_actions_menu: AppearancePicker::default(),
             ui_scale_slider: cx.new(|cx| AppearanceScaleSlider::new(window, cx)),
             reply_scale_slider: cx.new(|cx| AppearanceScaleSlider::new(window, cx)),
             installed_fonts: Rc::from(cx.text_system().all_font_names().into_boxed_slice()),
-            name: cx.new(|cx| InputState::new(window, cx)),
-            api_base: cx.new(|cx| InputState::new(window, cx)),
+            name: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "e.g. My AI service",
+                    "例如：我的 AI 服务",
+                    "例如：我的 AI 服務",
+                ))
+            }),
+            api_base: cx
+                .new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/v1")),
             model: cx.new(|cx| InputState::new(window, cx)),
             api_key: cx.new(|cx| InputState::new(window, cx).masked(true)),
             provider_kind_draft: None,
@@ -1653,72 +1680,41 @@ fn connection_line(
     }
 }
 
-/// Renders the centered Settings modal overlay.
+/// Keep the keyboard outline inside the rail, not just the button's layout box.
+fn settings_rail_reveal_offset(
+    viewport: gpui_kit::Bounds<gpui_kit::Pixels>,
+    row: gpui_kit::Bounds<gpui_kit::Pixels>,
+    current: gpui_kit::Pixels,
+) -> gpui_kit::Pixels {
+    let guard = px(5.);
+    let top = viewport.top() + guard;
+    let bottom = viewport.bottom() - guard;
+    if row.top() + current < top {
+        (top - row.top()).min(px(0.))
+    } else if row.bottom() + current > bottom {
+        bottom - row.bottom()
+    } else {
+        current
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn render(
-    viewport_width: f32,
-    viewport_height: f32,
+fn render_settings_rail(
     locale: Locale,
-    settings: &AppSettings,
-    editing_profile_id: Option<&str>,
-    onboarding: bool,
     active_tab: SettingsTab,
-    theme_mode: UiThemeMode,
-    language_setting: LanguageSetting,
-    font_scale: FontScale,
-    show_thinking: bool,
-    connection: &ConnectionTestState,
-    fetching_models: bool,
-    fetched_models_error: Option<&str>,
-    mcp_connected_tools: usize,
-    mcp_failures: &[(String, String)],
-    mcp_oauth_status: &std::collections::HashMap<String, crate::bridge::McpOAuthStatus>,
-    mcp_raw_json_open: bool,
-    external_import_feedback: Option<&str>,
-    discovered_skills: &[SkillSummary],
-    skill_save_feedback: Option<&(bool, String)>,
-    storage_stats: Option<&StorageStats>,
-    storage_cleanup_feedback: Option<&str>,
-    extended: ExtendedSettingsView<'_>,
-    context_window_tokens: u32,
-    auto_compact_ratio: f32,
+    matched_tabs: &[SettingsTab],
+    modal_height: f32,
+    rail_fill: Hsla,
+    focused: Option<FocusHandle>,
     inputs: &SettingsInputs,
-    actions: SettingsActions,
+    actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let actions = Rc::new(actions);
-    let title = if onboarding {
-        t(locale, TextKey::WelcomeConfigureModel)
-    } else {
-        t(locale, TextKey::Settings)
-    };
-
-    let matched_tabs =
-        super::search_modal::matching_settings_destinations(extended.settings_search, locale);
-    let (modal_width, modal_height, rail_width) = dialog_size(viewport_width, viewport_height);
-    let compact = viewport_width < 760.;
-    let left_pad = if compact {
-        20.
-    } else {
-        SETTINGS_CONTENT_PAD_LEFT
-    };
-    let right_pad = if compact {
-        24.
-    } else {
-        SETTINGS_CONTENT_PAD_RIGHT
-    };
-    let rail_width = rail_width.min((modal_width - 180.).max(100.));
-    let rail_fill = settings_tone(tokens, 0x000000, tokens.sidebar);
-    // Keep shared row helpers responsive to this Settings content column,
-    // without changing the workbench/composer width.
-    let mut pane_tokens = (*tokens).clone();
-    pane_tokens.column_width = (modal_width - rail_width - left_pad - right_pad).max(0.);
-    let tokens = &pane_tokens;
     let mut nav = div()
         .id("settings-nav-scroll")
         .flex()
         .flex_col()
-        .gap(px(13.0))
+        .track_scroll(&inputs.rail_scroll)
         .w_full()
         .flex_1()
         .min_h(px(0.0))
@@ -1735,6 +1731,10 @@ pub fn render(
                 .child(t(locale, TextKey::NoMatchingResults)),
         );
     }
+    // Headers and rows are direct scroll children so an individual tab (rather
+    // than its possibly oversized group) can be revealed on a focus change.
+    let mut index = 0;
+    let mut reveal = None;
     for group in SettingsGroup::ALL {
         let group_tabs: Vec<SettingsTab> = matched_tabs
             .iter()
@@ -1744,16 +1744,27 @@ pub fn render(
         if group_tabs.is_empty() {
             continue;
         }
-        let mut section = div().flex().flex_col().w_full().child(
-            Label::new(t(locale, group.text_key()))
-                .id(SharedString::from(format!("settings-grp-{group:?}")))
-                .px(px(10.0))
-                .pb(px(6.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                .text_color(tokens.text_muted),
+        nav = nav.child(
+            div()
+                .flex_none()
+                .pt(px(if index == 0 { 0. } else { 13. }))
+                .child(
+                    Label::new(t(locale, group.text_key()))
+                        .id(SharedString::from(format!("settings-grp-{group:?}")))
+                        .px(px(10.0))
+                        .pb(px(6.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_muted),
+                ),
         );
+        index += 1;
         for tab in group_tabs {
+            let focus = &inputs.rail_focus[tab as usize];
+            if focused.as_ref() == Some(focus) {
+                reveal = Some((index, modal_height));
+            }
+            index += 1;
             let selected = tab == active_tab;
             let actions_ref = actions.clone();
             let bg = if selected {
@@ -1766,10 +1777,12 @@ pub fn render(
             } else {
                 tokens.text_secondary
             };
-            section = section.child(
+            nav = nav.child(
                 Button::new(SharedString::from(format!("settings-tab-{tab:?}")))
                     .ghost()
+                    .track_focus(focus)
                     .tab_stop(true)
+                    .flex_none()
                     .accessibility_label(tab_label(locale, tab))
                     .rounded(px(12.))
                     .h(px(SETTINGS_ROW_HEIGHT))
@@ -1802,8 +1815,96 @@ pub fn render(
                     ),
             );
         }
-        nav = nav.child(section);
     }
+    if inputs.rail_last_reveal.replace(reveal) != reveal
+        && let Some((index, _)) = reveal
+    {
+        let scroll = &inputs.rail_scroll;
+        if let Some(row) = scroll.bounds_for_item(index) {
+            let mut offset = scroll.offset();
+            offset.y = settings_rail_reveal_offset(scroll.bounds(), row, offset.y);
+            scroll.set_offset(offset);
+        } else {
+            scroll.scroll_to_item(index);
+        }
+    }
+
+    nav
+}
+
+/// Renders the centered Settings modal overlay.
+#[allow(clippy::too_many_arguments)]
+pub fn render(
+    viewport_width: f32,
+    viewport_height: f32,
+    locale: Locale,
+    settings: &AppSettings,
+    editing_profile_id: Option<&str>,
+    onboarding: bool,
+    active_tab: SettingsTab,
+    theme_mode: UiThemeMode,
+    language_setting: LanguageSetting,
+    font_scale: FontScale,
+    show_thinking: bool,
+    connection: &ConnectionTestState,
+    fetching_models: bool,
+    fetched_models_error: Option<&str>,
+    mcp_connected_tools: usize,
+    mcp_failures: &[(String, String)],
+    mcp_oauth_status: &std::collections::HashMap<String, crate::bridge::McpOAuthStatus>,
+    mcp_raw_json_open: bool,
+    external_import_feedback: Option<&str>,
+    discovered_skills: &[SkillSummary],
+    skill_save_feedback: Option<&(bool, String)>,
+    storage_stats: Option<&StorageStats>,
+    storage_cleanup_feedback: Option<&str>,
+    extended: ExtendedSettingsView<'_>,
+    context_window_tokens: u32,
+    auto_compact_ratio: f32,
+    focused: Option<FocusHandle>,
+    inputs: &SettingsInputs,
+    actions: SettingsActions,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let actions = Rc::new(actions);
+    let title = if onboarding {
+        t(locale, TextKey::WelcomeConfigureModel)
+    } else {
+        t(locale, TextKey::Settings)
+    };
+
+    let matched_tabs =
+        super::search_modal::matching_settings_destinations(extended.settings_search, locale);
+    let (modal_width, modal_height, rail_width) = dialog_size(viewport_width, viewport_height);
+    let compact = viewport_width < 760.;
+    let left_pad = if compact {
+        20.
+    } else {
+        SETTINGS_CONTENT_PAD_LEFT
+    };
+    let right_pad = if compact {
+        24.
+    } else {
+        SETTINGS_CONTENT_PAD_RIGHT
+    };
+    let rail_width = rail_width.min((modal_width - 180.).max(100.));
+    let rail_fill = settings_tone(tokens, 0x000000, tokens.sidebar);
+    // Keep shared row helpers responsive to this Settings content column,
+    // without changing the workbench/composer width.
+    let mut pane_tokens = (*tokens).clone();
+    pane_tokens.column_width = (modal_width - rail_width - left_pad - right_pad).max(0.);
+    let tokens = &pane_tokens;
+    let nav = render_settings_rail(
+        locale,
+        active_tab,
+        &matched_tabs,
+        modal_height,
+        rail_fill,
+        focused,
+        inputs,
+        &actions,
+        tokens,
+    );
 
     let catalog_page = matches!(
         active_tab,
@@ -1815,8 +1916,12 @@ pub fn render(
     );
     let provider_chooser_open = active_tab == SettingsTab::Providers
         && extended.catalog_editor == Some(SettingsTab::Providers);
+    // Only an existing, incomplete profile uses the legacy inline recovery flow.
+    // A fresh profile starts at the service list and uses the same add dialog as
+    // a later service; there is no implicitly selected provider.
+    let inline_provider_recovery = onboarding && !settings.profiles.is_empty();
     let provider_dialog_open = active_tab == SettingsTab::Providers
-        && !onboarding
+        && !inline_provider_recovery
         && (provider_chooser_open
             || provider_editor_visible(false, extended.provider_editor_open, actions.focus.key));
     let section_title = if onboarding && active_tab == SettingsTab::Providers {
@@ -1831,15 +1936,15 @@ pub fn render(
     };
     let (connection_text, connection_color) = connection_line(locale, connection, tokens);
     let body = match active_tab {
-        SettingsTab::Providers if onboarding && provider_chooser_open => {
+        SettingsTab::Providers if inline_provider_recovery && provider_chooser_open => {
             render_provider_service_chooser(locale, inputs, &actions, tokens).into_any_element()
         }
         SettingsTab::Providers => render_providers_tab(
             locale,
             settings,
             editing_profile_id,
-            onboarding,
-            onboarding,
+            inline_provider_recovery,
+            inline_provider_recovery,
             false,
             fetching_models,
             fetched_models_error,
@@ -2323,7 +2428,7 @@ pub fn render(
                         }),
                 )
                 .children(
-                    (active_tab == SettingsTab::Providers && onboarding).then(|| {
+                    (active_tab == SettingsTab::Providers && inline_provider_recovery).then(|| {
                         let can_delete = settings.profiles.len() > 1
                             && editing_profile_id.is_some_and(|id| {
                                 settings.profiles.iter().any(|profile| profile.id == id)
@@ -2479,7 +2584,8 @@ pub fn render(
                     .tooltip(t(locale, TextKey::CloseSettings))
                     .on_click(move |_, window, cx| call(&close_button.close, window, cx)),
             ),
-        );
+        )
+        .focus_trap("settings-studio-focus", &inputs.settings_scope);
 
     div()
         .id("settings-overlay")
@@ -2553,11 +2659,11 @@ pub fn render(
                         .flex()
                         .flex_col()
                         .gap(px(12.))
-                        .p(px(16.))
+                        .p(px(if usable_width < 730. { 14. } else { 20. }))
                         .rounded(px(16.))
                         .border_1()
                         .border_color(tokens.border_subtle)
-                        .bg(settings_tone(tokens, 0x262626, tokens.surface))
+                        .bg(tokens.surface)
                         .shadow(tokens.shadow_popover())
                         .occlude()
                         .child(
@@ -2566,13 +2672,34 @@ pub fn render(
                                 .items_center()
                                 .justify_between()
                                 .flex_wrap()
-                                .gap(px(8.))
+                                .gap(px(10.))
+                                .pb(px(11.))
+                                .border_b_1()
+                                .border_color(tokens.border_subtle)
                                 .child(
                                     div()
-                                        .text_size(tokens.ui_text(16.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(tokens.text_primary)
-                                        .child(title),
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(32.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(9.))
+                                                .bg(tokens.tile_hover)
+                                                .child(Icons::layers(16., tokens.text_secondary)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(tokens.ui_text(18.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(tokens.text_primary)
+                                                .child(title),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -2582,6 +2709,7 @@ pub fn render(
                                         .gap(px(6.))
                                         .children((!chooser).then(|| {
                                             Button::new("pi-provider-advanced")
+                                                .track_focus(&inputs.provider_advanced_trigger)
                                                 .ghost()
                                                 .small()
                                                 .tab_stop(true)
@@ -2651,6 +2779,10 @@ pub fn render(
                             div()
                                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                 .text_color(tokens.status_error)
+                                .rounded(px(8.))
+                                .px(px(10.))
+                                .py(px(5.))
+                                .bg(tokens.status_error.opacity(0.08))
                                 .child(message)
                         }))
                         .children((!connection_text.is_empty() && !chooser).then(|| {
@@ -2661,13 +2793,26 @@ pub fn render(
                         }))
                         .child(
                             div()
-                                .id("provider-setup-body")
+                                .relative()
                                 .w_full()
                                 .flex_1()
                                 .min_h(px(0.))
-                                .overflow_y_scroll()
-                                .child(content),
+                                .child(
+                                    div()
+                                        .id("provider-setup-body")
+                                        .size_full()
+                                        .pr(px(9.))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&inputs.provider_form_scroll)
+                                        .child(content),
+                                )
+                                .child(model_pane_scrollbar(
+                                    "provider-setup-visible-scroll",
+                                    &inputs.provider_form_scroll,
+                                    tokens,
+                                )),
                         )
+                        .focus_trap("provider-setup-focus", &inputs.provider_scope)
                         .with_animation(
                             "provider-setup-in",
                             crate::motion::surface_in(),
@@ -2757,6 +2902,7 @@ pub fn render(
                                         tokens,
                                     )),
                             )
+                            .focus_trap("provider-advanced-focus", &inputs.provider_advanced_scope)
                             .with_animation(
                                 "provider-advanced-in",
                                 crate::motion::surface_in(),
@@ -2996,7 +3142,8 @@ fn render_mcp_editor_dialog(
                                     call(&save.add_mcp_server, window, cx)
                                 }),
                         ),
-                ),
+                )
+                .focus_trap("mcp-editor-focus", &inputs.mcp_scope),
         )
 }
 
@@ -3039,19 +3186,32 @@ fn render_providers_tab(
     let kind_chips = Button::new("pi-provider-api-format")
         .outline()
         .small()
+        .bg(tokens.surface_deep)
+        .border_color(tokens.border)
         .h(px(36.))
         .w_full()
         .tab_stop(true)
-        .label(match current_kind {
-            ProviderKind::OpenAi => "OpenAI Chat Completions",
-            ProviderKind::Anthropic => "Anthropic Messages",
-        })
-        .icon(Icons::chevron_down(13., tokens.text_muted))
-        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopLeft, move |mut menu, _, _| {
-            for (kind, label) in [
-                (ProviderKind::OpenAi, "OpenAI Chat Completions"),
-                (ProviderKind::Anthropic, "Anthropic Messages"),
-            ] {
+        .accessibility_label(SharedString::from(current_kind.label()))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(current_kind.label()),
+                )
+                .child(Icons::chevron_down(13., tokens.text_muted)),
+        )
+        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
+            for kind in ProviderKind::ALL {
+                let label = kind.label();
                 let callback = kind_actions.clone();
                 menu = menu.item(
                     PopupMenuItem::new(label)
@@ -3099,7 +3259,16 @@ fn render_providers_tab(
         actions
             .focus
             .mark(
-                div().flex().flex_col().gap(px(8.)).w_full(),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.))
+                    .w_full()
+                    .p(px(11.))
+                    .rounded(px(12.))
+                    .bg(tokens.tile)
+                    .border_1()
+                    .border_color(tokens.border_subtle),
                 &[
                     TextKey::DisplayName,
                     TextKey::ApiBaseUrlLabel,
@@ -3116,9 +3285,11 @@ fn render_providers_tab(
                     .child(field_label(model_copy(locale, "Service", "服务", "服務")))
                     .child(
                         Button::new("provider-change-service")
-                            .outline()
+                            .ghost()
                             .small()
-                            .h(px(36.))
+                            .rounded(px(8.))
+                            .bg(tokens.tile_hover)
+                            .h(px(33.))
                             .w_full()
                             .tab_stop(true)
                             .accessibility_label(SharedString::from(format!(
@@ -3134,13 +3305,32 @@ fn render_providers_tab(
                                     .gap(px(8.))
                                     .child(
                                         div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
                                             .min_w(px(0.))
-                                            .text_ellipsis()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(service_name),
+                                            .child(Icons::layers(14., tokens.text_secondary))
+                                            .child(
+                                                div()
+                                                    .min_w(px(0.))
+                                                    .text_ellipsis()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(service_name),
+                                            ),
                                     )
-                                    .child(Icons::chevron_down(14., tokens.text_muted)),
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                            .text_color(tokens.text_secondary)
+                                            .child(model_copy(locale, "Change", "更换", "更換"))
+                                            .child(Icons::chevron_down(12., tokens.text_secondary)),
+                                    ),
                             )
                             .on_click(move |_, window, cx| {
                                 call(&change.change_provider_service, window, cx)
@@ -3188,6 +3378,8 @@ fn render_providers_tab(
                                 Input::new(&inputs.api_key)
                                     .h(px(36.))
                                     .w_full()
+                                    .bg(tokens.surface_deep)
+                                    .border_color(tokens.border)
                                     .mask_toggle(),
                             ),
                     )
@@ -3214,7 +3406,7 @@ fn render_providers_tab(
         .flex_col()
         .gap(px(12.))
         .w_full()
-        .children((!show_editor).then(&services))
+        .children((!show_editor).then(services))
         .children((show_editor && !expanded).then(connection))
         .children((onboarding && show_editor && !expanded).then(|| {
             actions.focus.mark(
@@ -3422,6 +3614,18 @@ fn render_provider_service_chooser(
             ProviderKind::OpenAi,
         ),
         (
+            "openai-responses",
+            "OpenAI Responses",
+            "https://api.openai.com/v1",
+            ProviderKind::OpenAiResponses,
+        ),
+        (
+            "gemini",
+            "Google Gemini API",
+            quench_core::llm::gemini::GEMINI_API_BASE,
+            ProviderKind::GoogleGemini,
+        ),
+        (
             "deepseek",
             "DeepSeek",
             "https://api.deepseek.com",
@@ -3575,7 +3779,9 @@ fn render_provider_service_chooser(
     if let Some(baseline) = presets.first().cloned() {
         for (id, name, base, kind) in endpoints {
             if presets.iter().any(|p| {
-                p.api_base.trim_end_matches('/') == base.trim_end_matches('/') && p.kind == kind
+                p.id == id
+                    || (p.api_base.trim_end_matches('/') == base.trim_end_matches('/')
+                        && p.kind == kind)
             }) {
                 continue;
             }
@@ -3592,22 +3798,28 @@ fn render_provider_service_chooser(
     }
     if let Some(mut profile) = presets.first().cloned() {
         profile.id = "custom".into();
-        profile.name = model_copy(locale, "Custom endpoint", "自定义端点", "自訂端點").into();
+        profile.name.clear();
         profile.api_base.clear();
+        profile.api_key.clear();
         profile.model.clear();
+        profile.available_models.clear();
         presets.insert(0, profile);
     }
     let mut cards = div().flex().flex_wrap().gap(px(8.)).w_full();
     let mut matched = false;
     for preset in presets {
-        if !format!("{} {} {}", preset.name, preset.id, preset.api_base)
+        let name = if preset.id == "custom" {
+            model_copy(locale, "Custom endpoint", "自定义端点", "自訂端點").to_owned()
+        } else {
+            preset.name.clone()
+        };
+        if !format!("{} {} {}", name, preset.id, preset.api_base)
             .to_lowercase()
             .contains(&query)
         {
             continue;
         }
         matched = true;
-        let name = preset.name.clone();
         let host = preset.api_base.clone();
         let add = actions.clone();
         cards = cards.child(
@@ -3649,9 +3861,9 @@ fn render_provider_service_chooser(
                                         .child(if host.is_empty() {
                                             model_copy(
                                                 locale,
-                                                "OpenAI or Anthropic compatible",
-                                                "兼容 OpenAI 或 Anthropic",
-                                                "相容 OpenAI 或 Anthropic",
+                                                "Choose the API protocol for your endpoint",
+                                                "为端点选择 API 协议",
+                                                "為端點選擇 API 協定",
                                             )
                                             .to_owned()
                                         } else {
@@ -3852,7 +4064,12 @@ fn provider_connection_field(
                 .text_color(tokens.text_secondary)
                 .child(label),
         )
-        .child(Input::new(input).h(px(36.)))
+        .child(
+            Input::new(input)
+                .h(px(36.))
+                .bg(tokens.surface_deep)
+                .border_color(tokens.border),
+        )
 }
 
 fn provider_pane_search(input: &Entity<InputState>, tokens: &ThemeTokens) -> impl IntoElement {
@@ -4430,12 +4647,13 @@ fn render_provider_model_panes(
     );
     let enrolled_label = model_copy(locale, "Added", "已添加", "已新增");
     let active_label = model_copy(locale, "Default", "默认", "預設");
+    let missing_endpoint = inputs.provider_catalog_base.is_empty();
     let fetch_actions = actions.clone();
     let bulk_actions = actions.clone();
     let pane_height = if compact {
-        318.
+        302.
     } else {
-        (viewport_height - 350.).clamp(250., 430.)
+        (viewport_height - 412.).clamp(220., 415.)
     };
     let mut list = div()
         .id("settings-fetched-models")
@@ -4445,7 +4663,7 @@ fn render_provider_model_panes(
         .min_w(px(0.))
         .h(px(pane_height - 60.))
         .rounded(px(7.))
-        .bg(settings_tone(tokens, 0x181818, tokens.tile))
+        .bg(tokens.surface_deep)
         .overflow_y_scroll()
         .p(px(4.))
         .pr(px(10.))
@@ -4546,6 +4764,13 @@ fn render_provider_model_panes(
     if matched == 0 {
         let empty = if fetching {
             t(locale, TextKey::FetchingModels)
+        } else if missing_endpoint {
+            model_copy(
+                locale,
+                "Enter the API address to fetch models.",
+                "填写接口地址后即可获取模型列表。",
+                "填寫介面位址後即可取得模型清單。",
+            )
         } else if discovered.is_empty() {
             model_copy(
                 locale,
@@ -4565,11 +4790,15 @@ fn render_provider_model_panes(
             div()
                 .h(px(pane_height - 64.))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .px(px(11.))
+                .gap(px(8.))
+                .px(px(12.))
+                .text_center()
                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(tokens.text_secondary)
+                .child(Icons::cpu(17., tokens.text_secondary))
                 .child(empty),
         );
     }
@@ -4582,6 +4811,8 @@ fn render_provider_model_panes(
         .min_w(px(0.))
         .h(px(pane_height - 112.))
         .rounded(px(8.))
+        .bg(tokens.surface_deep)
+        .p(px(4.))
         .pr(px(9.))
         .overflow_y_scroll();
     let default_model = &inputs.provider_editor_default_model;
@@ -4787,11 +5018,15 @@ fn render_provider_model_panes(
             div()
                 .h(px(pane_height - 111.))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .px(px(4.))
+                .gap(px(8.))
+                .px(px(8.))
+                .text_center()
                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                .text_color(tokens.text_muted)
+                .text_color(tokens.text_secondary)
+                .child(Icons::layers(17., tokens.text_secondary))
                 .child(model_copy(
                     locale,
                     "No models added yet.",
@@ -4834,7 +5069,7 @@ fn render_provider_model_panes(
             .p(px(9.))
             .border_1()
             .border_color(tokens.border_subtle)
-            .bg(settings_tone(tokens, 0x151515, tokens.surface_deep))
+            .bg(tokens.tile)
             .rounded(px(12.))
     };
     div()
@@ -4911,7 +5146,7 @@ fn render_provider_model_panes(
                                 .small()
                                 .ghost()
                                 .tab_stop(true)
-                                .disabled(fetching)
+                                .disabled(fetching || missing_endpoint)
                                 .icon(Icons::refresh(13., tokens.text_secondary))
                                 .label(t(
                                     locale,
@@ -4988,8 +5223,8 @@ fn render_provider_model_panes(
                                         .rounded(px(5.))
                                         .px(px(6.))
                                         .py(px(1.))
-                                        .bg(tokens.accent.opacity(0.10))
-                                        .text_color(tokens.accent)
+                                        .bg(tokens.tile_deep)
+                                        .text_color(tokens.text_secondary)
                                         .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                         .child(configured.len().to_string()),
                                 ),
@@ -9326,6 +9561,30 @@ pub(super) fn field_interactive(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rail_reveal_leaves_room_for_the_outline_in_both_directions() {
+        let rect = |y, h| {
+            gpui_kit::Bounds::new(
+                gpui_kit::point(px(0.), px(y)),
+                gpui_kit::size(px(150.), px(h)),
+            )
+        };
+        let viewport = rect(100., 200.);
+        assert_eq!(
+            settings_rail_reveal_offset(viewport, rect(280., 30.), px(0.)),
+            px(-15.),
+        );
+        assert_eq!(
+            settings_rail_reveal_offset(viewport, rect(140., 30.), px(-50.)),
+            px(-35.),
+        );
+        assert_eq!(
+            settings_rail_reveal_offset(viewport, rect(200., 30.), px(-25.)),
+            px(-25.),
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -9455,5 +9714,126 @@ mod tests {
         let (zh, _) = connection_line(Locale::ZhCn, &ConnectionTestState::Testing, &tokens);
         assert_ne!(en, zh);
         assert_eq!(zh, t(Locale::ZhCn, TextKey::TestingConnection));
+    }
+}
+
+#[cfg(all(test, feature = "ui-test-support"))]
+mod rail_keyboard_integration {
+    use super::*;
+    use gpui_kit::base::Root;
+    use gpui_kit::{Render, TestAppContext};
+
+    struct RailHarness {
+        inputs: SettingsInputs,
+        background: FocusHandle,
+        background_focuses: Rc<Cell<usize>>,
+        _subscription: Subscription,
+    }
+
+    impl Render for RailHarness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let tokens = ThemeTokens::for_mode(UiThemeMode::PureWhite);
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(
+                    div()
+                        .id("behind-settings")
+                        .track_focus(&self.background)
+                        .tab_index(0)
+                        .h(px(12.)),
+                )
+                .child(
+                    div()
+                        .id("settings-test-modal")
+                        .flex()
+                        .flex_col()
+                        .w(px(245.))
+                        .h(px(180.))
+                        .child(render_settings_rail(
+                            Locale::En,
+                            SettingsTab::Appearance,
+                            &SettingsTab::ALL,
+                            180.,
+                            tokens.sidebar,
+                            window.focused(cx),
+                            &self.inputs,
+                            &Rc::new(SettingsActions::default()),
+                            &tokens,
+                        ))
+                        .focus_trap("settings-test-focus", &self.inputs.settings_scope),
+                )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn reverse_tab_wraps_inside_settings_and_reveals_the_offscreen_editor(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (send, receive) = std::sync::mpsc::channel();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                let inputs = SettingsInputs::new(Locale::En, window, cx);
+                let background = cx.focus_handle().tab_stop(true);
+                let count = Rc::new(Cell::new(0));
+                let subscription =
+                    cx.on_focus(&background, window, |view: &mut RailHarness, _, _| {
+                        view.background_focuses
+                            .set(view.background_focuses.get() + 1);
+                    });
+                RailHarness {
+                    inputs,
+                    background,
+                    background_focuses: count,
+                    _subscription: subscription,
+                }
+            });
+            send.send(view.clone()).expect("send isolated rail view");
+            Root::new(view, window, cx)
+        });
+        let view = receive.recv().expect("receive isolated rail view");
+        cx.update(|window, _| window.activate_window());
+        cx.executor().run_until_parked();
+
+        let (first, last, modal, scroll) = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            (
+                view.inputs.rail_focus[SettingsTab::Appearance as usize].clone(),
+                view.inputs.rail_focus[SettingsTab::Editor as usize].clone(),
+                view.inputs.settings_scope.clone(),
+                view.inputs.rail_scroll.clone(),
+            )
+        });
+        cx.update(|window, cx| {
+            first.focus(window, cx);
+            window.draw(cx).clear(cx);
+            assert!(first.is_focused(window));
+            assert_eq!(scroll.offset().y, px(0.));
+        });
+        cx.simulate_keystrokes("shift-tab");
+        let bottom_offset = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(last.is_focused(window));
+            assert!(modal.contains_focused(window, cx));
+            let last_row = scroll
+                .bounds_for_item(scroll.children_count() - 1)
+                .expect("editor is the last rail child");
+            assert!(last_row.bottom() + scroll.offset().y <= scroll.bounds().bottom() - px(5.));
+            assert!(scroll.offset().y < px(0.));
+            scroll.offset().y
+        });
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(first.is_focused(window));
+            assert!(modal.contains_focused(window, cx));
+            let first_row = scroll
+                .bounds_for_item(1)
+                .expect("first row follows the heading");
+            assert!(first_row.top() + scroll.offset().y >= scroll.bounds().top() + px(5.));
+            assert!(scroll.offset().y > bottom_offset);
+            assert_eq!(view.read(cx).background_focuses.get(), 0);
+        });
     }
 }

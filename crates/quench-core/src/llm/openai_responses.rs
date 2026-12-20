@@ -1,0 +1,629 @@
+//! Native OpenAI Responses transport. Tools run locally; no provider-side state is required.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use reqwest::{Client, Url, header};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{AgentConfig, ThinkingLevel};
+use crate::conversation::{ProviderContinuation, Role, ToolCall};
+use crate::error::LlmError;
+use crate::settings::ModelRequestPolicy;
+
+use super::{LlmProvider, LlmRequest, LlmStreamEvent, openai::is_local_endpoint};
+
+const PROTOCOL: &str = "openai-responses";
+const IDLE: Duration = Duration::from_secs(75);
+const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Join an API root with /responses, accepting an already complete endpoint.
+pub fn responses_url(base: &str) -> Result<Url, LlmError> {
+    let invalid = || {
+        LlmError::Config(
+            "Responses needs an HTTP(S) API URL without credentials, query, or fragment".into(),
+        )
+    };
+    let mut url = Url::parse(base.trim()).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    let suffix = url.path().trim_end_matches('/');
+    let path = if suffix.ends_with("/responses") {
+        suffix.to_owned()
+    } else {
+        format!("{suffix}/responses")
+    };
+    url.set_path(&path);
+    Ok(url)
+}
+
+/// Provider for the native Responses API (API-key or local endpoint).
+pub struct OpenAiResponsesProvider {
+    transport: Result<(Client, Url), LlmError>,
+    key: String,
+    headers: Vec<(String, String)>,
+    policy: ModelRequestPolicy,
+}
+
+impl From<&AgentConfig> for OpenAiResponsesProvider {
+    fn from(config: &AgentConfig) -> Self {
+        let transport = responses_url(&config.api_base).and_then(|endpoint| {
+            super::build_http_client_builder(Some(&config.proxy), None, None)?
+                .connect_timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map(|client| (client, endpoint))
+                .map_err(|_| {
+                    LlmError::Config("Responses HTTP client could not be configured".into())
+                })
+        });
+        Self {
+            transport,
+            key: config.api_key.clone(),
+            headers: config.headers.clone(),
+            policy: config.model_request_policy.clone(),
+        }
+    }
+}
+
+fn build_body(request: &LlmRequest, endpoint: &str, allow_effort: bool) -> Value {
+    let mut input = Vec::new();
+    for message in &request.messages {
+        match message.role {
+            Role::System => input.push(json!({
+                "role": "system", "content": message.content
+            })),
+            Role::User => {
+                let mut parts = Vec::new();
+                if !message.content.is_empty() || message.images.is_empty() {
+                    parts.push(json!({"type":"input_text","text":message.content}));
+                }
+                parts.extend(
+                    message.images.iter().map(
+                        |image| json!({"type":"input_image","image_url":image,"detail":"auto"}),
+                    ),
+                );
+                input.push(json!({"role":"user","content":parts}));
+            }
+            Role::Assistant => {
+                if let Some(state) = &message.provider_continuation
+                    && state.provider == PROTOCOL
+                    && state.endpoint == endpoint
+                    && state.model == request.model
+                    && !state.items.is_empty()
+                {
+                    input.extend(state.items.iter().cloned());
+                } else {
+                    if !message.content.is_empty() {
+                        input.push(json!({"role":"assistant","content":message.content}));
+                    }
+                    input.extend(message.tool_calls.iter().map(|call| {
+                        json!({
+                            "type":"function_call","call_id":call.id,
+                            "name":call.name,"arguments":call.arguments
+                        })
+                    }));
+                }
+            }
+            Role::Tool => {
+                if let Some(id) = &message.tool_call_id {
+                    input.push(json!({
+                        "type":"function_call_output","call_id":id,"output":message.content
+                    }));
+                }
+            }
+        }
+    }
+    let mut body = json!({"model":request.model,"input":input,"stream":true,"store":false});
+    if let Some(limit) = request.max_output_tokens {
+        body["max_output_tokens"] = json!(limit);
+    }
+    if allow_effort && let Some(effort) = responses_effort(request.thinking_level) {
+        body["reasoning"] = json!({"effort":effort});
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    }
+    if !request.tools.is_empty() {
+        body["tools"] = Value::Array(
+            request
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "type":"function", "name":tool.name, "description":tool.description,
+                        "parameters":tool.parameters_schema, "strict":false
+                    })
+                })
+                .collect(),
+        );
+        body["tool_choice"] = json!("auto");
+        body["parallel_tool_calls"] = json!(false);
+    }
+    body
+}
+
+fn responses_effort(level: ThinkingLevel) -> Option<&'static str> {
+    match level {
+        // Off leaves the default alone for older models/routes that reject effort:none.
+        ThinkingLevel::Off | ThinkingLevel::Max => None,
+        other => other.openai_effort(),
+    }
+}
+
+#[derive(Default)]
+struct Events {
+    pending: Vec<u8>,
+    data: String,
+}
+
+impl Events {
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<Value>, LlmError> {
+        let mut frames = Vec::new();
+        for chunk in bytes.split_inclusive(|b| *b == b'\n') {
+            if self.pending.len() + self.data.len() + chunk.len() > MAX_EVENT_BYTES {
+                return Err(LlmError::Stream(
+                    "Responses event exceeded its size limit".into(),
+                ));
+            }
+            self.pending.extend_from_slice(chunk);
+            if self.pending.last() != Some(&b'\n') {
+                continue;
+            }
+            let line = std::mem::take(&mut self.pending);
+            let line = std::str::from_utf8(&line)
+                .map_err(|_| LlmError::Stream("invalid UTF-8 in Responses event".into()))?
+                .trim_end_matches(['\r', '\n']);
+            if line.is_empty() && !self.data.is_empty() {
+                frames.push(
+                    serde_json::from_str(&std::mem::take(&mut self.data))
+                        .map_err(|_| LlmError::Stream("invalid Responses event JSON".into()))?,
+                );
+            } else if let Some(data) = line.strip_prefix("data:") {
+                if !self.data.is_empty() {
+                    self.data.push('\n');
+                }
+                self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
+            }
+        }
+        Ok(frames)
+    }
+}
+
+fn tokens(value: &Value) -> u32 {
+    value.as_u64().unwrap_or(0).try_into().unwrap_or(u32::MAX)
+}
+
+fn nonempty(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.is_empty())
+}
+
+fn completed(
+    frame: &Value,
+    endpoint: &str,
+    model: &str,
+    streamed_text: bool,
+    sink: &mpsc::UnboundedSender<LlmStreamEvent>,
+) -> Result<(), LlmError> {
+    let response = &frame["response"];
+    let output = response["output"]
+        .as_array()
+        .ok_or_else(|| LlmError::Stream("Responses completed without its output list".into()))?;
+    let mut items = Vec::new();
+    let mut calls = Vec::new();
+    let mut fallback = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for item in output {
+        match item["type"].as_str() {
+            Some("function_call") => {
+                if item["status"]
+                    .as_str()
+                    .is_some_and(|status| status != "completed")
+                {
+                    return Err(LlmError::Stream(
+                        "Responses returned an incomplete function call".into(),
+                    ));
+                }
+                let invalid =
+                    || LlmError::Stream("Responses returned an invalid function call".into());
+                let id = nonempty(&item["call_id"]).ok_or_else(invalid)?;
+                let name = nonempty(&item["name"]).ok_or_else(invalid)?;
+                let args = item["arguments"].as_str().ok_or_else(invalid)?;
+                if !ids.insert(id)
+                    || !serde_json::from_str::<Value>(args).is_ok_and(|v| v.is_object())
+                {
+                    return Err(invalid());
+                }
+                calls.push(ToolCall::new(id, name, args));
+                items.push(
+                    json!({"type":"function_call","call_id":id,"name":name,"arguments":args}),
+                );
+            }
+            Some("message") if item["role"] == "assistant" => {
+                if !streamed_text && let Some(parts) = item["content"].as_array() {
+                    fallback.extend(parts.iter().filter_map(|part| match part["type"].as_str() {
+                        Some("output_text") => nonempty(&part["text"]),
+                        Some("refusal") => nonempty(&part["refusal"]),
+                        _ => None,
+                    }));
+                }
+                items.push(item.clone());
+            }
+            Some("reasoning") if nonempty(&item["encrypted_content"]).is_some() => {
+                items.push(item.clone());
+            }
+            _ => {}
+        }
+    }
+    for text in fallback {
+        let _ = sink.send(LlmStreamEvent::TextDelta(text.into()));
+    }
+    if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
+        let _ = sink.send(LlmStreamEvent::Usage {
+            prompt_tokens: tokens(&usage["input_tokens"]),
+            completion_tokens: tokens(&usage["output_tokens"]),
+        });
+    }
+    if !items.is_empty() {
+        let _ = sink.send(LlmStreamEvent::ProviderContinuation(ProviderContinuation {
+            provider: PROTOCOL.into(),
+            model: model.into(),
+            endpoint: endpoint.into(),
+            items,
+        }));
+    }
+    for call in calls {
+        let _ = sink.send(LlmStreamEvent::ToolCall(call));
+    }
+    let _ = sink.send(LlmStreamEvent::Done);
+    Ok(())
+}
+
+#[async_trait]
+impl LlmProvider for OpenAiResponsesProvider {
+    async fn stream(
+        &self,
+        mut request: LlmRequest,
+        cancel: CancellationToken,
+        sink: mpsc::UnboundedSender<LlmStreamEvent>,
+    ) -> Result<(), LlmError> {
+        let (client, endpoint) = self
+            .transport
+            .as_ref()
+            .map_err(|err| LlmError::Config(err.to_string()))?;
+        if self.key.trim().is_empty() && !is_local_endpoint(endpoint.as_str()) {
+            return Err(LlmError::Config(
+                "Responses provider API key is missing".into(),
+            ));
+        }
+        request.apply_model_policy(&self.policy);
+        let mut http = client
+            .post(endpoint.clone())
+            .header(header::ACCEPT, "text/event-stream");
+        if !self.key.trim().is_empty() {
+            http = http.bearer_auth(&self.key);
+        }
+        for (name, value) in &self.headers {
+            // Always keep the configured route and selected authentication authoritative.
+            let name = header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| LlmError::Config("invalid Responses request header name".into()))?;
+            if !matches!(
+                name,
+                header::AUTHORIZATION
+                    | header::HOST
+                    | header::CONTENT_LENGTH
+                    | header::CONTENT_TYPE
+                    | header::ACCEPT
+                    | header::TRANSFER_ENCODING
+            ) {
+                http = http.header(name, value);
+            }
+        }
+        let body = build_body(
+            &request,
+            endpoint.as_str(),
+            self.policy.sends_reasoning_effort(&request.model),
+        );
+        let reply = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+            result = tokio::time::timeout(IDLE, http.json(&body).send()) => result,
+        }
+        .map_err(|_| LlmError::Http("Responses request timed out".into()))?
+        .map_err(|_| {
+            LlmError::Http("Responses request could not reach the configured API".into())
+        })?;
+        if !reply.status().is_success() {
+            return Err(LlmError::Api(format!(
+                "Responses endpoint returned HTTP {}",
+                reply.status().as_u16()
+            )));
+        }
+        if !reply
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
+            })
+        {
+            return Err(LlmError::Stream(
+                "Responses endpoint did not return an event stream".into(),
+            ));
+        }
+        let mut stream = reply.bytes_stream();
+        let mut frames = Events::default();
+        let mut streamed_text = false;
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                result = tokio::time::timeout(IDLE, stream.next()) => result,
+            }
+            .map_err(|_| LlmError::Stream("Responses stream became idle".into()))?;
+            let Some(chunk) = chunk else {
+                return Err(LlmError::Stream(
+                    "Responses stream ended without response.completed".into(),
+                ));
+            };
+            let chunk =
+                chunk.map_err(|_| LlmError::Stream("Responses stream interrupted".into()))?;
+            for frame in frames.push(&chunk)? {
+                match frame["type"].as_str() {
+                    Some("response.output_text.delta" | "response.refusal.delta") => {
+                        if let Some(delta) = nonempty(&frame["delta"]) {
+                            streamed_text = true;
+                            let _ = sink.send(LlmStreamEvent::TextDelta(delta.into()));
+                        }
+                    }
+                    Some("response.reasoning_summary_text.delta") => {
+                        if let Some(delta) = nonempty(&frame["delta"]) {
+                            let _ = sink.send(LlmStreamEvent::ReasoningDelta(delta.into()));
+                        }
+                    }
+                    Some("response.completed") => {
+                        return completed(
+                            &frame,
+                            endpoint.as_str(),
+                            &request.model,
+                            streamed_text,
+                            &sink,
+                        );
+                    }
+                    Some("response.incomplete") => {
+                        let explanation =
+                            match frame["response"]["incomplete_details"]["reason"].as_str() {
+                                Some("max_output_tokens") => {
+                                    "Responses reached the maximum output token limit"
+                                }
+                                Some("content_filter") => {
+                                    "Responses was stopped by the provider content filter"
+                                }
+                                _ => "Responses provider ended the generation before completion",
+                            };
+                        return Err(LlmError::Api(explanation.into()));
+                    }
+                    Some("response.failed" | "error") => {
+                        return Err(LlmError::Api(
+                            "Responses provider reported an unsuccessful generation".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conversation::Message;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn accepts_exact_and_base_routes_and_refuses_ambiguous_targets() {
+        for base in [
+            "http://127.0.0.1:4123/v1/",
+            "http://127.0.0.1:4123/v1/responses/",
+        ] {
+            assert_eq!(
+                responses_url(base).unwrap().as_str(),
+                "http://127.0.0.1:4123/v1/responses"
+            );
+        }
+        for invalid in [
+            "https://example.com/v1?api_key=example",
+            "https://u:p@example.com/v1",
+            "https://example.com/v1#fragment",
+            "file:///v1",
+        ] {
+            assert!(responses_url(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn projections_use_native_fields_and_only_replay_matching_routes() {
+        let continuation = ProviderContinuation {
+            provider: PROTOCOL.into(),
+            model: "fixture".into(),
+            endpoint: "route-a".into(),
+            items: vec![
+                json!({"type":"reasoning","id":"rs_mock","summary":[],"encrypted_content":"mock-opaque"}),
+            ],
+        };
+        let call = ToolCall::new("call_f", "read_fixture", "{}");
+        let req = LlmRequest::new(
+            "fixture",
+            vec![
+                Message::system("system"),
+                Message::user_with_images("picture", vec!["data:image/png;base64,fixture".into()]),
+                Message::assistant("prior", vec![call.clone()])
+                    .with_provider_continuation(Some(continuation)),
+                Message::tool(&call, "42"),
+            ],
+            vec![quench_tools::ToolSpec {
+                name: "read_fixture".into(),
+                description: "read a fixture".into(),
+                parameters_schema: json!({"type":"object","properties":{}}),
+            }],
+        )
+        .with_thinking_level(ThinkingLevel::High)
+        .with_max_output_tokens(Some(512));
+
+        let body = build_body(&req, "route-a", true);
+        assert!(body.get("messages").is_none());
+        assert_eq!(body["store"], false);
+        assert_eq!(body["input"][1]["content"][1]["type"], "input_image");
+        assert_eq!(body["input"][2]["encrypted_content"], "mock-opaque");
+        assert_eq!(body["input"][3]["type"], "function_call_output");
+        assert_eq!(body["tools"][0]["strict"], false);
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["max_output_tokens"], 512);
+        let other_route = build_body(&req, "route-b", false);
+        assert!(!other_route.to_string().contains("mock-opaque"));
+        assert_eq!(other_route["input"][3]["type"], "function_call");
+        assert!(other_route.get("reasoning").is_none());
+        assert!(
+            !serde_json::to_string(&req.messages)
+                .unwrap()
+                .contains("mock-opaque")
+        );
+    }
+
+    #[test]
+    fn stream_frames_support_fragmented_utf8_and_multiline_sse() {
+        let raw = ": ping\r\nevent: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"好\"}\r\n\r\n";
+        let mut frames = Events::default();
+        let mut all = Vec::new();
+        for byte in raw.as_bytes() {
+            all.extend(frames.push(std::slice::from_ref(byte)).unwrap());
+        }
+        assert_eq!(
+            all,
+            vec![json!({"type":"response.output_text.delta","delta":"好"})]
+        );
+    }
+
+    async fn read_wire(socket: &mut TcpStream) -> (String, Value) {
+        let mut bytes = Vec::new();
+        loop {
+            let mut buf = [0; 4096];
+            let length = socket.read(&mut buf).await.unwrap();
+            assert!(length > 0 && bytes.len() < 64 * 1024);
+            bytes.extend_from_slice(&buf[..length]);
+            let Some(start) = bytes.windows(4).position(|p| p == b"\r\n\r\n") else {
+                continue;
+            };
+            let header = String::from_utf8(bytes[..start].to_vec()).unwrap();
+            let body_size: usize = header
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        val.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            if bytes.len() >= start + 4 + body_size {
+                return (
+                    header,
+                    serde_json::from_slice(&bytes[start + 4..start + 4 + body_size]).unwrap(),
+                );
+            }
+        }
+    }
+
+    async fn reply_wire(socket: &mut TcpStream, events: &[Value]) {
+        let body = events
+            .iter()
+            .map(|e| format!("data: {e}\r\n\r\n"))
+            .collect::<String>();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn actual_wire_tools_and_usage_and_truncated_stream() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (head, body) = read_wire(&mut socket).await;
+                assert!(head.starts_with("POST /v1/responses HTTP/1.1"));
+                assert!(head.to_ascii_lowercase().contains("authorization: bearer local-fixture"));
+                assert_eq!(body["input"][0]["content"][0]["text"], "hello");
+                reply_wire(&mut socket, &[
+                    json!({"type":"response.reasoning_summary_text.delta","delta":"planning"}),
+                    json!({"type":"response.output_text.delta","delta":"checking"}),
+                    json!({"type":"response.completed","response":{
+                        "output":[
+                            {"type":"reasoning","id":"rs_mock","summary":[],"encrypted_content":"opaque fixture"},
+                            {"type":"function_call","id":"fc_mock","call_id":"call_f","name":"read_fixture","arguments":"{}","status":"completed"}
+                        ],
+                        "usage":{"input_tokens":32,"output_tokens":6}
+                    }}),
+                ]).await;
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (_, body) = read_wire(&mut socket).await;
+                assert_eq!(body["input"][1]["encrypted_content"], "opaque fixture");
+                assert_eq!(body["input"][2]["call_id"], "call_f");
+                assert_eq!(body["input"][3]["output"], "fixture answer");
+                reply_wire(&mut socket, &[
+                    json!({"type":"response.output_item.done","item":{"type":"function_call","name":"must_not_run","call_id":"bad","arguments":"{}"}}),
+                ]).await;
+            });
+            let mut cfg=AgentConfig::new(".").with_api_base(format!("http://{addr}/v1")).with_api_key("local-fixture");
+            cfg.proxy.set_mode(crate::config::NetworkProxyMode::Direct);
+            let provider = OpenAiResponsesProvider::from(&cfg);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let prompt = Message::user("hello");
+            provider.stream(
+                LlmRequest::new("fixture", vec![prompt.clone()], vec![]).with_thinking_level(ThinkingLevel::High),
+                CancellationToken::new(),tx
+            ).await.unwrap();
+            let mut state=None;
+            let mut call=None;
+            let mut done=false;
+            let mut usage=false;
+            let mut text=false;
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    LlmStreamEvent::ProviderContinuation(value) => state=Some(value),
+                    LlmStreamEvent::ToolCall(value) => call=Some(value),
+                    LlmStreamEvent::Done => done=true,
+                    LlmStreamEvent::Usage { prompt_tokens:32, completion_tokens:6 } => usage=true,
+                    LlmStreamEvent::TextDelta(value) if value=="checking" => text=true,
+                    _ => {}
+                }
+            }
+            assert!(text && done && usage);
+            let call=call.unwrap();
+            let messages = vec![prompt, Message::assistant("checking",vec![call.clone()])
+                .with_provider_continuation(state), Message::tool(&call,"fixture answer")];
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let result = provider.stream(LlmRequest::new("fixture",messages,vec![]),CancellationToken::new(),tx).await;
+            assert!(matches!(result, Err(LlmError::Stream(_))));
+            assert!(rx.try_recv().is_err());
+            server.await.unwrap();
+        }).await.unwrap();
+    }
+}

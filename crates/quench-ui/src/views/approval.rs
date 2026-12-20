@@ -1,11 +1,7 @@
 //! Inline human-in-the-loop approval & Diff review card pinned directly above the composer.
 //!
-//! - 40px header: action label (`Edit file` / `Create file` / `Run command`) + monospace target
-//!   + `+N -M` counts + `Open in Editor` monochrome icon button;
-//! - Recessed 300px scrollable body (`bg = diff_surface`) with numbered soft red/green diffs or
-//!   command preview;
-//! - 48px compact single-line footer: borderless `Reject with feedback (optional)...` input on the
-//!   left, `Deny` (`outline`) and `Allow` (`primary` terracotta) buttons on the right.
+//! The destination is the primary preview for browser navigation. Unknown
+//! tool inputs and other actions keep their inspectable argument or diff view.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -204,6 +200,30 @@ fn render_diff_line(
     element
 }
 
+/// Navigation has exactly one previewable argument. Any new or malformed
+/// argument shape must fall back to the complete argument view.
+fn browser_destination<'a>(
+    tool_name: &str,
+    summary: &'a str,
+    arguments: &serde_json::Value,
+) -> Option<&'a str> {
+    if tool_name != "browser_navigate"
+        || arguments.as_object().is_none_or(|obj| obj.len() != 1)
+        || !arguments
+            .get("url")
+            .is_some_and(serde_json::Value::is_string)
+    {
+        return None;
+    }
+
+    // The browser tool creates this summary after normalization and validation.
+    // Don't show the raw model input as if it were the effective destination.
+    summary.strip_prefix("Navigate browser to ").filter(|url| {
+        (url.starts_with("http://") || url.starts_with("https://"))
+            && !url.chars().any(char::is_whitespace)
+    })
+}
+
 /// Renders the inline centered approval card above the composer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
@@ -282,59 +302,94 @@ pub(crate) fn render(
             summary,
             arguments,
         } => {
-            let markdown = frame
-                .display
-                .json
-                .get_or_init(|| {
-                    let pretty = serde_json::to_string_pretty(arguments)
-                        .unwrap_or_else(|_| arguments.to_string());
-                    SharedString::from(format!("```json\n{pretty}\n```"))
-                })
-                .clone();
-            let op_label = if tool_name == "run_command" {
-                i18n::t(locale, TextKey::RunCommandTitle)
-            } else {
-                i18n::t(locale, TextKey::ExecuteToolTitle)
-            };
-            // The tool layer builds an English `Run `cmd` in dir` summary; rebuild it
-            // here so the approval header follows the workbench language. `cwd` is
-            // optional in the tool schema, so a missing value means the workspace root.
-            let detail = if tool_name == "run_command" {
-                match arguments.get("command") {
-                    Some(serde_json::Value::String(command)) => {
-                        let cwd = arguments.get("cwd").and_then(serde_json::Value::as_str);
-                        i18n::fmt_run_command_summary(locale, command, cwd)
-                    }
-                    _ => summary.clone(),
-                }
-            } else {
-                summary.clone()
-            };
-            (
-                op_label,
-                detail,
-                None,
-                None,
-                div()
-                    .id("approval-args-scroll")
-                    .w_full()
-                    .max_h(px(APPROVAL_MAX_BODY_HEIGHT))
-                    .overflow_y_scroll()
-                    .p(px(10.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.diff_surface)
-                    .text_size(px(TEXT_MONO_PX))
-                    .line_height(rems(MONO_LINE_HEIGHT_REMS))
-                    .child(
-                        TextView::markdown(
-                            ElementId::Name(SharedString::from("approval-args")),
-                            markdown,
+            if let Some(destination) = browser_destination(tool_name, summary, arguments) {
+                (
+                    i18n::t(locale, TextKey::BrowserNavigateTitle),
+                    String::new(),
+                    None,
+                    None,
+                    div()
+                        .id("approval-destination")
+                        .w_full()
+                        .max_h(px(APPROVAL_MAX_BODY_HEIGHT))
+                        .overflow_y_scroll()
+                        .overflow_x_scroll()
+                        .p(px(10.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(tokens.diff_surface)
+                        .child(
+                            Label::new(SharedString::from(destination.to_owned()))
+                                .id("approval-destination-value")
+                                .whitespace_nowrap()
+                                .text_size(px(TEXT_MONO_PX))
+                                .text_color(tokens.text_primary),
                         )
-                        .style(rich_style)
-                        .selectable(interactive),
-                    )
-                    .into_any_element(),
-            )
+                        .into_any_element(),
+                )
+            } else {
+                let markdown = frame
+                    .display
+                    .json
+                    .get_or_init(|| {
+                        let pretty = serde_json::to_string_pretty(arguments)
+                            .unwrap_or_else(|_| arguments.to_string());
+                        SharedString::from(format!("```json\n{pretty}\n```"))
+                    })
+                    .clone();
+                let op_label = if tool_name == "run_command" {
+                    i18n::t(locale, TextKey::RunCommandTitle)
+                } else {
+                    i18n::t(locale, TextKey::ExecuteToolTitle)
+                };
+                // The tool layer builds an English `Run `cmd` in dir` summary; rebuild it
+                // here so the approval header follows the workbench language. `cwd` is
+                // optional in the tool schema, so a missing value means the workspace root.
+                let detail = if tool_name == "run_command" {
+                    match arguments.get("command") {
+                        Some(serde_json::Value::String(command)) => {
+                            let cwd = arguments.get("cwd").and_then(serde_json::Value::as_str);
+                            i18n::fmt_run_command_summary(locale, command, cwd)
+                        }
+                        _ => summary.clone(),
+                    }
+                } else {
+                    tool_name.clone()
+                };
+                (
+                    op_label,
+                    detail,
+                    None,
+                    None,
+                    div()
+                        .id("approval-args-scroll")
+                        .w_full()
+                        .max_h(px(APPROVAL_MAX_BODY_HEIGHT))
+                        .overflow_y_scroll()
+                        .p(px(10.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(tokens.diff_surface)
+                        .text_size(px(TEXT_MONO_PX))
+                        .line_height(rems(MONO_LINE_HEIGHT_REMS))
+                        .children(
+                            (tool_name != "run_command" && !summary.is_empty()).then(|| {
+                                div()
+                                    .pb(px(6.))
+                                    .text_size(px(TEXT_SMALL_PX))
+                                    .text_color(tokens.text_secondary)
+                                    .child(summary.clone())
+                            }),
+                        )
+                        .child(
+                            TextView::markdown(
+                                ElementId::Name(SharedString::from("approval-args")),
+                                markdown,
+                            )
+                            .style(rich_style)
+                            .selectable(interactive),
+                        )
+                        .into_any_element(),
+                )
+            }
         }
     };
 
@@ -436,6 +491,7 @@ pub(crate) fn render(
                                         .icon(Icons::stop(10.0, tokens.text_secondary))
                                         .small()
                                         .ghost()
+                                        .accessibility_label(i18n::t(locale, TextKey::StopTurnTip))
                                         .tooltip(i18n::t(locale, TextKey::StopTurnTip))
                                         .on_click(move |_, window, cx| on_cancel(window, cx)),
                                 ),
@@ -449,12 +505,14 @@ pub(crate) fn render(
                         .items_center()
                         .gap_2()
                         .w_full()
-                        .h(px(48.0))
+                        .min_h(px(48.0))
+                        .flex_wrap()
+                        .py(px(7.0))
                         .px(px(14.0))
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(0.0))
+                                .min_w(px(136.0))
                                 .px(px(8.0))
                                 .py(px(2.0))
                                 .rounded(px(ITEM_RADIUS))
@@ -468,31 +526,44 @@ pub(crate) fn render(
                                 ),
                         )
                         .child(
-                            Button::new("reject")
-                                .disabled(!interactive)
-                                .tab_stop(interactive)
-                                .label(i18n::t(locale, TextKey::Deny))
-                                .small()
-                                .outline()
-                                .on_click(move |_, window, cx| on_reject(window, cx)),
-                        )
-                        .child(
-                            Button::new("approve-session")
-                                .disabled(!interactive)
-                                .tab_stop(interactive)
-                                .label(i18n::t(locale, TextKey::AllowForSession))
-                                .small()
-                                .outline()
-                                .on_click(move |_, window, cx| on_approve_for_session(window, cx)),
-                        )
-                        .child(
-                            Button::new("approve")
-                                .disabled(!interactive)
-                                .tab_stop(interactive)
-                                .label(i18n::t(locale, TextKey::Allow))
-                                .small()
-                                .primary()
-                                .on_click(move |_, window, cx| on_approve(window, cx)),
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .justify_end()
+                                .ml_auto()
+                                .min_w(px(0.))
+                                .child(
+                                    Button::new("reject")
+                                        .disabled(!interactive)
+                                        .tab_stop(interactive)
+                                        .label(i18n::t(locale, TextKey::Deny))
+                                        .small()
+                                        .outline()
+                                        .on_click(move |_, window, cx| on_reject(window, cx)),
+                                )
+                                .child(
+                                    Button::new("approve-session")
+                                        .disabled(!interactive)
+                                        .tab_stop(interactive)
+                                        .label(i18n::t(locale, TextKey::AllowForSession))
+                                        .small()
+                                        .outline()
+                                        .on_click(move |_, window, cx| {
+                                            on_approve_for_session(window, cx)
+                                        }),
+                                )
+                                .child(
+                                    Button::new("approve")
+                                        .disabled(!interactive)
+                                        .tab_stop(interactive)
+                                        .label(i18n::t(locale, TextKey::Allow))
+                                        .small()
+                                        .primary()
+                                        .on_click(move |_, window, cx| on_approve(window, cx)),
+                                ),
                         ),
                 ),
         );
@@ -551,6 +622,33 @@ mod tests {
     use crate::state::UiThemeMode;
 
     const SAMPLE: &str = "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    old();\n+    new();\n+    more();\n }\n";
+
+    #[test]
+    fn only_explicit_single_destination_can_replace_the_raw_arguments() {
+        let args = serde_json::json!({"url": "127.0.0.1:4321"});
+        let summary = "Navigate browser to http://127.0.0.1:4321/";
+        assert_eq!(
+            browser_destination("browser_navigate", summary, &args),
+            Some("http://127.0.0.1:4321/")
+        );
+        assert_eq!(browser_destination("other_tool", summary, &args), None);
+        assert_eq!(
+            browser_destination("browser_navigate", "invalid", &args),
+            None
+        );
+        assert_eq!(
+            browser_destination(
+                "browser_navigate",
+                summary,
+                &serde_json::json!({"url": "http://localhost", "other": "keep visible"})
+            ),
+            None
+        );
+        assert_eq!(
+            browser_destination("browser_navigate", summary, &serde_json::json!({"url": 42})),
+            None
+        );
+    }
 
     #[test]
     fn diff_counts_match_the_sample() {

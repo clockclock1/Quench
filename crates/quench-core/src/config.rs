@@ -171,16 +171,28 @@ pub enum ProviderKind {
     OpenAi,
     /// Anthropic `POST /messages` with SSE streaming.
     Anthropic,
+    /// OpenAI Responses `POST /responses` with SSE streaming.
+    OpenAiResponses,
+    /// Gemini Developer API `streamGenerateContent` with SSE streaming.
+    #[serde(alias = "gemini")]
+    GoogleGemini,
 }
 
 impl ProviderKind {
     /// Every supported wire protocol, in display order.
-    pub const ALL: [Self; 2] = [Self::OpenAi, Self::Anthropic];
+    pub const ALL: [Self; 4] = [
+        Self::OpenAi,
+        Self::OpenAiResponses,
+        Self::Anthropic,
+        Self::GoogleGemini,
+    ];
 
     /// Stable identifier used in settings files and UI labels.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
+            Self::OpenAiResponses => "open-ai-responses",
+            Self::GoogleGemini => "google-gemini",
             Self::Anthropic => "anthropic",
         }
     }
@@ -188,7 +200,9 @@ impl ProviderKind {
     /// Human-readable protocol name for settings UI rows.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::OpenAi => "OpenAI compatible",
+            Self::OpenAi => "OpenAI Chat Completions",
+            Self::OpenAiResponses => "OpenAI Responses",
+            Self::GoogleGemini => "Google Generative AI",
             Self::Anthropic => "Anthropic Messages",
         }
     }
@@ -197,6 +211,8 @@ impl ProviderKind {
     pub fn from_id(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
             "anthropic" | "claude" => Self::Anthropic,
+            "open-ai-responses" | "openai-responses" | "responses" => Self::OpenAiResponses,
+            "google-gemini" | "gemini" => Self::GoogleGemini,
             _ => Self::OpenAi,
         }
     }

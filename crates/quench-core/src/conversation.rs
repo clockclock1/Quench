@@ -52,6 +52,29 @@ impl ToolCall {
     }
 }
 
+/// Opaque, provider-native continuation for the active runtime only.
+/// Never serialized into portable transcripts or shown as assistant text.
+#[derive(Clone, PartialEq)]
+pub struct ProviderContinuation {
+    /// Wire family that supplied the continuation.
+    pub provider: String,
+    /// Exact model identifier the provider was asked to run.
+    pub model: String,
+    /// Exact normalized API route, without credentials.
+    pub endpoint: String,
+    /// Ordered provider-native input items for the next round.
+    pub items: Vec<Value>,
+}
+
+impl std::fmt::Debug for ProviderContinuation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderContinuation")
+            .field("provider", &self.provider)
+            .field("item_count", &self.items.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// One entry of the transcript.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -67,6 +90,9 @@ pub struct Message {
     /// roles and reasoning-free messages omit the key entirely.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// Opaque provider-only state for same-route follow-up requests in memory.
+    #[serde(skip)]
+    pub provider_continuation: Option<ProviderContinuation>,
     /// For tool messages: the call they answer.
     pub tool_call_id: Option<String>,
     /// For tool messages: the tool name.
@@ -87,6 +113,7 @@ impl Message {
             content: content.into(),
             tool_calls: Vec::new(),
             reasoning_content: None,
+            provider_continuation: None,
             tool_call_id: None,
             name: None,
             images: Vec::new(),
@@ -100,6 +127,7 @@ impl Message {
             content: content.into(),
             tool_calls: Vec::new(),
             reasoning_content: None,
+            provider_continuation: None,
             tool_call_id: None,
             name: None,
             images: Vec::new(),
@@ -113,6 +141,7 @@ impl Message {
             content: content.into(),
             tool_calls: Vec::new(),
             reasoning_content: None,
+            provider_continuation: None,
             tool_call_id: None,
             name: None,
             images,
@@ -126,6 +155,7 @@ impl Message {
             content: content.into(),
             tool_calls,
             reasoning_content: None,
+            provider_continuation: None,
             tool_call_id: None,
             name: None,
             images: Vec::new(),
@@ -146,10 +176,17 @@ impl Message {
             content: content.into(),
             tool_calls,
             reasoning_content,
+            provider_continuation: None,
             tool_call_id: None,
             name: None,
             images: Vec::new(),
         }
+    }
+
+    /// Carries forward opaque provider state without persisting it as transcript data.
+    pub fn with_provider_continuation(mut self, value: Option<ProviderContinuation>) -> Self {
+        self.provider_continuation = value;
+        self
     }
 
     /// Tool result message answering `call`.
@@ -159,6 +196,7 @@ impl Message {
             content: content.into(),
             tool_calls: Vec::new(),
             reasoning_content: None,
+            provider_continuation: None,
             tool_call_id: Some(call.id.clone()),
             name: Some(call.name.clone()),
             images: Vec::new(),

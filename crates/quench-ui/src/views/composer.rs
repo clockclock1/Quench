@@ -619,6 +619,15 @@ fn thinking_level_label(locale: Locale, level: ThinkingLevel) -> &'static str {
     t(locale, crate::i18n::thinking_level_key(level))
 }
 
+fn thinking_level_accessibility(locale: Locale, level: ThinkingLevel) -> SharedString {
+    format!(
+        "{}: {}",
+        t(locale, TextKey::CapabilityReasoning),
+        thinking_level_label(locale, level)
+    )
+    .into()
+}
+
 /// Footer hint shown under an open autocomplete panel: `Tab to accept · Esc to ignore`.
 fn completion_hint(locale: Locale, tokens: &ThemeTokens) -> impl IntoElement {
     div()
@@ -1043,28 +1052,32 @@ fn render_capsule(
             for (idx, rel_path) in mention_candidates.iter().take(12).enumerate() {
                 let actions_ref = actions.clone();
                 let picked = rel_path.clone();
-                let hover_bg = tokens.hover;
-                let active_bg = tokens.active;
-                let row_bg = (idx == highlighted).then_some(active_bg);
-                let mut row = div()
-                    .id(SharedString::from(format!("mention-row-{idx}")))
+                let selected = idx == highlighted;
+                let row = Button::new(("mention-row", idx))
+                    .ghost()
+                    .small()
+                    .tab_stop(false) // Arrow/Enter navigation remains in the composer.
+                    .toggled(selected)
+                    .accessibility_label(SharedString::from(format!(
+                        "{}: {rel_path}",
+                        t(locale, TextKey::MentionFilesHeader)
+                    )))
+                    .tooltip(SharedString::from(rel_path.clone()))
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .h(px(28.0))
-                    .px(px(8.0))
+                    .justify_start()
+                    .gap(px(8.))
+                    .h(px(28.))
+                    .px(px(8.))
                     .rounded(px(ITEM_RADIUS))
-                    .cursor_pointer()
+                    .when(selected, |row| row.bg(tokens.active))
                     .on_click(move |_, window, cx| {
                         if let Some(cb) = &actions_ref.pick_mention {
                             cb(picked.clone(), window, cx);
                         }
                     });
-                row = match row_bg {
-                    Some(bg) => row.bg(bg),
-                    None => row.hover(move |s| s.bg(hover_bg)),
-                };
                 menu = menu.child(
                     row.child(Icons::file(12.0, tokens.text_secondary)).child(
                         div().flex_1().min_w(px(0.0)).overflow_hidden().child(
@@ -1516,6 +1529,10 @@ fn render_capsule(
                             .tab_stop(true)
                             .disabled(model_save_pending)
                             .label(thinking_level_label(locale, ThinkingLevel::Off))
+                            .accessibility_label(thinking_level_accessibility(
+                                locale,
+                                ThinkingLevel::Off,
+                            ))
                             .on_click(move |_, window, cx| {
                                 if let Some(callback) = &actions_ref.select_thinking_level {
                                     callback(ThinkingLevel::Off, window, cx);
@@ -1537,6 +1554,7 @@ fn render_capsule(
                             .disabled(model_save_pending)
                             .tooltip(level.as_str())
                             .label(thinking_level_label(locale, level))
+                            .accessibility_label(thinking_level_accessibility(locale, level))
                             .on_click(move |_, window, cx| {
                                 if let Some(callback) = &actions_ref.select_thinking_level {
                                     callback(level, window, cx);
@@ -1908,9 +1926,9 @@ fn render_capsule(
     };
 
     let capsule_border = if focused {
-        tokens.border_focus.opacity(0.62)
+        tokens.border_focus.opacity(0.76)
     } else {
-        tokens.border
+        tokens.border_subtle
     };
 
     let dropped = actions.drop_paths.clone();
@@ -2061,6 +2079,7 @@ fn render_capsule(
                                         agent_mode_label(locale, agent_mode)
                                     )))
                                     .selected(mode_menu_open)
+                                    .bg(if mode_menu_open { tokens.active } else { tokens.tile })
                                     .small()
                                     .ghost()
                                     .h(px(26.0))
@@ -2111,7 +2130,9 @@ fn render_capsule(
                                         .accessibility_label(SharedString::from(format!("{}: {label}", t(locale, TextKey::PermissionLabel))))
                                         .small().ghost().h(px(28.)).px(px(if compact_toolbar { 5. } else { 7. }))
                                         .rounded(px(ITEM_RADIUS)).disabled(permission_locked || busy)
-                                        .selected(permission_menu_open).tooltip(tooltip)
+                                        .selected(permission_menu_open)
+                                        .bg(if permission_menu_open { tokens.active } else { tokens.tile })
+                                        .tooltip(tooltip)
                                         .on_click(move |_, window, cx| call(&actions_ref.toggle_permission_menu, window, cx))
                                         .child(div().flex().items_center().gap(px(if compact_toolbar { 4. } else { 6. }))
                                             .child(permission_icon(effective_perm, tokens.text_secondary))
@@ -2149,6 +2170,7 @@ fn render_capsule(
                                         .tab_stop(true).track_focus(&model_picker_focus)
                                         .small().ghost().h(px(28.)).px(px(if compact_toolbar { 4. } else { 8. }))
                                         .rounded(px(ITEM_RADIUS)).disabled(busy).selected(model_menu_open)
+                                        .bg(if model_menu_open { tokens.active } else { tokens.tile })
                                         .when(split_toolbar, |el| el.max_w_full())
                                         .accessibility_label(tip.clone()).tooltip(tip)
                                         .on_click(move |_, window, cx| {
@@ -2294,6 +2316,18 @@ fn popover_height(height: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_off_is_distinct_from_the_window_close_accessibility_label() {
+        assert_eq!(
+            thinking_level_accessibility(Locale::ZhCn, ThinkingLevel::Off).as_str(),
+            "深度推理: 关闭"
+        );
+        assert_eq!(
+            thinking_level_accessibility(Locale::ZhCn, ThinkingLevel::Max).as_str(),
+            "深度推理: 最高"
+        );
+    }
 
     #[test]
     fn model_choices_search_group_and_preserve_distinct_provider_ids() {

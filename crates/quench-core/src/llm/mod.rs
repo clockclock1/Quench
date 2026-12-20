@@ -10,7 +10,9 @@ use crate::conversation::{Message, ToolCall};
 use crate::error::LlmError;
 
 pub mod anthropic;
+pub mod gemini;
 pub mod openai;
+pub mod openai_responses;
 
 pub use anthropic::{AnthropicEvent, AnthropicProvider, AnthropicStreamParser};
 pub use openai::{
@@ -95,6 +97,12 @@ pub fn provider_for(config: &crate::config::AgentConfig) -> std::sync::Arc<dyn L
         crate::config::ProviderKind::OpenAi => {
             std::sync::Arc::new(OpenAiCompatibleProvider::from(config))
         }
+        crate::config::ProviderKind::OpenAiResponses => {
+            std::sync::Arc::new(openai_responses::OpenAiResponsesProvider::from(config))
+        }
+        crate::config::ProviderKind::GoogleGemini => {
+            std::sync::Arc::new(gemini::GeminiProvider::from(config))
+        }
         crate::config::ProviderKind::Anthropic => {
             std::sync::Arc::new(AnthropicProvider::from(config))
         }
@@ -174,6 +182,8 @@ pub enum LlmStreamEvent {
     /// Reasoning is never shown as answer text, but it must be echoed back with the assistant
     /// message that carries tool calls so multi-turn tool use stays valid.
     ReasoningDelta(String),
+    /// Opaque provider-issued continuation, never part of user-visible output.
+    ProviderContinuation(crate::conversation::ProviderContinuation),
     /// A fully assembled tool call.
     ToolCall(ToolCall),
     /// Token accounting reported at the end of the stream.

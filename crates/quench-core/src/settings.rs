@@ -21,6 +21,45 @@ use crate::error::{CoreError, LlmError};
 use crate::llm::chat_completions_url;
 use crate::llm::openai::is_local_endpoint;
 
+/// Whether the settings editor can save or probe this explicit provider base.
+pub fn valid_provider_setup_base(base: &str) -> bool {
+    let authority = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .and_then(|rest| rest.split(['/', '?', '#']).next());
+    authority.is_some_and(|host| !host.is_empty() && !host.contains('@'))
+        && !base.chars().any(char::is_whitespace)
+        && !base.contains('\\')
+        && reqwest::Url::parse(base).is_ok_and(|url| {
+            url.has_host() && url.username().is_empty() && url.password().is_none()
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn provider_setup_base_requires_an_explicit_valid_http_authority() {
+    for base in [
+        "https://example.com/v1",
+        "http://127.0.0.1:3000/v1",
+        "http://[::1]:8080",
+    ] {
+        assert!(valid_provider_setup_base(base), "{base}");
+    }
+    for base in [
+        "",
+        "example.com",
+        "ftp://example.com",
+        "https:///v1",
+        "https://a:b@example.com",
+        "https://@example.com",
+        "https://example.com:65536",
+        "https://example.com /v1",
+        "https://example.com\\other",
+    ] {
+        assert!(!valid_provider_setup_base(base), "{base}");
+    }
+}
+
 /// Masks an API key so it can appear in logs without revealing the secret.
 ///
 /// An empty key becomes `"(empty)"`, keys of four characters or fewer become `"***"`,
@@ -47,7 +86,7 @@ pub struct ProviderProfile {
     pub id: String,
     /// Human readable display name.
     pub name: String,
-    /// Wire protocol this endpoint speaks (`openai` or `anthropic`).
+    /// Wire protocol this endpoint speaks.
     #[serde(default)]
     pub kind: ProviderKind,
     /// OpenAI-compatible API base URL (for example `https://api.openai.com/v1`).
@@ -1435,6 +1474,12 @@ pub async fn test_provider_connection(
     profile: &ProviderProfile,
     cancel: CancellationToken,
 ) -> Result<ConnectionTestResult, LlmError> {
+    if profile.kind == ProviderKind::GoogleGemini {
+        return crate::llm::gemini::test_connection(profile, cancel).await;
+    }
+    if profile.kind == ProviderKind::OpenAiResponses {
+        return test_responses_connection(profile, cancel).await;
+    }
     let base = profile.api_base.trim().trim_end_matches('/').to_string();
     if base.is_empty() {
         return Err(LlmError::Config("api base url is empty".to_string()));
@@ -1511,6 +1556,67 @@ pub async fn test_provider_connection(
     )))
 }
 
+pub(crate) fn discovery_extra_header(name: &str) -> bool {
+    ![
+        "authorization",
+        "host",
+        "content-length",
+        "content-type",
+        "accept",
+        "transfer-encoding",
+    ]
+    .iter()
+    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+async fn test_responses_connection(
+    profile: &ProviderProfile,
+    cancel: CancellationToken,
+) -> Result<ConnectionTestResult, LlmError> {
+    let mut url = crate::llm::openai_responses::responses_url(&profile.api_base)?;
+    url.path_segments_mut()
+        .map_err(|_| LlmError::Config("bad Responses API URL".into()))?
+        .pop()
+        .push("models");
+    let key = profile.api_key.trim();
+    if key.is_empty() && !is_local_endpoint(url.as_str()) {
+        return Err(LlmError::Config(
+            "api key is not set for a remote provider endpoint".into(),
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| LlmError::Config("failed to build Responses test client".into()))?;
+    let started = Instant::now();
+    let mut req = client.get(url);
+    if !key.is_empty() {
+        req = req.bearer_auth(key);
+    }
+    for (name, value) in profile.header_pairs() {
+        if discovery_extra_header(&name) {
+            req = req.header(&name, &value);
+        }
+    }
+    let res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+        result = req.send() => result.map_err(|_| LlmError::Http("Responses connection test failed".into()))?,
+    };
+    if !res.status().is_success() {
+        return Err(LlmError::Api(format!(
+            "HTTP {} from Responses provider model discovery",
+            res.status().as_u16()
+        )));
+    }
+    let latency_ms = started.elapsed().as_millis() as u64;
+    Ok(ConnectionTestResult {
+        latency_ms,
+        message: format!("Connected ({latency_ms} ms)"),
+    })
+}
+
 /// Maximum number of model identifiers returned by [`fetch_provider_models`].
 pub const MAX_FETCHED_MODELS: usize = 200;
 
@@ -1531,6 +1637,9 @@ pub async fn fetch_provider_model_catalog(
     profile: &ProviderProfile,
     cancel: CancellationToken,
 ) -> Result<ProviderModelCatalog, LlmError> {
+    if profile.kind == ProviderKind::GoogleGemini {
+        return crate::llm::gemini::fetch_models(profile, cancel).await;
+    }
     let base = profile.api_base.trim().trim_end_matches('/').to_string();
     if base.is_empty() {
         return Err(LlmError::Config("api base url is empty".to_string()));
@@ -1540,18 +1649,33 @@ pub async fn fetch_provider_model_catalog(
             "api key is not set for a remote provider endpoint".to_string(),
         ));
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(12));
+    if profile.kind == ProviderKind::OpenAiResponses {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    let client = builder
         .build()
         .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))?;
 
-    let models_url = format!("{base}/models");
+    let models_url = if profile.kind == ProviderKind::OpenAiResponses {
+        let mut url = crate::llm::openai_responses::responses_url(&base)?;
+        url.path_segments_mut()
+            .map_err(|_| LlmError::Config("bad Responses API URL".into()))?
+            .pop()
+            .push("models");
+        url.to_string()
+    } else {
+        format!("{base}/models")
+    };
     let fetch = async {
         let mut request = client.get(&models_url);
         let key = profile.api_key.trim();
         if !key.is_empty() {
             match profile.kind {
-                ProviderKind::OpenAi => request = request.bearer_auth(key),
+                ProviderKind::OpenAi | ProviderKind::OpenAiResponses => {
+                    request = request.bearer_auth(key)
+                }
+                ProviderKind::GoogleGemini => unreachable!("Gemini model listing is handled above"),
                 ProviderKind::Anthropic => {
                     request = request
                         .header("x-api-key", key)
@@ -1560,7 +1684,9 @@ pub async fn fetch_provider_model_catalog(
             }
         }
         for (name, value) in profile.header_pairs() {
-            request = request.header(&name, &value);
+            if profile.kind != ProviderKind::OpenAiResponses || discovery_extra_header(&name) {
+                request = request.header(&name, &value);
+            }
         }
         request.send().await
     };

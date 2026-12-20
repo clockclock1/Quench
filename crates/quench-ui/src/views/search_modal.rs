@@ -10,13 +10,17 @@ use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::state::{PaletteTarget as Target, SettingsTab, WorkbenchState};
 use crate::theme::{ITEM_RADIUS, MODAL_RADIUS, TEXT_MICRO_PX, TEXT_UI_PX, ThemeTokens};
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::{
+    Disableable as _, Selectable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{AnimationExt as _, ScrollHandle};
 use gpui_kit::{
-    App, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, Window, div, px,
+    App, Entity, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 
 struct Row {
@@ -302,11 +306,20 @@ pub(crate) fn step(state: &mut WorkbenchState, delta: isize, scroll: &ScrollHand
         }
     }
     state.selection = Some(list[i].target.clone());
-    let headers = 1 + list[..=i]
-        .windows(2)
-        .filter(|pair| pair[0].section != pair[1].section)
-        .count();
-    scroll.scroll_to_item(i + headers);
+    scroll.scroll_to_item(visual_row_index(&list, i));
+}
+
+/// Translate a selectable row to its position in the rendered scroll body.
+fn visual_row_index(rows: &[Row], row_index: usize) -> usize {
+    let mut section = None;
+    let mut headers = 0;
+    for row in &rows[..=row_index] {
+        if row.section != section {
+            section = row.section;
+            headers += usize::from(section.is_some());
+        }
+    }
+    row_index + headers
 }
 
 type CloseHandler = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -327,26 +340,28 @@ pub(crate) fn render(
 ) -> impl IntoElement {
     let locale = workbench.locale;
     let top = viewport_height * 0.16;
-    let surface = if tokens.mode == crate::UiThemeMode::PiDark {
-        gpui_kit::rgb(0x262626).into()
-    } else {
-        tokens.surface
-    };
     let list = rows(workbench);
     let active = selected(&list, workbench.selection.as_ref());
     let mut body = div()
         .id("search-modal-list")
         .flex()
         .flex_col()
-        .max_h(px((viewport_height - top - 66.).clamp(100., 298.)))
+        .min_h(px(0.))
+        .max_h(px((viewport_height - top - 154.).clamp(80., 326.)))
         .overflow_y_scroll()
         .track_scroll(scroll);
     let mut last = None;
     if list.is_empty() {
         body = body.child(
             div()
-                .p(px(12.))
-                .text_color(tokens.text_muted)
+                .py(px(28.))
+                .px(px(12.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.))
+                .text_color(tokens.text_secondary)
+                .child(Icons::search(20., tokens.text_secondary))
                 .child(t(locale, TextKey::NoMatchingResults)),
         );
     }
@@ -370,57 +385,82 @@ pub(crate) fn render(
             Target::Session(_) => Icons::folder(13., fg),
             Target::TranscriptHit(..) => Icons::search(13., fg),
         };
-        let mut item = div()
-            .id(("search-result", index))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .h(px(34.))
-            .px(px(10.))
-            .rounded(px(ITEM_RADIUS))
-            .text_color(fg)
-            .text_size(px(TEXT_UI_PX))
-            .child(icon)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(row.title),
-            )
-            .child(
-                div()
-                    .max_w(px(210.))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(px(TEXT_MICRO_PX))
-                    .text_color(tokens.text_muted)
-                    .child(row.detail),
-            );
-        if active == Some(index) {
-            item = item.bg(tokens.active);
-        }
-        if row.enabled {
-            let activate = actions.activate.clone();
-            let highlight = actions.highlight.clone();
-            let hover = row.target.clone();
-            item = item
-                .cursor_pointer()
-                .on_mouse_move(move |_, window, cx| highlight(hover.clone(), window, cx))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    activate(row.target.clone(), window, cx)
-                });
+        let selected = active == Some(index);
+        let label = if row.detail.is_empty() {
+            row.title.clone()
         } else {
-            item = item.opacity(0.5)
-        }
+            format!("{} · {}", row.title, row.detail)
+        };
+        let target = row.target;
+        let hover = target.clone();
+        let activate = actions.activate.clone();
+        let highlight = actions.highlight.clone();
+        let tile = Button::new(("search-result", index))
+            .ghost()
+            .w_full()
+            .h(px(36.))
+            .rounded(px(ITEM_RADIUS))
+            .selected(selected)
+            .tab_stop(false)
+            .disabled(!row.enabled)
+            .accessibility_label(SharedString::from(label))
+            .when(selected, |el| el.bg(tokens.active))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(9.))
+                    .text_color(fg)
+                    .text_size(tokens.ui_text(TEXT_UI_PX))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .bg(tokens.tile)
+                            .child(icon),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(row.title),
+                    )
+                    .children((!row.detail.is_empty()).then(|| {
+                        div()
+                            .max_w(px(174.))
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                            .text_color(tokens.text_secondary)
+                            .child(row.detail)
+                    })),
+            )
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                activate(target.clone(), window, cx)
+            });
+        let item = div()
+            .id(("search-result-hit", index))
+            .flex_none()
+            .when(row.enabled, |el| {
+                el.on_mouse_move(move |_, window, cx| highlight(hover.clone(), window, cx))
+            })
+            .child(tile);
         body = body.child(item);
     }
     let close_scrim = actions.close.clone();
+    let close_key = actions.close;
 
     div()
         .id("search-modal-overlay")
@@ -444,9 +484,9 @@ pub(crate) fn render(
                 .flex_col()
                 .w_full()
                 .max_w(px(620.))
-                .p(px(6.))
+                .p(px(8.))
                 .rounded(px(MODAL_RADIUS))
-                .bg(surface)
+                .bg(tokens.surface)
                 .shadow(tokens.shadow_popover())
                 .border_1()
                 .border_color(tokens.border)
@@ -457,18 +497,55 @@ pub(crate) fn render(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
-                        .h(px(42.))
+                        .gap(px(10.))
+                        .h(px(44.))
                         .px(px(10.))
-                        .child(Icons::search(14.0, tokens.text_secondary))
+                        .mb(px(7.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(tokens.border_subtle)
+                        .bg(tokens.surface_deep)
+                        .child(Icons::search(16., tokens.text_secondary))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .child(Input::new(&search_input).appearance(false).small()),
+                        )
+                        .child(
+                            Button::new("search-escape")
+                                .ghost()
+                                .xsmall()
+                                .tab_stop(false)
+                                .label("Esc")
+                                .accessibility_label(t(locale, Cancel))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(close) = &close_key {
+                                        close(window, cx);
+                                    }
+                                }),
                         ),
                 )
                 .child(body)
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .mt(px(7.))
+                        .px(px(9.))
+                        .pt(px(7.))
+                        .pb(px(1.))
+                        .border_t_1()
+                        .border_color(tokens.border_subtle)
+                        .text_color(tokens.text_secondary)
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .child("↑  ↓")
+                        .child("↵  Enter"),
+                )
                 .with_animation("palette-in", crate::motion::surface_in(), |el, p| {
                     el.opacity(crate::motion::settle_opacity(p))
                 }),
@@ -479,8 +556,9 @@ fn section_label(key: usize, title: &'static str, tokens: &ThemeTokens) -> impl 
     div().flex_none().px(px(10.0)).pt(px(7.)).pb(px(4.)).child(
         Label::new(title)
             .id(SharedString::from(format!("search-sec-{key}")))
-            .text_size(px(TEXT_MICRO_PX))
-            .text_color(tokens.text_muted),
+            .text_size(tokens.ui_text(TEXT_MICRO_PX))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(tokens.text_secondary),
     )
 }
 
@@ -507,6 +585,21 @@ mod tests {
                 .count(),
             1,
         );
+    }
+
+    #[test]
+    fn palette_scroll_counts_only_headers_that_render() {
+        let mut state = WorkbenchState::new("project", "model");
+        let list = rows(&state);
+        assert!(list.len() > 2);
+        assert_eq!(visual_row_index(&list, 0), 0);
+        assert_eq!(visual_row_index(&list, 1), 2);
+        assert_eq!(visual_row_index(&list, 2), 3);
+        state.locale = Locale::En;
+        state.set_search_query("Show thinking process");
+        let list = rows(&state);
+        assert!(list[0].section.is_some());
+        assert_eq!(visual_row_index(&list, 0), 1);
     }
 
     #[test]

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-20
+
+- Add native OpenAI Responses and Google Generative AI endpoints alongside Chat Completions and Anthropic Messages.
+- Improve first-run service setup and model editing, including per-model settings and visible scrolling in compact windows.
+- Keep keyboard focus in Settings dialogs, reveal offscreen Settings rows, and focus the browser address bar when opened manually.
+- Show the destination once in browser approvals and report failures, denials, and cancellations in collapsed tool activity.
+- Fix a Windows accessibility crash in multiline source previews and keep the active file tab and its close button visible in narrow panels.
+- Keep file previews and drafts scoped to their workspaces. Clear stale file suggestions and insert quoted paths without sending a message.
+
 ## [0.6.6] - 2026-12-19
 
 - Keep the composer anchored and improve scrolling and switching in long conversations. Refine loading and panel transitions, and add pure black and white themes.

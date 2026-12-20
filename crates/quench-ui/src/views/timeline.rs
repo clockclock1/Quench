@@ -171,6 +171,11 @@ pub fn tool_verb_and_target(
                 truncate_chars(clean, 60)
             },
         ),
+        "browser_navigate" => (
+            i18n::t(locale, TextKey::BrowserNavigateTitle),
+            truncate_chars(clean, 72),
+        ),
+        "activate_tools" => (i18n::t(locale, TextKey::ActivateToolsTitle), String::new()),
         _ => (
             i18n::t(locale, TextKey::TouchTool),
             truncate_chars(clean, 56),
@@ -181,13 +186,11 @@ pub fn tool_verb_and_target(
 /// Formats a tool invocation as a concise verb phrase (`Read runtime.rs`, `运行 cargo test`).
 pub fn tool_verb_summary(locale: Locale, tool_name: &str, summary: &str) -> String {
     let (verb, target) = tool_verb_and_target(locale, tool_name, summary);
-    if matches!(
-        tool_name,
-        "read_file" | "edit_file" | "write_file" | "grep_search" | "run_command"
-    ) {
-        format!("{verb} {target}")
-    } else if target.is_empty() {
-        tool_name.to_string()
+    if target.is_empty() {
+        match tool_name {
+            "activate_tools" | "browser_navigate" => verb.to_string(),
+            _ => tool_name.to_string(),
+        }
     } else {
         format!("{verb} {target}")
     }
@@ -743,6 +746,29 @@ fn turn_rail(
     )
 }
 
+/// Stable message-action targets remain visible on keyboard and touch, not
+/// only while hovering a message. Hover and focus use the same quiet surface.
+fn message_actions(
+    index: usize,
+    role: &'static str,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let surface = tokens.surface_deep;
+    div()
+        .id((role, index))
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_none()
+        .gap(px(2.))
+        .px(px(3.))
+        .rounded(px(ITEM_RADIUS))
+        .focusable()
+        .tab_stop(false)
+        .in_focus(move |s| s.bg(surface))
+        .group_hover("timeline-message", move |s| s.bg(surface))
+}
+
 fn turn_button(
     ctx: &TimelineRenderCtx<'_>,
     index: usize,
@@ -814,7 +840,7 @@ fn render_assistant_turn(
             _ if summary.pending || (known.outcome.is_none() && final_index.is_none()) => {
                 (ProcessLabel::Unsettled, ctx.tokens.status_approval)
             }
-            _ => (ProcessLabel::Completed, ctx.tokens.text_secondary),
+            _ => (ProcessLabel::Completed, summary.outcomes.color(ctx.tokens)),
         };
         let duration = format_duration(if active { elapsed } else { known.elapsed_ms });
         let mut title = label.text(ctx.locale).to_string();
@@ -822,6 +848,7 @@ fn render_assistant_turn(
             title.push_str(" · ");
             title.push_str(&process_tool_count(ctx.locale, summary.count));
         }
+        summary.outcomes.append_to(&mut title, ctx.locale);
         if !duration.is_empty() {
             title.push_str(" · ");
             title.push_str(&duration);
@@ -868,12 +895,56 @@ fn render_assistant_turn(
     centered_row(ctx.tokens, first, px(5.0), px(5.0), stack).into_any_element()
 }
 
+/// Counts terminal tool outcomes from typed states. Do not infer status from
+/// arbitrary result text or scan large payloads while building collapsed rows.
+#[derive(Default, Debug, Eq, PartialEq)]
+struct ToolOutcomes {
+    failed: usize,
+    denied: usize,
+    stopped: usize,
+}
+
+impl ToolOutcomes {
+    fn record(&mut self, status: ToolCardStatus) {
+        match status {
+            ToolCardStatus::Failed => self.failed += 1,
+            ToolCardStatus::Rejected => self.denied += 1,
+            ToolCardStatus::Cancelled => self.stopped += 1,
+            _ => {}
+        }
+    }
+
+    fn append_to(&self, title: &mut String, locale: Locale) {
+        use std::fmt::Write as _;
+        for (count, label) in [
+            (self.failed, ProcessLabel::Failed),
+            (self.denied, ProcessLabel::Denied),
+            (self.stopped, ProcessLabel::Stopped),
+        ] {
+            if count > 0 {
+                let _ = write!(title, " · {} {count}", label.text(locale));
+            }
+        }
+    }
+
+    fn color(&self, tokens: &ThemeTokens) -> gpui_kit::Hsla {
+        if self.failed > 0 {
+            tokens.status_error
+        } else if self.denied > 0 || self.stopped > 0 {
+            tokens.status_approval
+        } else {
+            tokens.text_secondary
+        }
+    }
+}
+
 #[derive(Default)]
 struct ProcessSummary {
     count: usize,
     has_process: bool,
     pending: bool,
     approval: bool,
+    outcomes: ToolOutcomes,
 }
 
 fn summarize_turn(
@@ -899,6 +970,7 @@ fn summarize_turn(
                 summary.count += 1;
                 summary.pending |= status.is_pending();
                 summary.approval |= *status == ToolCardStatus::PendingApproval;
+                summary.outcomes.record(*status);
             }
             _ => {}
         }
@@ -1445,11 +1517,16 @@ fn render_activity_group(
         grouped.then(|| ProcessMotion::sample(ctx.motion_scope, &header_id, open, window, cx));
     if let Some(motion) = &motion {
         let mut buckets: Vec<(&'static str, usize)> = Vec::new();
+        let mut outcomes = ToolOutcomes::default();
         for &i in &indices {
             if let TimelineItem::ToolCallCard {
-                tool_name, summary, ..
+                tool_name,
+                summary,
+                status,
+                ..
             } = &snapshot[i]
             {
+                outcomes.record(*status);
                 let (label, _) = tool_verb_and_target(locale, tool_name, summary);
                 if let Some((_, n)) = buckets.iter_mut().find(|(l, _)| *l == label) {
                     *n += 1;
@@ -1478,6 +1555,7 @@ fn render_activity_group(
         if !indices.is_empty() {
             title.push_str(&format!(" · {}", process_tool_count(locale, indices.len())));
         }
+        outcomes.append_to(&mut title, locale);
         stack = stack.child(process_header(
             tokens,
             header_id,
@@ -1485,7 +1563,7 @@ fn render_activity_group(
             if any_running {
                 tokens.status_running
             } else {
-                tokens.text_secondary
+                outcomes.color(tokens)
             },
             open,
             motion.fraction,
@@ -1863,28 +1941,19 @@ fn render_item(
                 .group("timeline-message")
                 .child(bubble)
                 .child(
-                    div()
-                        .id(("user-tools", index))
-                        .flex()
-                        .items_center()
-                        .gap(px(2.))
-                        .focusable()
-                        .tab_stop(false)
-                        .in_focus(|s| s.opacity(1.))
-                        .active(|s| s.opacity(0.78))
+                    message_actions(index, "user-tools", tokens)
                         .children(turn_button(ctx, index, TurnAction::Edit))
                         .children(turn_button(ctx, index, TurnAction::Branch))
                         .child(
                             Button::new(SharedString::from(format!("copy-user-{index}")))
-                                .icon(Icons::copy(12.0, tokens.text_muted))
+                                .icon(Icons::copy(13.0, tokens.text_secondary))
                                 .xsmall()
                                 .ghost()
                                 .tab_stop(true)
+                                .accessibility_label(i18n::t(locale, TextKey::Copy))
                                 .tooltip(i18n::t(locale, TextKey::Copy))
                                 .on_click(move |_, _, cx| copy_action(value.clone(), cx)),
-                        )
-                        .opacity(0.55)
-                        .group_hover("timeline-message", |style| style.opacity(1.)),
+                        ),
                 );
 
             centered_row(
@@ -2097,30 +2166,19 @@ fn render_item(
                         .text_color(text_muted)
                     },
                 );
-                let actions = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .flex_none()
-                    .id(("assistant-tools", index))
-                    .focusable()
-                    .tab_stop(false)
-                    .in_focus(|s| s.opacity(1.))
-                    .active(|s| s.opacity(0.78))
+                let actions = message_actions(index, "assistant-tools", tokens)
                     .children(turn_button(ctx, index, TurnAction::Regenerate))
                     .children(turn_button(ctx, index, TurnAction::Branch))
                     .child(
                         Button::new(SharedString::from(format!("copy-assistant-{index}")))
-                            .icon(Icons::copy(13.0, text_muted))
+                            .icon(Icons::copy(13.0, text_secondary))
                             .xsmall()
                             .ghost()
                             .tab_stop(true)
+                            .accessibility_label(i18n::t(locale, TextKey::Copy))
                             .tooltip(i18n::t(locale, TextKey::Copy))
                             .on_click(move |_, _, cx| copy_msg(value.clone(), cx)),
-                    )
-                    .opacity(0.55)
-                    .group_hover("timeline-message", |style| style.opacity(1.));
+                    );
                 body = body.child(
                     div()
                         .flex()
@@ -3092,6 +3150,39 @@ mod tests {
     }
 
     #[test]
+    fn folded_tool_summary_reports_failures_denials_and_stops_without_counting_pending_calls() {
+        let mut summary = ToolOutcomes::default();
+        for status in [
+            ToolCardStatus::Failed,
+            ToolCardStatus::Rejected,
+            ToolCardStatus::Rejected,
+            ToolCardStatus::Cancelled,
+            ToolCardStatus::Succeeded,
+            ToolCardStatus::PendingApproval,
+            ToolCardStatus::Running,
+        ] {
+            summary.record(status);
+        }
+        assert_eq!(
+            summary,
+            ToolOutcomes {
+                failed: 1,
+                denied: 2,
+                stopped: 1
+            }
+        );
+        let mut label = "已完成 · 7 次工具调用".to_owned();
+        summary.append_to(&mut label, Locale::ZhCn);
+        assert!(
+            label.ends_with(" · 错误 1 · 已拒绝 2 · 已停止 1"),
+            "{label}"
+        );
+        let mut no_issues = "已完成".to_owned();
+        ToolOutcomes::default().append_to(&mut no_issues, Locale::ZhCn);
+        assert_eq!(no_issues, "已完成");
+    }
+
+    #[test]
     fn command_result_uses_only_explicit_terminal_exit_metadata() {
         assert_eq!(
             command_exit_code("run_command", "fixture text\n[exit status: 7]"),
@@ -3164,6 +3255,22 @@ mod tests {
         assert_eq!(
             tool_verb_summary(Locale::En, "run_command", "cargo test --workspace"),
             "Run cargo test --workspace"
+        );
+    }
+
+    #[test]
+    fn browser_steps_match_the_approval_label_and_keep_their_target() {
+        assert_eq!(
+            tool_verb_summary(Locale::ZhCn, "browser_navigate", "http://localhost/example"),
+            "打开网页 http://localhost/example"
+        );
+        assert_eq!(
+            tool_verb_summary(
+                Locale::ZhCn,
+                "activate_tools",
+                "{\"names\":[\"browser_navigate\"]}"
+            ),
+            "准备工具"
         );
     }
 

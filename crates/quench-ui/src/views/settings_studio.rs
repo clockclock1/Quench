@@ -261,7 +261,7 @@ pub fn render_providers_studio_header_and_cards(
                                 .child(SharedString::from(total.to_string()))
                         })),
                 )
-                .child(add_service),
+                .children((total > 0).then_some(add_service)),
         )
         .children(show_presets.then_some(presets))
         .children((total == 0 && !initial_setup).then(|| {

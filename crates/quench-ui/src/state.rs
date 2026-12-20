@@ -4795,12 +4795,11 @@ impl WorkbenchState {
         self.history_cursor = None;
     }
 
-    /// Updates `@query` tracking; clears candidate cache and the highlight when `None`.
+    /// Never allow a previous query's candidates to be picked while the new
+    /// workspace search is in flight.
     pub fn set_mention_query(&mut self, query: Option<String>) {
-        if query != self.mention_query {
+        if query != self.mention_query || query.is_none() {
             self.mention_selected = 0;
-        }
-        if query.is_none() {
             self.mention_candidates.clear();
         }
         self.mention_query = query;
@@ -9367,6 +9366,27 @@ mod workbench_tests {
         assert_eq!(edited.text, "Queued");
         assert_eq!(workbench.active_attachments(), ["queued.rs"]);
         assert!(workbench.active_queued_prompts().is_empty());
+    }
+
+    #[test]
+    fn mention_query_change_discards_old_options_before_bridge_replies() {
+        let mut workbench = WorkbenchState::new("C:/qa-workspace", "test");
+        workbench.set_mention_query(Some("old".into()));
+        workbench.mention_candidates = vec!["old-first.md".into(), "old-second.md".into()];
+        workbench.mention_selected = 1;
+        workbench.set_mention_query(Some("old".into()));
+        assert_eq!(workbench.mention_selected, 1);
+        assert_eq!(workbench.mention_candidates.len(), 2);
+
+        workbench.set_mention_query(Some("new".into()));
+        assert_eq!(workbench.mention_selected, 0);
+        assert!(workbench.mention_candidates.is_empty());
+        workbench.apply_bridge_event(BridgeEvent::WorkspaceFilesListed {
+            workspace: workbench.active_workspace_path(),
+            query: "old".into(),
+            files: vec!["old-second.md".into()],
+        });
+        assert!(workbench.mention_candidates.is_empty());
     }
 
     #[test]

@@ -267,6 +267,7 @@ pub async fn run_subagent(
 
         let mut text = String::new();
         let mut reasoning = String::new();
+        let mut continuation = None;
         let mut calls = Vec::new();
         if remaining.is_zero() {
             truncated = true;
@@ -295,17 +296,17 @@ pub async fn run_subagent(
                 LlmStreamEvent::TextDelta(delta) => text.push_str(&delta),
                 LlmStreamEvent::ReasoningDelta(delta) => reasoning.push_str(&delta),
                 LlmStreamEvent::ToolCall(call) => calls.push(call),
+                LlmStreamEvent::ProviderContinuation(value) => continuation = Some(value),
                 LlmStreamEvent::Usage { .. }
                 | LlmStreamEvent::Retrying { .. }
                 | LlmStreamEvent::Done => {}
             }
         }
         let reasoning = (!reasoning.is_empty()).then_some(reasoning);
-        conversation.push(Message::assistant_with_reasoning(
-            text.clone(),
-            reasoning,
-            calls.clone(),
-        ));
+        conversation.push(
+            Message::assistant_with_reasoning(text.clone(), reasoning, calls.clone())
+                .with_provider_continuation(continuation),
+        );
 
         if calls.is_empty() {
             let summary = if text.trim().is_empty() {

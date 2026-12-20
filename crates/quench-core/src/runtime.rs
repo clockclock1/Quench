@@ -338,6 +338,7 @@ impl TurnRunner {
 
             let mut text = String::new();
             let mut reasoning = String::new();
+            let mut continuation = None;
             let mut tool_calls: Vec<ToolCall> = Vec::new();
             loop {
                 tokio::select! {
@@ -390,6 +391,7 @@ impl TurnRunner {
                                 reason,
                             });
                         }
+                        Some(LlmStreamEvent::ProviderContinuation(value)) => continuation = Some(value),
                         Some(LlmStreamEvent::Done) => break,
                     },
                 }
@@ -423,14 +425,14 @@ impl TurnRunner {
             }
 
             let reasoning = (!reasoning.is_empty()).then_some(reasoning);
-            self.conversation
-                .lock()
-                .await
-                .push(Message::assistant_with_reasoning(
+            self.conversation.lock().await.push(
+                Message::assistant_with_reasoning(
                     text.clone(),
                     reasoning.clone(),
                     tool_calls.clone(),
-                ));
+                )
+                .with_provider_continuation(continuation),
+            );
             persist(
                 &self.persistence,
                 SessionRecord::AssistantMessage {

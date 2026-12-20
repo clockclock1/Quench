@@ -212,6 +212,7 @@ pub struct DrawerExtras<'a> {
     pub preview_highlight_line: Option<usize>,
     /// Open read-only file tabs, containing relative path metadata only.
     pub preview_tabs: &'a [String],
+    pub preview_tabs_scroll: &'a gpui_kit::ScrollHandle,
     /// Whether the attempt to add another tab hit the tab limit.
     pub preview_capacity_reached: bool,
     /// Latest file-manager create/delete/reveal feedback `(ok, message)`.
@@ -624,62 +625,45 @@ fn drawer_tab_button(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let actions_ref = actions.clone();
-    let bg = if selected {
-        tokens.surface
-    } else {
-        tokens.surface_deep
-    };
     let fg = if selected {
         tokens.text_primary
     } else {
         tokens.text_secondary
     };
-    let hover_bg = tokens.hover;
-    let key_actions = actions.clone();
-    div()
-        .id(id)
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(3.0))
-        .h(px(26.0))
-        .px(px(5.0))
-        .rounded(px(6.0))
-        .bg(bg)
-        .hover(move |s| s.bg(hover_bg))
-        .focusable()
+    let label = SharedString::from(label);
+    Button::new(id)
+        .ghost()
+        .xsmall()
         .tab_stop(true)
-        .focus_visible(move |style| style.bg(hover_bg))
-        .active(move |style| style.opacity(0.76))
-        .cursor_pointer()
-        .on_key_down(move |event: &gpui_kit::KeyDownEvent, window, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                cx.stop_propagation();
-                if !selected && let Some(cb) = &key_actions.select_tab {
-                    cb(tab, window, cx);
-                }
-            }
-        })
+        .selected(selected)
+        .h(px(26.))
+        .px(px(5.))
+        .rounded(px(6.))
+        .bg(if selected { tokens.active } else { tokens.tile })
+        .accessibility_label(label.clone())
+        .tooltip(label.clone())
         .on_click(move |_, window, cx| {
             if !selected && let Some(cb) = &actions_ref.select_tab {
                 cb(tab, window, cx);
             }
         })
-        .children(show_icon.then(|| match tab {
-            WorkDrawerTab::Home => Icons::panel_right(11.0, fg),
-            WorkDrawerTab::Review => Icons::check(11.0, fg),
-            WorkDrawerTab::Worktree => Icons::branch(11.0, fg),
-            WorkDrawerTab::Files => Icons::files(11.0, fg),
-            WorkDrawerTab::Subagents => Icons::bot(11.0, fg),
-            WorkDrawerTab::Browser => Icons::globe(11.0, fg),
-        }))
         .child(
-            Label::new(SharedString::from(label))
-                .id(SharedString::from(format!("{id}-label")))
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_color(fg)
+                .text_size(tokens.ui_text(TEXT_MICRO_PX))
                 .whitespace_nowrap()
-                .text_size(px(TEXT_MICRO_PX))
-                .text_color(fg),
+                .children(show_icon.then(|| match tab {
+                    WorkDrawerTab::Home => Icons::panel_right(11., fg),
+                    WorkDrawerTab::Review => Icons::check(11., fg),
+                    WorkDrawerTab::Worktree => Icons::branch(11., fg),
+                    WorkDrawerTab::Files => Icons::files(11., fg),
+                    WorkDrawerTab::Subagents => Icons::bot(11., fg),
+                    WorkDrawerTab::Browser => Icons::globe(11., fg),
+                }))
+                .child(label),
         )
 }
 
@@ -718,7 +702,7 @@ fn render_browser_tab(
     locale: Locale,
     address: Entity<InputState>,
     actions: &Rc<WorktreePanelActions>,
-    _tokens: &ThemeTokens,
+    tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let forward = actions.clone();
     let reload = actions.clone();
@@ -743,7 +727,28 @@ fn render_browser_tab(
                 .items_center()
                 .gap(px(6.0))
                 .w_full()
-                .child(div().flex_1().min_w(px(0.0)).child(Input::new(&address))),
+                .child(
+                    div().flex_1().min_w(px(0.)).child(
+                        Input::new(&address)
+                            .bg(tokens.surface_deep)
+                            .border_color(tokens.border),
+                    ),
+                )
+                .child(
+                    Button::new("drawer-browser-go")
+                        .label(i18n::t(locale, TextKey::BrowserOpen))
+                        .tab_stop(true)
+                        .primary()
+                        .small()
+                        .on_click(move |_, window, cx| {
+                            let url = address_go.read(cx).value();
+                            if !url.trim().is_empty()
+                                && let Some(navigate) = go.browser_navigate.as_ref()
+                            {
+                                navigate(url.trim().to_owned(), window, cx);
+                            }
+                        }),
+                ),
         )
         .child(div().flex_1().min_h(px(0.)).w_full())
         .child(
@@ -760,6 +765,7 @@ fn render_browser_tab(
                         .disabled(back.browser_back.is_none())
                         .small()
                         .ghost()
+                        .tab_stop(true)
                         .on_click(move |_, window, cx| call(&back.browser_back, window, cx)),
                 )
                 .child(
@@ -768,6 +774,7 @@ fn render_browser_tab(
                         .disabled(forward.browser_forward.is_none())
                         .small()
                         .ghost()
+                        .tab_stop(true)
                         .on_click(move |_, window, cx| call(&forward.browser_forward, window, cx)),
                 )
                 .child(
@@ -776,21 +783,8 @@ fn render_browser_tab(
                         .disabled(reload.browser_reload.is_none())
                         .small()
                         .ghost()
+                        .tab_stop(true)
                         .on_click(move |_, window, cx| call(&reload.browser_reload, window, cx)),
-                )
-                .child(
-                    Button::new("drawer-browser-go")
-                        .label(i18n::t(locale, TextKey::BrowserOpen).to_string())
-                        .small()
-                        .on_click(move |_, window, cx| {
-                            let url = address_go.read(cx).value().to_string();
-                            if url.trim().is_empty() {
-                                return;
-                            }
-                            if let Some(navigate) = go.browser_navigate.as_ref() {
-                                navigate(url, window, cx);
-                            }
-                        }),
                 ),
         )
 }
@@ -1577,7 +1571,14 @@ fn render_files_tab(
             .min_h(px(0.))
             .min_w(px(0.))
             .gap(px(4.))
-            .child(preview_tabs_strip(locale, tabs, &path, actions, tokens))
+            .child(preview_tabs_strip(
+                locale,
+                tabs,
+                &path,
+                extras.preview_tabs_scroll,
+                actions,
+                tokens,
+            ))
             .children(extras.preview_capacity_reached.then(|| {
                 div()
                     .text_size(px(TEXT_SMALL_PX))
@@ -1614,7 +1615,18 @@ fn render_files_tab(
         .text_size(px(TEXT_SMALL_PX))
         .text_color(tokens.text_muted)
         .child(Icons::file(24., tokens.text_muted))
-        .child(empty_document_title);
+        .child(empty_document_title)
+        .child(
+            div()
+                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                .text_color(tokens.text_secondary)
+                .child(super::settings::model_copy(
+                    locale,
+                    "Select a file to preview it here.",
+                    "选择一个文件，即可在这里预览。",
+                    "選擇檔案後會在這裡預覽。",
+                )),
+        );
     let tree = render_manageable_file_tree(
         locale,
         touched_files,
@@ -1628,7 +1640,7 @@ fn render_files_tab(
         .flex_col()
         .size_full()
         .min_h(px(0.))
-        .child(files_management_bar(extras, actions, tokens))
+        .child(files_management_bar(locale, extras, actions, tokens))
         .child(div().flex_1().min_h(px(0.)).child(files_split(
             drawer_width,
             tree,
@@ -1685,12 +1697,15 @@ fn files_split(
 }
 
 fn files_management_bar(
+    locale: Locale,
     extras: &DrawerExtras<'_>,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let create_file_cb = actions.create_workspace_entry.clone();
     let create_dir_cb = actions.create_workspace_entry.clone();
+    let new_file = i18n::t(locale, TextKey::CreateFileTitle);
+    let new_folder = super::settings::model_copy(locale, "New folder", "新建文件夹", "新增資料夾");
     let create_bar = div()
         .flex()
         .flex_row()
@@ -1705,9 +1720,12 @@ fn files_management_bar(
         )
         .child(
             Button::new("ws-fm-new-file")
-                .label("+File")
+                .icon(Icons::plus(10., tokens.text_secondary))
+                .label(new_file)
+                .tooltip(new_file)
                 .xsmall()
                 .ghost()
+                .tab_stop(true)
                 .on_click(move |_, window, cx| {
                     if let Some(cb) = &create_file_cb {
                         cb(false, window, cx);
@@ -1716,9 +1734,12 @@ fn files_management_bar(
         )
         .child(
             Button::new("ws-fm-new-dir")
-                .label("+Dir")
+                .icon(Icons::plus(10., tokens.text_secondary))
+                .label(new_folder)
+                .tooltip(new_folder)
                 .xsmall()
                 .ghost()
+                .tab_stop(true)
                 .on_click(move |_, window, cx| {
                     if let Some(cb) = &create_dir_cb {
                         cb(true, window, cx);
@@ -2088,6 +2109,7 @@ fn preview_tabs_strip(
     locale: Locale,
     tabs: &[String],
     active: &str,
+    scroll: &gpui_kit::ScrollHandle,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -2099,6 +2121,7 @@ fn preview_tabs_strip(
         .min_w(px(0.))
         .gap(px(4.))
         .overflow_x_scroll()
+        .track_scroll(scroll)
         .children(tabs.iter().map(|tab| {
             let select = actions.select_preview_tab.clone();
             let close = actions.close_preview_tab.clone();
@@ -2438,7 +2461,10 @@ fn render_preview_pane(
                 for (idx, line) in clamped.lines().take(600).enumerate() {
                     let line_no = idx + 1;
                     let is_hi = highlight_line == Some(line_no);
+                    // A Label's default id is its callsite. Each source row needs
+                    // a distinct scope, including empty lines and duplicate text.
                     let mut row = div()
+                        .id(("drawer-preview-source-row", idx))
                         .flex()
                         .flex_row()
                         .gap(px(6.0))
@@ -2452,6 +2478,7 @@ fn render_preview_pane(
                     code_lines = code_lines.child(
                         row.child(
                             Label::new(SharedString::from(format!("{line_no:>4}")))
+                                .id("source-line-number")
                                 .text_size(px(TEXT_MICRO_PX))
                                 .text_color(if is_hi {
                                     tokens.accent
@@ -2461,6 +2488,7 @@ fn render_preview_pane(
                         )
                         .child(
                             Label::new(SharedString::from(line.to_string()))
+                                .id("source-line-content")
                                 .whitespace_nowrap()
                                 .text_size(px(TEXT_MONO_PX))
                                 .text_color(tokens.text_primary),

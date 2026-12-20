@@ -14,8 +14,8 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{Icon, Selectable as _};
 use gpui_kit::{
-    App, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
+    App, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use quench_core::{SessionId, SessionMeta, WorktreeRecord};
 
@@ -292,59 +292,84 @@ fn workspace_header(
     workspace: &std::path::Path,
     project: Option<&quench_core::projects::ProjectRecord>,
     expansion: f32,
-    show_project_new: bool,
+    folded: bool,
+    locale: Locale,
     actions: &SidebarActions,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let toggle = actions.project.clone();
     let path = workspace.to_owned();
-    let hover = tokens.tile_hover;
     let name = project.map(|p| p.name.clone()).unwrap_or_else(|| {
         workspace
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| workspace.display().to_string())
     });
+    let toggle_label = SharedString::from(format!(
+        "{}: {name}",
+        if folded {
+            rail_label(locale, "Expand project", "展开项目", "展開專案")
+        } else {
+            rail_label(locale, "Collapse project", "收起项目", "收合專案")
+        }
+    ));
     div()
         .id(SharedString::from(format!(
             "sidebar-workspace-{}",
             workspace.display()
         )))
         .flex()
-        .flex_row()
         .items_center()
-        .gap(px(6.0))
-        .min_h(px(28.0))
+        .gap(px(2.))
+        .min_h(px(30.))
         .w_full()
-        .px(px(4.0))
-        .rounded(px(6.))
-        .cursor_pointer()
-        .group("project-heading")
-        .hover(move |s| s.bg(hover))
-        .on_click(move |_, _, cx| toggle(path.clone(), cx))
+        .pr(px(3.))
         .child(
-            Icons::chevron_right(11., tokens.text_muted)
-                .rotate(gpui_kit::radians(std::f32::consts::FRAC_PI_2 * expansion)),
-        )
-        .child(Icons::folder(12.0, tokens.text_muted))
-        .child(
-            div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                Label::new(SharedString::from(name))
-                    .id(SharedString::from(format!(
-                        "sidebar-workspace-label-{}",
-                        workspace.display()
-                    )))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                    .text_color(tokens.text_muted),
-            ),
+            Button::new(SharedString::from(format!(
+                "project-toggle:{}",
+                workspace.display()
+            )))
+            .small()
+            .ghost()
+            .tab_stop(true)
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(28.))
+            .px(px(5.))
+            .accessibility_label(toggle_label)
+            .tooltip(SharedString::from(name.clone()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        Icons::chevron_right(11., tokens.text_secondary)
+                            .rotate(gpui_kit::radians(std::f32::consts::FRAC_PI_2 * expansion)),
+                    )
+                    .child(Icons::folder(13., tokens.text_secondary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.text_primary)
+                            .child(name),
+                    ),
+            )
+            .on_click(move |_, _, cx| toggle(path.clone(), cx)),
         )
         .when(project.is_some(), |header| {
             header.child({
                 let menu = actions.project_menu.clone();
                 let target = workspace.to_owned();
+                let label = rail_label(locale, "Project actions", "项目操作", "專案操作");
                 Button::new(SharedString::from(format!(
                     "project-more:{}",
                     workspace.display()
@@ -352,32 +377,40 @@ fn workspace_header(
                 .small()
                 .ghost()
                 .tab_stop(true)
-                .icon(Icons::ellipsis(13., tokens.text_muted))
-                .accessibility_label("Project actions")
+                .size(px(24.))
+                .icon(Icons::ellipsis(13., tokens.text_secondary))
+                .accessibility_label(label)
+                .tooltip(label)
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     menu(target.clone(), window, cx);
                 })
             })
         })
-        .when(show_project_new, |header| {
-            header.child({
-                let create = actions.new_project_session.clone();
-                let target = workspace.to_owned();
-                Button::new(SharedString::from(format!(
-                    "project-new:{}",
-                    workspace.display()
-                )))
-                .small()
-                .ghost()
-                .tab_stop(true)
-                .icon(Icons::plus(12., tokens.text_muted))
-                .accessibility_label("New project session")
-                .on_click(move |_, window, cx| {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    create(target.clone(), cx);
-                })
+        .child({
+            let create = actions.new_project_session.clone();
+            let target = workspace.to_owned();
+            let label = rail_label(
+                locale,
+                "New project session",
+                "新建项目会话",
+                "新增專案會話",
+            );
+            Button::new(SharedString::from(format!(
+                "project-new:{}",
+                workspace.display()
+            )))
+            .small()
+            .ghost()
+            .tab_stop(true)
+            .size(px(24.))
+            .icon(Icons::plus(13., tokens.text_secondary))
+            .accessibility_label(label)
+            .tooltip(label)
+            .on_click(move |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                create(target.clone(), cx);
             })
         })
 }
@@ -402,7 +435,14 @@ fn project_menu(
         .id(SharedString::from(format!("project-menu:{}", p.id)))
         .flex()
         .flex_col()
-        .pl(px(12.))
+        .gap(px(4.))
+        .mx(px(5.))
+        .mb(px(4.))
+        .p(px(8.))
+        .rounded(px(8.))
+        .bg(tokens.tile)
+        .border_1()
+        .border_color(tokens.border_subtle)
         .child(
             div()
                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
@@ -676,7 +716,8 @@ pub fn render(
                 group.workspace,
                 group.record,
                 expansion,
-                true,
+                folded,
+                locale,
                 &actions,
                 tokens,
             );
@@ -1106,13 +1147,13 @@ fn session_row(
         if meta.worktree_branch.is_some() {
             line = line.child(Icons::branch(12.0, tokens.text_muted));
         }
-        let actions_visible = row_actions_visible(active, hovered || menu_open, renaming);
-        let timestamp_visible = show_updated && meta.updated_at_ms > 0 && !actions_visible;
+        let timestamp_visible = show_updated && meta.updated_at_ms > 0;
         let mut trailing = div()
             .flex_none()
             .flex()
             .items_center()
             .justify_end()
+            .gap(px(4.0))
             .w(px(if show_updated { 68.0 } else { 22.0 }));
         if timestamp_visible {
             let now_ms = std::time::SystemTime::now()
@@ -1120,10 +1161,12 @@ fn session_row(
                 .map_or(0, |elapsed| elapsed.as_millis() as u64);
             trailing = trailing.child(
                 div()
-                    .text_ellipsis()
+                    .min_w_0()
                     .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
                     .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                    .text_color(tokens.text_muted)
+                    .text_color(tokens.text_secondary)
                     .child(relative_session_time(locale, now_ms, meta.updated_at_ms)),
             );
         }
@@ -1140,6 +1183,7 @@ fn session_row(
             trailing = trailing.child(
                 div()
                     .id("session-action-hit")
+                    .flex_none()
                     // Let a second click toggle closed rather than let the
                     // root dismiss on mouse-down and then reopen on click.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1218,6 +1262,22 @@ fn session_row(
                                     .border_1()
                                     .border_color(tokens.border_subtle)
                                     .shadow(tokens.shadow_popover())
+                                    .child(
+                                        div()
+                                            .px(px(7.))
+                                            .pt(px(4.))
+                                            .pb(px(5.))
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .text_color(tokens.text_secondary)
+                                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                            .child(
+                                                crate::i18n::session_title(locale, &meta.title)
+                                                    .to_string(),
+                                            ),
+                                    )
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })

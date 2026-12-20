@@ -408,6 +408,8 @@ pub struct QuenchApp {
     composer_mode_rows: [FocusHandle; 3],
     drawer_launcher_focus: FocusHandle,
     drawer_tab_close_focus: FocusHandle,
+    file_preview_tabs_scroll: gpui_kit::ScrollHandle,
+    file_preview_tabs_reveal: std::cell::Cell<Option<(u64, u32)>>,
     composer_permission_focus: FocusHandle,
     composer_permission_rows: [FocusHandle; 3],
     _composer_model_search_subscription: Subscription,
@@ -865,6 +867,8 @@ impl QuenchApp {
             composer_mode_rows,
             drawer_launcher_focus,
             drawer_tab_close_focus,
+            file_preview_tabs_scroll: gpui_kit::ScrollHandle::new(),
+            file_preview_tabs_reveal: std::cell::Cell::new(None),
             composer_permission_focus,
             composer_permission_rows,
             _composer_model_search_subscription: composer_model_search_subscription,
@@ -1087,13 +1091,8 @@ impl QuenchApp {
                     .provider_discovered_metadata
                     .clone_from(metadata);
                 let inputs = &mut self.settings_inputs;
-                if error.is_none()
-                    && inputs.provider_model_draft.is_empty()
-                    && let Some(first) = models.first()
-                {
-                    inputs.provider_editor_default_model.clone_from(first);
-                    inputs.provider_model_draft.push(first.clone());
-                }
+                // Fetching discovers candidates only. Nothing is enrolled until the
+                // user selects a model (or chooses Select all).
                 for id in &inputs.provider_model_draft {
                     if let Some(detail) = metadata.get(id) {
                         inputs
@@ -2059,6 +2058,7 @@ impl QuenchApp {
         let next = apply_at_mention(&draft, &path);
         self.textarea.update(cx, |state, cx| {
             state.set_value(next.clone(), window, cx);
+            state.focus(window, cx);
         });
         self.workbench.clear_mentions();
         self.on_composer_text_changed(&next, cx);
@@ -2349,12 +2349,13 @@ impl QuenchApp {
         }
         if self.workbench.settings_open {
             if self.workbench.settings_tab == SettingsTab::Providers
-                && !self.workbench.settings_onboarding
+                && !self.uses_inline_provider_recovery()
                 && (self.workbench.provider_editor_open
                     || self.catalog_editor == Some(SettingsTab::Providers))
             {
                 if self.settings_focus.advanced {
                     self.settings_focus.advanced = false;
+                    window.focus(&self.settings_inputs.provider_advanced_trigger, cx);
                     cx.notify();
                 } else {
                     self.cancel_provider_editor(window, cx);
@@ -4098,7 +4099,7 @@ impl QuenchApp {
         if self.workbench.fetching_models {
             return;
         }
-        if self.bridge.is_none() {
+        if self.bridge.is_none() || !self.validate_provider_base(&profile.api_base, cx) {
             return;
         }
         self.clear_provider_discovery();
@@ -4417,15 +4418,22 @@ impl QuenchApp {
         if self.provider_save_pending.is_some() {
             return;
         }
-        if self.workbench.settings_onboarding {
-            self.dismiss_settings(window, cx);
+        if self.catalog_editor == Some(SettingsTab::Providers) {
+            self.catalog_editor = None;
+            if self.workbench.provider_editor_open || self.uses_inline_provider_recovery() {
+                self.settings_inputs
+                    .name
+                    .update(cx, |input, cx| input.focus(window, cx));
+            } else {
+                self.settings_inputs
+                    .settings_search
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            cx.notify();
             return;
         }
-        if self.catalog_editor == Some(SettingsTab::Providers)
-            && self.workbench.provider_editor_open
-        {
-            self.catalog_editor = None;
-            cx.notify();
+        if self.uses_inline_provider_recovery() {
+            self.dismiss_settings(window, cx);
             return;
         }
         self.catalog_editor = None;
@@ -4434,6 +4442,9 @@ impl QuenchApp {
         self.settings_focus = Default::default();
         self.settings_error = None;
         self.load_settings_fields(window, cx);
+        self.settings_inputs
+            .settings_search
+            .update(cx, |input, cx| input.focus(window, cx));
     }
 
     /// Toggles whether collapsible thinking blocks appear in the timeline.
@@ -5594,7 +5605,7 @@ impl QuenchApp {
         self.settings_error = None;
         self.workbench.toggle_settings();
         self.load_settings_fields(window, cx);
-        if self.workbench.settings_onboarding
+        if self.uses_inline_provider_recovery()
             && self.workbench.settings_tab == SettingsTab::Providers
         {
             self.settings_inputs
@@ -5618,7 +5629,7 @@ impl QuenchApp {
         }
         if self.workbench.settings_tab == SettingsTab::Providers
             && self.workbench.provider_editor_open
-            && !self.workbench.settings_onboarding
+            && !self.uses_inline_provider_recovery()
         {
             self.cancel_provider_editor(window, cx);
             return;
@@ -5629,6 +5640,7 @@ impl QuenchApp {
             self.catalog_editor = None;
         }
         self.clear_provider_setup_draft();
+        self.workbench.provider_editor_open = false;
         self.workbench.settings_open = false;
         self.expanded_project_card = None;
         self.workbench.set_settings_search(String::new());
@@ -5670,15 +5682,19 @@ impl QuenchApp {
         self.provider_setup_test = None;
     }
 
+    fn uses_inline_provider_recovery(&self) -> bool {
+        self.workbench.settings_onboarding && !self.workbench.settings.profiles.is_empty()
+    }
+
     /// Copies the profile under edit into the panel's input entities.
     fn load_settings_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_provider_setup_draft();
         let profile = self.stored_profile().unwrap_or_else(|| ProviderProfile {
             id: "default".to_string(),
-            name: "Default".to_string(),
+            name: String::new(),
             kind: quench_core::ProviderKind::OpenAi,
-            api_base: quench_core::DEFAULT_API_BASE.to_string(),
-            model: quench_core::DEFAULT_MODEL.to_string(),
+            api_base: String::new(),
+            model: String::new(),
             api_key: String::new(),
             max_steps: quench_core::DEFAULT_MAX_STEPS,
             context_window_tokens: quench_core::DEFAULT_CONTEXT_WINDOW_TOKENS,
@@ -5805,10 +5821,10 @@ impl QuenchApp {
             .or_else(|| self.stored_profile())
             .unwrap_or_else(|| ProviderProfile {
                 id: "default".to_string(),
-                name: "Default".to_string(),
+                name: String::new(),
                 kind: quench_core::ProviderKind::OpenAi,
-                api_base: quench_core::DEFAULT_API_BASE.to_string(),
-                model: quench_core::DEFAULT_MODEL.to_string(),
+                api_base: String::new(),
+                model: String::new(),
                 api_key: String::new(),
                 max_steps: quench_core::DEFAULT_MAX_STEPS,
                 context_window_tokens: quench_core::DEFAULT_CONTEXT_WINDOW_TOKENS,
@@ -5858,20 +5874,7 @@ impl QuenchApp {
             );
             return;
         }
-        let authority = profile
-            .api_base
-            .strip_prefix("https://")
-            .or_else(|| profile.api_base.strip_prefix("http://"))
-            .and_then(|url| url.split(['/', '?', '#']).next());
-        if authority.is_none_or(|host| host.is_empty() || host.contains('@'))
-            || profile.api_base.chars().any(char::is_whitespace)
-        {
-            self.provider_editor_error(
-                "Enter an HTTP or HTTPS base URL without embedded credentials.",
-                "请输入不含账号密码的 HTTP 或 HTTPS API 地址。",
-                "請輸入不含帳號密碼的 HTTP 或 HTTPS API 位址。",
-                cx,
-            );
+        if !self.validate_provider_base(&profile.api_base, cx) {
             return;
         }
         let mut settings = self.workbench.settings.clone();
@@ -6011,7 +6014,9 @@ impl QuenchApp {
                 suffix += 1;
             }
             profile.id = format!("{base_id}-{suffix}");
-            profile.name = format!("{} ({suffix})", profile.name);
+            if !profile.name.is_empty() {
+                profile.name = format!("{} ({suffix})", profile.name);
+            }
         }
         let id = profile.id.clone();
         self.clear_provider_setup_draft();
@@ -6067,6 +6072,9 @@ impl QuenchApp {
             return;
         }
         let (mut profile, _) = self.composed_profile(cx);
+        if !self.validate_provider_base(&profile.api_base, cx) {
+            return;
+        }
         self.provider_setup_test_serial = self.provider_setup_test_serial.wrapping_add(1);
         let request = format!("quench-setup-test:{}", self.provider_setup_test_serial);
         self.provider_setup_test = Some((request.clone(), profile.clone()));
@@ -6077,6 +6085,21 @@ impl QuenchApp {
     }
 
     // ----------------------------------------------------------------- worktree merge
+
+    fn validate_provider_base(&mut self, base: &str, cx: &mut Context<Self>) -> bool {
+        if quench_core::settings::valid_provider_setup_base(base) {
+            self.settings_error = None;
+            true
+        } else {
+            self.provider_editor_error(
+                "Enter an HTTP or HTTPS base URL without embedded credentials.",
+                "请输入不含账号密码的 HTTP 或 HTTPS API 地址。",
+                "請輸入不含帳號密碼的 HTTP 或 HTTPS API 位址。",
+                cx,
+            );
+            false
+        }
+    }
 
     /// Flips the merge sheet, refreshing the worktree diff when it opens.
     fn toggle_worktree_panel(&mut self, cx: &mut Context<Self>) {
@@ -6733,8 +6756,16 @@ impl QuenchApp {
                 .as_ref()
                 .filter(|(tab, _)| *tab == self.workbench.settings_tab)
                 .map(|(_, message)| message.clone()),
-            toggle_advanced: Some(callback(weak.clone(), |app, _, cx| {
+            toggle_advanced: Some(callback(weak.clone(), |app, window, cx| {
                 app.settings_focus.advanced = !app.settings_focus.advanced;
+                if app.workbench.provider_editor_open && !app.uses_inline_provider_recovery() {
+                    let focus = if app.settings_focus.advanced {
+                        &app.settings_inputs.provider_advanced_scope
+                    } else {
+                        &app.settings_inputs.provider_advanced_trigger
+                    };
+                    window.focus(focus, cx);
+                }
                 cx.notify();
             })),
             close: Some(callback(weak.clone(), |app, window, cx| {
@@ -6867,6 +6898,9 @@ impl QuenchApp {
             change_provider_service: Some(callback(weak.clone(), |app, window, cx| {
                 app.catalog_editor = Some(SettingsTab::Providers);
                 app.settings_focus.advanced = false;
+                app.settings_inputs
+                    .provider_form_scroll
+                    .set_offset(gpui_kit::point(px(0.), px(0.)));
                 app.settings_inputs
                     .provider_preset_search
                     .update(cx, |input, cx| {
@@ -7202,7 +7236,13 @@ impl QuenchApp {
                         app.workbench.editing_profile_id = Some(profile_id);
                         app.workbench.provider_editor_open = true;
                         app.workbench.connection_test = crate::state::ConnectionTestState::Idle;
+                        app.settings_inputs
+                            .provider_form_scroll
+                            .set_offset(gpui_kit::point(px(0.), px(0.)));
                         app.load_settings_fields(window, cx);
+                        app.settings_inputs
+                            .name
+                            .update(cx, |input, cx| input.focus(window, cx));
                         cx.notify();
                     });
                 }
@@ -7972,10 +8012,16 @@ impl QuenchApp {
                 move |tab: WorkDrawerTab, window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
                         app.workbench.set_drawer_tab(tab);
-                        if tab == WorkDrawerTab::Home {
-                            window.focus(&app.drawer_launcher_focus, cx);
-                        } else {
-                            window.focus(&app.drawer_tab_close_focus, cx);
+                        match tab {
+                            WorkDrawerTab::Home => window.focus(&app.drawer_launcher_focus, cx),
+                            // A user opening Browser can enter an address immediately.
+                            // Agent-initiated previews do not use this handler.
+                            WorkDrawerTab::Browser => {
+                                app.browser_address_input.update(cx, |input, cx| {
+                                    input.focus(window, cx);
+                                })
+                            }
+                            _ => window.focus(&app.drawer_tab_close_focus, cx),
                         }
                         match tab {
                             WorkDrawerTab::Review => app.refresh_workspace_review(cx),
@@ -8408,6 +8454,7 @@ impl QuenchApp {
         width: f32,
         height: f32,
         weak: WeakEntity<Self>,
+        focused: Option<gpui_kit::FocusHandle>,
         tokens: &ThemeTokens,
     ) -> Option<gpui_kit::AnyElement> {
         if !self.workbench.settings_open {
@@ -8487,6 +8534,7 @@ impl QuenchApp {
                 },
                 self.workbench.active_context_window_tokens,
                 self.workbench.active_auto_compact_ratio,
+                focused,
                 &self.settings_inputs,
                 self.settings_actions(weak),
                 tokens,
@@ -8550,6 +8598,24 @@ impl QuenchApp {
             })
             .cloned()
             .collect();
+        if self.workbench.drawer_tab == WorkDrawerTab::Files
+            && let Some(active) = self.workbench.preview_path.as_ref()
+            && let Some(index) = self
+                .workbench
+                .preview_tabs
+                .iter()
+                .position(|tab| tab == active)
+        {
+            let key = (
+                self.workbench.preview_revision,
+                self.right_dock.content_width().to_bits(),
+            );
+            if self.file_preview_tabs_reveal.replace(Some(key)) != Some(key) {
+                self.file_preview_tabs_scroll.scroll_to_item(index);
+            }
+        } else {
+            self.file_preview_tabs_reveal.set(None);
+        }
         Some(
             crate::views::worktree_drawer::render(
                 self.workbench.locale,
@@ -8585,6 +8651,7 @@ impl QuenchApp {
                         .map(|(t, p)| (*t, p.as_str())),
                     preview_highlight_line: self.workbench.preview_highlight_line,
                     preview_tabs: &self.workbench.preview_tabs,
+                    preview_tabs_scroll: &self.file_preview_tabs_scroll,
                     preview_capacity_reached: self.workbench.preview_capacity_reached,
 
                     file_manager_status: self
@@ -9202,7 +9269,8 @@ impl Render for QuenchApp {
             )
         });
 
-        let settings_panel = self.render_settings(width, height, weak.clone(), &tokens);
+        let settings_panel =
+            self.render_settings(width, height, weak.clone(), window.focused(cx), &tokens);
         let settings_backdrop_opacity = gpui_kit::base::motion::transition(
             ("settings-backdrop", "dismiss"),
             if self.workbench.settings_open { 1. } else { 0. },
