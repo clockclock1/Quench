@@ -101,6 +101,7 @@ mod win_tray {
     pub const NIF_TIP: u32 = 0x0000_0004;
     const NIF_MESSAGE: u32 = 1;
     const WM_TRAY: u32 = 0x8000 + 0x515;
+    const WM_TRAY_QUIT: u32 = 0x8000 + 0x516;
     const WM_CLOSE: u32 = 0x10;
     const WM_NCDESTROY: u32 = 0x82;
     const WM_LBUTTONUP: isize = 0x202;
@@ -157,6 +158,12 @@ mod win_tray {
             RemoveWindowSubclass(hwnd, callback, uid as usize);
         }
     }
+    pub fn remove_icon(hwnd: isize, uid: u32) {
+        let data = build_data(hwnd, uid, "");
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+    }
     pub fn post_close(hwnd: isize) -> bool {
         unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 }
     }
@@ -211,8 +218,7 @@ mod win_tray {
             match choice {
                 1 => restore(hwnd),
                 2 => {
-                    detach(hwnd, id as u32);
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    PostMessageW(hwnd, WM_TRAY_QUIT, id, 0);
                 }
                 _ => {}
             }
@@ -239,7 +245,15 @@ mod win_tray {
                 }
                 return 0;
             }
-            WM_NCDESTROY => detach(hwnd, id as u32),
+            WM_TRAY_QUIT if w == id => {
+                // Skip only our hide-to-tray handler. If close is vetoed, keep the icon.
+                return unsafe { DefSubclassProc(hwnd, WM_CLOSE, 0, 0) };
+            }
+            WM_NCDESTROY => {
+                // Notify Explorer while the icon's owner HWND is still valid.
+                remove_icon(hwnd, id as u32);
+                detach(hwnd, id as u32);
+            }
             _ if msg != 0 && msg == taskbar_created() => {
                 let data = build_data(hwnd, id as u32, "Quench");
                 if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
@@ -483,11 +497,8 @@ impl Drop for PersistentTrayIcon {
         }
         #[cfg(windows)]
         {
+            win_tray::remove_icon(self.hwnd, self.uid);
             win_tray::detach(self.hwnd, self.uid);
-            let data = win_tray::build_data(self.hwnd, self.uid, "");
-            unsafe {
-                let _ = win_tray::Shell_NotifyIconW(win_tray::NIM_DELETE, &data);
-            }
         }
         self.active = false;
     }

@@ -141,7 +141,8 @@ impl MessageScrollerState {
         )
     }
 
-    fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
+    /// Jumps back to the live tail and re-engages auto-follow.
+    pub(crate) fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
         self.wheel.borrow_mut().cancel();
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
@@ -192,10 +193,11 @@ impl WheelProgress {
     }
 
     fn take_step(&mut self, seconds: f32) -> f32 {
-        if self.remaining.abs() <= 0.8 {
+        if self.remaining.abs() <= 0.5 {
             return std::mem::take(&mut self.remaining);
         }
-        let amount = self.remaining * (1. - (-seconds.clamp(0.004, 0.06) / 0.016).exp());
+        // Clamp down to 1 ms so 144Hz/240Hz/360Hz displays get exact frame-accurate decay.
+        let amount = self.remaining * (1. - (-seconds.clamp(0.001, 0.06) / 0.036).exp());
         self.remaining -= amount;
         amount
     }
@@ -411,7 +413,7 @@ pub(crate) fn render(
         .size_full()
         .min_h_0()
         .min_w_0();
-    if count >= ESTIMATED_AT {
+    if count > 0 {
         let wheel = TranscriptWheel {
             list: list_state.clone(),
             motion: state.read(cx).wheel.clone(),

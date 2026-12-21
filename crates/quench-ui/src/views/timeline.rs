@@ -90,12 +90,20 @@ pub fn tool_status_glyph(status: ToolCardStatus) -> &'static str {
     }
 }
 
-fn tool_status_icon(status: ToolCardStatus, tokens: &ThemeTokens) -> impl IntoElement {
+fn tool_status_icon(
+    call_id: &str,
+    status: ToolCardStatus,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
     let color = status_color(status, tokens);
     if status == ToolCardStatus::Running {
         return div()
             .child(Icons::clock(14., color))
-            .with_animation("tool-pulse", crate::motion::pulse(), |el, p| el.opacity(p))
+            .with_animation(
+                SharedString::from(format!("tool-pulse-{call_id}")),
+                crate::motion::pulse(),
+                |el, p| el.opacity(p),
+            )
             .into_any_element();
     }
     match status {
@@ -108,9 +116,12 @@ fn tool_status_icon(status: ToolCardStatus, tokens: &ThemeTokens) -> impl IntoEl
     .into_any_element()
 }
 
-fn caret(open: bool, color: gpui_kit::Hsla) -> impl IntoElement {
+fn caret(id: &str, open: bool, color: gpui_kit::Hsla) -> impl IntoElement {
     Icons::chevron_right(12., color).with_animation(
-        if open { "arrow-open" } else { "arrow-close" },
+        SharedString::from(format!(
+            "{}-{id}",
+            if open { "arrow-open" } else { "arrow-close" }
+        )),
         crate::motion::enter(crate::motion::FAST_MS),
         move |icon, p| {
             icon.rotate(gpui_kit::radians(
@@ -288,6 +299,32 @@ struct RichCache {
     scope: u64,
     cost: usize,
     entries: VecDeque<CachedDocument>,
+    /// Dedicated O(1) cache for the active streaming (or oversized) message so
+    /// 144Hz–240Hz animation frames between tokens never re-allocate or re-parse Markdown.
+    dynamic: Option<DynamicCachedDocument>,
+}
+
+struct DynamicCachedDocument {
+    scope: u64,
+    id: crate::state::ItemId,
+    len: usize,
+    hash: u64,
+    state: Entity<TextViewState>,
+}
+
+fn fast_text_fingerprint(text: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let bytes = text.as_bytes();
+    let mut hasher = DefaultHasher::new();
+    bytes.len().hash(&mut hasher);
+    if bytes.len() <= 512 {
+        bytes.hash(&mut hasher);
+    } else {
+        bytes[..256].hash(&mut hasher);
+        bytes[bytes.len() - 256..].hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 struct CachedDocument {
@@ -340,6 +377,35 @@ impl RichCache {
         });
         view
     }
+
+    fn view_dynamic(
+        &mut self,
+        scope: u64,
+        id: crate::state::ItemId,
+        text: &str,
+        cx: &mut App,
+    ) -> TextView {
+        let len = text.len();
+        let hash = fast_text_fingerprint(text);
+        if let Some(entry) = self.dynamic.as_ref()
+            && entry.scope == scope
+            && entry.id == id
+            && entry.len == len
+            && entry.hash == hash
+        {
+            return TextView::new(&entry.state);
+        }
+        let state = cx.new(|cx| TextViewState::markdown(text, cx));
+        let view = TextView::new(&state);
+        self.dynamic = Some(DynamicCachedDocument {
+            scope,
+            id,
+            len,
+            hash,
+            state,
+        });
+        view
+    }
 }
 
 struct TimelineRenderCtx<'a> {
@@ -378,7 +444,6 @@ struct TimelineRenderCtx<'a> {
     embedded_assistant: bool,
     content_width: f32,
     tokens: &'a ThemeTokens,
-    gpui_theme: &'a Theme,
 }
 
 impl TimelineRenderCtx<'_> {
@@ -403,10 +468,9 @@ impl TimelineRenderCtx<'_> {
                 .borrow_mut()
                 .view(self.motion_scope, id, row, text, cx);
         }
-        TextView::markdown(
-            ElementId::Name(format!("transcript-{}-{id}", self.motion_scope).into()),
-            text.to_owned(),
-        )
+        self.rich_cache
+            .borrow_mut()
+            .view_dynamic(self.motion_scope, id, text, cx)
     }
 
     fn route_message_links(&self, view: TextView) -> TextView {
@@ -516,8 +580,7 @@ pub(crate) fn render(
     let preview_code: CodePreviewFn = Arc::new(on_preview_code);
     let inspect_subagent: InspectSubagentFn = std::rc::Rc::new(on_inspect_subagent);
     let tokens = tokens.clone();
-    let gpui_theme = gpui_theme.clone();
-    let rich_style = text_view_style(&tokens, &gpui_theme);
+    let rich_style = text_view_style(&tokens, gpui_theme);
     let rich_cache = window
         .use_keyed_state("timeline-rich-documents", cx, |_, _| {
             Rc::new(RefCell::new(RichCache::default()))
@@ -577,7 +640,6 @@ pub(crate) fn render(
                         embedded_assistant: false,
                         content_width: width.min(tokens.reading_width) - 2.0 * CONTENT_PX,
                         tokens: &tokens,
-                        gpui_theme: &gpui_theme,
                     };
                     return render_live_activity(live, block_idx, &ctx);
                 }
@@ -618,7 +680,6 @@ pub(crate) fn render(
                     embedded_assistant: false,
                     content_width: width.min(tokens.reading_width) - 2.0 * CONTENT_PX,
                     tokens: &tokens,
-                    gpui_theme: &gpui_theme,
                     snapshot: &snapshot,
                     scroller: &nested_scroller,
                     rich_cache: &rich_cache,
@@ -1361,35 +1422,62 @@ fn render_thinking_row(
         },
     );
     let excerpt = if ctx.show_thinking && !open {
-        let text_style = window.text_style();
-        let font = text_style.font();
-        let measure = |value: &str| -> f32 {
-            if value.is_empty() {
-                return 0.0;
-            }
-            let run = gpui_kit::TextRun {
-                len: value.len(),
-                font: font.clone(),
-                color: tokens.text_muted,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
+        use std::cell::RefCell;
+        type ExcerptCacheEntry = ((u64, usize, i32), String);
+        thread_local! {
+            static EXCERPT_CACHE: RefCell<Vec<ExcerptCacheEntry>> =
+                const { RefCell::new(Vec::new()) };
+        }
+        let width_bucket = (ctx.content_width / 8.0).round() as i32;
+        let cache_key = (id, reasoning.len(), width_bucket);
+        let cached = EXCERPT_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .iter()
+                .find(|(k, _)| *k == cache_key)
+                .map(|(_, v)| v.clone())
+        });
+        if let Some(hit) = cached {
+            hit
+        } else {
+            let text_style = window.text_style();
+            let font = text_style.font();
+            let measure = |value: &str| -> f32 {
+                if value.is_empty() {
+                    return 0.0;
+                }
+                let run = gpui_kit::TextRun {
+                    len: value.len(),
+                    font: font.clone(),
+                    color: tokens.text_muted,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                f32::from(
+                    window
+                        .text_system()
+                        .shape_line(
+                            SharedString::from(value.to_owned()),
+                            px(TEXT_SMALL_PX),
+                            &[run],
+                            None,
+                        )
+                        .width,
+                )
             };
-            f32::from(
-                window
-                    .text_system()
-                    .shape_line(
-                        SharedString::from(value.to_owned()),
-                        px(TEXT_SMALL_PX),
-                        &[run],
-                        None,
-                    )
-                    .width,
-            )
-        };
-        // Subtract both disclosure rails and the button chrome from the reading column.
-        let available = (ctx.content_width - 108.0 - measure(title)).max(0.0);
-        fit_excerpt(reasoning, |value| measure(value) <= available)
+            // Subtract both disclosure rails and the button chrome from the reading column.
+            let available = (ctx.content_width - 108.0 - measure(title)).max(0.0);
+            let fitted = fit_excerpt(reasoning, |value| measure(value) <= available);
+            EXCERPT_CACHE.with(|cache| {
+                let mut entries = cache.borrow_mut();
+                if entries.len() >= 128 {
+                    entries.remove(0);
+                }
+                entries.push((cache_key, fitted.clone()));
+            });
+            fitted
+        }
     } else {
         String::new()
     };
@@ -1435,7 +1523,11 @@ fn render_thinking_row(
                             .overflow_hidden()
                             .children(spill),
                     )
-                    .child(div().flex_none().child(caret(open, tokens.text_muted))),
+                    .child(div().flex_none().child(caret(
+                        &format!("think-{id}"),
+                        open,
+                        tokens.text_muted,
+                    ))),
             )
             .into_any_element()
     } else {
@@ -1471,10 +1563,15 @@ fn render_thinking_row(
                         ElementId::Name(format!("thinking-md-{id}").into()),
                         clamp_for_display(reasoning, ctx.locale),
                     )
-                    .style(text_view_style(tokens, ctx.gpui_theme))
+                    .style(ctx.rich_style.clone())
                     .selectable(true)
                     .text_size(px(TEXT_SMALL_PX))
                     .text_color(tokens.text_secondary),
+                )
+                .with_animation(
+                    SharedString::from(format!("thinking-body-in-{id}")),
+                    crate::motion::pop_in(),
+                    |el, p| el.opacity(crate::motion::fade(p)),
                 )
         }))
         .into_any_element()
@@ -1622,9 +1719,11 @@ fn render_activity_group(
                 div()
                     .flex_none()
                     .child(dot)
-                    .with_animation("subagent-dot-pulse", crate::motion::pulse(), |el, p| {
-                        el.opacity(p)
-                    })
+                    .with_animation(
+                        SharedString::from(format!("subagent-dot-pulse-{first_id}-{w_idx}")),
+                        crate::motion::pulse(),
+                        |el, p| el.opacity(p),
+                    )
                     .into_any_element()
             } else {
                 div().flex_none().child(dot).into_any_element()
@@ -1843,8 +1942,9 @@ fn render_item(
     let tokens = ctx.tokens;
     let rich_style = ctx.rich_style.clone();
 
-    match item.clone() {
+    match item {
         TimelineItem::UserMessage { id, text, images } => {
+            let id = *id;
             let mut thumbnails = div().flex().flex_wrap().gap(px(6.)).max_w_full();
             let image_count = images.len();
             let has_images = image_count != 0;
@@ -1853,7 +1953,8 @@ fn render_item(
                 image_count,
                 i18n::t(locale, TextKey::AttachImageCount)
             );
-            for (position, url) in images.into_iter().enumerate() {
+            for (position, url) in images.iter().enumerate() {
+                let url = url.clone();
                 let key = SharedString::from(format!("user-image-{id}-{position}"));
                 let cache = window.use_keyed_state(key.clone(), cx, |_, _| {
                     (url.clone(), crate::views::gpui_image_from_data_url(&url))
@@ -1923,7 +2024,7 @@ fn render_item(
                             .text_color(tokens.text_primary)
                             .child(
                                 ctx.route_message_links(
-                                    ctx.message_markdown(index, id, &text, false, cx)
+                                    ctx.message_markdown(index, id, text, false, cx)
                                         .style(rich_style)
                                         .selectable(true),
                                 ),
@@ -1944,16 +2045,31 @@ fn render_item(
                     message_actions(index, "user-tools", tokens)
                         .children(turn_button(ctx, index, TurnAction::Edit))
                         .children(turn_button(ctx, index, TurnAction::Branch))
-                        .child(
+                        .child({
+                            let msg_key = format!("user-msg-{id}");
+                            let is_copied = copied_code_key.as_deref() == Some(msg_key.as_str());
+                            let notify_copy = on_code_copied.clone();
+                            let tip = if is_copied {
+                                i18n::t(locale, TextKey::Copied)
+                            } else {
+                                i18n::t(locale, TextKey::Copy)
+                            };
                             Button::new(SharedString::from(format!("copy-user-{index}")))
-                                .icon(Icons::copy(13.0, tokens.text_secondary))
+                                .icon(if is_copied {
+                                    Icons::check(13.0, tokens.status_ok)
+                                } else {
+                                    Icons::copy(13.0, tokens.text_secondary)
+                                })
                                 .xsmall()
                                 .ghost()
                                 .tab_stop(true)
-                                .accessibility_label(i18n::t(locale, TextKey::Copy))
-                                .tooltip(i18n::t(locale, TextKey::Copy))
-                                .on_click(move |_, _, cx| copy_action(value.clone(), cx)),
-                        ),
+                                .accessibility_label(tip)
+                                .tooltip(tip)
+                                .on_click(move |_, _, cx| {
+                                    copy_action(value.clone(), cx);
+                                    notify_copy(msg_key.clone(), cx);
+                                })
+                        }),
                 );
 
             centered_row(
@@ -1973,6 +2089,10 @@ fn render_item(
             turn_tokens,
             ..
         } => {
+            let id = *id;
+            let streaming = *streaming;
+            let elapsed_ms = *elapsed_ms;
+            let turn_tokens = *turn_tokens;
             let value = text.clone();
             let copy_msg = copy.clone();
             let surface_deep = tokens.surface_deep;
@@ -1995,7 +2115,7 @@ fn render_item(
             let on_preview_code = ctx.on_preview_code.clone();
             let mut view = ctx
                 .route_message_links(
-                    ctx.message_markdown(index, id, &text, streaming, cx)
+                    ctx.message_markdown(index, id, text, streaming, cx)
                         .style({
                             let mut style = rich_style;
                             if let Some(family) = ctx.code_font_family {
@@ -2019,7 +2139,15 @@ fn render_item(
                     let snippet = code_block.code();
                     let preview_src = snippet.clone();
                     let preview_cb = on_preview_code.clone();
-                    let block_key = format!("code-{id}-{}", snippet.len());
+                    let snippet_hash = {
+                        use std::collections::hash_map::DefaultHasher;
+                        use std::hash::{Hash, Hasher};
+                        let mut hasher = DefaultHasher::new();
+                        lang.as_ref().hash(&mut hasher);
+                        snippet.as_ref().hash(&mut hasher);
+                        hasher.finish()
+                    };
+                    let block_key = format!("code-{id}-{snippet_hash:x}");
                     let is_copied = copied_code_key.as_deref() == Some(block_key.as_str());
                     let notify_copy = on_code_copied.clone();
 
@@ -2169,16 +2297,31 @@ fn render_item(
                 let actions = message_actions(index, "assistant-tools", tokens)
                     .children(turn_button(ctx, index, TurnAction::Regenerate))
                     .children(turn_button(ctx, index, TurnAction::Branch))
-                    .child(
+                    .child({
+                        let msg_key = format!("assistant-msg-{id}");
+                        let is_copied = ctx.copied_code_key == Some(msg_key.as_str());
+                        let notify_copy = ctx.on_code_copied.clone();
+                        let tip = if is_copied {
+                            i18n::t(locale, TextKey::Copied)
+                        } else {
+                            i18n::t(locale, TextKey::Copy)
+                        };
                         Button::new(SharedString::from(format!("copy-assistant-{index}")))
-                            .icon(Icons::copy(13.0, text_secondary))
+                            .icon(if is_copied {
+                                Icons::check(13.0, tokens.status_ok)
+                            } else {
+                                Icons::copy(13.0, text_secondary)
+                            })
                             .xsmall()
                             .ghost()
                             .tab_stop(true)
-                            .accessibility_label(i18n::t(locale, TextKey::Copy))
-                            .tooltip(i18n::t(locale, TextKey::Copy))
-                            .on_click(move |_, _, cx| copy_msg(value.clone(), cx)),
-                    );
+                            .accessibility_label(tip)
+                            .tooltip(tip)
+                            .on_click(move |_, _, cx| {
+                                copy_msg(value.clone(), cx);
+                                notify_copy(msg_key.clone(), cx);
+                            })
+                    });
                 body = body.child(
                     div()
                         .flex()
@@ -2231,7 +2374,7 @@ fn render_item(
             expanded,
             dismissed,
         } => {
-            if dismissed {
+            if *dismissed {
                 div().h(px(0.)).into_any_element()
             } else {
                 centered_row(
@@ -2239,12 +2382,13 @@ fn render_item(
                     index,
                     px(6.),
                     px(6.),
-                    render_turn_failure(id, turn_id, &message, expanded, ctx),
+                    render_turn_failure(*id, *turn_id, message, *expanded, ctx),
                 )
                 .into_any_element()
             }
         }
         TimelineItem::SystemNotice { id, level, text } => {
+            let id = *id;
             let color = match level {
                 NoticeLevel::Info => tokens.text_muted,
                 NoticeLevel::Warning => tokens.status_approval,
@@ -2279,7 +2423,7 @@ fn render_item(
                             .child(
                                 TextView::markdown(
                                     ElementId::Name(format!("notice-{id}").into()),
-                                    text,
+                                    text.clone(),
                                 )
                                 .style(rich_style)
                                 .min_w(px(0.))
@@ -2307,7 +2451,9 @@ fn render_item(
             summary_preview,
             expanded,
         } => {
-            let pill_text = i18n::fmt_compacted_pill(locale, before_messages, after_messages);
+            let id = *id;
+            let expanded = *expanded;
+            let pill_text = i18n::fmt_compacted_pill(locale, *before_messages, *after_messages);
             let mut block = div()
                 .flex()
                 .flex_col()
@@ -2379,10 +2525,14 @@ fn render_tool_step(
         output,
         command_output,
         ..
-    } = item.clone()
+    } = item
     else {
         return div().into_any_element();
     };
+    let status = *status;
+    let expanded = *expanded;
+    let duration_ms = *duration_ms;
+    let line = *line;
 
     let locale = ctx.locale;
     let mono_px = ctx.font_scale.mono_px();
@@ -2391,9 +2541,9 @@ fn render_tool_step(
     let tokens = ctx.tokens;
     let rich_style = ctx.rich_style.clone();
 
-    let (verb, target) = tool_verb_and_target(locale, &tool_name, &summary);
+    let (verb, target) = tool_verb_and_target(locale, tool_name, summary);
     let stale = !ctx.process_running && status.is_pending();
-    let exit = command_exit_code(&tool_name, &output);
+    let exit = command_exit_code(tool_name, output);
     let shown = if status == ToolCardStatus::Succeeded && exit.is_some_and(|code| code != 0) {
         ToolCardStatus::Failed
     } else {
@@ -2412,7 +2562,7 @@ fn render_tool_step(
     let duration = format_duration(duration_ms);
     let copy_command = (tool_name == "run_command")
         .then(|| {
-            serde_json::from_str::<serde_json::Value>(&arguments_pretty)
+            serde_json::from_str::<serde_json::Value>(arguments_pretty)
                 .ok()
                 .and_then(|args| args.get("command")?.as_str().map(str::to_owned))
         })
@@ -2489,7 +2639,7 @@ fn render_tool_step(
                     if stale {
                         Icons::alert(14.0, tokens.text_muted).into_any_element()
                     } else {
-                        tool_status_icon(shown, tokens).into_any_element()
+                        tool_status_icon(call_id, shown, tokens).into_any_element()
                     }
                 })
                 .child(
@@ -2588,7 +2738,11 @@ fn render_tool_step(
                                     .text_size(px(TEXT_MICRO_PX))
                                     .text_color(tokens.text_muted)
                             }))
-                            .child(caret(expanded, tokens.text_muted)),
+                            .child(caret(
+                                &format!("tool-{card_id}"),
+                                expanded,
+                                tokens.text_muted,
+                            )),
                     ),
                 ),
         );
@@ -2658,7 +2812,7 @@ fn render_tool_step(
                     )
             }));
 
-        let streamed = clamp_for_display(console_text(&command_output, &output), locale);
+        let streamed = clamp_for_display(console_text(command_output, output), locale);
         if !streamed.trim().is_empty() {
             let console_scroll = window
                 .use_keyed_state(
@@ -2668,6 +2822,16 @@ fn render_tool_step(
                 )
                 .read(cx)
                 .clone();
+            let console_copy_val = streamed.clone();
+            let console_copy_cb = ctx.copy.clone();
+            let console_copy_key = format!("console-out-{card_id}");
+            let console_copied = ctx.copied_code_key == Some(console_copy_key.as_str());
+            let console_notify = ctx.on_code_copied.clone();
+            let console_copy_tip = if console_copied {
+                i18n::t(locale, TextKey::Copied)
+            } else {
+                i18n::t(locale, TextKey::Copy)
+            };
             let console = div()
                 .id(SharedString::from(format!("console-{call_id}")))
                 .w_full()
@@ -2681,17 +2845,47 @@ fn render_tool_step(
                 .line_height(rems(MONO_LINE_HEIGHT_REMS))
                 .text_color(tokens.text_muted)
                 .whitespace_normal()
-                .child(SharedString::from(streamed));
+                .child(gpui_kit::base::SelectableText::new(
+                    SharedString::from(format!("console-text-{call_id}")),
+                    SharedString::from(streamed),
+                ));
             details = details.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
                     .child(
-                        Label::new(SharedString::from(i18n::t(locale, TextKey::ConsoleLabel)))
-                            .id(SharedString::from(format!("tool-con-lbl-{card_id}")))
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.text_muted),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Label::new(SharedString::from(i18n::t(
+                                    locale,
+                                    TextKey::ConsoleLabel,
+                                )))
+                                .id(SharedString::from(format!("tool-con-lbl-{card_id}")))
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("copy-console-{card_id}")))
+                                    .icon(if console_copied {
+                                        Icons::check(11.0, tokens.status_ok)
+                                    } else {
+                                        Icons::copy(11.0, tokens.text_muted)
+                                    })
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(console_copy_tip)
+                                    .accessibility_label(console_copy_tip)
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        console_copy_cb(console_copy_val.clone(), cx);
+                                        console_notify(console_copy_key.clone(), cx);
+                                    }),
+                            ),
                     )
                     .child(
                         gpui_kit::base::ScrollBounce::new(
@@ -2720,7 +2914,7 @@ fn render_tool_step(
                     .child(
                         TextView::markdown(
                             ElementId::Name(format!("result-{call_id}").into()),
-                            format!("```text\n{}\n```", clamp_for_display(&output, locale)),
+                            format!("```text\n{}\n```", clamp_for_display(output, locale)),
                         )
                         .style(rich_style)
                         .selectable(true),
@@ -2732,9 +2926,11 @@ fn render_tool_step(
             gpui_kit::base::ScrollBounce::new(
                 ("tool-detail-wheel", index),
                 &detail_scroll,
-                details.with_animation("details-in", crate::motion::surface_in(), |el, p| {
-                    el.opacity(p)
-                }),
+                details.with_animation(
+                    SharedString::from(format!("details-in-{call_id}")),
+                    crate::motion::surface_in(),
+                    |el, p| el.opacity(p),
+                ),
             )
             .enabled(false)
             .on_scroll(move |_, cx| details_owner.read(cx).cancel_wheel()),

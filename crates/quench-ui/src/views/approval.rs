@@ -293,6 +293,7 @@ pub(crate) fn render(
                     .w_full()
                     .max_h(px(APPROVAL_MAX_BODY_HEIGHT))
                     .overflow_y_scroll()
+                    .overflow_x_scroll()
                     .child(list)
                     .into_any_element(),
             )
@@ -402,6 +403,7 @@ pub(crate) fn render(
         .bg(tokens.surface)
         .border_1()
         .border_color(tokens.border)
+        .shadow(tokens.shadow_card())
         .child(
             div()
                 .flex_none()
@@ -423,6 +425,8 @@ pub(crate) fn render(
                         .gap_2()
                         .h(px(40.0))
                         .px(px(14.0))
+                        .border_b_1()
+                        .border_color(tokens.border_subtle)
                         .child(
                             div()
                                 .flex()
@@ -432,9 +436,17 @@ pub(crate) fn render(
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .child(
-                                    Label::new(action_kind_label)
-                                        .text_size(px(TEXT_SMALL_PX))
-                                        .text_color(tokens.accent),
+                                    div()
+                                        .flex_none()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
+                                        .bg(tokens.accent_tint)
+                                        .child(
+                                            Label::new(action_kind_label)
+                                                .text_size(px(TEXT_SMALL_PX))
+                                                .text_color(tokens.accent),
+                                        ),
                                 )
                                 .child(
                                     div().flex_1().min_w(px(0.0)).overflow_hidden().child(

@@ -252,12 +252,13 @@ pub fn render(
         .id("plans-panel")
         .absolute()
         .inset_0()
+        .occlude()
         .flex()
         .items_start()
         .justify_center()
         .pt(px(72.0))
         .bg(tokens.scrim)
-        .on_click(move |_, window, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             if let Some(close) = &close_scrim {
                 close(window, cx);
             }
@@ -274,6 +275,7 @@ pub fn render(
                 .bg(tokens.surface)
                 .border_1()
                 .border_color(tokens.border)
+                .shadow(tokens.shadow_dialog())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
@@ -319,7 +321,11 @@ pub fn render(
                         .child(preview),
                 )
                 .with_animation("plans-sheet-in", crate::motion::surface_in(), |el, p| {
-                    el.opacity(crate::motion::settle_opacity(p))
+                    el.opacity(crate::motion::fade(p))
+                        .mt(px(crate::motion::slide_up(
+                            p,
+                            crate::motion::SURFACE_ENTER_OFFSET,
+                        )))
                 }),
         )
 }

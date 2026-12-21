@@ -255,7 +255,6 @@ pub fn subscribe(
             InputEvent::Change => {
                 let text = state.read(cx).value().to_string();
                 this.on_composer_text_changed(&text, cx);
-                cx.notify();
             }
             InputEvent::Focus | InputEvent::Blur => {
                 cx.notify();
@@ -265,6 +264,7 @@ pub fn subscribe(
 }
 
 type DropHandler = Rc<dyn Fn(Vec<std::path::PathBuf>, &mut App)>;
+type PasteHandler = Rc<dyn Fn(&gpui_kit::ClipboardItem, &mut Window, &mut App) -> bool>;
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 type SlashHandler = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
 type StringHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
@@ -286,6 +286,8 @@ pub struct ComposerActions {
     pub attach_files: Option<Handler>,
     /// Native file drops use the same bridge validation as the file picker.
     pub drop_paths: Option<DropHandler>,
+    /// Intercepts clipboard image or file-path pastes before plain-text fallback.
+    pub paste_clipboard: Option<PasteHandler>,
     /// Removes one staged attachment pill.
     pub remove_attachment: Option<StringHandler>,
     /// Clears all staged vision images (`None` when none are staged).
@@ -654,8 +656,10 @@ pub fn render(
     props: ComposerProps<'_>,
     actions: ComposerActions,
     tokens: &ThemeTokens,
+    window: &mut Window,
+    cx: &mut App,
 ) -> gpui_kit::AnyElement {
-    render_capsule(props, actions, tokens).into_any_element()
+    render_capsule(props, actions, tokens, window, cx).into_any_element()
 }
 
 // The body assembles a deeply nested GPUI element tree; its frame is dominated by the concrete
@@ -668,6 +672,8 @@ fn render_capsule(
     props: ComposerProps<'_>,
     actions: ComposerActions,
     tokens: &ThemeTokens,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     let menu_height = popover_height(props.viewport_height);
     let ComposerProps {
@@ -1005,7 +1011,19 @@ fn render_capsule(
         }
 
         menu = menu.child(completion_hint(locale, tokens));
-        div().flex().flex_row().justify_start().w_full().child(menu)
+        div()
+            .flex()
+            .flex_row()
+            .justify_start()
+            .w_full()
+            .child(menu.with_animation(
+                "composer-slash-popover-in",
+                crate::motion::pop_in(),
+                |el, p| {
+                    el.opacity(crate::motion::settle_opacity(p))
+                        .mb(px(crate::motion::slide_up(p, 5.0)))
+                },
+            ))
     });
 
     let mention_popover = show_mention_popover.then(|| {
@@ -1095,7 +1113,19 @@ fn render_capsule(
         }
 
         menu = menu.child(completion_hint(locale, tokens));
-        div().flex().flex_row().justify_start().w_full().child(menu)
+        div()
+            .flex()
+            .flex_row()
+            .justify_start()
+            .w_full()
+            .child(menu.with_animation(
+                "composer-mention-popover-in",
+                crate::motion::pop_in(),
+                |el, p| {
+                    el.opacity(crate::motion::settle_opacity(p))
+                        .mb(px(crate::motion::slide_up(p, 5.0)))
+                },
+            ))
     });
 
     let permission_locked = agent_mode == AgentMode::Goal;
@@ -1179,7 +1209,14 @@ fn render_capsule(
                     )),
             );
         }
-        menu
+        menu.with_animation(
+            "composer-mode-popover-in",
+            crate::motion::pop_in(),
+            |el, p| {
+                el.opacity(crate::motion::settle_opacity(p))
+                    .mb(px(crate::motion::slide_up(p, 5.0)))
+            },
+        )
     });
     let permission_popover = (permission_menu_open && !permission_locked && !busy).then(|| {
         let options = [
@@ -1255,7 +1292,14 @@ fn render_capsule(
                     )),
             );
         }
-        menu
+        menu.with_animation(
+            "composer-permission-popover-in",
+            crate::motion::pop_in(),
+            |el, p| {
+                el.opacity(crate::motion::settle_opacity(p))
+                    .mb(px(crate::motion::slide_up(p, 5.0)))
+            },
+        )
     });
 
     let display_model_name = settings
@@ -1673,7 +1717,14 @@ fn render_capsule(
                     .child(segments),
             );
         }
-        menu
+        menu.with_animation(
+            "composer-model-popover-in",
+            crate::motion::pop_in(),
+            |el, p| {
+                el.opacity(crate::motion::settle_opacity(p))
+                    .mb(px(crate::motion::slide_up(p, 5.0)))
+            },
+        )
     });
 
     let submit = {
@@ -1925,17 +1976,52 @@ fn render_capsule(
         tokens.accent
     };
 
-    let capsule_border = if focused {
-        tokens.border_focus.opacity(0.76)
-    } else {
-        tokens.border_subtle
-    };
+    let focus_t = gpui_kit::base::motion::transition(
+        ("composer-capsule", "focus"),
+        if focused { 1.0_f32 } else { 0.0_f32 },
+        crate::motion::focus_transition(),
+        window,
+        cx,
+    );
+    let mode_chevron_t = gpui_kit::base::motion::transition(
+        ("composer-mode-chevron", "open"),
+        if mode_menu_open { 1.0_f32 } else { 0.0_f32 },
+        crate::motion::focus_transition(),
+        window,
+        cx,
+    );
+    let perm_chevron_t = gpui_kit::base::motion::transition(
+        ("composer-perm-chevron", "open"),
+        if permission_menu_open {
+            1.0_f32
+        } else {
+            0.0_f32
+        },
+        crate::motion::focus_transition(),
+        window,
+        cx,
+    );
+    let model_chevron_t = gpui_kit::base::motion::transition(
+        ("composer-model-chevron", "open"),
+        if model_menu_open { 1.0_f32 } else { 0.0_f32 },
+        crate::motion::focus_transition(),
+        window,
+        cx,
+    );
+
+    let capsule_border = gpui_kit::base::animation::Lerp::lerp(
+        &tokens.border_subtle,
+        &tokens.border_focus.opacity(0.84),
+        focus_t,
+    );
 
     let dropped = actions.drop_paths.clone();
     let tint = tokens.accent;
+    let paste_cb = actions.paste_clipboard.clone();
     let capsule =
         div()
             .id("composer-drop-zone")
+            .key_context("QuenchComposer")
             .drag_over::<gpui_kit::ExternalPaths>(move |s, _, _, _| {
                 s.border_color(tint).bg(tint.opacity(0.12))
             })
@@ -1956,7 +2042,7 @@ fn render_capsule(
             .bg(tokens.surface)
             .border_1()
             .border_color(capsule_border)
-            .shadow(tokens.shadow_composer(focused))
+            .shadow(tokens.shadow_composer_focus(focus_t))
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation()
             })
@@ -1968,7 +2054,10 @@ fn render_capsule(
                         .text_size(tokens.ui_text(crate::theme::TEXT_BODY_PX))
                         .h(px(textarea_h.max(52.0)))
                         .appearance(false)
-                        .bordered(false),
+                        .bordered(false)
+                        .when_some(paste_cb, |ta, cb| {
+                            ta.on_paste(move |item, window, cx| cb(item, window, cx))
+                        }),
                 ),
             )
             .child(
@@ -2080,6 +2169,12 @@ fn render_capsule(
                                     )))
                                     .selected(mode_menu_open)
                                     .bg(if mode_menu_open { tokens.active } else { tokens.tile })
+                                    .border_1()
+                                    .border_color(if mode_menu_open {
+                                        tokens.border_focus.opacity(0.55)
+                                    } else {
+                                        tokens.border_subtle
+                                    })
                                     .small()
                                     .ghost()
                                     .h(px(26.0))
@@ -2109,6 +2204,9 @@ fn render_capsule(
                                             }))
                                             .children(show_chip_chevron.then(|| {
                                                 Icons::chevron_down(11.0, tokens.text_muted)
+                                                    .rotate(gpui_kit::radians(
+                                                        std::f32::consts::PI * mode_chevron_t,
+                                                    ))
                                             })),
                                     ))
                                     .children(mode_popover.map(|menu| popup_anchor(menu, false)))
@@ -2128,10 +2226,16 @@ fn render_capsule(
                                     .child(Button::new("composer-permission-picker")
                                         .tab_stop(true).track_focus(&permission_picker_focus)
                                         .accessibility_label(SharedString::from(format!("{}: {label}", t(locale, TextKey::PermissionLabel))))
-                                        .small().ghost().h(px(28.)).px(px(if compact_toolbar { 5. } else { 7. }))
+                                        .small().ghost().h(px(26.)).px(px(if compact_toolbar { 5. } else { 7. }))
                                         .rounded(px(ITEM_RADIUS)).disabled(permission_locked || busy)
                                         .selected(permission_menu_open)
                                         .bg(if permission_menu_open { tokens.active } else { tokens.tile })
+                                        .border_1()
+                                        .border_color(if permission_menu_open {
+                                            tokens.border_focus.opacity(0.55)
+                                        } else {
+                                            tokens.border_subtle
+                                        })
                                         .tooltip(tooltip)
                                         .on_click(move |_, window, cx| call(&actions_ref.toggle_permission_menu, window, cx))
                                         .child(div().flex().items_center().gap(px(if compact_toolbar { 4. } else { 6. }))
@@ -2140,7 +2244,10 @@ fn render_capsule(
                                                 Label::new(label).id("composer-perm-chip-label").max_w(px(76.))
                                                     .whitespace_nowrap().overflow_hidden().text_ellipsis().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary)
                                             }))
-                                            .children((!permission_locked && !busy && show_left_chevrons).then(|| Icons::chevron_down(10., tokens.text_muted)))),
+                                            .children((!permission_locked && !busy && show_left_chevrons).then(|| {
+                                                Icons::chevron_down(10., tokens.text_muted)
+                                                    .rotate(gpui_kit::radians(std::f32::consts::PI * perm_chevron_t))
+                                            }))),
                                     )
                                     .children(permission_popover.map(|menu| popup_anchor(menu, false)))
                             })
@@ -2168,9 +2275,17 @@ fn render_capsule(
                                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .child(Button::new("composer-model-picker")
                                         .tab_stop(true).track_focus(&model_picker_focus)
-                                        .small().ghost().h(px(28.)).px(px(if compact_toolbar { 4. } else { 8. }))
+                                        .small().ghost().h(px(26.)).px(px(if compact_toolbar { 4. } else { 8. }))
                                         .rounded(px(ITEM_RADIUS)).disabled(busy).selected(model_menu_open)
                                         .bg(if model_menu_open { tokens.active } else { tokens.tile })
+                                        .border_1()
+                                        .border_color(if model_menu_open {
+                                            tokens.border_focus.opacity(0.55)
+                                        } else if needs_model_setup {
+                                            tokens.accent.opacity(0.32)
+                                        } else {
+                                            tokens.border_subtle
+                                        })
                                         .when(split_toolbar, |el| el.max_w_full())
                                         .accessibility_label(tip.clone()).tooltip(tip)
                                         .on_click(move |_, window, cx| {
@@ -2189,7 +2304,10 @@ fn render_capsule(
                                                     .child(Label::new(label).id("composer-model-reasoning-badge").max_w(px(40.))
                                                         .whitespace_nowrap().overflow_hidden().text_ellipsis().text_size(tokens.ui_text(TEXT_MICRO_PX)).text_color(tokens.accent))
                                             }))
-                                            .children((!needs_model_setup).then(|| Icons::chevron_down(12., tokens.text_muted)))),
+                                            .children((!needs_model_setup).then(|| {
+                                                Icons::chevron_down(12., tokens.text_muted)
+                                                    .rotate(gpui_kit::radians(std::f32::consts::PI * model_chevron_t))
+                                            }))),
                                     )
                                     .children(model_popover.map(|menu| popup_anchor(menu, true)))
                             })

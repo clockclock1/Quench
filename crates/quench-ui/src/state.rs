@@ -497,7 +497,7 @@ pub fn summarize_arguments(tool_name: &str, arguments: &Value) -> String {
 ///
 /// Returns the retained text and whether truncation happened. Char-boundary safe.
 pub fn clamp_command_output(text: &str) -> (String, bool) {
-    if text.chars().count() <= MAX_COMMAND_OUTPUT_CHARS {
+    if text.len() <= MAX_COMMAND_OUTPUT_CHARS || text.chars().count() <= MAX_COMMAND_OUTPUT_CHARS {
         return (text.to_string(), false);
     }
     let kept: String = text.chars().take(MAX_COMMAND_OUTPUT_CHARS).collect();
@@ -1574,10 +1574,12 @@ impl AppState {
                     return ReduceEffect::NONE;
                 }
                 command_output.push_str(&chunk);
-                let (clamped, truncated) = clamp_command_output(command_output);
-                if truncated {
-                    *command_output = clamped;
-                    *command_output_truncated = true;
+                if command_output.len() > MAX_COMMAND_OUTPUT_CHARS {
+                    let (clamped, truncated) = clamp_command_output(command_output);
+                    if truncated {
+                        *command_output = clamped;
+                        *command_output_truncated = true;
+                    }
                 }
                 if started_at.is_none() {
                     *started_at = Some(Instant::now());
@@ -3143,11 +3145,17 @@ pub fn welcome_suggestions_for_locale(locale: Locale) -> [&'static str; 3] {
 pub enum CommandAction {
     NewChat,
     NewWorktree,
+    OpenFolder,
+    OpenInEditor,
+    OpenInTerminal,
+    CopyWorkspacePath,
     ToggleSidebar,
     ToggleDrawer,
+    OpenPlans,
     CompactContext,
     ExportMarkdown,
     ToggleTheme,
+    ToggleShortcuts,
     OpenSettings,
 }
 
@@ -3492,20 +3500,25 @@ pub fn build_folder_tree(files: &[String], collapsed: &HashSet<String>) -> Vec<F
         entries.push((f.to_string(), false));
     }
     entries.sort_by(|(a_path, a_dir), (b_path, b_dir)| {
-        let a_parts: Vec<&str> = a_path.split('/').collect();
-        let b_parts: Vec<&str> = b_path.split('/').collect();
-        let common = a_parts.len().min(b_parts.len());
-        for i in 0..common {
-            let a_is_folder_here = *a_dir || i + 1 < a_parts.len();
-            let b_is_folder_here = *b_dir || i + 1 < b_parts.len();
-            if a_parts[i] != b_parts[i] {
-                if a_is_folder_here != b_is_folder_here {
-                    return b_is_folder_here.cmp(&a_is_folder_here);
+        let mut a_iter = a_path.split('/').peekable();
+        let mut b_iter = b_path.split('/').peekable();
+        loop {
+            match (a_iter.next(), b_iter.next()) {
+                (Some(a_seg), Some(b_seg)) => {
+                    let a_is_folder_here = *a_dir || a_iter.peek().is_some();
+                    let b_is_folder_here = *b_dir || b_iter.peek().is_some();
+                    if a_seg != b_seg {
+                        if a_is_folder_here != b_is_folder_here {
+                            return b_is_folder_here.cmp(&a_is_folder_here);
+                        }
+                        return a_seg.cmp(b_seg);
+                    }
                 }
-                return a_parts[i].cmp(b_parts[i]);
+                (None, None) => return std::cmp::Ordering::Equal,
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (Some(_), None) => return std::cmp::Ordering::Greater,
             }
         }
-        a_parts.len().cmp(&b_parts.len())
     });
     let mut out = Vec::with_capacity(entries.len());
     for (path, is_dir) in entries {
@@ -3863,8 +3876,8 @@ pub struct WorkbenchState {
     pub mention_selected: usize,
     /// Highlighted row inside the `/` slash command popover.
     pub slash_selected: usize,
-    /// Set when the user dismissed the open autocomplete panel with `Esc`; cleared on the next edit.
-    pub completion_dismissed: bool,
+    /// Sessions whose autocomplete was dismissed with `Esc`, until their draft is edited.
+    dismissed_completions: HashSet<SessionId>,
     pub sidebar_filter: String,
     pub(crate) sidebar_recent_pages: std::collections::BTreeMap<PathBuf, usize>,
     /// Dynamic left sidebar width in logical pixels (drag-resizable).
@@ -4114,7 +4127,7 @@ impl WorkbenchState {
             mention_candidates: Vec::new(),
             mention_selected: 0,
             slash_selected: 0,
-            completion_dismissed: false,
+            dismissed_completions: HashSet::new(),
             sidebar_filter: String::new(),
             sidebar_recent_pages: Default::default(),
             sidebar_menu_place: None,
@@ -4835,7 +4848,7 @@ impl WorkbenchState {
         draft: &str,
         busy: bool,
     ) -> ComposerCompletion {
-        if self.completion_dismissed {
+        if self.completion_dismissed() {
             return ComposerCompletion::None;
         }
         let picker_open = self.model_menu_open || self.mode_menu_open || self.permission_menu_open;
@@ -4854,15 +4867,26 @@ impl WorkbenchState {
         ComposerCompletion::None
     }
 
-    /// Hides the open autocomplete panel until the next composer edit.
+    /// Whether the active session's autocomplete was dismissed.
+    pub(crate) fn completion_dismissed(&self) -> bool {
+        self.active_session_id
+            .as_ref()
+            .is_some_and(|id| self.dismissed_completions.contains(id))
+    }
+
+    /// Hides the active session's autocomplete panel until its next composer edit.
     pub fn dismiss_completion(&mut self) {
-        self.completion_dismissed = true;
+        if let Some(id) = self.active_session_id.as_ref() {
+            self.dismissed_completions.insert(id.clone());
+        }
         self.clear_mentions();
     }
 
     /// Re-arms autocomplete after an edit and resets both highlight rows.
     pub fn rearm_completion(&mut self) {
-        self.completion_dismissed = false;
+        if let Some(id) = self.active_session_id.as_ref() {
+            self.dismissed_completions.remove(id);
+        }
         self.reset_completion_selection();
     }
 
@@ -5580,6 +5604,7 @@ impl WorkbenchState {
         if self.search_open {
             self.close_all_composer_popovers();
             self.settings_open = false;
+            self.close_shortcuts();
         }
     }
 
@@ -5740,58 +5765,158 @@ impl WorkbenchState {
         worktree_available: bool,
     ) -> Vec<CommandItem> {
         let needle = query.trim().to_ascii_lowercase();
-        let all = [
-            CommandItem {
-                action: CommandAction::NewChat,
-                label: t(locale, TextKey::CmdNewChat),
-                shortcut: "Ctrl+N",
-                enabled: true,
-            },
-            CommandItem {
-                action: CommandAction::NewWorktree,
-                label: t(locale, TextKey::CmdNewWorktree),
-                shortcut: "",
-                enabled: worktree_available,
-            },
-            CommandItem {
-                action: CommandAction::ToggleSidebar,
-                label: t(locale, TextKey::CmdToggleSidebar),
-                shortcut: "Ctrl+B",
-                enabled: true,
-            },
-            CommandItem {
-                action: CommandAction::ToggleDrawer,
-                label: t(locale, TextKey::CmdToggleDrawer),
-                shortcut: "",
-                enabled: true,
-            },
-            CommandItem {
-                action: CommandAction::CompactContext,
-                label: t(locale, TextKey::CmdCompact),
-                shortcut: "",
-                enabled: true,
-            },
-            CommandItem {
-                action: CommandAction::ExportMarkdown,
-                label: t(locale, TextKey::CmdExportMarkdown),
-                shortcut: "",
-                enabled: true,
-            },
-            CommandItem {
-                action: CommandAction::ToggleTheme,
-                label: t(locale, TextKey::CmdToggleTheme),
-                shortcut: "",
-                enabled: true,
-            },
-            CommandItem {
-                action: CommandAction::OpenSettings,
-                label: t(locale, TextKey::CmdOpenSettings),
-                shortcut: "Ctrl+,",
-                enabled: true,
-            },
+        let zh = |en: &'static str, cn: &'static str, tw: &'static str| match locale {
+            Locale::ZhCn => cn,
+            Locale::ZhTw => tw,
+            _ => en,
+        };
+        let all: [(CommandItem, &'static str); 14] = [
+            (
+                CommandItem {
+                    action: CommandAction::NewChat,
+                    label: t(locale, TextKey::CmdNewChat),
+                    shortcut: "Ctrl+N",
+                    enabled: true,
+                },
+                "new chat session",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::NewWorktree,
+                    label: t(locale, TextKey::CmdNewWorktree),
+                    shortcut: "",
+                    enabled: worktree_available,
+                },
+                "new worktree branch",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::OpenFolder,
+                    label: zh(
+                        "Open workspace folder",
+                        "打开工作区文件夹",
+                        "開啟工作區資料夾",
+                    ),
+                    shortcut: "",
+                    enabled: true,
+                },
+                "open folder explorer finder reveal",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::OpenInEditor,
+                    label: zh(
+                        "Open workspace in editor",
+                        "在编辑器中打开工作区",
+                        "在編輯器中開啟工作區",
+                    ),
+                    shortcut: "",
+                    enabled: true,
+                },
+                "open editor vscode cursor zed",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::OpenInTerminal,
+                    label: zh(
+                        "Open workspace in terminal",
+                        "在终端中打开工作区",
+                        "在終端機中開啟工作區",
+                    ),
+                    shortcut: "",
+                    enabled: true,
+                },
+                "open terminal shell powershell",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::CopyWorkspacePath,
+                    label: zh("Copy workspace path", "复制工作区路径", "複製工作區路徑"),
+                    shortcut: "",
+                    enabled: true,
+                },
+                "copy workspace path",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::ToggleSidebar,
+                    label: t(locale, TextKey::CmdToggleSidebar),
+                    shortcut: "Ctrl+B",
+                    enabled: true,
+                },
+                "toggle sidebar",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::ToggleDrawer,
+                    label: t(locale, TextKey::CmdToggleDrawer),
+                    shortcut: "Ctrl+J",
+                    enabled: true,
+                },
+                "toggle drawer files review worktree",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::OpenPlans,
+                    label: t(locale, TextKey::PlansTitle),
+                    shortcut: "",
+                    enabled: true,
+                },
+                "open plans",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::CompactContext,
+                    label: t(locale, TextKey::CmdCompact),
+                    shortcut: "",
+                    enabled: true,
+                },
+                "compact context",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::ExportMarkdown,
+                    label: t(locale, TextKey::CmdExportMarkdown),
+                    shortcut: "",
+                    enabled: true,
+                },
+                "export markdown transcript",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::ToggleTheme,
+                    label: t(locale, TextKey::CmdToggleTheme),
+                    shortcut: "",
+                    enabled: true,
+                },
+                "toggle theme dark light",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::ToggleShortcuts,
+                    label: zh("Keyboard shortcuts", "快捷键一览", "快速鍵一覽"),
+                    shortcut: "F1",
+                    enabled: true,
+                },
+                "keyboard shortcuts keybindings help",
+            ),
+            (
+                CommandItem {
+                    action: CommandAction::OpenSettings,
+                    label: t(locale, TextKey::CmdOpenSettings),
+                    shortcut: "Ctrl+,",
+                    enabled: true,
+                },
+                "open settings preferences",
+            ),
         ];
         all.into_iter()
-            .filter(|cmd| needle.is_empty() || cmd.label.to_ascii_lowercase().contains(&needle))
+            .filter(|(cmd, keywords)| {
+                needle.is_empty()
+                    || cmd.label.to_ascii_lowercase().contains(&needle)
+                    || keywords.contains(&needle)
+            })
+            .map(|(cmd, _)| cmd)
             .collect()
     }
 
@@ -6129,6 +6254,7 @@ impl WorkbenchState {
                 self.keep_live_transcript(&session_id);
                 self.attached_files.remove(&session_id);
                 self.draft_texts.remove(&session_id);
+                self.dismissed_completions.remove(&session_id);
                 self.queued_prompts.remove(&session_id);
                 self.pinned_sessions.retain(|id| id != &session_id);
                 self.session_execution_settings.remove(&session_id);
@@ -6315,6 +6441,7 @@ impl WorkbenchState {
                 self.keep_live_transcript(&session_id);
                 self.ensure_state(&session_id);
                 let active = self.active_session_id.as_ref() == Some(&session_id);
+                let prev_status = (!active).then(|| self.session_status(&session_id));
                 let usage = matches!(&event, AgentEvent::UsageUpdated { .. });
                 let effect = match self.states.get_mut(&session_id) {
                     Some(state) => state.apply_event_with_folding(
@@ -6330,7 +6457,13 @@ impl WorkbenchState {
                     meta.prompt_tokens = state.prompt_tokens;
                     meta.completion_tokens = state.completion_tokens;
                 }
-                session_effect(active, effect)
+                let mut wb = session_effect(active, effect);
+                if !active {
+                    let status_changed =
+                        prev_status.is_some_and(|prev| prev != self.session_status(&session_id));
+                    wb.repaint = status_changed;
+                }
+                wb
             }
             BridgeEvent::AttachmentsReady { .. } | BridgeEvent::TurnForked { .. } => {
                 WorkbenchEffect::NONE
@@ -10792,6 +10925,68 @@ mod plan_panel_tests {
         assert!(!wb.preview_markdown_rendered);
         wb.toggle_preview_markdown_rendered();
         assert!(wb.preview_markdown_rendered);
+    }
+
+    #[test]
+    fn background_session_text_delta_skips_active_window_repaint() {
+        let mut wb = WorkbenchState::new("/tmp/ws", "m");
+        let active = SessionMeta::new(
+            SessionId::new("sess-active").expect("id"),
+            "Active",
+            "/tmp/ws",
+            "m",
+        );
+        let bg = SessionMeta::new(
+            SessionId::new("sess-bg").expect("id"),
+            "Background",
+            "/tmp/ws",
+            "m",
+        );
+        wb.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![active.clone(), bg.clone()],
+        });
+        wb.select_session(&active.id);
+
+        // Starting a turn on a background session changes its sidebar status dot -> must repaint.
+        let started = wb.apply_bridge_event(BridgeEvent::Agent {
+            session_id: bg.id.clone(),
+            event: AgentEvent::StateChanged {
+                state: AgentState::Thinking,
+            },
+        });
+        assert!(started.repaint);
+
+        // Subsequent streaming deltas on the already-running background session must not repaint.
+        let delta = wb.apply_bridge_event(BridgeEvent::Agent {
+            session_id: bg.id.clone(),
+            event: AgentEvent::TextDelta {
+                turn_id: 1,
+                delta: "token".into(),
+            },
+        });
+        assert!(!delta.repaint);
+        assert!(!delta.active_updated_last);
+    }
+
+    #[test]
+    fn command_palette_includes_desktop_open_actions_and_english_fallback() {
+        let cmds = WorkbenchState::filter_commands_for_locale(Locale::ZhCn, "terminal", true);
+        assert!(
+            cmds.iter()
+                .any(|c| c.action == CommandAction::OpenInTerminal)
+        );
+        let folder_cmds = WorkbenchState::filter_commands_for_locale(Locale::ZhCn, "folder", true);
+        assert!(
+            folder_cmds
+                .iter()
+                .any(|c| c.action == CommandAction::OpenFolder)
+        );
+        let editor_cmds = WorkbenchState::filter_commands_for_locale(Locale::ZhCn, "editor", true);
+        assert!(
+            editor_cmds
+                .iter()
+                .any(|c| c.action == CommandAction::OpenInEditor)
+        );
     }
 }
 

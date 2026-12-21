@@ -12,10 +12,12 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Selectable as _};
 use gpui_kit::{
-    App, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
+    App, Entity, Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div,
+    px,
 };
 use quench_core::{SessionId, SessionMeta, WorktreeRecord};
 
@@ -96,8 +98,17 @@ fn rail_projects<'a>(
     filter: &str,
     show_archived: bool,
 ) -> Vec<RailProject<'a>> {
-    let query = filter.trim().to_lowercase();
-    let query_path = query.replace('\\', "/");
+    let trimmed = filter.trim();
+    let query = if trimmed.is_empty() {
+        String::new()
+    } else {
+        trimmed.to_lowercase()
+    };
+    let query_path = if query.contains('\\') {
+        query.replace('\\', "/")
+    } else {
+        query.clone()
+    };
     let mut groups: BTreeMap<&Path, RailProject<'_>> = projects
         .iter()
         .map(|record| {
@@ -147,20 +158,24 @@ fn rail_projects<'a>(
         .collect();
     for project in &mut groups {
         project.sessions.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                 .then_with(|| a.id.as_str().cmp(b.id.as_str()))
         });
     }
     groups.sort_by(|a, b| {
+        let a_pinned = a.record.is_some_and(|r| r.pinned);
+        let b_pinned = b.record.is_some_and(|r| r.pinned);
         let last_update = |project: &RailProject<'_>| {
             project
                 .sessions
                 .first()
                 .map(|session| session.updated_at_ms)
         };
-        last_update(b)
-            .cmp(&last_update(a))
+        b_pinned
+            .cmp(&a_pinned)
+            .then_with(|| last_update(b).cmp(&last_update(a)))
             .then_with(|| a.workspace.cmp(b.workspace))
     });
     groups
@@ -202,16 +217,26 @@ pub struct SidebarActions {
     pub(crate) project_name_input: Entity<InputState>,
     pub(crate) rename_project: ProjectRenameCallback,
     pub(crate) project_flags: ProjectFlagsCallback,
+    pub(crate) remove_project: ProjectRenameCallback,
+    pub(crate) register_project: ProjectTaskCallback,
     pub(crate) updates: SidebarCallback,
     pub(crate) new_project_session: ProjectTaskCallback,
+    pub(crate) new_project_worktree_session: ProjectTaskCallback,
+    pub(crate) open_folder: ProjectTaskCallback,
+    pub(crate) open_in_editor: ProjectTaskCallback,
+    pub(crate) open_in_terminal: ProjectTaskCallback,
     /// Toggle a project group.
     pub project: ProjectCallback,
     /// Select a session.
     pub select: SessionCallback,
     /// Hover entered/left a row.
     pub hover: HoverCallback,
-    /// Open or close the `⋯` / right-click overflow menu for one session.
+    /// Open or close the `⋯` overflow menu for one session.
     pub toggle_menu: SessionMenuCallback,
+    /// Pin or unpin a session near the top of its project group.
+    pub toggle_pin: SessionCallback,
+    /// Export a session transcript to Markdown.
+    pub export_markdown: SessionCallback,
     /// Start editing a session title inline.
     pub start_rename: SessionCallback,
     /// Save the edited title.
@@ -253,19 +278,24 @@ pub(super) fn relative_session_time(locale: Locale, now_ms: u64, then_ms: u64) -
     format!("{amount}{unit}")
 }
 
-fn status_dot(status: SidebarStatus, tokens: &ThemeTokens) -> impl IntoElement {
+fn status_dot(session_id: &str, status: SidebarStatus, tokens: &ThemeTokens) -> impl IntoElement {
     let color = sidebar_status_color(status, tokens);
     let dot_color = match status {
         SidebarStatus::Idle => color.opacity(0.42),
         _ => color,
     };
     let dot = div().flex_none().size(px(6.0)).rounded_full().bg(dot_color);
-    // The active conversation already conveys progress with motion. Keep rail
-    // status readable without requesting animation frames for every busy session.
     match status {
+        SidebarStatus::Running => dot
+            .with_animation(
+                SharedString::from(format!("sidebar-run-pulse-{session_id}")),
+                crate::motion::pulse(),
+                |el, p| el.opacity(p),
+            )
+            .into_any_element(),
         SidebarStatus::AwaitingApproval => Icons::alert(12., color).into_any_element(),
         SidebarStatus::Error => Icons::close(12., color).into_any_element(),
-        _ => dot.into_any_element(),
+        SidebarStatus::Idle => dot.into_any_element(),
     }
 }
 fn section_header(label: impl Into<SharedString>, tokens: &ThemeTokens) -> impl IntoElement {
@@ -299,6 +329,7 @@ fn workspace_header(
 ) -> impl IntoElement {
     let toggle = actions.project.clone();
     let path = workspace.to_owned();
+    let pinned_project = project.is_some_and(|p| p.pinned);
     let name = project.map(|p| p.name.clone()).unwrap_or_else(|| {
         workspace
             .file_name()
@@ -313,6 +344,12 @@ fn workspace_header(
             rail_label(locale, "Collapse project", "收起项目", "收合專案")
         }
     ));
+    let ctx_workspace = workspace.to_owned();
+    let ctx_project = project.cloned();
+    let ctx_actions = actions.clone();
+    let icon_muted = tokens.text_secondary;
+    let icon_accent = tokens.accent;
+    let icon_danger = tokens.status_error;
     div()
         .id(SharedString::from(format!(
             "sidebar-workspace-{}",
@@ -337,7 +374,10 @@ fn workspace_header(
             .h(px(28.))
             .px(px(5.))
             .accessibility_label(toggle_label)
-            .tooltip(SharedString::from(name.clone()))
+            .tooltip(SharedString::from(format!(
+                "{name}\n{}",
+                workspace.display()
+            )))
             .child(
                 div()
                     .flex()
@@ -361,7 +401,10 @@ fn workspace_header(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(tokens.text_primary)
                             .child(name),
-                    ),
+                    )
+                    .when(pinned_project, |row| {
+                        row.child(Icons::pin(11., tokens.accent))
+                    }),
             )
             .on_click(move |_, _, cx| toggle(path.clone(), cx)),
         )
@@ -413,6 +456,166 @@ fn workspace_header(
                 create(target.clone(), cx);
             })
         })
+        .context_menu(move |mut menu, _window, _cx| {
+            let new_chat = ctx_actions.new_project_session.clone();
+            let new_chat_ws = ctx_workspace.clone();
+            let new_wt = ctx_actions.new_project_worktree_session.clone();
+            let new_wt_ws = ctx_workspace.clone();
+            let open_folder = ctx_actions.open_folder.clone();
+            let open_folder_ws = ctx_workspace.clone();
+            let open_editor = ctx_actions.open_in_editor.clone();
+            let open_editor_ws = ctx_workspace.clone();
+            let open_term = ctx_actions.open_in_terminal.clone();
+            let open_term_ws = ctx_workspace.clone();
+            let copy_path_str = ctx_workspace.to_string_lossy().into_owned();
+
+            menu = menu
+                .item(
+                    PopupMenuItem::new(rail_label(locale, "New session", "新建会话", "新增會話"))
+                        .icon(Icons::new_task(13., icon_muted))
+                        .on_click(move |_, _, cx| new_chat(new_chat_ws.clone(), cx)),
+                )
+                .item(
+                    PopupMenuItem::new(rail_label(
+                        locale,
+                        "New worktree session",
+                        "新建 Worktree 会话",
+                        "新增 Worktree 會話",
+                    ))
+                    .icon(Icons::branch_plus(13., icon_muted))
+                    .on_click(move |_, _, cx| new_wt(new_wt_ws.clone(), cx)),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(rail_label(
+                        locale,
+                        "Open folder",
+                        "打开文件夹",
+                        "開啟資料夾",
+                    ))
+                    .icon(Icons::folder_open(13., icon_muted))
+                    .on_click(move |_, _, cx| open_folder(open_folder_ws.clone(), cx)),
+                )
+                .item(
+                    PopupMenuItem::new(rail_label(
+                        locale,
+                        "Open in editor",
+                        "在编辑器中打开",
+                        "在編輯器中開啟",
+                    ))
+                    .icon(Icons::external_link(13., icon_muted))
+                    .on_click(move |_, _, cx| open_editor(open_editor_ws.clone(), cx)),
+                )
+                .item(
+                    PopupMenuItem::new(rail_label(
+                        locale,
+                        "Open in terminal",
+                        "在终端中打开",
+                        "在終端機中開啟",
+                    ))
+                    .icon(Icons::terminal(13., icon_muted))
+                    .on_click(move |_, _, cx| open_term(open_term_ws.clone(), cx)),
+                )
+                .item(
+                    PopupMenuItem::new(rail_label(locale, "Copy path", "复制路径", "複製路徑"))
+                        .icon(Icons::copy(13., icon_muted))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(
+                                copy_path_str.clone(),
+                            ));
+                        }),
+                )
+                .separator();
+
+            if let Some(record) = ctx_project.clone() {
+                let pin_cb = ctx_actions.project_flags.clone();
+                let pin_id = record.id.clone();
+                let pinned_now = record.pinned;
+                let rename_menu_cb = ctx_actions.project_menu.clone();
+                let rename_ws = ctx_workspace.clone();
+                let manage_cb = ctx_actions.manage_projects.clone();
+                let archive_cb = ctx_actions.project_flags.clone();
+                let archive_id = record.id.clone();
+                let archived_now = record.archived;
+                let remove_cb = ctx_actions.remove_project.clone();
+                let remove_id = record.id.clone();
+
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(if pinned_now {
+                            rail_label(locale, "Unpin project", "取消置顶项目", "取消釘選專案")
+                        } else {
+                            rail_label(locale, "Pin project", "置顶项目", "釘選專案")
+                        })
+                        .icon(if pinned_now {
+                            Icons::pin_off(13., icon_accent)
+                        } else {
+                            Icons::pin(13., icon_muted)
+                        })
+                        .on_click(move |_, _, cx| {
+                            pin_cb(pin_id.clone(), None, Some(!pinned_now), cx);
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(rail_label(
+                            locale,
+                            "Rename project",
+                            "重命名项目",
+                            "重新命名專案",
+                        ))
+                        .icon(Icons::pencil(13., icon_muted))
+                        .on_click(move |_, window, cx| {
+                            rename_menu_cb(rename_ws.clone(), window, cx);
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(rail_label(
+                            locale,
+                            "Manage project",
+                            "管理项目",
+                            "管理專案",
+                        ))
+                        .icon(Icons::settings(13., icon_muted))
+                        .on_click(move |_, window, cx| manage_cb(window, cx)),
+                    )
+                    .item(
+                        PopupMenuItem::new(if archived_now {
+                            rail_label(locale, "Restore project", "恢复项目", "還原專案")
+                        } else {
+                            rail_label(locale, "Archive project", "归档项目", "封存專案")
+                        })
+                        .icon(Icons::layers(13., icon_muted))
+                        .on_click(move |_, _, cx| {
+                            archive_cb(archive_id.clone(), Some(!archived_now), None, cx);
+                        }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(rail_label(
+                            locale,
+                            "Remove from sidebar",
+                            "从侧边栏移除",
+                            "從側邊欄移除",
+                        ))
+                        .icon(Icons::trash(13., icon_danger))
+                        .on_click(move |_, _, cx| remove_cb(remove_id.clone(), cx)),
+                    );
+            } else {
+                let register_cb = ctx_actions.register_project.clone();
+                let register_ws = ctx_workspace.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(rail_label(
+                        locale,
+                        "Add to projects",
+                        "添加到项目列表",
+                        "加入到專案列表",
+                    ))
+                    .icon(Icons::plus(13., icon_muted))
+                    .on_click(move |_, _, cx| register_cb(register_ws.clone(), cx)),
+                );
+            }
+            menu
+        })
 }
 
 /// Renders the serene collapsible left session rail (PI-Desktop continuous surface).
@@ -426,6 +629,29 @@ fn project_menu(
     let archive = actions.project_flags.clone();
     let archive_id = p.id.clone();
     let archived = p.archived;
+    let pin = actions.project_flags.clone();
+    let pin_id = p.id.clone();
+    let pinned = p.pinned;
+    let remove = actions.remove_project.clone();
+    let remove_id = p.id.clone();
+    let open_folder = actions.open_folder.clone();
+    let open_folder_path = p.path.clone();
+    let open_editor = actions.open_in_editor.clone();
+    let open_editor_path = p.path.clone();
+    let open_terminal = actions.open_in_terminal.clone();
+    let open_terminal_path = p.path.clone();
+    let dismiss_copy_name = actions.dismiss_project_menu.clone();
+    let dismiss_copy_name_path = p.path.clone();
+    let dismiss_copy_path = actions.dismiss_project_menu.clone();
+    let dismiss_copy_path_owner = p.path.clone();
+    let dismiss_manage = actions.dismiss_project_menu.clone();
+    let dismiss_manage_path = p.path.clone();
+    let dismiss_open_folder = actions.dismiss_project_menu.clone();
+    let dismiss_open_folder_path = p.path.clone();
+    let dismiss_open_editor = actions.dismiss_project_menu.clone();
+    let dismiss_open_editor_path = p.path.clone();
+    let dismiss_open_term = actions.dismiss_project_menu.clone();
+    let dismiss_open_term_path = p.path.clone();
     let path = p.path.to_string_lossy().into_owned();
     let name = p.name.clone();
     let manage = actions.manage_projects.clone();
@@ -480,12 +706,83 @@ fn project_menu(
             )
         })
         .child(
+            Button::new("open-folder")
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .icon(Icons::folder_open(13., tokens.text_secondary))
+                .label(rail_label(
+                    locale,
+                    "Open folder",
+                    "打开文件夹",
+                    "開啟資料夾",
+                ))
+                .on_click(move |_, w, cx| {
+                    open_folder(open_folder_path.clone(), cx);
+                    dismiss_open_folder(dismiss_open_folder_path.clone(), w, cx);
+                }),
+        )
+        .child(
+            Button::new("open-editor")
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .icon(Icons::external_link(13., tokens.text_secondary))
+                .label(rail_label(
+                    locale,
+                    "Open in editor",
+                    "在编辑器中打开",
+                    "在編輯器中開啟",
+                ))
+                .on_click(move |_, w, cx| {
+                    open_editor(open_editor_path.clone(), cx);
+                    dismiss_open_editor(dismiss_open_editor_path.clone(), w, cx);
+                }),
+        )
+        .child(
+            Button::new("open-terminal")
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .icon(Icons::terminal(13., tokens.text_secondary))
+                .label(rail_label(
+                    locale,
+                    "Open in terminal",
+                    "在终端中打开",
+                    "在終端機中開啟",
+                ))
+                .on_click(move |_, w, cx| {
+                    open_terminal(open_terminal_path.clone(), cx);
+                    dismiss_open_term(dismiss_open_term_path.clone(), w, cx);
+                }),
+        )
+        .child(
+            Button::new("pin-project")
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .icon(if pinned {
+                    Icons::pin_off(13., tokens.accent)
+                } else {
+                    Icons::pin(13., tokens.text_secondary)
+                })
+                .label(if pinned {
+                    rail_label(locale, "Unpin project", "取消置顶项目", "取消釘選專案")
+                } else {
+                    rail_label(locale, "Pin project", "置顶项目", "釘選專案")
+                })
+                .on_click(move |_, _, cx| pin(pin_id.clone(), None, Some(!pinned), cx)),
+        )
+        .child(
             Button::new("manage")
                 .small()
                 .ghost()
                 .tab_stop(true)
                 .label(rail_label(locale, "Manage project", "管理项目", "管理專案"))
-                .on_click(move |_, w, cx| manage(w, cx)),
+                .on_click(move |_, w, cx| {
+                    dismiss_manage(dismiss_manage_path.clone(), w, cx);
+                    manage(w, cx);
+                }),
         )
         .child(
             Button::new("archive")
@@ -510,8 +807,9 @@ fn project_menu(
                     "复制项目名称",
                     "複製專案名稱",
                 ))
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(name.clone()))
+                .on_click(move |_, w, cx| {
+                    cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(name.clone()));
+                    dismiss_copy_name(dismiss_copy_name_path.clone(), w, cx);
                 }),
         )
         .child(
@@ -525,9 +823,29 @@ fn project_menu(
                     "复制项目路径",
                     "複製專案路徑",
                 ))
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(path.clone()))
+                .on_click(move |_, w, cx| {
+                    cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(path.clone()));
+                    dismiss_copy_path(dismiss_copy_path_owner.clone(), w, cx);
                 }),
+        )
+        .child(
+            Button::new("remove-project")
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .icon(Icons::trash(13., tokens.status_error))
+                .label(rail_label(
+                    locale,
+                    "Remove from sidebar",
+                    "从侧边栏移除",
+                    "從側邊欄移除",
+                ))
+                .on_click(move |_, _, cx| remove(remove_id.clone(), cx)),
+        )
+        .with_animation(
+            SharedString::from(format!("project-menu-in-{}", p.id)),
+            crate::motion::pop_in(),
+            |el, progress| el.opacity(crate::motion::settle_opacity(progress)),
         )
 }
 
@@ -584,7 +902,6 @@ pub fn render(
     let visible = |module| workbench.settings.sidebar_module_visible(module);
     let show_archived = workbench.settings.sidebar_show_archived.unwrap_or(false);
     let active = workbench.active_session_id.clone();
-    let hovered = workbench.hovered_session.clone();
     let renaming = workbench.renaming_session.clone();
     let menu_session = workbench.session_menu.clone();
     let dirty = workbench.dirty_delete_prompt.clone();
@@ -614,7 +931,6 @@ pub fn render(
         for meta in rows {
             let row_view = RowView {
                 active: active.as_ref() == Some(&meta.id),
-                hovered: hovered.as_ref() == Some(&meta.id),
                 worker: meta.parent_session_id.is_some(),
                 show_running: workbench
                     .settings
@@ -800,6 +1116,21 @@ pub fn render(
 
     let open_settings = actions.open_settings.clone();
     let import_session = actions.import_session.clone();
+    let filter_focused = filter_input.read(cx).focus_handle(cx).is_focused(window);
+    let filter_focus_t = gpui_kit::base::motion::transition(
+        ("sidebar-filter", "focus"),
+        if filter_focused { 1.0_f32 } else { 0.0_f32 },
+        crate::motion::focus_transition(),
+        window,
+        cx,
+    );
+    let filter_border = gpui_kit::base::animation::Lerp::lerp(
+        &tokens.border_subtle,
+        &tokens.border_focus.opacity(0.72),
+        filter_focus_t,
+    );
+    let has_filter_text = !workbench.sidebar_filter.is_empty();
+    let clear_filter_input = filter_input.clone();
 
     div()
         .flex_none()
@@ -824,16 +1155,58 @@ pub fn render(
                         .items_center()
                         .gap(px(7.0))
                         .h(px(SIDEBAR_ROW_HEIGHT))
-                        .px(px(10.0))
+                        .pl(px(10.0))
+                        .pr(px(if has_filter_text { 4.0 } else { 10.0 }))
                         .rounded(px(SIDEBAR_ROW_RADIUS))
-                        .bg(tokens.tile)
-                        .child(Icons::search(13.0, tokens.text_muted))
+                        .bg(if filter_focused {
+                            tokens.surface
+                        } else {
+                            tokens.tile
+                        })
+                        .border_1()
+                        .border_color(filter_border)
+                        .child(Icons::search(
+                            13.0,
+                            if filter_focused {
+                                tokens.accent
+                            } else {
+                                tokens.text_muted
+                            },
+                        ))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .child(Input::new(&filter_input).small().appearance(false)),
-                        ),
+                        )
+                        .when(has_filter_text, |bar| {
+                            bar.child(
+                                Button::new("sidebar-filter-clear")
+                                    .xsmall()
+                                    .ghost()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
+                                    .icon(Icons::close(11.0, tokens.text_muted))
+                                    .tooltip(rail_label(
+                                        locale,
+                                        "Clear filter",
+                                        "清空筛选",
+                                        "清除篩選",
+                                    ))
+                                    .accessibility_label(rail_label(
+                                        locale,
+                                        "Clear filter",
+                                        "清空筛选",
+                                        "清除篩選",
+                                    ))
+                                    .on_click(move |_, window, cx| {
+                                        clear_filter_input.update(cx, |input, cx| {
+                                            input.set_value("", window, cx);
+                                        });
+                                    }),
+                            )
+                        }),
                 ),
         )
         .child(
@@ -863,7 +1236,9 @@ pub fn render(
                 .w_full()
                 .px(px(8.0))
                 .pt(px(7.0))
-                .pb(px(4.0))
+                .pb(px(6.0))
+                .border_t_1()
+                .border_color(tokens.border_subtle)
                 .child(
                     navigation_button(
                         "sidebar-settings-footer",
@@ -923,7 +1298,6 @@ pub fn render(
 
 struct RowView {
     active: bool,
-    hovered: bool,
     worker: bool,
     show_running: bool,
     show_updated: bool,
@@ -993,7 +1367,6 @@ fn session_row(
 ) -> impl IntoElement + use<> {
     let RowView {
         active,
-        hovered,
         status,
         renaming,
         menu_open,
@@ -1003,27 +1376,37 @@ fn session_row(
         show_updated,
     } = row_view;
     let id = meta.id.clone();
+    let pinned_now = meta.pinned;
+    let archived_now = meta.archived;
+    let session_dir = meta
+        .worktree_path
+        .clone()
+        .unwrap_or_else(|| meta.workspace.clone());
 
     let background = if status == SidebarStatus::AwaitingApproval {
         tokens.status_approval.opacity(0.12)
     } else if active {
         tokens.accent_tint
-    } else if hovered || menu_open {
+    } else if menu_open {
         tokens.tile_hover
     } else {
         tokens.sidebar
+    };
+    let hover_bg = if active {
+        tokens.accent_tint
+    } else {
+        tokens.tile_hover
     };
     let focus_bg = tokens.tile_deep;
     let focus_border = tokens.border_focus;
     let select = actions.select.clone();
     let select_id = id.clone();
-    let hover_cb = actions.hover.clone();
-    let hover_id = id.clone();
-    let rclick_menu = actions.toggle_menu.clone();
-    let rclick_id = id.clone();
-    let rclick_place = place.to_owned();
+    let dbl_rename = actions.start_rename.clone();
+    let dbl_rename_id = id.clone();
     let mut row = div()
         .id(SharedString::from(format!("session-{}", meta.id.as_str())))
+        .relative()
+        .group("sidebar-row")
         .flex()
         .flex_col()
         .gap(px(4.0))
@@ -1032,23 +1415,35 @@ fn session_row(
         .bg(background)
         .border_1()
         .border_color(if active {
-            tokens.accent.opacity(0.27)
+            tokens.accent.opacity(0.18)
         } else {
             tokens.sidebar.opacity(0.)
         })
         .focusable()
         .tab_stop(true)
+        .hover(move |s| s.bg(hover_bg))
         .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
-        .active(move |s| s.opacity(0.76))
-        .on_hover(move |is_hovered, window, cx| {
-            hover_cb(hover_id.clone(), *is_hovered, window, cx);
-        })
-        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-            cx.stop_propagation();
-            rclick_menu(rclick_id.clone(), rclick_place.clone(), window, cx);
-        })
+        .active(move |s| s.opacity(0.80))
         .cursor_pointer()
-        .on_click(move |_, window, cx| select(select_id.clone(), window, cx));
+        .on_click(move |event, window, cx| {
+            if !renaming && event.click_count() >= 2 {
+                dbl_rename(dbl_rename_id.clone(), window, cx);
+            } else {
+                select(select_id.clone(), window, cx);
+            }
+        })
+        .when(active, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(7.0))
+                    .w(px(3.0))
+                    .h(px(16.0))
+                    .rounded_r(px(2.0))
+                    .bg(tokens.accent),
+            )
+        });
 
     let mut line = div()
         .flex()
@@ -1061,40 +1456,60 @@ fn session_row(
         .overflow_hidden()
         .when(
             show_running || !matches!(status, SidebarStatus::Running),
-            |line| line.child(status_dot(status, tokens)),
+            |line| line.child(status_dot(meta.id.as_str(), status, tokens)),
         );
 
     if renaming {
         let commit = actions.commit_rename.clone();
         let commit_id = id.clone();
         let cancel = actions.cancel_rename.clone();
-        line = line
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(Input::new(&rename_input).small()),
-            )
-            .child(
-                Button::new("save-rename")
-                    .icon(Icons::check(13.0, tokens.accent_fg))
-                    .small()
-                    .primary()
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .tooltip(t(locale, TextKey::SaveTitleTip))
-                    .on_click(move |_, window, cx| commit(commit_id.clone(), window, cx)),
-            )
-            .child(
-                Button::new("cancel-rename")
-                    .icon(Icons::close(13.0, tokens.text_muted))
-                    .small()
-                    .ghost()
-                    .w(px(22.0))
-                    .h(px(22.0))
-                    .tooltip(t(locale, TextKey::CancelRenameTip))
-                    .on_click(move |_, window, cx| cancel(window, cx)),
-            );
+        line = line.child(
+            div()
+                .id(SharedString::from(format!(
+                    "session-rename-wrap-{}",
+                    meta.id.as_str()
+                )))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(Input::new(&rename_input).small()),
+                )
+                .child(
+                    Button::new("save-rename")
+                        .icon(Icons::check(13.0, tokens.accent_fg))
+                        .small()
+                        .primary()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .tooltip(t(locale, TextKey::SaveTitleTip))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            commit(commit_id.clone(), window, cx);
+                        }),
+                )
+                .child(
+                    Button::new("cancel-rename")
+                        .icon(Icons::close(13.0, tokens.text_muted))
+                        .small()
+                        .ghost()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .tooltip(t(locale, TextKey::CancelRenameTip))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cancel(window, cx);
+                        }),
+                ),
+        );
     } else {
         let title_color = if active {
             tokens.text_primary
@@ -1114,7 +1529,10 @@ fn session_row(
         }
         line = line.child(
             div()
-                .id("session-title-preview")
+                .id(SharedString::from(format!(
+                    "session-title-preview-{}",
+                    meta.id.as_str()
+                )))
                 .flex_1()
                 .min_w(px(0.0))
                 .overflow_hidden()
@@ -1144,6 +1562,9 @@ fn session_row(
                 ),
         );
 
+        if pinned_now {
+            line = line.child(Icons::pin(11.0, tokens.accent));
+        }
         if meta.worktree_branch.is_some() {
             line = line.child(Icons::branch(12.0, tokens.text_muted));
         }
@@ -1180,10 +1601,18 @@ fn session_row(
                 rail_label(locale, "Session actions", "会话操作", "會話操作"),
                 meta.title
             ));
+            let always_show_more = active || menu_open;
             trailing = trailing.child(
                 div()
-                    .id("session-action-hit")
+                    .id(SharedString::from(format!(
+                        "session-action-hit-{}",
+                        meta.id.as_str()
+                    )))
                     .flex_none()
+                    .when(!always_show_more, |el| {
+                        el.opacity(0.0)
+                            .group_hover("sidebar-row", |s| s.opacity(1.0))
+                    })
                     // Let a second click toggle closed rather than let the
                     // root dismiss on mouse-down and then reopen on click.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1212,11 +1641,20 @@ fn session_row(
     if menu_open && !renaming {
         let start = actions.start_rename.clone();
         let start_id = id.clone();
+        let pin_cb = actions.toggle_pin.clone();
+        let pin_id = id.clone();
         let fork_cb = actions.fork.clone();
         let fork_id = id.clone();
+        let open_folder = actions.open_folder.clone();
+        let open_folder_dir = session_dir.clone();
+        let open_editor = actions.open_in_editor.clone();
+        let open_editor_dir = session_dir.clone();
+        let open_term = actions.open_in_terminal.clone();
+        let open_term_dir = session_dir.clone();
+        let export_cb = actions.export_markdown.clone();
+        let export_id = id.clone();
         let archive_cb = actions.toggle_archive.clone();
         let archive_id = id.clone();
-        let archived_now = meta.archived;
         let delete = actions.delete.clone();
         let delete_id = id.clone();
         let scale = tokens.ui_font_scale;
@@ -1295,15 +1733,112 @@ fn session_row(
                                     ))
                                     .child(session_menu_item(
                                         SharedString::from(format!(
+                                            "menu-pin-{}",
+                                            meta.id.as_str()
+                                        )),
+                                        if pinned_now {
+                                            Icons::pin_off(13.0, tokens.accent)
+                                        } else {
+                                            Icons::pin(13.0, tokens.text_secondary)
+                                        },
+                                        if pinned_now {
+                                            rail_label(locale, "Unpin", "取消置顶", "取消釘選")
+                                        } else {
+                                            rail_label(locale, "Pin", "置顶会话", "釘選會話")
+                                        },
+                                        tokens.text_primary,
+                                        scale,
+                                        move |window, cx| pin_cb(pin_id.clone(), window, cx),
+                                    ))
+                                    .child(session_menu_item(
+                                        SharedString::from(format!(
                                             "menu-fork-{}",
                                             meta.id.as_str()
                                         )),
-                                        Icons::copy(13.0, tokens.text_secondary),
+                                        Icons::branch_plus(13.0, tokens.text_secondary),
                                         t(locale, TextKey::ForkChatTip),
                                         tokens.text_primary,
                                         scale,
                                         move |window, cx| fork_cb(fork_id.clone(), window, cx),
                                     ))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(1.0))
+                                            .my(px(2.0))
+                                            .bg(tokens.border_subtle),
+                                    )
+                                    .child(session_menu_item(
+                                        SharedString::from(format!(
+                                            "menu-folder-{}",
+                                            meta.id.as_str()
+                                        )),
+                                        Icons::folder_open(13.0, tokens.text_secondary),
+                                        rail_label(
+                                            locale,
+                                            "Open folder",
+                                            "打开文件夹",
+                                            "開啟資料夾",
+                                        ),
+                                        tokens.text_primary,
+                                        scale,
+                                        move |_, cx| open_folder(open_folder_dir.clone(), cx),
+                                    ))
+                                    .child(session_menu_item(
+                                        SharedString::from(format!(
+                                            "menu-editor-{}",
+                                            meta.id.as_str()
+                                        )),
+                                        Icons::external_link(13.0, tokens.text_secondary),
+                                        rail_label(
+                                            locale,
+                                            "Open in editor",
+                                            "在编辑器中打开",
+                                            "在編輯器中開啟",
+                                        ),
+                                        tokens.text_primary,
+                                        scale,
+                                        move |_, cx| open_editor(open_editor_dir.clone(), cx),
+                                    ))
+                                    .child(session_menu_item(
+                                        SharedString::from(format!(
+                                            "menu-term-{}",
+                                            meta.id.as_str()
+                                        )),
+                                        Icons::terminal(13.0, tokens.text_secondary),
+                                        rail_label(
+                                            locale,
+                                            "Open in terminal",
+                                            "在终端中打开",
+                                            "在終端機中開啟",
+                                        ),
+                                        tokens.text_primary,
+                                        scale,
+                                        move |_, cx| open_term(open_term_dir.clone(), cx),
+                                    ))
+                                    .child(session_menu_item(
+                                        SharedString::from(format!(
+                                            "menu-export-{}",
+                                            meta.id.as_str()
+                                        )),
+                                        Icons::download(13.0, tokens.text_secondary),
+                                        rail_label(
+                                            locale,
+                                            "Export Markdown",
+                                            "导出 Markdown",
+                                            "匯出 Markdown",
+                                        ),
+                                        tokens.text_primary,
+                                        scale,
+                                        move |window, cx| export_cb(export_id.clone(), window, cx),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(1.0))
+                                            .my(px(2.0))
+                                            .bg(tokens.border_subtle),
+                                    )
                                     .child(session_menu_item(
                                         SharedString::from(format!(
                                             "menu-archive-{}",
@@ -1328,13 +1863,6 @@ fn session_row(
                                             archive_cb(archive_id.clone(), window, cx)
                                         },
                                     ))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(1.0))
-                                            .my(px(2.0))
-                                            .bg(tokens.border_subtle),
-                                    )
                                     .child(session_menu_item(
                                         SharedString::from(format!(
                                             "menu-delete-{}",
@@ -1351,8 +1879,11 @@ fn session_row(
                                             "session-menu-in-{}",
                                             meta.id.as_str()
                                         )),
-                                        crate::motion::enter(crate::motion::FAST_MS),
-                                        |el, p| el.opacity(p),
+                                        crate::motion::pop_in(),
+                                        |el, p| {
+                                            el.opacity(crate::motion::settle_opacity(p))
+                                                .mt(px(crate::motion::slide_down(p, 4.0)))
+                                        },
                                     ),
                             ),
                     )
@@ -1367,6 +1898,10 @@ fn session_row(
         let cancel = actions.cancel_delete.clone();
         row = row.child(
             div()
+                .id(SharedString::from(format!(
+                    "session-dirty-wrap-{}",
+                    meta.id.as_str()
+                )))
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -1376,6 +1911,8 @@ fn session_row(
                 .bg(tokens.surface)
                 .border_1()
                 .border_color(tokens.status_error.opacity(0.6))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     Label::new(t(locale, TextKey::DirtyWorktreeTitle))
                         .id(SharedString::from(format!(
@@ -1404,20 +1941,153 @@ fn session_row(
                                 .label(t(locale, TextKey::ForceDelete))
                                 .small()
                                 .danger()
-                                .on_click(move |_, window, cx| force(force_id.clone(), window, cx)),
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    force(force_id.clone(), window, cx);
+                                }),
                         )
                         .child(
                             Button::new("cancel-delete")
                                 .label(t(locale, TextKey::Cancel))
                                 .small()
                                 .ghost()
-                                .on_click(move |_, window, cx| cancel(window, cx)),
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    cancel(window, cx);
+                                }),
                         ),
+                )
+                .with_animation(
+                    SharedString::from(format!("dirty-prompt-in-{}", meta.id.as_str())),
+                    crate::motion::pop_in(),
+                    |el, progress| el.opacity(crate::motion::settle_opacity(progress)),
                 ),
         );
     }
 
-    row
+    let ctx_actions = actions.clone();
+    let ctx_id = id.clone();
+    let ctx_dir = session_dir;
+    let icon_muted = tokens.text_secondary;
+    let icon_accent = tokens.accent;
+    let icon_danger = tokens.status_error;
+    row.context_menu(move |menu, _window, _cx| {
+        let start = ctx_actions.start_rename.clone();
+        let start_id = ctx_id.clone();
+        let pin_cb = ctx_actions.toggle_pin.clone();
+        let pin_id = ctx_id.clone();
+        let fork_cb = ctx_actions.fork.clone();
+        let fork_id = ctx_id.clone();
+        let open_folder = ctx_actions.open_folder.clone();
+        let open_folder_dir = ctx_dir.clone();
+        let open_editor = ctx_actions.open_in_editor.clone();
+        let open_editor_dir = ctx_dir.clone();
+        let open_term = ctx_actions.open_in_terminal.clone();
+        let open_term_dir = ctx_dir.clone();
+        let copy_path_str = ctx_dir.to_string_lossy().into_owned();
+        let export_cb = ctx_actions.export_markdown.clone();
+        let export_id = ctx_id.clone();
+        let archive_cb = ctx_actions.toggle_archive.clone();
+        let archive_id = ctx_id.clone();
+        let delete_cb = ctx_actions.delete.clone();
+        let delete_id = ctx_id.clone();
+
+        menu.item(
+            PopupMenuItem::new(t(locale, TextKey::RenameChatTip))
+                .icon(Icons::pencil(13.0, icon_muted))
+                .on_click(move |_, window, cx| start(start_id.clone(), window, cx)),
+        )
+        .item(
+            PopupMenuItem::new(if pinned_now {
+                rail_label(locale, "Unpin", "取消置顶", "取消釘選")
+            } else {
+                rail_label(locale, "Pin", "置顶会话", "釘選會話")
+            })
+            .icon(if pinned_now {
+                Icons::pin_off(13.0, icon_accent)
+            } else {
+                Icons::pin(13.0, icon_muted)
+            })
+            .on_click(move |_, window, cx| pin_cb(pin_id.clone(), window, cx)),
+        )
+        .item(
+            PopupMenuItem::new(t(locale, TextKey::ForkChatTip))
+                .icon(Icons::branch_plus(13.0, icon_muted))
+                .on_click(move |_, window, cx| fork_cb(fork_id.clone(), window, cx)),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(rail_label(
+                locale,
+                "Open folder",
+                "打开文件夹",
+                "開啟資料夾",
+            ))
+            .icon(Icons::folder_open(13.0, icon_muted))
+            .on_click(move |_, _, cx| open_folder(open_folder_dir.clone(), cx)),
+        )
+        .item(
+            PopupMenuItem::new(rail_label(
+                locale,
+                "Open in editor",
+                "在编辑器中打开",
+                "在編輯器中開啟",
+            ))
+            .icon(Icons::external_link(13.0, icon_muted))
+            .on_click(move |_, _, cx| open_editor(open_editor_dir.clone(), cx)),
+        )
+        .item(
+            PopupMenuItem::new(rail_label(
+                locale,
+                "Open in terminal",
+                "在终端中打开",
+                "在終端機中開啟",
+            ))
+            .icon(Icons::terminal(13.0, icon_muted))
+            .on_click(move |_, _, cx| open_term(open_term_dir.clone(), cx)),
+        )
+        .item(
+            PopupMenuItem::new(rail_label(locale, "Copy path", "复制路径", "複製路徑"))
+                .icon(Icons::copy(13.0, icon_muted))
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(
+                        copy_path_str.clone(),
+                    ));
+                }),
+        )
+        .item(
+            PopupMenuItem::new(rail_label(
+                locale,
+                "Export Markdown",
+                "导出 Markdown",
+                "匯出 Markdown",
+            ))
+            .icon(Icons::download(13.0, icon_muted))
+            .on_click(move |_, window, cx| export_cb(export_id.clone(), window, cx)),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(if archived_now {
+                t(locale, TextKey::UnarchiveChatTip)
+            } else {
+                t(locale, TextKey::ArchiveChatTip)
+            })
+            .icon(Icons::layers(
+                13.0,
+                if archived_now {
+                    icon_accent
+                } else {
+                    icon_muted
+                },
+            ))
+            .on_click(move |_, window, cx| archive_cb(archive_id.clone(), window, cx)),
+        )
+        .item(
+            PopupMenuItem::new(t(locale, TextKey::DeleteChatTip))
+                .icon(Icons::trash(13.0, icon_danger))
+                .on_click(move |_, window, cx| delete_cb(delete_id.clone(), window, cx)),
+        )
+    })
 }
 
 /// Renders worktrees left behind by an earlier run that no session owns any more.
@@ -1702,5 +2372,26 @@ mod tests {
         assert_eq!(branch_badge(&meta), None);
         meta.worktree_branch = Some("quench/sess-1".to_string());
         assert_eq!(branch_badge(&meta), Some("⎇ quench/sess-1".to_string()));
+    }
+
+    #[test]
+    fn rail_projects_orders_pinned_projects_and_pinned_sessions_first() {
+        let mut older_pinned = ProjectRecord::new("p1", "Pinned", "labs/pinned");
+        older_pinned.pinned = true;
+        let newer_unpinned = ProjectRecord::new("p2", "Recent", "labs/recent");
+        let projects = [newer_unpinned, older_pinned];
+
+        let mut s_pinned = fixture_session("s-pinned", "labs/pinned", "Pinned chat", 1, false);
+        s_pinned.pinned = true;
+        let s_newer = fixture_session("s-newer", "labs/pinned", "Newer chat", 10, false);
+        let s_other = fixture_session("s-other", "labs/recent", "Other chat", 100, false);
+        let sessions = [s_newer, s_pinned, s_other];
+
+        let groups = rail_projects(&projects, &sessions, None, "", false);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].workspace, Path::new("labs/pinned"));
+        assert_eq!(groups[0].sessions[0].id.as_str(), "s-pinned");
+        assert_eq!(groups[0].sessions[1].id.as_str(), "s-newer");
+        assert_eq!(groups[1].workspace, Path::new("labs/recent"));
     }
 }

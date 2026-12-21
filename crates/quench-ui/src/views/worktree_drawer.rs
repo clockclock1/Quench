@@ -15,6 +15,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Selectable as _, Sizable as _};
@@ -261,6 +262,10 @@ pub struct WorktreePanelActions {
     pub delete_workspace_entry: Option<PreviewHandler>,
     /// Reveal a workspace file in the OS file manager.
     pub reveal_in_explorer: Option<PreviewHandler>,
+    /// Open an interactive OS terminal rooted at a workspace directory (or file's parent).
+    pub open_in_terminal: Option<PreviewHandler>,
+    /// Close the currently selected diff in the Git Review tab.
+    pub close_review_diff: Option<Handler>,
     /// Insert `@path` reference directly into the composer.
     pub insert_file_mention: Option<PreviewHandler>,
     /// Filter Git Review files to one 1-based user turn, or `None` for all changes.
@@ -443,8 +448,11 @@ pub fn render(
                 content
                     .with_animation(
                         ElementId::Name(format!("workspace-pane-in:{}", active_tab.label()).into()),
-                        crate::motion::enter(crate::motion::FAST_MS),
-                        |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                        crate::motion::pop_in(),
+                        |el, p| {
+                            el.opacity(crate::motion::settle_opacity(p))
+                                .pt(px(crate::motion::slide_up(p, 4.0)))
+                        },
                     )
                     .into_any_element()
             }
@@ -535,33 +543,52 @@ fn drawer_home(
     ] {
         let actions = actions.clone();
         let label = i18n::t(locale, label);
+        let hover_border = tokens.border_focus.opacity(0.45);
         primary = primary.child(
-            Button::new(id)
-                .ghost()
-                .tab_stop(true)
-                .when(tab == WorkDrawerTab::Review, |button| {
-                    button.track_focus(launcher_focus)
-                })
-                .h(px(46.))
+            div()
                 .w_full()
-                .px(px(14.))
                 .rounded(px(12.))
                 .bg(tokens.tile)
-                .accessibility_label(label)
-                .on_click(move |_, window, cx| {
-                    if let Some(select) = &actions.select_tab {
-                        select(tab, window, cx);
-                    }
-                })
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .hover(move |s| s.border_color(hover_border))
                 .child(
-                    div()
-                        .flex()
+                    Button::new(id)
+                        .ghost()
+                        .tab_stop(true)
+                        .when(tab == WorkDrawerTab::Review, |button| {
+                            button.track_focus(launcher_focus)
+                        })
+                        .h(px(46.))
                         .w_full()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(icon)
-                        .child(div().flex_1().text_size(px(TEXT_UI_PX)).child(label))
-                        .child(Icons::chevron_right(12., tokens.text_muted)),
+                        .px(px(14.))
+                        .rounded(px(11.))
+                        .accessibility_label(label)
+                        .on_click(move |_, window, cx| {
+                            if let Some(select) = &actions.select_tab {
+                                select(tab, window, cx);
+                            }
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(28.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(8.))
+                                        .bg(tokens.accent_tint)
+                                        .child(icon),
+                                )
+                                .child(div().flex_1().text_size(px(TEXT_UI_PX)).child(label))
+                                .child(Icons::chevron_right(12., tokens.text_muted)),
+                        ),
                 ),
         );
     }
@@ -681,11 +708,7 @@ fn pending_row(id: &'static str, label: &'static str, tokens: &ThemeTokens) -> i
                 .w(px(12.0))
                 .h(px(12.0))
                 .child(Icons::clock(12.0, tokens.text_muted))
-                .with_animation(
-                    "clock",
-                    crate::motion::pulse().with_max_fps(24.0),
-                    |el, p| el.opacity(p),
-                ),
+                .with_animation("clock", crate::motion::pulse(), |el, p| el.opacity(p)),
         )
         .child(
             Label::new(label)
@@ -1075,6 +1098,10 @@ fn render_review_tab(
         let select_cb = actions.select_review_file.clone();
         let revert_cb = actions.revert_review_file.clone();
         let open_cb = actions.open_editor.clone();
+        let ctx_actions = actions.clone();
+        let ctx_path = file.path.clone();
+        let icon_muted = tokens.text_secondary;
+        let icon_danger = tokens.status_error;
         let path_select = file.path.clone();
         let path_revert = file.path.clone();
         let path_open = file.path.clone();
@@ -1141,42 +1168,125 @@ fn render_review_tab(
                             .text_color(tokens.text_muted)
                         }))
                         .child(
-                            div()
-                                .id(SharedString::from(format!("review-open-{idx}")))
-                                .flex()
-                                .items_center()
-                                .p(px(2.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
+                            Button::new(SharedString::from(format!("review-open-{idx}")))
+                                .icon(Icons::external_link(11.0, tokens.text_muted))
+                                .xsmall()
+                                .ghost()
+                                .tooltip(i18n::t(locale, TextKey::OpenInEditor))
+                                .accessibility_label(i18n::t(locale, TextKey::OpenInEditor))
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
                                     if let Some(cb) = &open_cb {
                                         cb(path_open.clone(), None, window, cx);
                                     }
-                                })
-                                .child(Icons::external_link(11.0, tokens.text_muted)),
+                                }),
                         )
                         .child(
-                            div()
-                                .id(SharedString::from(format!("review-revert-{idx}")))
-                                .flex()
-                                .items_center()
-                                .p(px(2.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
+                            Button::new(SharedString::from(format!("review-revert-{idx}")))
+                                .icon(Icons::undo(11.0, tokens.status_error))
+                                .xsmall()
+                                .ghost()
+                                .tooltip(match locale {
+                                    Locale::ZhCn => "还原更改",
+                                    Locale::ZhTw => "還原變更",
+                                    _ => "Revert changes",
+                                })
+                                .accessibility_label(match locale {
+                                    Locale::ZhCn => "还原更改",
+                                    Locale::ZhTw => "還原變更",
+                                    _ => "Revert changes",
+                                })
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
                                     if let Some(cb) = &revert_cb {
                                         cb(path_revert.clone(), window, cx);
                                     }
-                                })
-                                .child(Icons::undo(11.0, tokens.status_error)),
+                                }),
                         ),
-                ),
+                )
+                .context_menu(move |menu, _, _| {
+                    let open_cb = ctx_actions.open_editor.clone();
+                    let reveal_cb = ctx_actions.reveal_in_explorer.clone();
+                    let mention_cb = ctx_actions.insert_file_mention.clone();
+                    let revert_cb = ctx_actions.revert_review_file.clone();
+                    let p_open = ctx_path.clone();
+                    let p_reveal = ctx_path.clone();
+                    let p_mention = ctx_path.clone();
+                    let p_copy = ctx_path.clone();
+                    let p_revert = ctx_path.clone();
+                    menu.item(
+                        PopupMenuItem::new(i18n::t(locale, TextKey::OpenInEditor))
+                            .icon(Icons::external_link(13., icon_muted))
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &open_cb {
+                                    cb(p_open.clone(), None, window, cx);
+                                }
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(match locale {
+                            Locale::ZhCn => "在文件夹中显示",
+                            Locale::ZhTw => "在資料夾中顯示",
+                            _ => "Reveal in folder",
+                        })
+                        .icon(Icons::folder_open(13., icon_muted))
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &reveal_cb {
+                                cb(p_reveal.clone(), window, cx);
+                            }
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(match locale {
+                            Locale::ZhCn => "引用到输入框 (@)",
+                            Locale::ZhTw => "引用到輸入框 (@)",
+                            _ => "Mention in composer (@)",
+                        })
+                        .icon(Icons::file(13., icon_muted))
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &mention_cb {
+                                cb(p_mention.clone(), window, cx);
+                            }
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(match locale {
+                            Locale::ZhCn => "复制相对路径",
+                            Locale::ZhTw => "複製相對路徑",
+                            _ => "Copy relative path",
+                        })
+                        .icon(Icons::copy(13., icon_muted))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(
+                                p_copy.clone(),
+                            ));
+                        }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(match locale {
+                            Locale::ZhCn => "还原更改",
+                            Locale::ZhTw => "還原變更",
+                            _ => "Revert changes",
+                        })
+                        .icon(Icons::undo(13., icon_danger))
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &revert_cb {
+                                cb(p_revert.clone(), window, cx);
+                            }
+                        }),
+                    )
+                }),
         );
     }
 
     let diff_pane = selected_file.map(|path| {
+        let open_diff_cb = actions.open_editor.clone();
+        let reveal_diff_cb = actions.reveal_in_explorer.clone();
+        let close_diff_cb = actions.close_review_diff.clone();
+        let diff_path_open = path.to_string();
+        let diff_path_reveal = path.to_string();
+        let diff_path_copy = path.to_string();
         let mut box_el = div()
             .id("review-diff-pane")
             .flex()
@@ -1195,18 +1305,85 @@ fn render_review_tab(
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .px(px(10.0))
                     .py(px(6.0))
                     .border_b_1()
                     .border_color(tokens.border_subtle)
                     .child(
-                        Label::new(SharedString::from(path.to_string()))
-                            .id("review-diff-title")
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.text_secondary),
+                        div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                            Label::new(SharedString::from(path.to_string()))
+                                .id("review-diff-title")
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_secondary),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                Button::new("review-diff-copy-path")
+                                    .icon(Icons::copy(11.0, tokens.text_muted))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(match locale {
+                                        Locale::ZhCn => "复制路径",
+                                        Locale::ZhTw => "複製路徑",
+                                        _ => "Copy path",
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(
+                                            gpui_kit::gpui::ClipboardItem::new_string(
+                                                diff_path_copy.clone(),
+                                            ),
+                                        );
+                                    }),
+                            )
+                            .child(
+                                Button::new("review-diff-reveal")
+                                    .icon(Icons::folder_open(11.0, tokens.text_muted))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(match locale {
+                                        Locale::ZhCn => "在文件夹中显示",
+                                        Locale::ZhTw => "在資料夾中顯示",
+                                        _ => "Reveal in folder",
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &reveal_diff_cb {
+                                            cb(diff_path_reveal.clone(), window, cx);
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new("review-diff-open-editor")
+                                    .icon(Icons::external_link(11.0, tokens.text_muted))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(i18n::t(locale, TextKey::OpenInEditor))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &open_diff_cb {
+                                            cb(diff_path_open.clone(), None, window, cx);
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new("review-diff-close")
+                                    .icon(Icons::close(11.0, tokens.text_muted))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(i18n::t(locale, TextKey::PreviewClose))
+                                    .on_click(move |_, window, cx| {
+                                        call(&close_diff_cb, window, cx)
+                                    }),
+                            ),
                     ),
             );
         if let Some(err) = file_error {
@@ -1218,34 +1395,39 @@ fn render_review_tab(
                 ),
             );
         } else if let Some(diff_text) = file_diff {
-            let parsed = crate::state::parse_unified_diff(diff_text);
-            let mut lines_col = div()
-                .id("review-diff-lines")
-                .flex()
-                .flex_col()
+            let parsed = cached_parsed_diff(diff_text);
+            let count = parsed.len();
+            let tokens_copy = tokens.clone();
+            let lines_col =
+                gpui_kit::uniform_list("review-diff-lines", count, move |range, _, _| {
+                    range
+                        .map(|i| {
+                            let line = &parsed[i];
+                            let fg = crate::views::approval::diff_line_fg(line.kind, &tokens_copy);
+                            let bg = crate::views::approval::diff_line_bg(line.kind, &tokens_copy);
+                            let mut row = div()
+                                .id(SharedString::from(format!("review-dl-{i}")))
+                                .w_full()
+                                .h(px(18.0))
+                                .flex()
+                                .items_center()
+                                .px(px(8.0));
+                            if let Some(fill) = bg {
+                                row = row.bg(fill);
+                            }
+                            row.child(
+                                Label::new(SharedString::from(line.text.clone()))
+                                    .whitespace_nowrap()
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(fg),
+                            )
+                        })
+                        .collect()
+                })
                 .flex_1()
                 .min_h(px(0.0))
-                .overflow_y_scroll()
+                .w_full()
                 .py(px(4.0));
-            for (i, line) in parsed.iter().take(400).enumerate() {
-                let fg = crate::views::approval::diff_line_fg(line.kind, tokens);
-                let bg = crate::views::approval::diff_line_bg(line.kind, tokens);
-                let mut row = div()
-                    .id(SharedString::from(format!("review-dl-{i}")))
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(1.0));
-                if let Some(fill) = bg {
-                    row = row.bg(fill);
-                }
-                lines_col = lines_col.child(
-                    row.child(
-                        Label::new(SharedString::from(line.text.clone()))
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(fg),
-                    ),
-                );
-            }
             box_el = box_el.child(lines_col);
         } else {
             box_el = box_el.child(div().p(px(10.0)).child(pending_row(
@@ -1254,7 +1436,11 @@ fn render_review_tab(
                 tokens,
             )));
         }
-        box_el
+        box_el.with_animation(
+            SharedString::from(format!("review-diff-in-{path}")),
+            crate::motion::pop_in(),
+            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+        )
     });
 
     div()
@@ -1458,38 +1644,48 @@ fn render_snapshots_review(
     root = root.child(turns_list);
 
     if let Some((path, unified)) = selected_diff {
-        let mut lines_col = div()
-            .id("snap-diff-scroll")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll();
-        for line in crate::state::parse_unified_diff(&unified)
-            .into_iter()
-            .take(500)
-        {
-            let (bg, fg) = match line.kind {
-                crate::state::DiffLineKind::Added => (Some(tokens.diff_add_bg), tokens.diff_add_fg),
-                crate::state::DiffLineKind::Removed => {
-                    (Some(tokens.diff_del_bg), tokens.diff_del_fg)
-                }
-                crate::state::DiffLineKind::Hunk => (None, tokens.accent),
-                crate::state::DiffLineKind::Header => (None, tokens.text_muted),
-                crate::state::DiffLineKind::Context => (None, tokens.text_secondary),
-            };
-            let mut row = div().w_full().px(px(8.0)).py(px(1.0));
-            if let Some(fill) = bg {
-                row = row.bg(fill);
-            }
-            lines_col = lines_col.child(
-                row.child(
-                    Label::new(SharedString::from(line.text))
-                        .text_size(px(TEXT_MICRO_PX))
-                        .text_color(fg),
-                ),
-            );
-        }
+        let parsed = cached_parsed_diff(&unified);
+        let count = parsed.len();
+        let diff_add_bg = tokens.diff_add_bg;
+        let diff_add_fg = tokens.diff_add_fg;
+        let diff_del_bg = tokens.diff_del_bg;
+        let diff_del_fg = tokens.diff_del_fg;
+        let accent = tokens.accent;
+        let text_muted = tokens.text_muted;
+        let text_secondary = tokens.text_secondary;
+        let lines_col = gpui_kit::uniform_list("snap-diff-scroll", count, move |range, _, _| {
+            range
+                .map(|i| {
+                    let line = &parsed[i];
+                    let (bg, fg) = match line.kind {
+                        crate::state::DiffLineKind::Added => (Some(diff_add_bg), diff_add_fg),
+                        crate::state::DiffLineKind::Removed => (Some(diff_del_bg), diff_del_fg),
+                        crate::state::DiffLineKind::Hunk => (None, accent),
+                        crate::state::DiffLineKind::Header => (None, text_muted),
+                        crate::state::DiffLineKind::Context => (None, text_secondary),
+                    };
+                    let mut row = div()
+                        .id(("snap-dl", i))
+                        .w_full()
+                        .h(px(18.0))
+                        .flex()
+                        .items_center()
+                        .px(px(8.0));
+                    if let Some(fill) = bg {
+                        row = row.bg(fill);
+                    }
+                    row.child(
+                        Label::new(SharedString::from(line.text.clone()))
+                            .whitespace_nowrap()
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(fg),
+                    )
+                })
+                .collect()
+        })
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full();
         root = root.child(
             div()
                 .flex()
@@ -1937,9 +2133,13 @@ fn render_manageable_file_tree(
         for (idx, row) in tree_rows.into_iter().take(280).enumerate() {
             let indent = (row.depth * 8).min(30) as f32;
             let hover_bg = tokens.tile_hover;
+            let icon_muted = tokens.text_secondary;
+            let icon_danger = tokens.status_error;
             if row.is_dir {
                 let toggle_cb = actions.toggle_tree_dir.clone();
                 let dir_path = row.path.clone();
+                let ctx_actions = actions.clone();
+                let ctx_path = row.path.clone();
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("ws-tree-dir-{idx}")))
@@ -1972,35 +2172,115 @@ fn render_manageable_file_tree(
                                 .text_ellipsis()
                                 .text_size(px(TEXT_MONO_PX))
                                 .text_color(tokens.text_primary),
-                        ),
+                        )
+                        .context_menu(move |menu, _, _| {
+                            let reveal_cb = ctx_actions.reveal_in_explorer.clone();
+                            let open_cb = ctx_actions.open_editor.clone();
+                            let term_cb = ctx_actions.open_in_terminal.clone();
+                            let delete_cb = ctx_actions.delete_workspace_entry.clone();
+                            let p_reveal = ctx_path.clone();
+                            let p_open = ctx_path.clone();
+                            let p_term = ctx_path.clone();
+                            let p_copy = ctx_path.clone();
+                            let p_del = ctx_path.clone();
+                            menu.item(
+                                PopupMenuItem::new(match locale {
+                                    Locale::ZhCn => "打开文件夹",
+                                    Locale::ZhTw => "開啟資料夾",
+                                    _ => "Open folder",
+                                })
+                                .icon(Icons::folder_open(13., icon_muted))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &reveal_cb {
+                                        cb(p_reveal.clone(), window, cx);
+                                    }
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(match locale {
+                                    Locale::ZhCn => "在终端中打开",
+                                    Locale::ZhTw => "在終端機中開啟",
+                                    _ => "Open in terminal",
+                                })
+                                .icon(Icons::terminal(13., icon_muted))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &term_cb {
+                                        cb(p_term.clone(), window, cx);
+                                    }
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(i18n::t(locale, TextKey::OpenInEditor))
+                                    .icon(Icons::external_link(13., icon_muted))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &open_cb {
+                                            cb(p_open.clone(), None, window, cx);
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new(match locale {
+                                    Locale::ZhCn => "复制相对路径",
+                                    Locale::ZhTw => "複製相對路徑",
+                                    _ => "Copy relative path",
+                                })
+                                .icon(Icons::copy(13., icon_muted))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(
+                                        gpui_kit::gpui::ClipboardItem::new_string(p_copy.clone()),
+                                    );
+                                }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new(match locale {
+                                    Locale::ZhCn => "删除文件夹",
+                                    Locale::ZhTw => "刪除資料夾",
+                                    _ => "Delete folder",
+                                })
+                                .icon(Icons::trash(13., icon_danger))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &delete_cb {
+                                        cb(p_del.clone(), window, cx);
+                                    }
+                                }),
+                            )
+                        }),
                 );
                 continue;
             }
             let preview_cb = actions.preview_file.clone();
             let open_cb = actions.open_editor.clone();
             let mention_cb = actions.insert_file_mention.clone();
-            let reveal_cb = actions.reveal_in_explorer.clone();
-            let delete_cb = actions.delete_workspace_entry.clone();
+            let ctx_actions = actions.clone();
+            let ctx_path = row.path.clone();
 
             let path_preview = row.path.clone();
             let path_open = row.path.clone();
             let path_mention = row.path.clone();
-            let path_reveal = row.path.clone();
-            let path_delete = row.path.clone();
             let file_label = SharedString::from(row.path);
             list = list.child(
                 div()
+                    .id(SharedString::from(format!("ws-tree-file-row-{idx}")))
+                    .group("ws-file-row")
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .items_center()
                     .flex_none()
                     .gap(px(2.))
                     .pl(px(indent))
+                    .pr(px(4.))
+                    .h(px(26.))
+                    .rounded(px(ITEM_RADIUS))
+                    .hover(move |s| s.bg(hover_bg))
                     .child(
                         Button::new(SharedString::from(format!("ws-tree-file-{idx}")))
                             .small()
                             .ghost()
                             .tab_stop(true)
-                            .w_full()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h(px(24.))
                             .accessibility_label(file_label.clone())
                             .tooltip(file_label)
                             .on_click(move |_, window, cx| {
@@ -2013,7 +2293,7 @@ fn render_manageable_file_tree(
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(4.))
+                                    .gap(px(5.))
                                     .w_full()
                                     .min_w(px(0.))
                                     .child(Icons::file(12., tokens.text_muted))
@@ -2035,69 +2315,128 @@ fn render_manageable_file_tree(
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.))
-                            .pl(px(18.))
-                            .pb(px(4.))
+                            .gap(px(2.))
+                            .opacity(0.0)
+                            .group_hover("ws-file-row", |s| s.opacity(1.0))
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("ws-tree-mention-{idx}")))
-                                    .px(px(3.0))
-                                    .cursor_pointer()
+                                Button::new(SharedString::from(format!("ws-tree-mention-{idx}")))
+                                    .label("@")
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(match locale {
+                                        Locale::ZhCn => "引用到输入框 (@)",
+                                        Locale::ZhTw => "引用到輸入框 (@)",
+                                        _ => "Mention in composer (@)",
+                                    })
                                     .on_click(move |_, window, cx| {
                                         cx.stop_propagation();
                                         if let Some(cb) = &mention_cb {
                                             cb(path_mention.clone(), window, cx);
                                         }
-                                    })
-                                    .child(
-                                        Label::new("@")
-                                            .text_size(px(TEXT_MICRO_PX))
-                                            .text_color(tokens.text_muted),
-                                    ),
+                                    }),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("ws-tree-reveal-{idx}")))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(cb) = &reveal_cb {
-                                            cb(path_reveal.clone(), window, cx);
-                                        }
-                                    })
-                                    .child(Icons::folder(11.0, tokens.text_muted)),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("ws-tree-del-{idx}")))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(cb) = &delete_cb {
-                                            cb(path_delete.clone(), window, cx);
-                                        }
-                                    })
-                                    .child(Icons::trash(11.0, tokens.text_muted)),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("ws-tree-open-{idx}")))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
+                                Button::new(SharedString::from(format!("ws-tree-open-{idx}")))
+                                    .icon(Icons::external_link(11.0, tokens.text_muted))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(i18n::t(locale, TextKey::OpenInEditor))
                                     .on_click(move |_, window, cx| {
                                         cx.stop_propagation();
                                         if let Some(cb) = &open_cb {
                                             cb(path_open.clone(), None, window, cx);
                                         }
-                                    })
-                                    .child(Icons::external_link(11.0, tokens.text_muted)),
+                                    }),
                             ),
-                    ),
+                    )
+                    .context_menu(move |menu, _, _| {
+                        let open_cb = ctx_actions.open_editor.clone();
+                        let reveal_cb = ctx_actions.reveal_in_explorer.clone();
+                        let term_cb = ctx_actions.open_in_terminal.clone();
+                        let mention_cb = ctx_actions.insert_file_mention.clone();
+                        let delete_cb = ctx_actions.delete_workspace_entry.clone();
+                        let p_open = ctx_path.clone();
+                        let p_reveal = ctx_path.clone();
+                        let p_term = ctx_path.clone();
+                        let p_mention = ctx_path.clone();
+                        let p_copy = ctx_path.clone();
+                        let p_del = ctx_path.clone();
+                        menu.item(
+                            PopupMenuItem::new(i18n::t(locale, TextKey::OpenInEditor))
+                                .icon(Icons::external_link(13., icon_muted))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &open_cb {
+                                        cb(p_open.clone(), None, window, cx);
+                                    }
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(match locale {
+                                Locale::ZhCn => "在文件夹中显示",
+                                Locale::ZhTw => "在資料夾中顯示",
+                                _ => "Reveal in folder",
+                            })
+                            .icon(Icons::folder_open(13., icon_muted))
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &reveal_cb {
+                                    cb(p_reveal.clone(), window, cx);
+                                }
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new(match locale {
+                                Locale::ZhCn => "在此处打开终端",
+                                Locale::ZhTw => "在此處開啟終端機",
+                                _ => "Open containing folder in terminal",
+                            })
+                            .icon(Icons::terminal(13., icon_muted))
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &term_cb {
+                                    cb(p_term.clone(), window, cx);
+                                }
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new(match locale {
+                                Locale::ZhCn => "引用到输入框 (@)",
+                                Locale::ZhTw => "引用到輸入框 (@)",
+                                _ => "Mention in composer (@)",
+                            })
+                            .icon(Icons::file(13., icon_muted))
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &mention_cb {
+                                    cb(p_mention.clone(), window, cx);
+                                }
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new(match locale {
+                                Locale::ZhCn => "复制相对路径",
+                                Locale::ZhTw => "複製相對路徑",
+                                _ => "Copy relative path",
+                            })
+                            .icon(Icons::copy(13., icon_muted))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(
+                                    p_copy.clone(),
+                                ));
+                            }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(match locale {
+                                Locale::ZhCn => "删除文件",
+                                Locale::ZhTw => "刪除檔案",
+                                _ => "Delete file",
+                            })
+                            .icon(Icons::trash(13., icon_danger))
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &delete_cb {
+                                    cb(p_del.clone(), window, cx);
+                                }
+                            }),
+                        )
+                    }),
             );
         }
     }
@@ -2248,49 +2587,248 @@ fn preview_file_tree(
                             let selected = !is_dir && row.path == active;
                             let path = row.path;
                             let target = path.clone();
-                            Button::new(SharedString::from(format!("preview-tree-{path}")))
-                                .ghost()
-                                .small()
-                                .tab_stop(true)
+                            let ctx_path = path.clone();
+                            let ctx_actions = actions.clone();
+                            let icon_muted = tokens.text_secondary;
+                            let icon_danger = tokens.status_error;
+                            div()
+                                .id(SharedString::from(format!("preview-tree-wrap-{path}")))
                                 .w_full()
-                                .selected(selected)
-                                .toggled(selected)
-                                .accessibility_label(SharedString::from(path))
-                                .on_click(move |_, window, cx| {
-                                    if let Some(cb) = &cb {
-                                        cb(target.clone(), window, cx);
-                                    }
-                                })
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .min_w(px(0.))
+                                    Button::new(SharedString::from(format!("preview-tree-{path}")))
+                                        .ghost()
+                                        .small()
+                                        .tab_stop(true)
                                         .w_full()
-                                        .pl(px((row.depth * 8).min(30) as f32))
-                                        .child(if is_dir {
-                                            Icons::folder(11., tokens.text_muted)
-                                        } else {
-                                            Icons::file(11., tokens.text_muted)
+                                        .selected(selected)
+                                        .toggled(selected)
+                                        .accessibility_label(SharedString::from(path))
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(cb) = &cb {
+                                                cb(target.clone(), window, cx);
+                                            }
                                         })
                                         .child(
                                             div()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .overflow_hidden()
-                                                .text_size(px(TEXT_SMALL_PX))
-                                                .child(row.label),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .min_w(px(0.))
+                                                .w_full()
+                                                .pl(px((row.depth * 8).min(30) as f32))
+                                                .child(if is_dir {
+                                                    Icons::folder(11., tokens.text_muted)
+                                                } else {
+                                                    Icons::file(11., tokens.text_muted)
+                                                })
+                                                .child(
+                                                    div()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .overflow_hidden()
+                                                        .text_size(px(TEXT_SMALL_PX))
+                                                        .child(row.label),
+                                                ),
                                         ),
                                 )
+                                .context_menu(move |menu, _, _| {
+                                    let open_cb = ctx_actions.open_editor.clone();
+                                    let reveal_cb = ctx_actions.reveal_in_explorer.clone();
+                                    let term_cb = ctx_actions.open_in_terminal.clone();
+                                    let mention_cb = ctx_actions.insert_file_mention.clone();
+                                    let delete_cb = ctx_actions.delete_workspace_entry.clone();
+                                    let p_open = ctx_path.clone();
+                                    let p_reveal = ctx_path.clone();
+                                    let p_term = ctx_path.clone();
+                                    let p_mention = ctx_path.clone();
+                                    let p_copy = ctx_path.clone();
+                                    let p_del = ctx_path.clone();
+                                    let mut menu = menu
+                                        .item(
+                                            PopupMenuItem::new(i18n::t(
+                                                locale,
+                                                TextKey::OpenInEditor,
+                                            ))
+                                            .icon(Icons::external_link(13., icon_muted))
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &open_cb {
+                                                    cb(p_open.clone(), None, window, cx);
+                                                }
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(match locale {
+                                                Locale::ZhCn => "在文件夹中显示",
+                                                Locale::ZhTw => "在資料夾中顯示",
+                                                _ => "Reveal in folder",
+                                            })
+                                            .icon(Icons::folder_open(13., icon_muted))
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &reveal_cb {
+                                                    cb(p_reveal.clone(), window, cx);
+                                                }
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(match locale {
+                                                Locale::ZhCn => "在终端中打开",
+                                                Locale::ZhTw => "在終端機中開啟",
+                                                _ => "Open in terminal",
+                                            })
+                                            .icon(Icons::terminal(13., icon_muted))
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &term_cb {
+                                                    cb(p_term.clone(), window, cx);
+                                                }
+                                            }),
+                                        );
+                                    if !is_dir {
+                                        menu = menu.item(
+                                            PopupMenuItem::new(match locale {
+                                                Locale::ZhCn => "引用到输入框 (@)",
+                                                Locale::ZhTw => "引用到輸入框 (@)",
+                                                _ => "Mention in composer (@)",
+                                            })
+                                            .icon(Icons::file(13., icon_muted))
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &mention_cb {
+                                                    cb(p_mention.clone(), window, cx);
+                                                }
+                                            }),
+                                        );
+                                    }
+                                    menu.item(
+                                        PopupMenuItem::new(match locale {
+                                            Locale::ZhCn => "复制相对路径",
+                                            Locale::ZhTw => "複製相對路徑",
+                                            _ => "Copy relative path",
+                                        })
+                                        .icon(Icons::copy(13., icon_muted))
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui_kit::gpui::ClipboardItem::new_string(
+                                                        p_copy.clone(),
+                                                    ),
+                                                );
+                                            },
+                                        ),
+                                    )
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new(match locale {
+                                            Locale::ZhCn => "删除",
+                                            Locale::ZhTw => "刪除",
+                                            _ => "Delete",
+                                        })
+                                        .icon(Icons::trash(13., icon_danger))
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                if let Some(cb) = &delete_cb {
+                                                    cb(p_del.clone(), window, cx);
+                                                }
+                                            },
+                                        ),
+                                    )
+                                })
                         }),
                 ),
         )
 }
 
+/// Caches parsed unified diffs on the UI thread so high-Hz repaints never re-parse diff text.
+fn cached_parsed_diff(diff_text: &str) -> std::sync::Arc<Vec<crate::state::DiffLine>> {
+    use std::cell::RefCell;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    type DiffCacheEntry = (u64, usize, std::sync::Arc<Vec<crate::state::DiffLine>>);
+    const MAX_ENTRIES: usize = 8;
+
+    thread_local! {
+        static CACHE: RefCell<Vec<DiffCacheEntry>> = const { RefCell::new(Vec::new()) };
+    }
+
+    let mut hasher = DefaultHasher::new();
+    let bytes = diff_text.as_bytes();
+    bytes.len().hash(&mut hasher);
+    if bytes.len() <= 512 {
+        bytes.hash(&mut hasher);
+    } else {
+        bytes[..256].hash(&mut hasher);
+        bytes[bytes.len() - 256..].hash(&mut hasher);
+    }
+    let key_hash = hasher.finish();
+    let key_len = bytes.len();
+
+    CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries
+            .iter()
+            .position(|(h, l, _)| *h == key_hash && *l == key_len)
+        {
+            return std::sync::Arc::clone(&entries[pos].2);
+        }
+        let parsed = std::sync::Arc::new(crate::state::parse_unified_diff(diff_text));
+        if entries.len() >= MAX_ENTRIES {
+            entries.remove(0);
+        }
+        entries.push((key_hash, key_len, std::sync::Arc::clone(&parsed)));
+        parsed
+    })
+}
+
+/// Caches split preview source lines on the UI thread for O(visible rows) virtualized rendering.
+fn cached_preview_lines(content: &str) -> std::sync::Arc<Vec<SharedString>> {
+    use std::cell::RefCell;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    type LinesCacheEntry = (u64, usize, std::sync::Arc<Vec<SharedString>>);
+    const MAX_ENTRIES: usize = 8;
+
+    thread_local! {
+        static CACHE: RefCell<Vec<LinesCacheEntry>> = const { RefCell::new(Vec::new()) };
+    }
+
+    let mut hasher = DefaultHasher::new();
+    let bytes = content.as_bytes();
+    bytes.len().hash(&mut hasher);
+    if bytes.len() <= 512 {
+        bytes.hash(&mut hasher);
+    } else {
+        bytes[..256].hash(&mut hasher);
+        bytes[bytes.len() - 256..].hash(&mut hasher);
+    }
+    let key_hash = hasher.finish();
+    let key_len = bytes.len();
+
+    CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries
+            .iter()
+            .position(|(h, l, _)| *h == key_hash && *l == key_len)
+        {
+            return std::sync::Arc::clone(&entries[pos].2);
+        }
+        let clamped = clamp_preview_text(content, PREVIEW_MAX_CHARS);
+        let lines: Vec<SharedString> = clamped
+            .lines()
+            .take(10_000)
+            .map(|l| SharedString::from(l.to_owned()))
+            .collect();
+        let arc = std::sync::Arc::new(lines);
+        if entries.len() >= MAX_ENTRIES {
+            entries.remove(0);
+        }
+        entries.push((key_hash, key_len, std::sync::Arc::clone(&arc)));
+        arc
+    })
+}
+
 /// First `max_chars` characters, so a large preview never builds a giant text run.
 fn clamp_preview_text(content: &str, max_chars: usize) -> String {
-    if content.chars().count() <= max_chars {
+    if content.len() <= max_chars || content.chars().count() <= max_chars {
         return content.to_string();
     }
     let mut clamped: String = content.chars().take(max_chars).collect();
@@ -2373,14 +2911,63 @@ fn render_preview_pane(
                     ),
                 ),
         )
-        .child(
+        .child({
+            let open_cb = actions.open_editor.clone();
+            let reveal_cb = actions.reveal_in_explorer.clone();
+            let p_open = path.clone();
+            let p_reveal = path.clone();
+            let p_copy = path.clone();
             div()
                 .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(2.0))
                 .children(md_toggle)
+                .child(
+                    Button::new("drawer-preview-copy-path")
+                        .icon(Icons::copy(12.0, tokens.text_secondary))
+                        .xsmall()
+                        .ghost()
+                        .tooltip(match locale {
+                            Locale::ZhCn => "复制路径",
+                            Locale::ZhTw => "複製路徑",
+                            _ => "Copy path",
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(
+                                p_copy.clone(),
+                            ));
+                        }),
+                )
+                .child(
+                    Button::new("drawer-preview-reveal")
+                        .icon(Icons::folder_open(12.0, tokens.text_secondary))
+                        .xsmall()
+                        .ghost()
+                        .tooltip(match locale {
+                            Locale::ZhCn => "在文件夹中显示",
+                            Locale::ZhTw => "在資料夾中顯示",
+                            _ => "Reveal in folder",
+                        })
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &reveal_cb {
+                                cb(p_reveal.clone(), window, cx);
+                            }
+                        }),
+                )
+                .child(
+                    Button::new("drawer-preview-open-editor")
+                        .icon(Icons::external_link(12.0, tokens.text_secondary))
+                        .xsmall()
+                        .ghost()
+                        .tooltip(i18n::t(locale, TextKey::OpenInEditor))
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &open_cb {
+                                cb(p_open.clone(), highlight_line.map(|l| l as u32), window, cx);
+                            }
+                        }),
+                )
                 .children(show_single_close.then(|| {
                     Button::new("drawer-preview-close")
                         .icon(Icons::close(13.0, tokens.text_secondary))
@@ -2388,8 +2975,8 @@ fn render_preview_pane(
                         .ghost()
                         .tooltip(i18n::t(locale, TextKey::PreviewClose))
                         .on_click(move |_, window, cx| call(&close, window, cx))
-                })),
-        );
+                }))
+        });
 
     let body: AnyElement = match preview {
         None => div()
@@ -2428,8 +3015,8 @@ fn render_preview_pane(
                         .text_color(tokens.text_muted),
                 );
             }
-            let clamped = clamp_preview_text(content, PREVIEW_MAX_CHARS);
             if is_markdown && markdown_rendered && highlight_line.is_none() {
+                let clamped = clamp_preview_text(content, PREVIEW_MAX_CHARS);
                 let md_body = div()
                     .id("drawer-preview-md-body")
                     .flex_1()
@@ -2449,57 +3036,54 @@ fn render_preview_pane(
                     );
                 column.child(md_body).into_any_element()
             } else {
-                let mut code_lines = div()
-                    .id("drawer-preview-body")
-                    .flex()
-                    .flex_col()
+                let lines = cached_preview_lines(content);
+                let count = lines.len();
+                let active_bg = tokens.active;
+                let accent = tokens.accent;
+                let text_muted = tokens.text_muted;
+                let text_primary = tokens.text_primary;
+                let code_lines =
+                    gpui_kit::uniform_list("drawer-preview-body", count, move |range, _, _| {
+                        range
+                            .map(|idx| {
+                                let line_no = idx + 1;
+                                let is_hi = highlight_line == Some(line_no);
+                                let mut row = div()
+                                    .id(("drawer-preview-source-row", idx))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .h(px(19.0))
+                                    .min_w_full()
+                                    .px(px(4.0));
+                                if is_hi {
+                                    row = row.bg(active_bg);
+                                }
+                                row.child(
+                                    Label::new(SharedString::from(format!("{line_no:>4}")))
+                                        .id(("source-line-number", idx))
+                                        .text_size(px(TEXT_MICRO_PX))
+                                        .text_color(if is_hi { accent } else { text_muted }),
+                                )
+                                .child(
+                                    Label::new(lines[idx].clone())
+                                        .id(("source-line-content", idx))
+                                        .whitespace_nowrap()
+                                        .text_size(px(TEXT_MONO_PX))
+                                        .text_color(text_primary),
+                                )
+                            })
+                            .collect()
+                    })
                     .flex_1()
                     .min_h(px(0.0))
-                    .w_full()
-                    .overflow_x_scroll()
-                    .overflow_y_scroll();
-                for (idx, line) in clamped.lines().take(600).enumerate() {
-                    let line_no = idx + 1;
-                    let is_hi = highlight_line == Some(line_no);
-                    // A Label's default id is its callsite. Each source row needs
-                    // a distinct scope, including empty lines and duplicate text.
-                    let mut row = div()
-                        .id(("drawer-preview-source-row", idx))
-                        .flex()
-                        .flex_row()
-                        .gap(px(6.0))
-                        .flex_none()
-                        .min_w_full()
-                        .px(px(4.0))
-                        .py(px(0.5));
-                    if is_hi {
-                        row = row.bg(tokens.active);
-                    }
-                    code_lines = code_lines.child(
-                        row.child(
-                            Label::new(SharedString::from(format!("{line_no:>4}")))
-                                .id("source-line-number")
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(if is_hi {
-                                    tokens.accent
-                                } else {
-                                    tokens.text_muted
-                                }),
-                        )
-                        .child(
-                            Label::new(SharedString::from(line.to_string()))
-                                .id("source-line-content")
-                                .whitespace_nowrap()
-                                .text_size(px(TEXT_MONO_PX))
-                                .text_color(tokens.text_primary),
-                        ),
-                    );
-                }
+                    .w_full();
                 column.child(code_lines).into_any_element()
             }
         }
         Some(PreviewState::Ready(WorkspacePreview::Image { mime, bytes, .. })) => {
-            let decoded = crate::views::gpui_image_from_mime_bytes(mime, bytes.clone());
+            let decoded = crate::views::gpui_image_from_mime_bytes_cached(mime, bytes);
             div()
                 .id("drawer-preview-image-scroll")
                 .flex()
@@ -2567,6 +3151,11 @@ fn render_preview_pane(
         .gap(px(8.0))
         .child(header)
         .child(body)
+        .with_animation(
+            SharedString::from(format!("preview-pane-in-{path}")),
+            crate::motion::pop_in(),
+            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+        )
 }
 
 fn render_subagents_tab(
@@ -2854,8 +3443,6 @@ fn render_worktree_tab(
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .max_h(px(220.0))
-                .overflow_y_scroll()
                 .p(px(8.0))
                 .rounded(px(CARD_RADIUS))
                 .bg(tokens.surface)

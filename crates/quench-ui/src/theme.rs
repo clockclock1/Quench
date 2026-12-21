@@ -510,34 +510,70 @@ impl ThemeTokens {
 
     /// Soft elevated drop shadow for the floating composer capsule (PI-Desktop `--ds-shadow-composer`).
     pub fn shadow_composer(&self, focused: bool) -> Vec<BoxShadow> {
+        self.shadow_composer_focus(if focused { 1.0 } else { 0.0 })
+    }
+
+    /// Continuous VSync-interpolated focus glow and elevation shadow for the composer capsule.
+    pub fn shadow_composer_focus(&self, focus: f32) -> Vec<BoxShadow> {
+        let f = focus.clamp(0.0, 1.0);
         let dark = self.mode.is_dark();
         let black: Hsla = rgb(0x000000).into();
-        if focused {
-            vec![
-                BoxShadow {
-                    color: black.opacity(if dark { 0.42 } else { 0.10 }),
-                    offset: point(px(0.0), px(6.0)),
-                    blur_radius: px(22.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: black.opacity(if dark { 0.24 } else { 0.05 }),
-                    offset: point(px(0.0), px(2.0)),
-                    blur_radius: px(6.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-            ]
-        } else {
-            vec![BoxShadow {
-                color: black.opacity(if dark { 0.30 } else { 0.06 }),
-                offset: point(px(0.0), px(3.0)),
+        let mut shadows = vec![
+            BoxShadow {
+                color: black.opacity(if dark {
+                    0.30 + 0.14 * f
+                } else {
+                    0.06 + 0.05 * f
+                }),
+                offset: point(px(0.0), px(3.0 + 3.0 * f)),
+                blur_radius: px(14.0 + 10.0 * f),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: black.opacity(if dark {
+                    0.16 + 0.10 * f
+                } else {
+                    0.03 + 0.03 * f
+                }),
+                offset: point(px(0.0), px(1.0 + f)),
+                blur_radius: px(4.0 + 2.0 * f),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ];
+        if f > 0.01 {
+            shadows.push(BoxShadow {
+                color: self.accent.opacity((if dark { 0.16 } else { 0.13 }) * f),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(2.5 * f),
+                inset: false,
+            });
+        }
+        shadows
+    }
+
+    /// Subtle elevation shadow for inline cards, starter chips, and floating toasts.
+    pub fn shadow_card(&self) -> Vec<BoxShadow> {
+        let dark = self.mode.is_dark();
+        let black: Hsla = rgb(0x000000).into();
+        vec![
+            BoxShadow {
+                color: black.opacity(if dark { 0.34 } else { 0.08 }),
+                offset: point(px(0.0), px(4.0)),
                 blur_radius: px(14.0),
                 spread_radius: px(0.0),
                 inset: false,
-            }]
-        }
+            },
+            BoxShadow {
+                color: black.opacity(if dark { 0.18 } else { 0.04 }),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
     }
 
     /// Floating popover / dropdown menu shadow (PI-Desktop `--ds-shadow-dialog`).
@@ -717,15 +753,18 @@ pub fn text_view_style(tokens: &ThemeTokens, gpui_theme: &Theme) -> TextViewStyl
 
     let table_cell = StyleRefinement::default().px(px(12.0)).py(px(8.0));
 
-    let heading_font_size: Option<
-        Arc<dyn Fn(u8, gpui_kit::Pixels) -> gpui_kit::Pixels + Send + Sync + 'static>,
-    > = Some(Arc::new(|level, base| {
-        let scale = HEADING_SCALE
-            .get((level as usize).saturating_sub(1))
-            .copied()
-            .unwrap_or(1.0);
-        base * scale
-    }));
+    type HeadingSizeFn =
+        Arc<dyn Fn(u8, gpui_kit::Pixels) -> gpui_kit::Pixels + Send + Sync + 'static>;
+    static HEADING_FONT_SIZE: std::sync::OnceLock<HeadingSizeFn> = std::sync::OnceLock::new();
+    let heading_font_size = Some(Arc::clone(HEADING_FONT_SIZE.get_or_init(|| {
+        Arc::new(|level, base| {
+            let scale = HEADING_SCALE
+                .get((level as usize).saturating_sub(1))
+                .copied()
+                .unwrap_or(1.0);
+            base * scale
+        })
+    })));
 
     TextViewStyle {
         paragraph_gap: rems(0.75),

@@ -81,7 +81,8 @@ pub fn render(
         .id("context-popover-backdrop")
         .absolute()
         .inset_0()
-        .on_click(move |_, window, cx| {
+        .occlude()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             if let Some(cb) = &close_bg {
                 cb(window, cx);
             }
@@ -98,6 +99,7 @@ pub fn render(
                 .bg(tokens.surface)
                 .border_1()
                 .border_color(tokens.border)
+                .shadow(tokens.shadow_popover())
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
@@ -162,7 +164,13 @@ pub fn render(
                                 .rounded_full()
                                 .overflow_hidden()
                                 .bg(tokens.surface_deep)
-                                .child(div().h_full().w(px(bar_width)).bg(fill_color)),
+                                .child(
+                                    div().h_full().rounded_full().bg(fill_color).with_animation(
+                                        "ctx-bar-grow",
+                                        crate::motion::surface_in(),
+                                        move |el, p| el.w(px(bar_width * p)),
+                                    ),
+                                ),
                         ),
                 )
                 .child(
@@ -223,11 +231,10 @@ pub fn render(
                             }
                         }),
                 )
-                .with_animation(
-                    "ctx-popover-in",
-                    crate::motion::enter(crate::motion::FAST_MS),
-                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
-                ),
+                .with_animation("ctx-popover-in", crate::motion::pop_in(), |el, p| {
+                    el.opacity(crate::motion::settle_opacity(p))
+                        .mt(px(crate::motion::slide_down(p, 6.0)))
+                }),
         )
 }
 

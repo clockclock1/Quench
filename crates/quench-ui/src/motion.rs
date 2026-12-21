@@ -72,6 +72,11 @@ pub fn surface_in() -> Animation {
     enter(NORMAL_MS)
 }
 
+/// A crisp 150ms `ease_out` entrance for popovers, menus, and inline panels.
+pub fn pop_in() -> Animation {
+    enter(FAST_MS)
+}
+
 /// Opacity multiplier for a fade-in that has progressed `progress` of the way.
 pub fn fade(progress: f32) -> f32 {
     progress.clamp(0.0, 1.0)
@@ -88,6 +93,16 @@ pub fn slide_up(progress: f32, distance: f32) -> f32 {
     (1.0 - progress.clamp(0.0, 1.0)) * distance
 }
 
+/// Vertical offset in pixels for a top-anchored surface that glides gently down into place.
+pub fn slide_down(progress: f32, distance: f32) -> f32 {
+    -(1.0 - progress.clamp(0.0, 1.0)) * distance
+}
+
+/// Crisp 150ms stateful value transition policy (chevrons, focus rings, active indicators).
+pub fn focus_transition() -> gpui_kit::base::motion::Transition {
+    gpui_kit::base::motion::Transition::new(Duration::from_millis(FAST_MS))
+}
+
 /// Scale for a surface that grows from [`SURFACE_ENTER_SCALE`] into place.
 pub fn surface_scale(progress: f32) -> f32 {
     let p = progress.clamp(0.0, 1.0);
@@ -101,6 +116,8 @@ pub fn lerp(from: f32, to: f32, progress: f32) -> f32 {
 }
 
 /// Repeating low-contrast pulse, fully opaque with reduced motion.
+///
+/// Runs uncapped on the display's native VSync clock (60–240Hz+).
 pub(crate) fn pulse() -> Animation {
     Animation::new(Duration::from_millis(1100))
         .repeat_synced()
@@ -108,6 +125,8 @@ pub(crate) fn pulse() -> Animation {
 }
 
 /// Only the standalone first-token row runs this repeating animation.
+///
+/// Runs uncapped on the display's native VSync clock (60–240Hz+).
 pub(crate) fn generation_wait_cycle() -> Animation {
     Animation::new(Duration::from_millis(1100)).repeat_synced()
 }
@@ -286,9 +305,9 @@ impl Dock {
                 self.width = self.target;
                 self.start = None;
             } else {
-                // The same progress for either edge keeps the combined dock
-                // allocation inside the budget when one opens as the other closes.
-                let progress = t * t * (3. - 2. * t);
+                // Quintic smootherstep stays symmetric at t = 0.5 (preserving paired dock
+                // budget invariants) while delivering zero-jerk starts and landings at high Hz.
+                let progress = t * t * t * (t * (t * 6. - 15.) + 10.);
                 self.width = lerp(self.from, self.target, progress);
             }
         }

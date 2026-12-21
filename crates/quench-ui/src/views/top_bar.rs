@@ -8,14 +8,15 @@
 //! - Right action cluster (before native Min/Max/Close): plans, grouped New Task/Search, and
 //!   the right drawer toggle.
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, Window, div, px,
+    App, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use quench_core::AgentState;
 
@@ -23,11 +24,50 @@ use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::state::{AppState, WorkDrawerTab};
 use crate::theme::{
-    ITEM_RADIUS, PILL_RADIUS, TEXT_SMALL_PX, TEXT_UI_PX, TOP_BAR_HEIGHT, ThemeTokens,
+    ITEM_RADIUS, PILL_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, TOP_BAR_HEIGHT, ThemeTokens,
 };
 
 const COLLAPSED_NAV_WIDTH: f32 = 34.;
-const BRANCH_PILL_WIDTH: f32 = 140.;
+const BRANCH_PILL_WIDTH: f32 = 196.;
+
+fn top_label(locale: Locale, en: &'static str, zh: &'static str, tw: &'static str) -> &'static str {
+    match locale {
+        Locale::ZhCn => zh,
+        Locale::ZhTw => tw,
+        _ => en,
+    }
+}
+
+/// Callback used by top-bar quick-launch buttons.
+pub type QuickOpenHandler = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Isolates interactive titlebar children from the parent `WindowControlArea::Drag` hitbox.
+///
+/// `gpui-component::TitleBar` assigns `WindowControlArea::Drag` to its bar so Windows returns
+/// `HTCAPTION` from `WM_NCHITTEST`. Marking this wrapper `.occlude()` (`HitboxBehavior::BlockMouse`)
+/// stops GPUI's hit-test right behind the child button so `on_hit_test_window_control` returns
+/// `None` (`HTCLIENT`) over every titlebar button, while keeping empty bar space draggable.
+/// Stopping left-button propagation after the child handles the press/release prevents
+/// `TitleBar`'s own drag state from arming on any platform.
+fn titlebar_interactive(child: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex_none()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(child)
+}
+
+/// Optional quick-launch callbacks for the active workspace (Explorer, Editor, Terminal).
+#[derive(Clone, Default)]
+pub struct WorkspaceQuickActions {
+    /// Open the active workspace/worktree folder in the OS file manager.
+    pub open_folder: Option<QuickOpenHandler>,
+    /// Open the active workspace/worktree in the external editor.
+    pub open_editor: Option<QuickOpenHandler>,
+    /// Open an interactive OS terminal in the active workspace/worktree.
+    pub open_terminal: Option<QuickOpenHandler>,
+}
 
 fn sidebar_control_lane_width(sidebar_width: f32) -> f32 {
     sidebar_width.max(COLLAPSED_NAV_WIDTH)
@@ -170,6 +210,7 @@ pub fn render(
     viewport_width: f32,
     session_title: &str,
     has_messages: bool,
+    agent_state: AgentState,
     sidebar_collapsed: bool,
     sidebar_width: f32,
     drawer_open: bool,
@@ -185,6 +226,7 @@ pub fn render(
     on_toggle_drawer: impl Fn(&mut Window, &mut App) + 'static,
     on_close_drawer_tab: impl Fn(&mut Window, &mut App) + 'static,
     on_open_plans: impl Fn(&mut Window, &mut App) + 'static,
+    quick_open: WorkspaceQuickActions,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let left_reserved = sidebar_control_lane_width(sidebar_width);
@@ -200,8 +242,21 @@ pub fn render(
     let extra_chrome = (action_gap - 4.) * 2.
         + (caption_gap - 8.)
         + drawer_title_lane.map_or(0., |(width, _)| width + action_gap);
-    let title_budget =
-        (viewport_width - left_reserved - branch_reserved - 304.0 - extra_chrome).clamp(0.0, 460.0);
+    let show_quick_open = viewport_width >= 880.
+        && (quick_open.open_folder.is_some()
+            || quick_open.open_editor.is_some()
+            || quick_open.open_terminal.is_some());
+    let quick_open_reserved = if show_quick_open { 96.0 } else { 0.0 };
+    let show_status_pill = agent_state != AgentState::Idle && viewport_width >= 760.;
+    let status_reserved = if show_status_pill { 108.0 } else { 0.0 };
+    let title_budget = (viewport_width
+        - left_reserved
+        - branch_reserved
+        - status_reserved
+        - quick_open_reserved
+        - 304.0
+        - extra_chrome)
+        .clamp(0.0, 460.0);
     let visible_title = (title_budget >= 48.0).then(|| {
         display_session_title(session_title, has_messages)
             .unwrap_or(new_task)
@@ -213,10 +268,23 @@ pub fn render(
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
-        .child(Icons::brand(14.0, tokens.accent))
+        .gap(px(7.0))
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(22.0))
+                .rounded(px(6.0))
+                .bg(tokens.accent_tint)
+                .border_1()
+                .border_color(tokens.accent.opacity(0.24))
+                .child(Icons::brand(13.0, tokens.accent)),
+        )
         .child(
             Label::new("Quench")
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_size(tokens.ui_text(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
         );
@@ -238,8 +306,11 @@ pub fn render(
         } else {
             tokens.workbench_rail()
         })
+        .when(!sidebar_collapsed, |left| {
+            left.border_r_1().border_color(tokens.border_subtle)
+        })
         .children(show_brand.then_some(brand))
-        .child(
+        .child(titlebar_interactive(
             Button::new("toggle-sidebar")
                 .icon(Icons::sidebar(15.0, tokens.text_secondary))
                 .small()
@@ -250,7 +321,7 @@ pub fn render(
                 .accessibility_label(t(locale, TextKey::ToggleSidebarTip))
                 .tab_stop(true)
                 .on_click(move |_, window, cx| on_toggle_sidebar(window, cx)),
-        );
+        ));
 
     let center_cluster = div()
         .flex()
@@ -272,44 +343,94 @@ pub fn render(
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_size(tokens.ui_text(TEXT_UI_PX))
                         .text_color(tokens.text_primary),
                 )
         }))
-        .children(worktree_branch.map(|branch| {
-            let label = worktree_pill_label(branch, worktree_diff_counts);
-            let hover_bg = tokens.tile_hover;
-            let tooltip_label = label.clone();
+        .children(show_status_pill.then(|| {
+            let color = state_color(agent_state, tokens);
+            let label = state_label(locale, agent_state);
+            let dot = div().flex_none().size(px(6.0)).rounded_full().bg(color);
+            let indicator = if matches!(
+                agent_state,
+                AgentState::Thinking | AgentState::ExecutingTool | AgentState::Cancelling
+            ) {
+                dot.with_animation("topbar-status-pulse", crate::motion::pulse(), |el, p| {
+                    el.opacity(p)
+                })
+                .into_any_element()
+            } else {
+                dot.into_any_element()
+            };
             div()
-                .id("open-worktree-panel")
+                .id("topbar-agent-status")
                 .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .max_w(px(BRANCH_PILL_WIDTH))
-                .overflow_hidden()
-                .h(px(24.0))
-                .px(px(10.0))
+                .gap(px(5.0))
+                .h(px(22.0))
+                .px(px(8.0))
                 .rounded(px(PILL_RADIUS))
-                .bg(tokens.tile)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(tooltip_label.clone())
-                        .build(window, cx)
-                })
-                .on_click(move |_, window, cx| on_open_worktree(window, cx))
-                .child(Icons::branch(12.0, tokens.text_secondary))
+                .bg(color.opacity(0.14))
+                .border_1()
+                .border_color(color.opacity(0.30))
+                .child(indicator)
                 .child(
-                    Label::new(SharedString::from(label))
-                        .min_w(px(0.))
-                        .overflow_hidden()
+                    Label::new(label)
                         .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                        .text_color(tokens.text_primary),
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color),
                 )
+                .with_animation("topbar-status-in", crate::motion::pop_in(), |el, p| {
+                    el.opacity(crate::motion::settle_opacity(p))
+                })
+        }))
+        .children(worktree_branch.map(|branch| {
+            let label = worktree_pill_label(branch, worktree_diff_counts);
+            let hover_bg = tokens.tile_hover;
+            let hover_border = tokens.border;
+            let tooltip_label = label.clone();
+            let accessibility = label.clone();
+            titlebar_interactive(
+                div()
+                    .id("open-worktree-panel")
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .max_w(px(BRANCH_PILL_WIDTH))
+                    .overflow_hidden()
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .rounded(px(PILL_RADIUS))
+                    .bg(tokens.tile)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                    .active(|s| s.opacity(0.8))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tooltip_label.clone())
+                            .build(window, cx)
+                    })
+                    .on_click(move |_, window, cx| on_open_worktree(window, cx))
+                    .child(Icons::branch(12.0, tokens.text_secondary))
+                    .child(
+                        Label::new(SharedString::from(accessibility))
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tokens.text_primary),
+                    ),
+            )
         }));
 
     let drawer_icon_color = if drawer_open {
@@ -325,7 +446,65 @@ pub fn render(
         .items_center()
         .gap(px(action_gap))
         .pr(px(caption_gap))
-        .child(
+        .children(show_quick_open.then(|| {
+            let open_folder = quick_open.open_folder.clone();
+            let open_editor = quick_open.open_editor.clone();
+            let open_terminal = quick_open.open_terminal.clone();
+            let folder_tip = top_label(locale, "Open folder", "打开文件夹", "開啟資料夾");
+            let editor_tip =
+                top_label(locale, "Open in editor", "在编辑器中打开", "在編輯器中開啟");
+            let term_tip = top_label(locale, "Open in terminal", "在终端中打开", "在終端機中開啟");
+            titlebar_interactive(
+                div()
+                    .flex()
+                    .items_center()
+                    .rounded(px(10.))
+                    .bg(tokens.tile)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .p(px(2.))
+                    .children(open_folder.map(|cb| {
+                        Button::new("topbar-open-folder")
+                            .icon(Icons::folder_open(13., tokens.text_secondary))
+                            .small()
+                            .ghost()
+                            .w(px(26.))
+                            .h(px(26.))
+                            .rounded(px(ITEM_RADIUS))
+                            .tooltip(folder_tip)
+                            .accessibility_label(folder_tip)
+                            .tab_stop(true)
+                            .on_click(move |_, window, cx| cb(window, cx))
+                    }))
+                    .children(open_editor.map(|cb| {
+                        Button::new("topbar-open-editor")
+                            .icon(Icons::external_link(13., tokens.text_secondary))
+                            .small()
+                            .ghost()
+                            .w(px(26.))
+                            .h(px(26.))
+                            .rounded(px(ITEM_RADIUS))
+                            .tooltip(editor_tip)
+                            .accessibility_label(editor_tip)
+                            .tab_stop(true)
+                            .on_click(move |_, window, cx| cb(window, cx))
+                    }))
+                    .children(open_terminal.map(|cb| {
+                        Button::new("topbar-open-terminal")
+                            .icon(Icons::terminal(13., tokens.text_secondary))
+                            .small()
+                            .ghost()
+                            .w(px(26.))
+                            .h(px(26.))
+                            .rounded(px(ITEM_RADIUS))
+                            .tooltip(term_tip)
+                            .accessibility_label(term_tip)
+                            .tab_stop(true)
+                            .on_click(move |_, window, cx| cb(window, cx))
+                    })),
+            )
+        }))
+        .child(titlebar_interactive(
             Button::new("open-plans")
                 .icon(Icons::files(14.0, tokens.text_secondary))
                 .small()
@@ -333,22 +512,25 @@ pub fn render(
                 .rounded(px(ITEM_RADIUS))
                 .tooltip(t(locale, TextKey::PlansTitle))
                 .accessibility_label(t(locale, TextKey::PlansTitle))
+                .tab_stop(true)
                 .on_click(move |_, window, cx| on_open_plans(window, cx)),
-        )
-        .child(
+        ))
+        .child(titlebar_interactive(
             div()
                 .flex()
                 .items_center()
                 .rounded(px(10.))
                 .bg(tokens.tile)
+                .border_1()
+                .border_color(tokens.border_subtle)
                 .p(px(2.))
                 .child(
                     Button::new("topbar-new-task")
                         .icon(Icons::new_task(14., tokens.text_secondary))
                         .small()
                         .ghost()
-                        .w(px(28.))
-                        .h(px(28.))
+                        .w(px(26.))
+                        .h(px(26.))
                         .rounded(px(ITEM_RADIUS))
                         .tooltip(new_task)
                         .accessibility_label(new_task)
@@ -356,19 +538,27 @@ pub fn render(
                         .on_click(move |_, window, cx| on_new_task(window, cx)),
                 )
                 .child(
+                    div()
+                        .flex_none()
+                        .w(px(1.0))
+                        .h(px(14.0))
+                        .mx(px(1.0))
+                        .bg(tokens.border_subtle),
+                )
+                .child(
                     Button::new("open-search")
                         .icon(Icons::search(14.0, tokens.text_secondary))
                         .small()
                         .ghost()
-                        .w(px(28.))
-                        .h(px(28.))
+                        .w(px(26.))
+                        .h(px(26.))
                         .rounded(px(ITEM_RADIUS))
                         .tooltip(t(locale, TextKey::SearchCommandsTip))
                         .accessibility_label(t(locale, TextKey::SearchCommandsTip))
                         .tab_stop(true)
                         .on_click(move |_, window, cx| on_open_search(window, cx)),
                 ),
-        )
+        ))
         .children(drawer_title_lane.map(|(width, tab)| {
             div()
                 .id("workspace-titlebar-tab-lane")
@@ -380,22 +570,28 @@ pub fn render(
                 .overflow_hidden()
                 .px(px(8.))
                 .children((tab != WorkDrawerTab::Home && width >= 40.).then(|| {
-                    super::worktree_drawer::active_tab_chip(
+                    titlebar_interactive(super::worktree_drawer::active_tab_chip(
                         locale,
                         tab,
                         drawer_tab_close_focus,
                         tokens,
                         on_close_drawer_tab,
-                    )
+                    ))
                 }))
         }))
-        .child(
+        .child(titlebar_interactive(
             div()
                 .rounded(px(ITEM_RADIUS))
+                .border_1()
+                .border_color(if drawer_open {
+                    tokens.border
+                } else {
+                    tokens.canvas.opacity(0.0)
+                })
                 .bg(if drawer_open {
                     tokens.tile_hover
                 } else {
-                    tokens.canvas
+                    tokens.canvas.opacity(0.0)
                 })
                 .child(
                     Button::new("toggle-work-drawer")
@@ -405,9 +601,10 @@ pub fn render(
                         .rounded(px(ITEM_RADIUS))
                         .tooltip(t(locale, TextKey::ToggleDrawerTip))
                         .accessibility_label(t(locale, TextKey::ToggleDrawerTip))
+                        .tab_stop(true)
                         .on_click(move |_, window, cx| on_toggle_drawer(window, cx)),
                 ),
-        );
+        ));
 
     TitleBar::new()
         .on_close_window(move |_, window, cx| on_close(window, cx))

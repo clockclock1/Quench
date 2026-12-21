@@ -377,15 +377,17 @@ pub(crate) fn render(
         } else {
             tokens.text_muted
         };
-        let icon = match row.target {
-            Target::Command(crate::state::CommandAction::NewChat) => Icons::plus(13., fg),
-            Target::Command(_) => Icons::settings_2(13., fg),
-            Target::Setting(..) => Icons::settings(13., fg),
-            Target::File(_) => Icons::file(13., fg),
-            Target::Session(_) => Icons::folder(13., fg),
-            Target::TranscriptHit(..) => Icons::search(13., fg),
-        };
         let selected = active == Some(index);
+        let is_command = matches!(row.target, Target::Command(_));
+        let icon_color = if selected { tokens.accent } else { fg };
+        let icon = match row.target {
+            Target::Command(crate::state::CommandAction::NewChat) => Icons::plus(13., icon_color),
+            Target::Command(_) => Icons::settings_2(13., icon_color),
+            Target::Setting(..) => Icons::settings(13., icon_color),
+            Target::File(_) => Icons::file(13., icon_color),
+            Target::Session(_) => Icons::folder(13., icon_color),
+            Target::TranscriptHit(..) => Icons::search(13., icon_color),
+        };
         let label = if row.detail.is_empty() {
             row.title.clone()
         } else {
@@ -397,6 +399,7 @@ pub(crate) fn render(
         let highlight = actions.highlight.clone();
         let tile = Button::new(("search-result", index))
             .ghost()
+            .relative()
             .w_full()
             .h(px(36.))
             .rounded(px(ITEM_RADIUS))
@@ -404,7 +407,18 @@ pub(crate) fn render(
             .tab_stop(false)
             .disabled(!row.enabled)
             .accessibility_label(SharedString::from(label))
-            .when(selected, |el| el.bg(tokens.active))
+            .when(selected, |el| {
+                el.bg(tokens.active).child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(8.0))
+                        .w(px(3.0))
+                        .h(px(20.0))
+                        .rounded_r(px(2.0))
+                        .bg(tokens.accent),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -422,7 +436,11 @@ pub(crate) fn render(
                             .items_center()
                             .justify_center()
                             .rounded(px(6.))
-                            .bg(tokens.tile)
+                            .bg(if selected {
+                                tokens.accent_tint
+                            } else {
+                                tokens.tile
+                            })
                             .child(icon),
                     )
                     .child(
@@ -435,7 +453,7 @@ pub(crate) fn render(
                             .child(row.title),
                     )
                     .children((!row.detail.is_empty()).then(|| {
-                        div()
+                        let detail_el = div()
                             .max_w(px(174.))
                             .min_w(px(0.))
                             .overflow_hidden()
@@ -443,7 +461,21 @@ pub(crate) fn render(
                             .whitespace_nowrap()
                             .text_size(tokens.ui_text(TEXT_MICRO_PX))
                             .text_color(tokens.text_secondary)
-                            .child(row.detail)
+                            .child(row.detail);
+                        if is_command {
+                            div()
+                                .flex_none()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(tokens.surface_deep)
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .child(detail_el)
+                                .into_any_element()
+                        } else {
+                            detail_el.into_any_element()
+                        }
                     })),
             )
             .on_click(move |_, window, cx| {
@@ -466,13 +498,14 @@ pub(crate) fn render(
         .id("search-modal-overlay")
         .absolute()
         .inset_0()
+        .occlude()
         .flex()
         .items_start()
         .justify_center()
         .pt(px(top))
         .px(px(16.))
         .bg(tokens.scrim)
-        .on_click(move |_, window, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             if let Some(cb) = &close_scrim {
                 cb(window, cx);
             }
@@ -487,7 +520,7 @@ pub(crate) fn render(
                 .p(px(8.))
                 .rounded(px(MODAL_RADIUS))
                 .bg(tokens.surface)
-                .shadow(tokens.shadow_popover())
+                .shadow(tokens.shadow_dialog())
                 .border_1()
                 .border_color(tokens.border)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -547,7 +580,11 @@ pub(crate) fn render(
                         .child("↵  Enter"),
                 )
                 .with_animation("palette-in", crate::motion::surface_in(), |el, p| {
-                    el.opacity(crate::motion::settle_opacity(p))
+                    el.opacity(crate::motion::fade(p))
+                        .mt(px(crate::motion::slide_up(
+                            p,
+                            crate::motion::SURFACE_ENTER_OFFSET,
+                        )))
                 }),
         )
 }

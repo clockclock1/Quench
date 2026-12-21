@@ -13,14 +13,17 @@
 //! * **Counts come from the list, not from separate state**, so the header can never
 //!   disagree with the rows underneath it.
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::component::label::Label;
 use gpui_kit::{
-    IntoElement, ParentElement, SharedString, Styled, div, prelude::FluentBuilder as _, px,
+    FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::FluentBuilder as _,
+    px, relative,
 };
 use quench_core::{TodoItem, TodoStatus};
 
 use crate::i18n::{self, Locale, TextKey};
-use crate::theme::{ITEM_RADIUS, TEXT_SMALL_PX, ThemeTokens};
+use crate::icons::Icons;
+use crate::theme::{CARD_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, ThemeTokens};
 
 /// How many todo rows the strip shows before it collapses into "+N more".
 pub const MAX_VISIBLE_TODOS: usize = 4;
@@ -95,15 +98,43 @@ pub fn render(
     }
     let (rows, hidden) = visible_rows(todos, MAX_VISIBLE_TODOS);
     let summary = summary_label(locale, todos);
+    let done = todos
+        .iter()
+        .filter(|item| item.status == TodoStatus::Completed)
+        .count();
+    let ratio = (done as f32 / todos.len().max(1) as f32).clamp(0.0, 1.0);
 
-    let mut list = div().flex().flex_col().gap(px(2.0)).w_full();
-    for row in &rows {
+    let mut list = div().flex().flex_col().gap(px(4.0)).w_full();
+    for (idx, row) in rows.iter().enumerate() {
         let color = if row.in_progress {
-            tokens.accent
-        } else if row.completed {
-            tokens.text_secondary
-        } else {
             tokens.text_primary
+        } else if row.completed {
+            tokens.text_muted
+        } else {
+            tokens.text_secondary
+        };
+        let glyph = if row.completed {
+            Icons::check(12.0, tokens.status_ok).into_any_element()
+        } else if row.in_progress {
+            div()
+                .flex_none()
+                .size(px(7.0))
+                .rounded_full()
+                .bg(tokens.accent)
+                .with_animation(
+                    SharedString::from(format!("todo-pulse-{idx}")),
+                    crate::motion::pulse(),
+                    |el, p| el.opacity(p),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_none()
+                .size(px(7.0))
+                .rounded_full()
+                .border_1()
+                .border_color(tokens.text_muted)
+                .into_any_element()
         };
         let text = row.text.clone();
         list = list.child(
@@ -111,17 +142,25 @@ pub fn render(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .w_full()
                 .overflow_hidden()
                 .child(
-                    Label::new(SharedString::from(row.marker.clone()))
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(color),
+                    div()
+                        .flex_none()
+                        .w(px(14.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(glyph),
                 )
                 .child(
                     div().flex_1().min_w(px(0.0)).overflow_hidden().child(
                         Label::new(SharedString::from(text))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .when(row.in_progress, |el| el.font_weight(FontWeight::MEDIUM))
                             .text_size(px(TEXT_SMALL_PX))
                             .text_color(color),
                     ),
@@ -132,16 +171,18 @@ pub fn render(
     Some(
         div()
             .w_full()
+            .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .mx(px(16.0))
             .mb(px(6.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(ITEM_RADIUS))
+            .px(px(12.0))
+            .py(px(9.0))
+            .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
             .border_1()
-            .border_color(tokens.border)
+            .border_color(tokens.border_subtle)
+            .shadow(tokens.shadow_card())
             .child(
                 div()
                     .flex()
@@ -151,22 +192,42 @@ pub fn render(
                     .w_full()
                     .child(
                         Label::new(SharedString::from(i18n::t(locale, TextKey::TodoStripTitle)))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_secondary),
+                            .text_color(tokens.text_primary),
                     )
                     .child(
                         Label::new(SharedString::from(summary))
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_secondary),
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
                     ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(3.0))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(tokens.surface_deep)
+                    .child(div().h_full().w(relative(ratio)).rounded_full().bg(
+                        if done == todos.len() {
+                            tokens.status_ok
+                        } else {
+                            tokens.accent
+                        },
+                    )),
             )
             .child(list)
             .when(hidden > 0, |this| {
                 this.child(
                     Label::new(SharedString::from(i18n::fmt_todo_hidden(locale, hidden)))
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_secondary),
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted),
                 )
+            })
+            .with_animation("todo-strip-in", crate::motion::pop_in(), |el, p| {
+                el.opacity(crate::motion::fade(p))
+                    .mt(px(crate::motion::slide_up(p, 5.0)))
             })
             .into_any_element(),
     )

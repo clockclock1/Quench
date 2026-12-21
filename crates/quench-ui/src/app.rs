@@ -93,7 +93,87 @@ pub const WINDOW_HEIGHT: f32 = 780.0;
 pub const WINDOW_TITLE: &str = "Quench";
 
 /// Bound a single foreground update during a burst of bridge events.
-const BRIDGE_EVENTS_PER_SLICE: usize = 8;
+const BRIDGE_EVENTS_PER_SLICE: usize = 64;
+
+/// Coalesces consecutive streaming deltas for the same session so high-throughput
+/// LLM or command output never forces one full UI rebuild per token.
+fn coalesce_bridge_batch(batch: Vec<BridgeEvent>) -> Vec<BridgeEvent> {
+    let mut out: Vec<BridgeEvent> = Vec::with_capacity(batch.len());
+    for event in batch {
+        match (out.last_mut(), event) {
+            (
+                Some(BridgeEvent::Agent {
+                    session_id: prev_sid,
+                    event:
+                        quench_core::AgentEvent::TextDelta {
+                            turn_id: prev_turn,
+                            delta: prev_delta,
+                        },
+                }),
+                BridgeEvent::Agent {
+                    session_id: next_sid,
+                    event:
+                        quench_core::AgentEvent::TextDelta {
+                            turn_id: next_turn,
+                            delta: next_delta,
+                        },
+                },
+            ) if *prev_sid == next_sid && *prev_turn == next_turn => {
+                prev_delta.push_str(&next_delta);
+            }
+            (
+                Some(BridgeEvent::Agent {
+                    session_id: prev_sid,
+                    event:
+                        quench_core::AgentEvent::ReasoningDelta {
+                            turn_id: prev_turn,
+                            delta: prev_delta,
+                        },
+                }),
+                BridgeEvent::Agent {
+                    session_id: next_sid,
+                    event:
+                        quench_core::AgentEvent::ReasoningDelta {
+                            turn_id: next_turn,
+                            delta: next_delta,
+                        },
+                },
+            ) if *prev_sid == next_sid && *prev_turn == next_turn => {
+                prev_delta.push_str(&next_delta);
+            }
+            (
+                Some(BridgeEvent::Agent {
+                    session_id: prev_sid,
+                    event:
+                        quench_core::AgentEvent::CommandOutput {
+                            turn_id: prev_turn,
+                            call_id: prev_call,
+                            stream: prev_stream,
+                            chunk: prev_chunk,
+                        },
+                }),
+                BridgeEvent::Agent {
+                    session_id: next_sid,
+                    event:
+                        quench_core::AgentEvent::CommandOutput {
+                            turn_id: next_turn,
+                            call_id: next_call,
+                            stream: next_stream,
+                            chunk: next_chunk,
+                        },
+                },
+            ) if *prev_sid == next_sid
+                && *prev_turn == next_turn
+                && *prev_call == next_call
+                && *prev_stream == next_stream =>
+            {
+                prev_chunk.push_str(&next_chunk);
+            }
+            (_, other) => out.push(other),
+        }
+    }
+    out
+}
 
 /// Maximum images a single message may carry.
 ///
@@ -308,9 +388,8 @@ pub fn window_options() -> WindowOptions {
             title: Some(SharedString::from(title)),
             ..TitleBar::title_bar_options()
         }),
-        // Animate on the display's native clock even when this window is visible but
-        // unfocused. A settled UI requests no new animation frames; retain the framework's
-        // separate limits under low power or thermal pressure.
+        // Animate on the display's native VSync clock (60–240Hz+). A settled UI requests
+        // zero animation frames; retain the framework's separate thermal/power limits.
         inactive_frame_interval: None,
         ..TitleBar::window_options()
     }
@@ -463,6 +542,8 @@ pub struct QuenchApp {
     _filter_subscription: Subscription,
     /// Kept alive so `Enter` in the browser address bar navigates.
     _browser_subscription: Subscription,
+    /// Kept alive so `Enter` submits inline rename, project rename, file creation, and denial reason inputs.
+    _inline_submit_subscriptions: Vec<Subscription>,
     /// Kept alive so the Settings Studio search bar filters tabs live.
     _settings_search_subscription: Subscription,
     _project_query_subscription: Subscription,
@@ -528,6 +609,9 @@ pub struct QuenchApp {
     highlight_epoch: u64,
     /// Active drag-to-resize boundary, if the user is dragging the sidebar or right drawer edge.
     dragging_pane: Option<ResizePane>,
+    /// Transient bottom-right feedback toast (`(serial, message)`).
+    toast: Option<(u64, SharedString)>,
+    toast_serial: u64,
 }
 
 impl QuenchApp {
@@ -692,6 +776,73 @@ impl QuenchApp {
                 _ => {}
             },
         );
+        let inline_submit_subscriptions = vec![
+            cx.subscribe_in(
+                &rename_input,
+                window,
+                |this: &mut Self, _state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.commit_rename(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &project_name_input,
+                window,
+                |this: &mut Self, state, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        && let Some(owner) = this.workbench.sidebar_project_menu.clone()
+                        && let Some(project) = this
+                            .workbench
+                            .projects
+                            .iter()
+                            .find(|p| p.path == owner)
+                            .cloned()
+                    {
+                        let name = state.read(cx).value().to_string();
+                        this.workbench.project_feedback = None;
+                        this.dispatch(
+                            BridgeCommand::RenameProject {
+                                id: project.id,
+                                name,
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &file_create_input,
+                window,
+                |this: &mut Self, state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let rel_path = state.read(cx).value().trim().to_string();
+                        if !rel_path.is_empty() {
+                            let workspace = this.workbench.active_workspace_path();
+                            this.dispatch(
+                                BridgeCommand::CreateWorkspaceEntry {
+                                    workspace,
+                                    rel_path,
+                                    is_dir: false,
+                                },
+                                cx,
+                            );
+                            state.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                        }
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &reason_input,
+                window,
+                |this: &mut Self, _state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.reject(window, cx);
+                    }
+                },
+            ),
+        ];
         let search_subscription = cx.subscribe_in(
             &search_input,
             window,
@@ -911,6 +1062,7 @@ impl QuenchApp {
             _filter_subscription: filter_subscription,
             _key_interceptor: key_interceptor,
             _browser_subscription: browser_subscription,
+            _inline_submit_subscriptions: inline_submit_subscriptions,
             _settings_search_subscription: settings_search_subscription,
             _project_query_subscription: project_query_subscription,
             _catalog_query_subscriptions: catalog_query_subscriptions,
@@ -958,6 +1110,8 @@ impl QuenchApp {
             highlighted_block: None,
             highlight_epoch: 0,
             dragging_pane: None,
+            toast: None,
+            toast_serial: 0,
         };
         if let Some(message) = app.startup_error.clone()
             && let Some(state) = app.workbench.active_state_mut()
@@ -984,9 +1138,22 @@ impl QuenchApp {
         self.pump = Some(cx.spawn(async move |this, cx| {
             let mut batch = Vec::with_capacity(BRIDGE_EVENTS_PER_SLICE);
             while events.recv_many(&mut batch, BRIDGE_EVENTS_PER_SLICE).await != 0 {
+                let coalesced = coalesce_bridge_batch(std::mem::take(&mut batch));
+                let had_stream_burst = coalesced.len() < BRIDGE_EVENTS_PER_SLICE / 2
+                    && coalesced.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            BridgeEvent::Agent {
+                                event: quench_core::AgentEvent::TextDelta { .. }
+                                    | quench_core::AgentEvent::ReasoningDelta { .. }
+                                    | quench_core::AgentEvent::CommandOutput { .. },
+                                ..
+                            }
+                        )
+                    });
                 if this
                     .update(cx, |app, cx| {
-                        for event in batch.drain(..) {
+                        for event in coalesced {
                             app.apply_bridge_event(event, cx);
                         }
                     })
@@ -994,9 +1161,9 @@ impl QuenchApp {
                 {
                     return;
                 }
-                if !events.is_empty() {
+                if !events.is_empty() || had_stream_burst {
                     cx.background_executor()
-                        .timer(Duration::from_millis(1))
+                        .timer(Duration::from_millis(4))
                         .await;
                 }
             }
@@ -1890,6 +2057,8 @@ impl QuenchApp {
         if let Some(command) = self.workbench.submit_composer(&text, images) {
             self.dispatch(command, cx);
             self.sync_scroller(APPENDED, cx);
+            self.scroller
+                .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
         }
     }
 
@@ -2190,6 +2359,45 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| app.stage_paths(paths, false, cx));
                 }
             })),
+            paste_clipboard: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |item: &ClipboardItem, _window: &mut Window, cx: &mut App| {
+                    let has_image = item
+                        .entries()
+                        .iter()
+                        .any(|entry| matches!(entry, gpui_kit::ClipboardEntry::Image(_)));
+                    let external_paths: Vec<PathBuf> = item
+                        .entries()
+                        .iter()
+                        .filter_map(|entry| match entry {
+                            gpui_kit::ClipboardEntry::ExternalPaths(paths) => {
+                                Some(paths.paths().to_vec())
+                            }
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                    if has_image {
+                        return weak
+                            .update(cx, |app, cx| {
+                                if app.attach_clipboard_image(cx) {
+                                    cx.notify();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                    }
+                    if !external_paths.is_empty() {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.stage_paths(external_paths, false, cx);
+                        });
+                        return true;
+                    }
+                    false
+                }
+            })),
             primary: Some(callback(weak.clone(), |app, window, cx| {
                 app.primary_action(window, cx)
             })),
@@ -2336,15 +2544,23 @@ impl QuenchApp {
         cx.notify();
     }
 
-    /// Handles `Esc`: dismisses modal overlays/popovers first, otherwise cancels the active turn.
+    /// Restores keyboard focus to the composer (or window root) after dismissing a modal/overlay.
+    fn restore_composer_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.textarea
+            .update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    /// Handles `Esc`: dismisses modal overlays/popovers in visual z-order first, otherwise cancels
+    /// the active turn.
     fn on_escape_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workbench.plans_open {
-            self.close_plans(cx);
+        if self.workbench.lightbox_image.take().is_some() {
+            self.restore_composer_focus(window, cx);
+            cx.notify();
             return;
         }
-        if self.workbench.shortcuts_open {
-            self.workbench.close_shortcuts();
-            cx.notify();
+        if self.workbench.renaming_session.is_some() {
+            self.cancel_rename(window, cx);
+            self.restore_composer_focus(window, cx);
             return;
         }
         if self.workbench.settings_open {
@@ -2374,11 +2590,24 @@ impl QuenchApp {
                 return;
             }
             self.dismiss_settings(window, cx);
+            self.restore_composer_focus(window, cx);
+            return;
+        }
+        if self.workbench.shortcuts_open {
+            self.workbench.close_shortcuts();
+            self.restore_composer_focus(window, cx);
+            cx.notify();
             return;
         }
         if self.workbench.search_open {
             self.workbench.close_search();
+            self.restore_composer_focus(window, cx);
             cx.notify();
+            return;
+        }
+        if self.workbench.plans_open {
+            self.close_plans(cx);
+            self.restore_composer_focus(window, cx);
             return;
         }
         if self.workbench.scheduled_page_open {
@@ -2386,12 +2615,14 @@ impl QuenchApp {
                 self.scheduled_create_open = false;
             } else {
                 self.workbench.scheduled_page_open = false;
+                self.restore_composer_focus(window, cx);
             }
             cx.notify();
             return;
         }
         if self.workbench.context_inspector_open {
             self.workbench.close_context_inspector();
+            self.restore_composer_focus(window, cx);
             cx.notify();
             return;
         }
@@ -2417,6 +2648,7 @@ impl QuenchApp {
             return;
         }
         if self.workbench.sidebar_project_menu.take().is_some() {
+            self.restore_composer_focus(window, cx);
             cx.notify();
             return;
         }
@@ -2458,10 +2690,30 @@ impl QuenchApp {
         cx.notify();
     }
 
+    /// Shows a transient bottom-right toast pill for 2.2 seconds.
+    fn show_toast(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.toast_serial = self.toast_serial.wrapping_add(1);
+        let serial = self.toast_serial;
+        self.toast = Some((serial, message.into()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2200))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.toast.as_ref().is_some_and(|(id, _)| *id == serial) {
+                    app.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Marks one code block as recently copied (`Copied` for 1.5s).
     fn on_code_copied(&mut self, key: String, cx: &mut Context<Self>) {
         self.workbench.mark_code_copied(key.clone());
-        cx.notify();
+        self.show_toast(t(self.workbench.locale, TextKey::Copied), cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1500))
@@ -2567,18 +2819,42 @@ impl QuenchApp {
                     self.create_session(workspace, true, cx);
                 }
             }
+            CommandAction::OpenFolder => {
+                let workspace = self.workbench.active_workspace_path();
+                self.open_folder_in_explorer(workspace, cx);
+            }
+            CommandAction::OpenInEditor => {
+                let workspace = self.workbench.active_workspace_path();
+                self.open_path_in_editor(workspace, cx);
+            }
+            CommandAction::OpenInTerminal => {
+                let workspace = self.workbench.active_workspace_path();
+                self.open_in_terminal(workspace, None, cx);
+            }
+            CommandAction::CopyWorkspacePath => {
+                let path = self
+                    .workbench
+                    .active_workspace_path()
+                    .to_string_lossy()
+                    .into_owned();
+                cx.write_to_clipboard(ClipboardItem::new_string(path));
+                self.show_toast(t(self.workbench.locale, TextKey::Copied), cx);
+            }
             CommandAction::ToggleSidebar => self.toggle_sidebar(cx),
             CommandAction::ToggleDrawer => self.toggle_drawer(cx),
+            CommandAction::OpenPlans => self.open_plans(cx),
             CommandAction::CompactContext => self.compact_active_session(cx),
             CommandAction::ExportMarkdown => {
                 if let Some(md) = self.workbench.export_active_markdown() {
                     cx.write_to_clipboard(ClipboardItem::new_string(md));
+                    self.show_toast(t(self.workbench.locale, TextKey::Copied), cx);
                 }
             }
             CommandAction::ToggleTheme => {
                 let next = self.workbench.theme_mode.toggled();
                 self.set_theme_mode(next, cx);
             }
+            CommandAction::ToggleShortcuts => self.toggle_shortcuts(cx),
             CommandAction::OpenSettings => self.toggle_settings(window, cx),
         }
     }
@@ -2870,6 +3146,23 @@ impl QuenchApp {
             self.on_escape_action(window, cx);
             return true;
         }
+        if self.workbench.mode_menu_open {
+            let current = self
+                .composer_mode_rows
+                .iter()
+                .position(|row| row.is_focused(window));
+            if let (Some(current), "up" | "down" | "home" | "end") = (current, key) {
+                let count = self.composer_mode_rows.len();
+                let next = match key {
+                    "up" => (current + count - 1) % count,
+                    "down" => (current + 1) % count,
+                    "home" => 0,
+                    _ => count - 1,
+                };
+                window.focus(&self.composer_mode_rows[next], cx);
+                return true;
+            }
+        }
         if self.workbench.permission_menu_open {
             let current = self
                 .composer_permission_rows
@@ -2893,6 +3186,12 @@ impl QuenchApp {
                 .focus_handle(cx)
                 .is_focused(window)
         {
+            return false;
+        }
+        let model_search_ime = self.composer_model_search.update(cx, |state, cx| {
+            gpui_kit::EntityInputHandler::marked_text_range(state, window, cx).is_some()
+        });
+        if model_search_ime {
             return false;
         }
         if !matches!(key, "up" | "down" | "enter") {
@@ -2961,6 +3260,12 @@ impl QuenchApp {
                 .is_focused(window)
             && !event.keystroke.modifiers.modified()
         {
+            let search_ime = self.search_input.update(cx, |state, cx| {
+                gpui_kit::EntityInputHandler::marked_text_range(state, window, cx).is_some()
+            });
+            if search_ime {
+                return false;
+            }
             let delta = match event.keystroke.key.as_str() {
                 "up" => -1,
                 "down" => 1,
@@ -2971,6 +3276,12 @@ impl QuenchApp {
             return true;
         }
         if !self.textarea.read(cx).focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let textarea_ime = self.textarea.update(cx, |state, cx| {
+            gpui_kit::EntityInputHandler::marked_text_range(state, window, cx).is_some()
+        });
+        if textarea_ime {
             return false;
         }
         let keystroke = &event.keystroke;
@@ -3007,15 +3318,41 @@ impl QuenchApp {
             return false;
         }
 
-        // No panel open: `Up`/`Down` step through sent-prompt history, starting from an empty draft.
+        // No panel open: `Up`/`Down` step through sent-prompt history only at the first/last line
+        // so multiline prompts can still be navigated freely with arrow keys.
         let recalling = self.workbench.history_cursor.is_some();
         if plain {
+            let (on_first_line, on_last_line) = if !draft.contains('\n') {
+                (true, true)
+            } else {
+                let utf16_caret = self.textarea.update(cx, |state, cx| {
+                    gpui_kit::EntityInputHandler::selected_text_range(state, false, window, cx)
+                        .map(|sel| sel.range.start)
+                });
+                match utf16_caret {
+                    Some(pos) => {
+                        let mut utf16 = 0usize;
+                        let mut byte_idx = draft.len();
+                        for (i, ch) in draft.char_indices() {
+                            if utf16 >= pos {
+                                byte_idx = i;
+                                break;
+                            }
+                            utf16 += ch.len_utf16();
+                        }
+                        let before = &draft[..byte_idx];
+                        let after = &draft[byte_idx..];
+                        (!before.contains('\n'), !after.contains('\n'))
+                    }
+                    None => (false, false),
+                }
+            };
             match keystroke.key.as_str() {
-                "up" if recalling || draft.is_empty() => {
+                "up" if draft.is_empty() || (recalling && on_first_line) => {
                     self.recall_history(true, window, cx);
                     return true;
                 }
-                "down" if recalling => {
+                "down" if recalling && on_last_line => {
                     self.recall_history(false, window, cx);
                     return true;
                 }
@@ -5153,7 +5490,7 @@ impl QuenchApp {
         cx.notify();
     }
 
-    /// Opens the inline title editor for `session_id`.
+    /// Opens the inline title editor for `session_id` and focuses its input.
     fn start_rename(&mut self, session_id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         let title = self
             .workbench
@@ -5163,6 +5500,7 @@ impl QuenchApp {
         self.workbench.renaming_session = Some(session_id);
         self.rename_input.update(cx, |state, cx| {
             state.set_value(title, window, cx);
+            state.focus(window, cx);
         });
         cx.notify();
     }
@@ -5241,6 +5579,65 @@ impl QuenchApp {
             cx,
         );
         cx.notify();
+    }
+
+    /// Pins or unpins a session in the sidebar.
+    fn set_session_pinned(&mut self, session_id: SessionId, pinned: bool, cx: &mut Context<Self>) {
+        self.dispatch(BridgeCommand::SetSessionPinned { session_id, pinned }, cx);
+        cx.notify();
+    }
+
+    /// Opens a directory in the OS file manager on the background worker thread.
+    fn open_folder_in_explorer(&mut self, workspace: PathBuf, cx: &mut Context<Self>) {
+        self.dispatch(
+            BridgeCommand::RevealInExplorer {
+                workspace,
+                rel_path: ".".to_string(),
+            },
+            cx,
+        );
+    }
+
+    /// Opens an interactive system terminal rooted at `workspace` (or `rel_path` inside it).
+    fn open_in_terminal(
+        &mut self,
+        workspace: PathBuf,
+        rel_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(
+            BridgeCommand::OpenInTerminal {
+                workspace,
+                rel_path,
+            },
+            cx,
+        );
+    }
+
+    /// Opens a workspace directory or file in the configured external editor.
+    fn open_path_in_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.dispatch(BridgeCommand::OpenInEditor { path, line: None }, cx);
+    }
+
+    /// Exports one session's transcript as Markdown to its workspace directory.
+    fn export_session_markdown(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        let base_dir = self
+            .workbench
+            .session_meta(&session_id)
+            .map(|meta| {
+                meta.worktree_path
+                    .clone()
+                    .unwrap_or_else(|| meta.workspace.clone())
+            })
+            .unwrap_or_else(|| self.workbench.active_workspace_path());
+        let dest_path = base_dir.join(format!("quench-session-{}.md", session_id.as_str()));
+        self.dispatch(
+            BridgeCommand::ExportSessionMarkdown {
+                session_id,
+                dest_path,
+            },
+            cx,
+        );
     }
 
     /// Copies the session's transcript into a new session and opens the copy.
@@ -6262,6 +6659,7 @@ impl QuenchApp {
                                 .unwrap_or(false),
                         );
                         app.workbench.close_session_menu();
+                        app.workbench.sidebar_project_menu = None;
                         app.persist_layout(cx);
                         cx.notify();
                     });
@@ -6312,8 +6710,10 @@ impl QuenchApp {
                             && let Some(p) = app.workbench.projects.iter().find(|p| p.path == path)
                         {
                             let name = p.name.clone();
-                            app.project_name_input
-                                .update(cx, |state, cx| state.set_value(name, window, cx));
+                            app.project_name_input.update(cx, |state, cx| {
+                                state.set_value(name, window, cx);
+                                state.focus(window, cx);
+                            });
                         }
                         app.workbench.project_feedback = None;
                         app.workbench.sidebar_project_menu = (!same).then_some(path);
@@ -6350,6 +6750,31 @@ impl QuenchApp {
                     });
                 }
             }),
+            remove_project: Rc::new({
+                let weak = weak.clone();
+                move |id, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.sidebar_project_menu = None;
+                        app.dispatch(BridgeCommand::DeleteProject { id }, cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            register_project: Rc::new({
+                let weak = weak.clone();
+                move |path, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.dispatch(
+                            BridgeCommand::RegisterProjectFolder {
+                                path,
+                                request_id: None,
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                }
+            }),
             manage_projects: plain(weak.clone(), |app, window, cx| {
                 app.open_settings_at(SettingsTab::Projects, window, cx)
             }),
@@ -6360,6 +6785,30 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |path, cx| {
                     let _ = weak.update(cx, |app, cx| app.create_session(path, false, cx));
+                }
+            }),
+            new_project_worktree_session: Rc::new({
+                let weak = weak.clone();
+                move |path, cx| {
+                    let _ = weak.update(cx, |app, cx| app.create_session(path, true, cx));
+                }
+            }),
+            open_folder: Rc::new({
+                let weak = weak.clone();
+                move |path, cx| {
+                    let _ = weak.update(cx, |app, cx| app.open_folder_in_explorer(path, cx));
+                }
+            }),
+            open_in_editor: Rc::new({
+                let weak = weak.clone();
+                move |path, cx| {
+                    let _ = weak.update(cx, |app, cx| app.open_path_in_editor(path, cx));
+                }
+            }),
+            open_in_terminal: Rc::new({
+                let weak = weak.clone();
+                move |path, cx| {
+                    let _ = weak.update(cx, |app, cx| app.open_in_terminal(path, None, cx));
                 }
             }),
             load_more: Rc::new({
@@ -6387,6 +6836,7 @@ impl QuenchApp {
                             folded.push(target);
                         }
                         app.workbench.close_session_menu();
+                        app.workbench.sidebar_project_menu = None;
                         app.persist_layout(cx);
                         cx.notify();
                     });
@@ -6424,6 +6874,21 @@ impl QuenchApp {
                         cx.notify();
                     });
                 }
+            }),
+            toggle_pin: with(weak.clone(), |app, id, _window, cx| {
+                app.workbench.close_session_menu();
+                let pinned = app
+                    .workbench
+                    .sessions
+                    .iter()
+                    .find(|meta| meta.id == id)
+                    .map(|meta| !meta.pinned)
+                    .unwrap_or(true);
+                app.set_session_pinned(id, pinned, cx);
+            }),
+            export_markdown: with(weak.clone(), |app, id, _window, cx| {
+                app.workbench.close_session_menu();
+                app.export_session_markdown(id, cx);
             }),
             start_rename: with(weak.clone(), |app, id, window, cx| {
                 app.workbench.close_session_menu();
@@ -8159,6 +8624,21 @@ impl QuenchApp {
                     });
                 }
             })),
+            open_in_terminal: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |rel_path: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let workspace = app.workbench.active_workspace_path();
+                        app.open_in_terminal(workspace, Some(rel_path), cx);
+                    });
+                }
+            })),
+            close_review_diff: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.review_selected_file = None;
+                app.workbench.review_file_diff = None;
+                app.workbench.review_file_error = None;
+                cx.notify();
+            })),
             insert_file_mention: Some(std::rc::Rc::new({
                 let weak = weak.clone();
                 move |rel_path: String, window: &mut Window, cx: &mut App| {
@@ -9102,11 +9582,15 @@ impl Render for QuenchApp {
             let drawer_tab_handle = weak.clone();
             let plans_handle = weak.clone();
             let close_handle = weak.clone();
+            let agent_state = active_state
+                .map(|state| state.agent_state)
+                .unwrap_or(quench_core::AgentState::Idle);
             crate::views::top_bar::render(
                 locale,
                 width,
                 &session_title,
                 !is_empty_welcome,
+                agent_state,
                 !sidebar_visible,
                 left,
                 self.workbench.drawer_open,
@@ -9153,6 +9637,35 @@ impl Render for QuenchApp {
                 },
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = plans_handle.update(cx, |app, cx| app.open_plans(cx));
+                },
+                crate::views::top_bar::WorkspaceQuickActions {
+                    open_folder: Some(std::rc::Rc::new({
+                        let weak = weak.clone();
+                        move |_window, cx| {
+                            let _ = weak.update(cx, |app, cx| {
+                                let ws = app.workbench.active_workspace_path();
+                                app.open_folder_in_explorer(ws, cx);
+                            });
+                        }
+                    })),
+                    open_editor: Some(std::rc::Rc::new({
+                        let weak = weak.clone();
+                        move |_window, cx| {
+                            let _ = weak.update(cx, |app, cx| {
+                                let ws = app.workbench.active_workspace_path();
+                                app.open_path_in_editor(ws, cx);
+                            });
+                        }
+                    })),
+                    open_terminal: Some(std::rc::Rc::new({
+                        let weak = weak.clone();
+                        move |_window, cx| {
+                            let _ = weak.update(cx, |app, cx| {
+                                let ws = app.workbench.active_workspace_path();
+                                app.open_in_terminal(ws, None, cx);
+                            });
+                        }
+                    })),
                 },
                 &tokens,
             )
@@ -9243,7 +9756,7 @@ impl Render for QuenchApp {
                     show_context_pill,
                     context_ratio,
                     retrying: retry_text,
-                    completion_dismissed: self.workbench.completion_dismissed
+                    completion_dismissed: self.workbench.completion_dismissed()
                         || session_preview_pending,
                     compact_toolbar: layout.column() < COMPOSER_COMPACT_WIDTH,
                     voice_enabled: self.workbench.settings.voice.microphone_enabled,
@@ -9251,6 +9764,8 @@ impl Render for QuenchApp {
                 },
                 actions,
                 &tokens,
+                window,
+                cx,
             )
         };
 
@@ -9438,48 +9953,68 @@ impl Render for QuenchApp {
                     1 => Icons::check(16., tokens.accent),
                     _ => Icons::branch(16., tokens.accent),
                 };
+                let hover_border = tokens.border_focus.opacity(0.45);
                 starters = starters.child(
-                    Button::new(("welcome-starter", idx))
-                        .ghost()
-                        .tab_stop(true)
-                        .accessibility_label(prompt)
-                        .tooltip(if can_insert {
-                            t(locale, TextKey::WelcomeInsertDraft)
-                        } else {
-                            t(locale, TextKey::WelcomeDraftInProgress)
-                        })
-                        .disabled(!can_insert)
+                    div()
                         .min_w(px(0.))
                         .flex_1()
-                        .min_h(px(38.))
-                        .px(px(11.))
-                        .rounded(px(9.))
+                        .rounded(px(11.))
                         .border_1()
                         .border_color(tokens.border_subtle)
-                        .bg(tokens.tile)
+                        .bg(tokens.surface.opacity(0.75))
+                        .hover(move |s| s.border_color(hover_border))
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
+                            Button::new(("welcome-starter", idx))
+                                .ghost()
+                                .tab_stop(true)
+                                .accessibility_label(prompt)
+                                .tooltip(if can_insert {
+                                    t(locale, TextKey::WelcomeInsertDraft)
+                                } else {
+                                    t(locale, TextKey::WelcomeDraftInProgress)
+                                })
+                                .disabled(!can_insert)
                                 .w_full()
-                                .gap(px(8.))
-                                .child(div().flex_none().child(mark))
+                                .min_w(px(0.))
+                                .min_h(px(40.))
+                                .px(px(12.))
+                                .rounded(px(10.))
                                 .child(
                                     div()
-                                        .min_w(px(0.))
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                        .text_color(tokens.text_secondary)
-                                        .child(prompt),
-                                ),
-                        )
-                        .on_click(move |_, window, cx| {
-                            let _ = fill_h.update(cx, |app, cx| {
-                                app.fill_suggestion(prompt, window, cx);
-                            });
-                        }),
+                                        .flex()
+                                        .items_center()
+                                        .w_full()
+                                        .gap(px(9.))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(26.))
+                                                .rounded(px(7.))
+                                                .bg(tokens.accent_tint)
+                                                .child(mark),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                                .text_color(tokens.text_primary)
+                                                .child(prompt),
+                                        )
+                                        .child(Icons::chevron_right(11., tokens.text_muted)),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    let _ = fill_h.update(cx, |app, cx| {
+                                        app.fill_suggestion(prompt, window, cx);
+                                    });
+                                }),
+                        ),
                 );
             }
 
@@ -9508,12 +10043,12 @@ impl Render for QuenchApp {
                                 .max_w(px(WELCOME_MAX_WIDTH.min(tokens.reading_width)))
                                 .flex()
                                 .flex_col()
-                                .gap(px(10.))
+                                .gap(px(11.))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(11.))
+                                        .gap(px(10.))
                                         .min_w(px(0.))
                                         .child(
                                             div()
@@ -9521,9 +10056,12 @@ impl Render for QuenchApp {
                                                 .flex_none()
                                                 .items_center()
                                                 .justify_center()
-                                                .size(px(32.))
-                                                .rounded(px(9.))
+                                                .size(px(34.))
+                                                .rounded(px(10.))
                                                 .bg(tokens.accent_tint)
+                                                .border_1()
+                                                .border_color(tokens.accent.opacity(0.28))
+                                                .shadow(tokens.shadow_card())
                                                 .text_size(tokens.ui_text(19.))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(tokens.accent)
@@ -9532,17 +10070,32 @@ impl Render for QuenchApp {
                                         .child(
                                             div()
                                                 .min_w(px(0.))
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                                .text_color(tokens.text_secondary)
-                                                .child(workspace_name.clone()),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .px(px(9.))
+                                                .py(px(3.))
+                                                .rounded(px(8.))
+                                                .bg(tokens.tile)
+                                                .border_1()
+                                                .border_color(tokens.border_subtle)
+                                                .child(Icons::folder(12., tokens.text_muted))
+                                                .child(
+                                                    div()
+                                                        .min_w(px(0.))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                                        .text_color(tokens.text_secondary)
+                                                        .child(workspace_name.clone()),
+                                                ),
                                         ),
                                 )
                                 .child(
                                     Label::new(t(locale, TextKey::WelcomeTitle))
                                         .id("welcome-title")
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_size(tokens.ui_text(if wide_starters {
                                             TEXT_WELCOME_PX + 7.
                                         } else {
@@ -9557,10 +10110,13 @@ impl Render for QuenchApp {
                                             .flex_row()
                                             .flex_wrap()
                                             .items_center()
-                                            .gap(px(8.))
-                                            .p(px(9.))
-                                            .rounded(px(10.))
-                                            .bg(tokens.accent_tint)
+                                            .gap(px(10.))
+                                            .p(px(10.))
+                                            .rounded(px(12.))
+                                            .bg(tokens.surface)
+                                            .border_1()
+                                            .border_color(tokens.accent.opacity(0.32))
+                                            .shadow(tokens.shadow_card())
                                             .child(
                                                 Button::new("welcome-configure-model")
                                                     .small()
@@ -9593,7 +10149,7 @@ impl Render for QuenchApp {
                                             }),
                                     )
                                 })
-                                .when(allow_starters && !needs_model_setup, |hero| {
+                                .when(allow_starters, |hero| {
                                     hero.child(
                                         div()
                                             .mt(px(4.))
@@ -9613,8 +10169,11 @@ impl Render for QuenchApp {
                 )
                 .with_animation(
                     crate::motion::scoped_id("welcome-in", self.session_epoch),
-                    crate::motion::enter(crate::motion::FAST_MS),
-                    |el, p| el.opacity(p),
+                    crate::motion::surface_in(),
+                    |el, p| {
+                        el.opacity(crate::motion::fade(p))
+                            .pt(px(crate::motion::slide_up(p, 10.0)))
+                    },
                 )
                 .into_any_element()
         } else {
@@ -10276,7 +10835,8 @@ impl Render for QuenchApp {
         });
         let sidebar_resize_handle = (sidebar_visible && !layout.overlay).then(|| {
             let drag_h = weak.clone();
-            let hover_bar = tokens.accent.opacity(0.35);
+            let dragging = self.dragging_pane == Some(ResizePane::Sidebar);
+            let hover_bar = tokens.accent.opacity(0.45);
             div()
                 .id("sidebar-resize-handle")
                 .flex_none()
@@ -10285,17 +10845,20 @@ impl Render for QuenchApp {
                 .ml(px(-2.0))
                 .mr(px(-2.0))
                 .cursor_col_resize()
+                .when(dragging, |s| s.bg(tokens.accent.opacity(0.65)))
                 .hover(move |s| s.bg(hover_bar))
                 .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
-                    let _ = drag_h.update(cx, |app, _| {
+                    let _ = drag_h.update(cx, |app, cx| {
                         app.dragging_pane = Some(ResizePane::Sidebar);
+                        cx.notify();
                     });
                 })
         });
 
         let drawer_resize_handle = (worktree_panel.is_some() && !layout.overlay).then(|| {
             let drag_h = weak.clone();
-            let hover_bar = tokens.accent.opacity(0.35);
+            let dragging = self.dragging_pane == Some(ResizePane::Drawer);
+            let hover_bar = tokens.accent.opacity(0.45);
             div()
                 .id("drawer-resize-handle")
                 .flex_none()
@@ -10304,10 +10867,12 @@ impl Render for QuenchApp {
                 .ml(px(-2.0))
                 .mr(px(-2.0))
                 .cursor_col_resize()
+                .when(dragging, |s| s.bg(tokens.accent.opacity(0.65)))
                 .hover(move |s| s.bg(hover_bar))
                 .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
-                    let _ = drag_h.update(cx, |app, _| {
+                    let _ = drag_h.update(cx, |app, cx| {
                         app.dragging_pane = Some(ResizePane::Drawer);
+                        cx.notify();
                     });
                 })
         });
@@ -10315,12 +10880,13 @@ impl Render for QuenchApp {
         let mut handles = Vec::new();
         if layout.column() > tokens.reading_width + 32. && !layout.overlay && !is_empty_welcome {
             let reach = tokens.reading_width * 0.5 + 6.;
+            let dragging_reading = self.dragging_pane == Some(ResizePane::Reading);
             for (idx, x) in [layout.center() - reach, layout.center() + reach]
                 .into_iter()
                 .enumerate()
             {
                 let drag = weak.clone();
-                let tint = tokens.accent.opacity(0.35);
+                let tint = tokens.accent.opacity(0.42);
                 handles.push(
                     div()
                         .id(("reading-width", idx))
@@ -10330,10 +10896,13 @@ impl Render for QuenchApp {
                         .bottom(px(140.))
                         .w(px(6.))
                         .cursor_col_resize()
+                        .when(dragging_reading, |s| s.bg(tokens.accent.opacity(0.60)))
                         .hover(move |s| s.bg(tint))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let _ = drag
-                                .update(cx, |app, _| app.dragging_pane = Some(ResizePane::Reading));
+                            let _ = drag.update(cx, |app, cx| {
+                                app.dragging_pane = Some(ResizePane::Reading);
+                                cx.notify();
+                            });
                         }),
                 );
             }
@@ -10366,24 +10935,29 @@ impl Render for QuenchApp {
         // Complete the click on a topmost transparent shield, rather than merely
         // reacting to bubbling mouse-down (which children can stop and which can
         // leave mouse-up free to trigger the underlying control).
-        let permission_backdrop = self.workbench.permission_menu_open.then(|| {
-            let close = weak.clone();
-            gpui_kit::deferred(
-                div()
-                    .id("composer-permission-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        let _ = close.update(cx, |app, cx| {
-                            app.dismiss_composer_permission(window, cx);
-                        });
-                    }),
-            )
-            .with_priority(2)
-        });
+        let permission_backdrop = (self.workbench.permission_menu_open
+            || self.workbench.mode_menu_open
+            || self.workbench.model_menu_open)
+            .then(|| {
+                let close = weak.clone();
+                gpui_kit::deferred(
+                    div()
+                        .id("composer-permission-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = close.update(cx, |app, cx| {
+                                if !app.dismiss_composer_permission(window, cx) {
+                                    app.workbench.close_all_composer_popovers();
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                )
+                .with_priority(2)
+            });
         let cancel_h = weak.clone();
         let search_h = weak.clone();
         let sidebar_h = weak.clone();
@@ -10431,8 +11005,6 @@ impl Render for QuenchApp {
                             let desired = ((x - app.layout.center()).abs() * 2. - 12.)
                                 .clamp(480., app.layout.column().clamp(480., 1400.));
                             app.workbench.settings.reading_width = Some(desired.round() as u16);
-                            app.scroller
-                                .update(cx, |scroller, cx| scroller.remeasure(cx));
                         }
                         ResizePane::Sidebar => app.workbench.set_sidebar_width(x),
                         ResizePane::Drawer => {
@@ -10445,10 +11017,30 @@ impl Render for QuenchApp {
             })
             .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _window, cx| {
                 let _ = up_h.update(cx, |app, cx| {
-                    if matches!(app.dragging_pane.take(), Some(ResizePane::Reading)) {
-                        app.persist_layout(cx);
+                    if let Some(pane) = app.dragging_pane.take() {
+                        if matches!(pane, ResizePane::Reading) {
+                            app.scroller
+                                .update(cx, |scroller, cx| scroller.remeasure(cx));
+                            app.persist_layout(cx);
+                        }
+                        cx.notify();
                     }
                 });
+            })
+            .on_mouse_up_out(MouseButton::Left, {
+                let up_out_h = cx.entity().downgrade();
+                move |_: &MouseUpEvent, _window, cx| {
+                    let _ = up_out_h.update(cx, |app, cx| {
+                        if let Some(pane) = app.dragging_pane.take() {
+                            if matches!(pane, ResizePane::Reading) {
+                                app.scroller
+                                    .update(cx, |scroller, cx| scroller.remeasure(cx));
+                                app.persist_layout(cx);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
             })
             .on_action(move |_: &CancelTurn, window, cx| {
                 let _ = cancel_h.update(cx, |app, cx| app.on_escape_action(window, cx));
@@ -10500,6 +11092,38 @@ impl Render for QuenchApp {
             .children(shortcuts_overlay)
             .children(settings_exit_shade)
             .children(settings_panel)
+            .children(self.toast.as_ref().map(|(serial, message)| {
+                div()
+                    .id(crate::motion::scoped_id("quench-toast", *serial))
+                    .absolute()
+                    .right(px(18.0))
+                    .bottom(px(18.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(10.0))
+                    .bg(tokens.surface)
+                    .border_1()
+                    .border_color(tokens.border)
+                    .shadow(tokens.shadow_card())
+                    .child(Icons::check(13.0, tokens.status_ok))
+                    .child(
+                        Label::new(message.clone())
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tokens.text_primary),
+                    )
+                    .with_animation(
+                        crate::motion::scoped_id("quench-toast-in", *serial),
+                        crate::motion::pop_in(),
+                        |el, p| {
+                            el.opacity(crate::motion::fade(p))
+                                .mb(px(crate::motion::slide_up(p, 8.0)))
+                        },
+                    )
+            }))
             .children(self.workbench.lightbox_image.as_ref().map(|url| {
                 let close_scrim = weak.clone();
                 let close_btn = weak.clone();
@@ -10512,14 +11136,16 @@ impl Render for QuenchApp {
                     .id("image-lightbox-overlay")
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
                     .p(px(32.0))
                     .bg(tokens.scrim)
-                    .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         let _ = close_scrim.update(cx, |app, cx| {
                             app.workbench.lightbox_image = None;
+                            app.restore_composer_focus(window, cx);
                             cx.notify();
                         });
                     })
@@ -10538,6 +11164,18 @@ impl Render for QuenchApp {
                             .border_color(tokens.border_subtle)
                             .shadow(tokens.shadow_dialog())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .with_animation(
+                                "lightbox-card-in",
+                                crate::motion::surface_in(),
+                                |el, p| {
+                                    el.opacity(crate::motion::fade(p)).mt(px(
+                                        crate::motion::slide_up(
+                                            p,
+                                            crate::motion::SURFACE_ENTER_OFFSET,
+                                        ),
+                                    ))
+                                },
+                            )
                             .child(
                                 div()
                                     .flex()

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-21
+
+- Add desktop right-click context menus across sidebar projects, sessions, file trees, preview trees, and git review rows (Open folder, Open in editor, Open in terminal, Copy path, Pin/Unpin, Rename, Archive, Fork, Export Markdown, and Delete), plus persistent session pinning and double-click inline rename.
+- Fix Windows titlebar button hit-testing by isolating interactive titlebar controls from `WindowControlArea::Drag`, and add quick-open workspace actions (folder, editor, terminal) and a live agent status pill to the title bar.
+- Uncap animations to run on the display's native VSync refresh rate (60–240Hz+), enable VSync-paced smooth wheel scrolling across all conversations, virtualize right-drawer diffs and file previews with `uniform_list` and caching, cache streaming Markdown documents and `TextViewStyle` heading closures, and optimize third-party dependencies in dev builds (`[profile.dev.package."*"] opt-level = 2`).
+- Refine the GPUI visual hierarchy, motion, and interactions inspired by Zed: smooth VSync focus rings and rotating dropdown chevrons in the composer, quintic smootherstep dock transitions, left accent bars on active sidebar/palette rows, filter clear button, elevated welcome starter cards, progress-bar todo strip, modal/popover shadows and glide entrances, continuous resize-handle drag feedback, and bottom-right copy toast notifications.
+- Improve composer paste handling (clipboard images and file paths), CJK IME safety, multiline prompt history navigation, inline `Enter` submission, selectable command console output, and Windows system tray exit cleanup.
+
 ## [0.6.7] - 2026-12-20
 
 - Add native OpenAI Responses and Google Generative AI endpoints alongside Chat Completions and Anthropic Messages.

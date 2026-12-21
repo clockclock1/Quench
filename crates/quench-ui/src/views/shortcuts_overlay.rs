@@ -69,6 +69,7 @@ pub fn render(
                 }
             })
             .unwrap_or_else(|| t(locale, TextKey::ShortcutUnbound).to_string());
+            let hover_bg = tokens.tile_hover;
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("shortcut-row-{}", shortcut.id)))
@@ -77,7 +78,9 @@ pub fn render(
                     .items_center()
                     .gap(px(10.0))
                     .px(px(10.0))
-                    .py(px(4.0))
+                    .py(px(5.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .hover(move |s| s.bg(hover_bg))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -87,10 +90,10 @@ pub fn render(
                             .justify_end()
                             .child(
                                 div()
-                                    .px(px(6.0))
+                                    .px(px(7.0))
                                     .py(px(2.0))
-                                    .rounded(px(ITEM_RADIUS))
-                                    .bg(tokens.hover)
+                                    .rounded(px(6.0))
+                                    .bg(tokens.surface_deep)
                                     .border_1()
                                     .border_color(tokens.border)
                                     .child(
@@ -100,7 +103,7 @@ pub fn render(
                                                 shortcut.id
                                             )))
                                             .text_size(px(TEXT_MICRO_PX))
-                                            .text_color(tokens.text_secondary),
+                                            .text_color(tokens.text_primary),
                                     ),
                             ),
                     )
@@ -138,6 +141,7 @@ pub fn render(
         .id("shortcuts-overlay")
         .absolute()
         .inset_0()
+        .occlude()
         .flex()
         .items_start()
         .justify_center()
@@ -145,7 +149,7 @@ pub fn render(
         .pb(px(16.0))
         .px(px(16.0))
         .bg(tokens.scrim)
-        .on_click(move |_, window, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             if let Some(cb) = &close_scrim {
                 cb(window, cx);
             }
@@ -165,6 +169,7 @@ pub fn render(
                 .bg(tokens.surface)
                 .border_1()
                 .border_color(tokens.border)
+                .shadow(tokens.shadow_dialog())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
@@ -216,7 +221,13 @@ pub fn render(
                 .with_animation(
                     "shortcuts-sheet-in",
                     crate::motion::surface_in(),
-                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                    |el, p| {
+                        el.opacity(crate::motion::fade(p))
+                            .mt(px(crate::motion::slide_up(
+                                p,
+                                crate::motion::SURFACE_ENTER_OFFSET,
+                            )))
+                    },
                 ),
         )
 }

@@ -192,6 +192,9 @@ pub struct SessionMeta {
     /// Whether the session is hidden from the default sidebar list.
     #[serde(default)]
     pub archived: bool,
+    /// Whether the session is pinned near the top of its project group in the sidebar.
+    #[serde(default)]
+    pub pinned: bool,
     /// Parent session when this one was spawned as a worker by a `task` call.
     ///
     /// Workers are ordinary sessions — they persist a transcript and can be
@@ -224,6 +227,7 @@ impl SessionMeta {
             updated_at_ms: timestamp,
             prompt_tokens: 0,
             archived: false,
+            pinned: false,
             completion_tokens: 0,
             parent_session_id: None,
         }
@@ -238,6 +242,7 @@ impl SessionMeta {
             && self.prompt_tokens == 0
             && self.completion_tokens == 0
             && !self.archived
+            && !self.pinned
             && self.parent_session_id.is_none()
             && self.worktree_branch.is_none()
             && self.worktree_path.is_none()
@@ -708,6 +713,19 @@ pub trait SessionStore: Send + Sync {
             .ok_or_else(|| CoreError::Session(format!("unknown session `{id}`")))?;
         meta.archived = archived;
         meta.updated_at_ms = meta.updated_at_ms.max(now_ms());
+        self.save_meta(&meta)?;
+        Ok(meta)
+    }
+
+    /// Pins or unpins a session without altering its transcript.
+    ///
+    /// Implemented over [`Self::load_meta`] + [`Self::save_meta`], so every store
+    /// inherits it without extra code.
+    fn set_pinned(&self, id: &SessionId, pinned: bool) -> Result<SessionMeta, CoreError> {
+        let mut meta = self
+            .load_meta(id)?
+            .ok_or_else(|| CoreError::Session(format!("unknown session `{id}`")))?;
+        meta.pinned = pinned;
         self.save_meta(&meta)?;
         Ok(meta)
     }

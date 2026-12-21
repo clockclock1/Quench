@@ -74,8 +74,84 @@ pub(crate) fn gpui_image_from_mime_bytes(mime: &str, bytes: Vec<u8>) -> Option<A
     Some(Arc::new(Image::from_bytes(format, bytes)))
 }
 
-/// Decodes a `data:image/...;base64,...` URL into a renderable GPUI [`Image`].
+/// Decodes a `data:image/...;base64,...` URL into a renderable GPUI [`Image`], cached on the UI
+/// thread so keystrokes and repaints never re-run base64 decoding.
 pub(crate) fn gpui_image_from_data_url(data_url: &str) -> Option<Arc<Image>> {
-    let (mime, bytes) = decode_data_url_image(data_url)?;
-    gpui_image_from_mime_bytes(&mime, bytes)
+    use std::cell::RefCell;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    const MAX_ENTRIES: usize = 16;
+    type ImageCacheEntry = (u64, usize, Option<Arc<Image>>);
+
+    thread_local! {
+        static CACHE: RefCell<Vec<ImageCacheEntry>> = const { RefCell::new(Vec::new()) };
+    }
+
+    let mut hasher = DefaultHasher::new();
+    data_url.hash(&mut hasher);
+    let key_hash = hasher.finish();
+    let key_len = data_url.len();
+
+    CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries
+            .iter()
+            .position(|(h, l, _)| *h == key_hash && *l == key_len)
+        {
+            return entries[pos].2.clone();
+        }
+        let decoded = decode_data_url_image(data_url)
+            .and_then(|(mime, bytes)| gpui_image_from_mime_bytes(&mime, bytes));
+        if entries.len() >= MAX_ENTRIES {
+            entries.remove(0);
+        }
+        entries.push((key_hash, key_len, decoded.clone()));
+        decoded
+    })
+}
+
+/// Cached variant of [`gpui_image_from_mime_bytes`] that avoids cloning raw preview buffers on
+/// every repaint.
+pub(crate) fn gpui_image_from_mime_bytes_cached(mime: &str, bytes: &[u8]) -> Option<Arc<Image>> {
+    use std::cell::RefCell;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    const MAX_ENTRIES: usize = 8;
+    type ImageCacheEntry = (u64, usize, Option<Arc<Image>>);
+
+    thread_local! {
+        static CACHE: RefCell<Vec<ImageCacheEntry>> = const { RefCell::new(Vec::new()) };
+    }
+
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    mime.hash(&mut hasher);
+    bytes.len().hash(&mut hasher);
+    // Hash head + tail slices so large images stay O(1) to key while avoiding collisions.
+    let head = &bytes[..bytes.len().min(256)];
+    let tail = &bytes[bytes.len().saturating_sub(256)..];
+    head.hash(&mut hasher);
+    tail.hash(&mut hasher);
+    let key_hash = hasher.finish();
+    let key_len = bytes.len();
+
+    CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries
+            .iter()
+            .position(|(h, l, _)| *h == key_hash && *l == key_len)
+        {
+            return entries[pos].2.clone();
+        }
+        let decoded = gpui_image_from_mime_bytes(mime, bytes.to_vec());
+        if entries.len() >= MAX_ENTRIES {
+            entries.remove(0);
+        }
+        entries.push((key_hash, key_len, decoded.clone()));
+        decoded
+    })
 }

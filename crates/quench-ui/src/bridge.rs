@@ -285,6 +285,13 @@ pub enum BridgeCommand {
         /// Desired archived flag.
         archived: bool,
     },
+    /// Pin or unpin a session in the sidebar.
+    SetSessionPinned {
+        /// Target session.
+        session_id: SessionId,
+        /// Desired pinned flag.
+        pinned: bool,
+    },
     /// Copy a session's transcript into a new session and open it.
     ForkSession {
         /// Source session.
@@ -703,6 +710,13 @@ pub enum BridgeCommand {
         workspace: PathBuf,
         /// Relative path to reveal.
         rel_path: String,
+    },
+    /// Open an interactive OS terminal rooted at a workspace directory (or a file's parent).
+    OpenInTerminal {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Optional relative path inside `workspace`.
+        rel_path: Option<String>,
     },
     MergeWorktree {
         /// Session whose worktree is merged.
@@ -2310,6 +2324,9 @@ impl Worker {
                 session_id,
                 archived,
             } => self.set_session_archived(session_id, archived).await,
+            BridgeCommand::SetSessionPinned { session_id, pinned } => {
+                self.set_session_pinned(session_id, pinned).await;
+            }
             BridgeCommand::ForkSession { session_id, title } => {
                 self.fork_session(session_id, title).await;
             }
@@ -3401,6 +3418,23 @@ impl Worker {
                     });
                 }
             }
+            BridgeCommand::OpenInTerminal {
+                workspace,
+                rel_path,
+            } => {
+                let dir = workspace.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    workspace_fs::open_in_terminal(&dir, rel_path.as_deref())
+                })
+                .await;
+                if let Ok(Err(err)) = res {
+                    self.emit(BridgeEvent::WorkspaceFileMutated {
+                        workspace,
+                        ok: false,
+                        message: err.to_string(),
+                    });
+                }
+            }
             BridgeCommand::MergeWorktree {
                 session_id,
                 options,
@@ -4390,6 +4424,16 @@ impl Worker {
         let store = self.store.clone();
         let id = session_id.clone();
         match store_call(store, move |store| store.set_archived(&id, archived)).await {
+            Ok(meta) => self.emit(BridgeEvent::SessionUpdated { meta }),
+            Err(error) => self.report(Some(session_id), error.to_string()),
+        }
+    }
+
+    /// Pins or unpins a session, leaving the transcript untouched.
+    async fn set_session_pinned(&mut self, session_id: SessionId, pinned: bool) {
+        let store = self.store.clone();
+        let id = session_id.clone();
+        match store_call(store, move |store| store.set_pinned(&id, pinned)).await {
             Ok(meta) => self.emit(BridgeEvent::SessionUpdated { meta }),
             Err(error) => self.report(Some(session_id), error.to_string()),
         }

@@ -517,3 +517,28 @@ async fn concurrent_sessions_stay_isolated() {
     assert_eq!(store_a.list_sessions().expect("list a").len(), 1);
     assert_eq!(store_b.list_sessions().expect("list b").len(), 1);
 }
+
+#[test]
+fn set_pinned_persists_across_reloads_and_protects_placeholder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FileSessionStore::open(dir.path()).expect("store");
+    let id = SessionId::new("sess-pin").expect("id");
+    let meta = SessionMeta::new(
+        id.clone(),
+        quench_core::session::DEFAULT_SESSION_TITLE,
+        dir.path(),
+        "m",
+    );
+    assert!(meta.is_pristine_desktop_placeholder());
+    store.save_meta(&meta).expect("save");
+
+    let pinned = store.set_pinned(&id, true).expect("pin");
+    assert!(pinned.pinned);
+    assert!(!pinned.is_pristine_desktop_placeholder());
+
+    let reloaded = store.load_meta(&id).expect("load").expect("meta");
+    assert!(reloaded.pinned);
+
+    let unpinned = store.set_pinned(&id, false).expect("unpin");
+    assert!(!unpinned.pinned);
+}
