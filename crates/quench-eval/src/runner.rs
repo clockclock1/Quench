@@ -147,7 +147,11 @@ where
 
     let mut config = AgentConfig::from_env_in(tempdir.path());
     config.apply_env();
-    config.max_steps = options.max_steps;
+    if options.max_steps == quench_core::UNLIMITED_MAX_STEPS {
+        config = config.with_unlimited_steps(true);
+    } else {
+        config = config.with_max_steps(options.max_steps);
+    }
     if !options.model.trim().is_empty() {
         config.model = options.model.clone();
     }

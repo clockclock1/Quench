@@ -20,7 +20,7 @@ pub const ACTIVATE_TOOLS_NAME: &str = "activate_tools";
 pub const DEFAULT_MAX_DIRECT_TOOLS: usize = 20;
 
 /// Core built-in tools that are always sent directly in every turn.
-pub const ALWAYS_ACTIVE_TOOLS: [&str; 12] = [
+pub const ALWAYS_ACTIVE_TOOLS: [&str; 17] = [
     "read_file",
     "edit_file",
     "write_file",
@@ -33,6 +33,11 @@ pub const ALWAYS_ACTIVE_TOOLS: [&str; 12] = [
     "web_search",
     "task",
     "skill",
+    "compress",
+    "decompress",
+    "search_context",
+    "acp_status",
+    "acp_retrieve",
 ];
 
 /// User-configurable policy controlling lazy tool activation.

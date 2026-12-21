@@ -32,6 +32,10 @@ use crate::session::{SessionId, SessionRecord, SessionStore};
 /// Maximum number of consecutive empty assistant responses tolerated before a turn gives up.
 const MAX_EMPTY_RETRIES: usize = 2;
 
+/// Maximum number of automatic retries when an SSE stream drops or stalls before emitting any
+/// visible text, reasoning, or tool calls on a step.
+const MAX_PRE_OUTPUT_STREAM_RETRIES: u32 = 2;
+
 /// Optional session persistence wiring for a runtime.
 ///
 /// A runtime without persistence behaves exactly as before. With persistence, every turn record is
@@ -44,21 +48,42 @@ pub struct SessionPersistence {
     pub store: Arc<dyn SessionStore>,
     /// Optional per-turn file snapshot store for message-owned diffs & rollback.
     pub snapshots: Option<crate::snapshots::SnapshotStore>,
+    /// Optional Billion-Context (`acp-kernel`) sidecar store for compression state & CCR payloads.
+    pub acp_store: Option<crate::acp::AcpStore>,
 }
 
 impl SessionPersistence {
-    /// Wires a session id to a store (with default snapshot store when available).
+    /// Wires a session id to a store (with sibling or default snapshot & ACP stores when available).
     pub fn new(session_id: SessionId, store: Arc<dyn SessionStore>) -> Self {
+        let snapshots = store
+            .snapshots_dir()
+            .map(crate::snapshots::SnapshotStore::open)
+            .or_else(|| crate::snapshots::SnapshotStore::default_location().ok());
+        let acp_store = store
+            .acp_data_root()
+            .and_then(|root| crate::acp::AcpStore::open(root).ok())
+            .or_else(|| {
+                crate::paths::data_root()
+                    .ok()
+                    .and_then(|root| crate::acp::AcpStore::open(root).ok())
+            });
         Self {
             session_id,
             store,
-            snapshots: crate::snapshots::SnapshotStore::default_location().ok(),
+            snapshots,
+            acp_store,
         }
     }
 
     /// Overrides the snapshot store directory (primarily for isolated tests).
     pub fn with_snapshots(mut self, snapshots: crate::snapshots::SnapshotStore) -> Self {
         self.snapshots = Some(snapshots);
+        self
+    }
+
+    /// Overrides the ACP sidecar store (primarily for isolated tests).
+    pub fn with_acp_store(mut self, acp_store: crate::acp::AcpStore) -> Self {
+        self.acp_store = Some(acp_store);
         self
     }
 }
@@ -147,6 +172,7 @@ struct TurnRunner {
     base_len: usize,
     persistence: Option<SessionPersistence>,
     last_usage: Arc<Mutex<Option<(u32, usize)>>>,
+    acp_envelope: Arc<Mutex<crate::acp::AcpSessionEnvelope>>,
 }
 
 impl TurnRunner {
@@ -295,7 +321,26 @@ impl TurnRunner {
                 ));
             }
         };
-        let all_tool_specs = self.tools.specs();
+        let mut all_tool_specs = self.tools.specs();
+        if self.config.acp.enabled {
+            for spec in crate::acp::acp_tool_specs(self.config.acp.ccr.enabled) {
+                if !all_tool_specs
+                    .iter()
+                    .any(|existing| existing.name == spec.name)
+                {
+                    all_tool_specs.push(spec);
+                }
+            }
+        }
+        let effective_system_prompt = if self.config.acp.enabled {
+            format!(
+                "{}\n\n{}",
+                self.system_prompt,
+                crate::acp::build_compress_system_prompt(self.config.acp.ccr.enabled)
+            )
+        } else {
+            self.system_prompt.clone()
+        };
         let mut lazy_tools =
             crate::tool_budget::LazyToolSelector::new(self.config.tool_budget.clone());
         // Compact before the first request of the turn, so a single oversized prompt never reaches
@@ -305,8 +350,9 @@ impl TurnRunner {
             return TurnOutcome::Cancelled;
         }
         let mut empty_retries: usize = 0;
-        let max_steps = self.config.effective_max_steps();
-        for step in 0..max_steps {
+        let step_limit = self.config.effective_step_limit();
+        let mut step: usize = 0;
+        while step_limit.is_none_or(|limit| step < limit) {
             if self.cancel.is_cancelled() {
                 return TurnOutcome::Cancelled;
             }
@@ -317,12 +363,51 @@ impl TurnRunner {
                 },
             );
 
-            let mut messages = { self.conversation.lock().await.snapshot() };
-            if let Some(first) = messages.first_mut()
-                && first.role == Role::System
-            {
-                first.content = self.system_prompt.clone();
-            }
+            let raw_messages = { self.conversation.lock().await.snapshot() };
+            let messages = if self.config.acp.enabled {
+                let mut acp_cfg = self.config.acp.clone();
+                acp_cfg.model_context_limit =
+                    self.config.effective_context_window_tokens() as usize;
+                let cores = crate::acp::quench_messages_to_core(&raw_messages);
+                let reported_tokens = (*self.last_usage.lock().await)
+                    .and_then(|(tok, len)| (len == raw_messages.len()).then_some(tok as usize));
+                let processed = {
+                    let mut env_guard = self.acp_envelope.lock().await;
+                    let env = &mut *env_guard;
+                    let result = crate::acp::AcpKernel::process_turn(
+                        &cores,
+                        &mut env.state,
+                        &mut env.content_store,
+                        &acp_cfg,
+                        reported_tokens,
+                        crate::acp::RenderStrategy::TextPlusToolResult,
+                    );
+                    if let Some(p) = &self.persistence
+                        && let Some(store) = &p.acp_store
+                        && let Err(error) = store.save(&p.session_id, env)
+                    {
+                        tracing::warn!(session = %p.session_id, %error, "failed to persist ACP state");
+                    }
+                    result
+                };
+                if let Some(escape) = &processed.terminal_escape {
+                    tracing::warn!(turn_id = self.turn_id, message = %escape.message, "ACP terminal escape");
+                }
+                crate::acp::core_to_quench_messages(
+                    effective_system_prompt.clone(),
+                    &raw_messages,
+                    &processed.messages,
+                    processed.nudge.rendered_text.as_deref(),
+                )
+            } else {
+                let mut messages = raw_messages;
+                if let Some(first) = messages.first_mut()
+                    && first.role == Role::System
+                {
+                    first.content = self.system_prompt.clone();
+                }
+                messages
+            };
             let active_specs = lazy_tools.active_specs(&all_tool_specs);
             let mut request = LlmRequest::new(self.config.model.clone(), messages, active_specs)
                 .with_thinking_level(self.config.effective_thinking_level())
@@ -330,88 +415,131 @@ impl TurnRunner {
             if !self.config.allows_model_image_input() {
                 request.omit_image_parts();
             }
-            let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
-            let provider = self.llm.clone();
-            let llm_cancel = self.cancel.clone();
-            let llm_task =
-                tokio::spawn(async move { provider.stream(request, llm_cancel, llm_tx).await });
+            let mut stream_retries: u32 = 0;
 
-            let mut text = String::new();
-            let mut reasoning = String::new();
-            let mut continuation = None;
-            let mut tool_calls: Vec<ToolCall> = Vec::new();
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => {
-                        llm_task.abort();
-                        return TurnOutcome::Cancelled;
-                    }
-                    event = llm_rx.recv() => match event {
-                        None => break,
-                        Some(LlmStreamEvent::TextDelta(delta)) => {
-                            text.push_str(&delta);
-                            emit(&self.events, AgentEvent::TextDelta { turn_id: self.turn_id, delta });
+            let (text, reasoning, continuation, tool_calls) = loop {
+                let mut text = String::new();
+                let mut reasoning = String::new();
+                let mut continuation = None;
+                let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+                let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
+                let provider = self.llm.clone();
+                let llm_cancel = self.cancel.clone();
+                let step_request = request.clone();
+                let llm_task =
+                    tokio::spawn(
+                        async move { provider.stream(step_request, llm_cancel, llm_tx).await },
+                    );
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => {
+                            llm_task.abort();
+                            return TurnOutcome::Cancelled;
                         }
-                        Some(LlmStreamEvent::ReasoningDelta(delta)) => {
-                            reasoning.push_str(&delta);
-                            emit(
-                                &self.events,
-                                AgentEvent::ReasoningDelta {
-                                    turn_id: self.turn_id,
-                                    delta,
-                                },
-                            );
-                        }
-                        Some(LlmStreamEvent::ToolCall(call)) => tool_calls.push(call),
-                        Some(LlmStreamEvent::Usage { prompt_tokens, completion_tokens }) => {
-                            let len = self.conversation.lock().await.len();
-                            *self.last_usage.lock().await = Some((prompt_tokens, len));
-                            emit(&self.events, AgentEvent::UsageUpdated {
-                                turn_id: self.turn_id,
-                                prompt_tokens,
-                                completion_tokens,
-                            });
-                            persist(
-                                &self.persistence,
-                                SessionRecord::UsageUpdated {
-                                    timestamp_ms: timestamp_ms(),
+                        event = llm_rx.recv() => match event {
+                            None => break,
+                            Some(LlmStreamEvent::TextDelta(delta)) => {
+                                text.push_str(&delta);
+                                emit(&self.events, AgentEvent::TextDelta { turn_id: self.turn_id, delta });
+                            }
+                            Some(LlmStreamEvent::ReasoningDelta(delta)) => {
+                                reasoning.push_str(&delta);
+                                emit(
+                                    &self.events,
+                                    AgentEvent::ReasoningDelta {
+                                        turn_id: self.turn_id,
+                                        delta,
+                                    },
+                                );
+                            }
+                            Some(LlmStreamEvent::ToolCall(call)) => tool_calls.push(call),
+                            Some(LlmStreamEvent::Usage { prompt_tokens, completion_tokens }) => {
+                                let len = self.conversation.lock().await.len();
+                                *self.last_usage.lock().await = Some((prompt_tokens, len));
+                                emit(&self.events, AgentEvent::UsageUpdated {
                                     turn_id: self.turn_id,
                                     prompt_tokens,
                                     completion_tokens,
-                                },
-                            );
-                        }
-                        Some(LlmStreamEvent::Retrying { attempt, max_attempts, delay_ms, reason }) => {
-                            emit(&self.events, AgentEvent::Retrying {
-                                turn_id: self.turn_id,
-                                attempt,
-                                max_attempts,
-                                delay_ms,
-                                reason,
-                            });
-                        }
-                        Some(LlmStreamEvent::ProviderContinuation(value)) => continuation = Some(value),
-                        Some(LlmStreamEvent::Done) => break,
-                    },
+                                });
+                                persist(
+                                    &self.persistence,
+                                    SessionRecord::UsageUpdated {
+                                        timestamp_ms: timestamp_ms(),
+                                        turn_id: self.turn_id,
+                                        prompt_tokens,
+                                        completion_tokens,
+                                    },
+                                );
+                            }
+                            Some(LlmStreamEvent::Retrying { attempt, max_attempts, delay_ms, reason }) => {
+                                emit(&self.events, AgentEvent::Retrying {
+                                    turn_id: self.turn_id,
+                                    attempt,
+                                    max_attempts,
+                                    delay_ms,
+                                    reason,
+                                });
+                            }
+                            Some(LlmStreamEvent::ProviderContinuation(value)) => continuation = Some(value),
+                            Some(LlmStreamEvent::Done) => break,
+                        },
+                    }
                 }
-            }
 
-            let llm_result = match llm_task.await {
-                Ok(result) => result,
-                Err(error) => Err(crate::error::LlmError::Stream(format!(
-                    "llm task failed: {error}"
-                ))),
-            };
-            if let Err(error) = llm_result {
-                if error.is_cancelled() {
-                    return TurnOutcome::Cancelled;
+                let llm_result = match llm_task.await {
+                    Ok(result) => result,
+                    Err(error) => Err(crate::error::LlmError::Stream(format!(
+                        "llm task failed: {error}"
+                    ))),
+                };
+                match llm_result {
+                    Ok(()) => break (text, reasoning, continuation, tool_calls),
+                    Err(error) if error.is_cancelled() => return TurnOutcome::Cancelled,
+                    Err(crate::error::LlmError::Stream(reason))
+                        if text.is_empty()
+                            && reasoning.is_empty()
+                            && tool_calls.is_empty()
+                            && stream_retries < MAX_PRE_OUTPUT_STREAM_RETRIES =>
+                    {
+                        stream_retries += 1;
+                        let delay_ms = 500u64.saturating_mul(1u64 << (stream_retries - 1));
+                        tracing::warn!(
+                            turn_id = self.turn_id,
+                            attempt = stream_retries,
+                            max_attempts = MAX_PRE_OUTPUT_STREAM_RETRIES + 1,
+                            delay_ms,
+                            %reason,
+                            "stream failed before emitting output; retrying step"
+                        );
+                        emit(
+                            &self.events,
+                            AgentEvent::Retrying {
+                                turn_id: self.turn_id,
+                                attempt: stream_retries,
+                                max_attempts: MAX_PRE_OUTPUT_STREAM_RETRIES + 1,
+                                delay_ms,
+                                reason: format!("stream interrupted: {reason}"),
+                            },
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => return TurnOutcome::Cancelled,
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                        }
+                    }
+                    Err(error) => {
+                        return TurnOutcome::Failed(format!("llm request failed: {error}"));
+                    }
                 }
-                return TurnOutcome::Failed(format!("llm request failed: {error}"));
-            }
+            };
 
             if tool_calls.is_empty() && text.trim().is_empty() {
-                if empty_retries < MAX_EMPTY_RETRIES && step + 1 < max_steps {
+                if empty_retries < MAX_EMPTY_RETRIES
+                    && step_limit.is_none_or(|limit| step + 1 < limit)
+                {
                     empty_retries += 1;
                     tracing::warn!(
                         turn_id = self.turn_id,
@@ -479,6 +607,62 @@ impl TurnRunner {
                         is_error: false,
                         metadata: None,
                     })
+                } else if self.config.acp.enabled && crate::acp::is_acp_tool_name(&call.name) {
+                    let live_messages = { self.conversation.lock().await.snapshot() };
+                    let cores = crate::acp::quench_messages_to_core(&live_messages);
+                    let mut acp_cfg = self.config.acp.clone();
+                    acp_cfg.model_context_limit =
+                        self.config.effective_context_window_tokens() as usize;
+                    let est_tokens: usize =
+                        cores.iter().map(crate::acp::count_message_tokens).sum();
+                    let (is_error, content, compress_outcome) = {
+                        let mut env_guard = self.acp_envelope.lock().await;
+                        let env = &mut *env_guard;
+                        let out = crate::acp::AcpKernel::execute_tool_call(
+                            &call.name,
+                            &call.id,
+                            &call.arguments_value(),
+                            &cores,
+                            &mut env.state,
+                            &mut env.content_store,
+                            &acp_cfg,
+                            est_tokens,
+                        );
+                        if let Some(p) = &self.persistence
+                            && let Some(store) = &p.acp_store
+                            && let Err(error) = store.save(&p.session_id, env)
+                        {
+                            tracing::warn!(session = %p.session_id, %error, "failed to persist ACP state after tool call");
+                        }
+                        out
+                    };
+                    if let Some(comp) = compress_outcome {
+                        *self.last_usage.lock().await = None;
+                        let visible_after = {
+                            let env = self.acp_envelope.lock().await;
+                            crate::acp::prune(&cores, &env.state).len()
+                        };
+                        emit(
+                            &self.events,
+                            AgentEvent::ContextCompacted {
+                                turn_id: Some(self.turn_id),
+                                before_messages: cores.len(),
+                                after_messages: visible_after,
+                                summary_preview: format!(
+                                    "Billion-Context folded {} block(s) ({}): ~{} → ~{} tok",
+                                    comp.blocks_created,
+                                    comp.created_block_ids.join(", "),
+                                    crate::acp::format_tokens_k(comp.tokens_compressed),
+                                    crate::acp::format_tokens_k(comp.summary_tokens),
+                                ),
+                            },
+                        );
+                    }
+                    ToolOutcome::Output(ToolOutput {
+                        content,
+                        is_error,
+                        metadata: None,
+                    })
                 } else {
                     lazy_tools.mark_active(&call.name);
                     self.invoke_tool(&call, &workspace).await
@@ -531,6 +715,7 @@ impl TurnRunner {
                     }
                 }
             }
+            step = step.saturating_add(1);
         }
 
         TurnOutcome::StepsExceeded
@@ -540,12 +725,42 @@ impl TurnRunner {
     async fn maybe_auto_compact(&mut self) {
         let messages = { self.conversation.lock().await.snapshot() };
         let last_usage = *self.last_usage.lock().await;
-        let budget = estimate_context_budget(
-            &messages,
-            last_usage,
-            self.config.effective_context_window_tokens(),
-        );
-        if budget.ratio < self.config.auto_compact_ratio {
+        // When Billion-Context ACP is enabled, evaluate pressure against the pruned visible view
+        // and reserve hard compaction as a high-water safety net (>= 92%) so incremental model-
+        // driven T1/T2/T3 folding runs first without prematurely wiping the prefix cache.
+        let (budget, threshold) = if self.config.acp.enabled {
+            let cores = crate::acp::quench_messages_to_core(&messages);
+            let visible_tokens: usize = {
+                let env = self.acp_envelope.lock().await;
+                crate::acp::prune(&cores, &env.state)
+                    .iter()
+                    .map(crate::acp::count_message_tokens)
+                    .sum()
+            };
+            let window = self.config.effective_context_window_tokens().max(1);
+            let effective_tokens = last_usage
+                .and_then(|(tok, len)| (len == messages.len()).then_some(u64::from(tok)))
+                .unwrap_or(visible_tokens as u64);
+            let ratio = (effective_tokens as f64 / f64::from(window)).min(1.0) as f32;
+            (
+                crate::compaction::ContextBudget {
+                    estimated_tokens: effective_tokens,
+                    context_window_tokens: window,
+                    ratio,
+                },
+                self.config.auto_compact_ratio.max(0.92),
+            )
+        } else {
+            (
+                estimate_context_budget(
+                    &messages,
+                    last_usage,
+                    self.config.effective_context_window_tokens(),
+                ),
+                self.config.auto_compact_ratio,
+            )
+        };
+        if budget.ratio < threshold {
             return;
         }
         tracing::debug!(
@@ -572,6 +787,16 @@ impl TurnRunner {
                 // throw the summary away.
                 self.base_len = len;
                 *self.last_usage.lock().await = None;
+                // Hard compaction replaced the raw transcript, so reset ACP refs cleanly.
+                {
+                    let mut env = self.acp_envelope.lock().await;
+                    *env = crate::acp::AcpSessionEnvelope::default();
+                    if let Some(p) = &self.persistence
+                        && let Some(store) = &p.acp_store
+                    {
+                        let _ = store.delete(&p.session_id);
+                    }
+                }
                 persist(
                     &self.persistence,
                     SessionRecord::Compacted {
@@ -905,6 +1130,8 @@ pub struct AgentRuntime {
     last_usage: Arc<Mutex<Option<(u32, usize)>>>,
     /// Tool names the user approved for the rest of this session.
     session_approvals: Arc<StdMutex<HashSet<String>>>,
+    /// Per-session Billion-Context (`acp-kernel`) compression state and CCR store.
+    acp_envelope: Arc<Mutex<crate::acp::AcpSessionEnvelope>>,
 }
 
 // `Command` carries the full `UserCommand`; this wake-up value crosses a select!
@@ -979,6 +1206,14 @@ impl AgentRuntime {
                 config.web_search_backend.clone(),
             )));
         }
+        let acp_envelope = persistence
+            .as_ref()
+            .and_then(|p| {
+                p.acp_store
+                    .as_ref()
+                    .and_then(|s| s.load(&p.session_id).ok())
+            })
+            .unwrap_or_default();
         Self {
             config,
             tools: Arc::new(tools),
@@ -993,6 +1228,7 @@ impl AgentRuntime {
             persistence,
             last_usage: Arc::new(Mutex::new(None)),
             session_approvals: Arc::new(StdMutex::new(HashSet::new())),
+            acp_envelope: Arc::new(Mutex::new(acp_envelope)),
         }
     }
 
@@ -1370,6 +1606,15 @@ impl AgentRuntime {
                     conversation.len()
                 };
                 *self.last_usage.lock().await = None;
+                {
+                    let mut env = self.acp_envelope.lock().await;
+                    *env = crate::acp::AcpSessionEnvelope::default();
+                    if let Some(p) = &self.persistence
+                        && let Some(store) = &p.acp_store
+                    {
+                        let _ = store.delete(&p.session_id);
+                    }
+                }
                 persist(
                     &self.persistence,
                     SessionRecord::Compacted {
@@ -1476,6 +1721,7 @@ impl AgentRuntime {
             last_usage: self.last_usage.clone(),
             system_prompt: self.config.full_system_prompt(),
             session_approvals: Arc::clone(&self.session_approvals),
+            acp_envelope: Arc::clone(&self.acp_envelope),
         };
         let task = tokio::spawn(async move {
             runner.run().await;

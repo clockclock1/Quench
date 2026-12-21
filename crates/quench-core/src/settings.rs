@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    AgentConfig, AgentMode, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_MAX_STEPS,
-    DEFAULT_MAX_SUBAGENT_DEPTH, PermissionMode, ProviderKind, ThinkingLevel, ToolPermission,
+    AgentConfig, AgentMode, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_MAX_SUBAGENT_DEPTH, PermissionMode,
+    ProviderKind, ThinkingLevel, ToolPermission, UNLIMITED_MAX_STEPS,
 };
 use crate::error::{CoreError, LlmError};
 use crate::llm::chat_completions_url;
@@ -127,7 +127,7 @@ fn default_true() -> bool {
 }
 
 fn default_max_steps() -> usize {
-    DEFAULT_MAX_STEPS
+    UNLIMITED_MAX_STEPS
 }
 
 fn default_context_window_tokens() -> u32 {
@@ -164,11 +164,10 @@ impl fmt::Debug for ProviderProfile {
 impl ProviderProfile {
     /// Builds a runtime configuration for `workspace` from this profile.
     pub fn to_agent_config(&self, workspace: impl Into<PathBuf>) -> AgentConfig {
-        AgentConfig::new(workspace)
+        let mut config = AgentConfig::new(workspace)
             .with_api_base(self.api_base.as_str())
             .with_api_key(self.api_key.as_str())
             .with_model(self.model.as_str())
-            .with_max_steps(self.max_steps)
             .with_context_window_tokens(
                 // The catalog can only lower the user's ceiling: a model with a smaller real
                 // window than the configured default would otherwise be rejected by the API.
@@ -176,7 +175,13 @@ impl ProviderProfile {
             )
             .with_auto_compact_ratio(self.auto_compact_ratio)
             .with_headers(self.header_pairs())
-            .with_provider_kind(self.kind)
+            .with_provider_kind(self.kind);
+        if self.max_steps == crate::config::UNLIMITED_MAX_STEPS {
+            config = config.with_unlimited_steps(true);
+        } else {
+            config = config.with_max_steps(self.max_steps);
+        }
+        config
     }
 
     /// Returns the header list as `(name, value)` pairs, skipping blank entries.
@@ -608,6 +613,15 @@ where
     }))
 }
 
+/// Persisted per-session right workspace drawer state (open flag + proportional width).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SessionDrawerLayout {
+    /// Whether the right workspace drawer is open for this session.
+    pub open: bool,
+    /// Proportional width of the right drawer relative to window width (`0.15..=0.85`).
+    pub width_ratio: f32,
+}
+
 /// Persisted user settings: provider profiles, UI preferences and agent defaults.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AppSettings {
@@ -646,6 +660,12 @@ pub struct AppSettings {
     /// Preferred conversation and input column width, in logical pixels.
     #[serde(default)]
     pub reading_width: Option<u16>,
+    /// Last-used proportional width of the right workspace drawer (`0.15..=0.85` of window width).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawer_width_ratio: Option<f32>,
+    /// Per-session remembered right workspace drawer open state & width ratio, keyed by session ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_drawer_layouts: BTreeMap<String, SessionDrawerLayout>,
     /// Workspace headers collapsed in the session list.
     #[serde(default)]
     pub collapsed_projects: Vec<std::path::PathBuf>,
@@ -821,6 +841,12 @@ pub struct AppSettings {
     /// Independently prevent idle display sleep while the Windows desktop app runs.
     #[serde(default)]
     pub prevent_screen_sleep: bool,
+    /// Enable embedded Billion-Context (`acp-kernel`) 3-tier context compression (`None` = true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_enabled: Option<bool>,
+    /// Enable opt-in CCR lossless offload of oversized tool outputs (`acp_retrieve`).
+    #[serde(default)]
+    pub acp_ccr_enabled: bool,
 }
 
 impl fmt::Debug for AppSettings {
@@ -869,6 +895,8 @@ impl fmt::Debug for AppSettings {
                 &self.keep_awake_while_app_running,
             )
             .field("prevent_screen_sleep", &self.prevent_screen_sleep)
+            .field("acp_enabled", &self.acp_enabled)
+            .field("acp_ccr_enabled", &self.acp_ccr_enabled)
             .finish()
     }
 }
@@ -978,6 +1006,11 @@ impl AppSettings {
         self.sidebar_import = None;
     }
 
+    /// Whether embedded Billion-Context (`acp-kernel`) hierarchical context compression is active.
+    pub fn is_acp_enabled(&self) -> bool {
+        self.acp_enabled.unwrap_or(true)
+    }
+
     /// Limits each recent-session page to an accessible, validated size.
     pub fn recent_session_page_size(&self) -> usize {
         self.sidebar_recent_page_size
@@ -1015,6 +1048,10 @@ impl AppSettings {
         // This is the app-wide fallback. An explicit session selection goes through
         // AgentConfig::with_thinking_level and can intentionally select Off.
         config.thinking_level = self.thinking_level;
+        let effective_window = config.effective_context_window_tokens() as usize;
+        let mut acp = crate::acp::AcpConfig::default_for_window(effective_window);
+        acp.enabled = self.is_acp_enabled();
+        acp.ccr.enabled = self.acp_ccr_enabled;
         config
             .with_max_subagent_depth(max_depth)
             .with_tool_permissions(self.tool_permissions.clone())
@@ -1025,6 +1062,7 @@ impl AppSettings {
             .with_tool_budget(self.tool_budget.clone())
             .with_turn_permission_ceiling(self.turn_permission_ceiling)
             .with_web_search_backend(self.web_search_backend.clone())
+            .with_acp(acp)
     }
 
     fn model_request_policy(&self, profile: &ProviderProfile) -> ModelRequestPolicy {
@@ -1222,7 +1260,11 @@ impl AppSettings {
             api_base: config.api_base,
             model: config.model,
             api_key: config.api_key,
-            max_steps: config.max_steps,
+            max_steps: if config.unlimited_steps {
+                UNLIMITED_MAX_STEPS
+            } else {
+                config.max_steps
+            },
             context_window_tokens: config.context_window_tokens,
             auto_compact_ratio: config.auto_compact_ratio,
             headers: Default::default(),
@@ -1248,7 +1290,7 @@ impl AppSettings {
                 api_base: "https://api.openai.com/v1".to_string(),
                 model: "gpt-4o-mini".to_string(),
                 api_key: String::new(),
-                max_steps: DEFAULT_MAX_STEPS,
+                max_steps: UNLIMITED_MAX_STEPS,
                 context_window_tokens: 128_000,
                 auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
                 headers: Default::default(),
@@ -1264,7 +1306,7 @@ impl AppSettings {
                 api_base: "https://api.deepseek.com/v1".to_string(),
                 model: "deepseek-chat".to_string(),
                 api_key: String::new(),
-                max_steps: DEFAULT_MAX_STEPS,
+                max_steps: UNLIMITED_MAX_STEPS,
                 context_window_tokens: 64_000,
                 auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
                 headers: Default::default(),
@@ -1280,7 +1322,7 @@ impl AppSettings {
                 api_base: "https://openrouter.ai/api/v1".to_string(),
                 model: "anthropic/claude-sonnet-4".to_string(),
                 api_key: String::new(),
-                max_steps: DEFAULT_MAX_STEPS,
+                max_steps: UNLIMITED_MAX_STEPS,
                 context_window_tokens: 200_000,
                 auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
                 headers: Default::default(),
@@ -1296,7 +1338,7 @@ impl AppSettings {
                 api_base: "http://127.0.0.1:11434/v1".to_string(),
                 model: "qwen2.5-coder:14b".to_string(),
                 api_key: "ollama".to_string(),
-                max_steps: DEFAULT_MAX_STEPS,
+                max_steps: UNLIMITED_MAX_STEPS,
                 context_window_tokens: 32_768,
                 auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
                 headers: Default::default(),
@@ -3157,5 +3199,25 @@ mod tests {
         let ant = anthropic::build_request_body(&high, 24_576);
         assert_eq!(ant["thinking"]["budget_tokens"], 16_384);
         assert_eq!(ant["max_tokens"], 24_576);
+    }
+
+    #[test]
+    fn profiles_default_to_unlimited_steps() {
+        let profile: ProviderProfile = serde_json::from_str(
+            r#"{"id":"p1","name":"P1","api_base":"https://api.example.com/v1","model":"m","api_key":"k"}"#,
+        )
+        .unwrap();
+        assert_eq!(profile.max_steps, UNLIMITED_MAX_STEPS);
+        let config = profile.to_agent_config(".");
+        assert!(config.unlimited_steps);
+        assert_eq!(config.effective_step_limit(), None);
+
+        for template in AppSettings::preset_templates() {
+            assert_eq!(
+                template.max_steps, UNLIMITED_MAX_STEPS,
+                "preset `{}` should default to unlimited steps",
+                template.id
+            );
+        }
     }
 }

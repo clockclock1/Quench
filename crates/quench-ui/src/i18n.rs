@@ -364,6 +364,8 @@ pub enum TextKey {
 
     WorktreeTab,
     FilesTab,
+    /// Built-in terminal tab title inside the right drawer.
+    TerminalTab,
     /// Browser tab title inside the right drawer.
     BrowserTab,
     /// Back button in the browser panel.
@@ -978,6 +980,7 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::BrowserReload,
     TextKey::BrowserOpen,
     TextKey::FilesTab,
+    TextKey::TerminalTab,
     TextKey::BrowserTab,
     TextKey::BrowserTabHint,
     TextKey::PrimaryWorkspaceSession,
@@ -2973,6 +2976,17 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Fichiers",
             Locale::PtBr => "Arquivos",
         },
+        TextKey::TerminalTab => match locale {
+            Locale::En => "Terminal",
+            Locale::ZhCn => "终端",
+            Locale::ZhTw => "終端機",
+            Locale::Ja => "ターミナル",
+            Locale::Ko => "터미널",
+            Locale::De => "Terminal",
+            Locale::Es => "Terminal",
+            Locale::Fr => "Terminal",
+            Locale::PtBr => "Terminal",
+        },
         TextKey::BrowserTab => match locale {
             Locale::En => "Browser",
             Locale::ZhCn => "浏览器",
@@ -4671,15 +4685,15 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Arquivos modificados",
         },
         TextKey::EditTurn => match locale {
-            Locale::En => "Edit in a new branch",
-            Locale::ZhCn => "在新分支编辑并重发",
-            Locale::ZhTw => "在新分支編輯並重送",
-            Locale::Ja => "新しい分岐で編集",
-            Locale::Ko => "새 분기에서 편집",
-            Locale::De => "In neuer Abzweigung bearbeiten",
-            Locale::Es => "Editar en una nueva rama",
-            Locale::Fr => "Modifier dans une nouvelle branche",
-            Locale::PtBr => "Editar em nova ramificação",
+            Locale::En => "Edit & rewind",
+            Locale::ZhCn => "撤回并编辑",
+            Locale::ZhTw => "撤回並編輯",
+            Locale::Ja => "巻き戻して編集",
+            Locale::Ko => "되돌리고 편집",
+            Locale::De => "Zurücksetzen & bearbeiten",
+            Locale::Es => "Revertir y editar",
+            Locale::Fr => "Revenir et modifier",
+            Locale::PtBr => "Reverter e editar",
         },
         TextKey::AttachmentRejected => match locale {
             Locale::En => "Some files could not be attached",

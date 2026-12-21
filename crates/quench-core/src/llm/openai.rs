@@ -602,14 +602,17 @@ pub fn is_retryable_status(status: reqwest::StatusCode) -> bool {
 }
 
 /// Transport-level errors worth retrying (never an HTTP status error).
-fn is_retryable_error(error: &reqwest::Error) -> bool {
+pub(crate) fn is_retryable_error(error: &reqwest::Error) -> bool {
     error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
 }
 
 /// Parses a `Retry-After` header, clamped to `max`.
 ///
 /// Both wire formats are accepted: delay-seconds and an HTTP-date.
-fn parse_retry_after(headers: &reqwest::header::HeaderMap, max: Duration) -> Option<Duration> {
+pub(crate) fn parse_retry_after(
+    headers: &reqwest::header::HeaderMap,
+    max: Duration,
+) -> Option<Duration> {
     let raw = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
@@ -624,7 +627,7 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap, max: Duration) -> Opt
 }
 
 /// Exponential backoff for `attempt` (0-based) with bounded deterministic jitter.
-fn backoff_delay(policy: &RetryPolicy, attempt: u32) -> Duration {
+pub(crate) fn backoff_delay(policy: &RetryPolicy, attempt: u32) -> Duration {
     let factor = 1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX);
     let base = policy
         .base_delay

@@ -149,11 +149,19 @@ impl SnapshotStore {
             .join(format!("{}.snapshots.json.tmp", session_id.as_str()));
         let json = serde_json::to_string_pretty(snapshots)
             .map_err(|e| CoreError::Session(format!("failed to serialize snapshots: {e}")))?;
-        std::fs::write(&tmp, json)
+        std::fs::write(&tmp, &json)
             .map_err(|e| CoreError::Session(format!("failed to write {}: {e}", tmp.display())))?;
-        std::fs::rename(&tmp, &path).map_err(|e| {
-            CoreError::Session(format!("failed to replace {}: {e}", path.display()))
-        })?;
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        std::fs::rename(&tmp, &path)
+            .or_else(|_| std::fs::write(&path, &json))
+            .map_err(|e| {
+                CoreError::Session(format!("failed to replace {}: {e}", path.display()))
+            })?;
         Ok(())
     }
 
@@ -272,6 +280,86 @@ impl SnapshotStore {
         }
         self.save(session_id, &all)?;
         Ok(outcome)
+    }
+
+    /// Rolls back all snapshots matching `turn_ids` in descending turn order (newest first)
+    /// and prunes those turns from the persisted snapshot list.
+    ///
+    /// Rolling back newest-first guarantees that files edited across multiple turns return
+    /// to their exact state prior to the earliest rewound turn, and files created then edited
+    /// are cleanly deleted.
+    pub fn rollback_turns(
+        &self,
+        workspace: &WorkspaceRoot,
+        session_id: &SessionId,
+        turn_ids: &[TurnId],
+    ) -> Result<(RollbackOutcome, Vec<TurnSnapshot>), CoreError> {
+        let mut all = self.load(session_id)?;
+        let mut target_ids: Vec<TurnId> = turn_ids.to_vec();
+        target_ids.sort_unstable_by(|a, b| b.cmp(a));
+        target_ids.dedup();
+        let target_set: std::collections::HashSet<TurnId> = target_ids.iter().copied().collect();
+
+        let anchor_turn = target_ids.last().copied().unwrap_or(0);
+        let mut final_disposition: std::collections::BTreeMap<String, &'static str> =
+            std::collections::BTreeMap::new();
+
+        for turn_id in &target_ids {
+            if let Some(turn) = all.iter_mut().find(|t| t.turn_id == *turn_id) {
+                let mut step_outcome = RollbackOutcome {
+                    turn_id: *turn_id,
+                    restored_files: Vec::new(),
+                    deleted_files: Vec::new(),
+                    skipped_files: Vec::new(),
+                };
+                for file in &mut turn.files {
+                    apply_single_rollback(workspace, file, &mut step_outcome)?;
+                }
+                for path in step_outcome.restored_files {
+                    final_disposition.insert(path, "restored");
+                }
+                for path in step_outcome.deleted_files {
+                    final_disposition.insert(path, "deleted");
+                }
+                for path in step_outcome.skipped_files {
+                    final_disposition.entry(path).or_insert("skipped");
+                }
+            }
+        }
+
+        all.retain(|t| !target_set.contains(&t.turn_id));
+        self.save(session_id, &all)?;
+
+        let mut outcome = RollbackOutcome {
+            turn_id: anchor_turn,
+            restored_files: Vec::new(),
+            deleted_files: Vec::new(),
+            skipped_files: Vec::new(),
+        };
+        for (path, status) in final_disposition {
+            match status {
+                "restored" => outcome.restored_files.push(path),
+                "deleted" => outcome.deleted_files.push(path),
+                _ => outcome.skipped_files.push(path),
+            }
+        }
+        Ok((outcome, all))
+    }
+
+    /// Removes recorded snapshots for `turn_ids` without touching files on disk.
+    pub fn prune_turns(
+        &self,
+        session_id: &SessionId,
+        turn_ids: &[TurnId],
+    ) -> Result<Vec<TurnSnapshot>, CoreError> {
+        let mut all = self.load(session_id)?;
+        let target_set: std::collections::HashSet<TurnId> = turn_ids.iter().copied().collect();
+        let before_len = all.len();
+        all.retain(|t| !target_set.contains(&t.turn_id));
+        if all.len() != before_len {
+            self.save(session_id, &all)?;
+        }
+        Ok(all)
     }
 }
 
@@ -457,5 +545,72 @@ mod tests {
 
         let reloaded = store.load(&sid).unwrap();
         assert!(reloaded[0].files.iter().all(|f| f.rolled_back));
+    }
+
+    #[test]
+    fn multi_turn_rollback_unwinds_in_reverse_order_and_prunes_snapshots() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let ws = WorkspaceRoot::new(ws_dir.path()).unwrap();
+        let store = SnapshotStore::open(store_dir.path());
+        let sid = SessionId::new("multi_turn_rewind").unwrap();
+
+        // Turn 1 (kept): edits keep.txt
+        std::fs::write(ws_dir.path().join("keep.txt"), "k0").unwrap();
+        let k0 = capture_file_state(&ws, "keep.txt").unwrap();
+        std::fs::write(ws_dir.path().join("keep.txt"), "k1").unwrap();
+        let k1 = capture_file_state(&ws, "keep.txt").unwrap();
+        store
+            .record_mutation(&sid, 1, 10, "keep.txt", k0, k1)
+            .unwrap();
+
+        // Turn 2: edits existing.txt (v0 -> v1) and creates fresh.txt (Missing -> f1)
+        std::fs::write(ws_dir.path().join("existing.txt"), "v0").unwrap();
+        let e0 = capture_file_state(&ws, "existing.txt").unwrap();
+        std::fs::write(ws_dir.path().join("existing.txt"), "v1").unwrap();
+        let e1 = capture_file_state(&ws, "existing.txt").unwrap();
+        store
+            .record_mutation(&sid, 2, 20, "existing.txt", e0, e1.clone())
+            .unwrap();
+
+        let f0 = capture_file_state(&ws, "fresh.txt").unwrap();
+        assert_eq!(f0, FileSnapshotState::Missing);
+        std::fs::write(ws_dir.path().join("fresh.txt"), "f1").unwrap();
+        let f1 = capture_file_state(&ws, "fresh.txt").unwrap();
+        store
+            .record_mutation(&sid, 2, 21, "fresh.txt", f0, f1.clone())
+            .unwrap();
+
+        // Turn 3: edits existing.txt (v1 -> v2) AND edits fresh.txt (f1 -> f2)
+        std::fs::write(ws_dir.path().join("existing.txt"), "v2").unwrap();
+        let e2 = capture_file_state(&ws, "existing.txt").unwrap();
+        store
+            .record_mutation(&sid, 3, 30, "existing.txt", e1, e2)
+            .unwrap();
+
+        std::fs::write(ws_dir.path().join("fresh.txt"), "f2").unwrap();
+        let f2 = capture_file_state(&ws, "fresh.txt").unwrap();
+        store
+            .record_mutation(&sid, 3, 31, "fresh.txt", f1, f2)
+            .unwrap();
+
+        // Rewind turns 2 and 3 (even if passed out of order)
+        let (outcome, remaining) = store.rollback_turns(&ws, &sid, &[2, 3]).unwrap();
+        assert_eq!(outcome.turn_id, 2);
+        assert_eq!(outcome.restored_files, vec!["existing.txt".to_string()]);
+        assert_eq!(outcome.deleted_files, vec!["fresh.txt".to_string()]);
+        assert!(outcome.skipped_files.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(ws_dir.path().join("existing.txt")).unwrap(),
+            "v0"
+        );
+        assert!(!ws_dir.path().join("fresh.txt").exists());
+        // Turn 1 remains untouched both on disk and in snapshot history
+        assert_eq!(
+            std::fs::read_to_string(ws_dir.path().join("keep.txt")).unwrap(),
+            "k1"
+        );
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].turn_id, 1);
     }
 }

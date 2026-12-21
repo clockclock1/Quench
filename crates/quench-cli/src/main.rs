@@ -158,12 +158,16 @@ async fn main() -> Result<()> {
         )
     })?;
 
+    let steps_label = match config.effective_step_limit() {
+        Some(limit) => limit.to_string(),
+        None => "unlimited".to_string(),
+    };
     println!(
         "{BOLD}Quench{RESET} {} {DIM}workspace{RESET} {} {DIM}model{RESET} {} {DIM}steps{RESET} {}",
         env!("CARGO_PKG_VERSION"),
         workspace_root.root().display(),
         config.model,
-        config.max_steps,
+        steps_label,
     );
     println!(
         "{DIM}api base{RESET} {} {DIM}(env: {ENV_API_BASE}, {ENV_API_KEY}, {ENV_MODEL}){RESET}",

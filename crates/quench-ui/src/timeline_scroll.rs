@@ -105,6 +105,22 @@ impl MessageScrollerState {
         cx.notify();
     }
 
+    /// Remeasures rows after a user clicks a disclosure toggle without shifting
+    /// the clicked button upward: converts any end-of-list tail anchor (`item_ix == count`)
+    /// into the concrete current top pixel offset in `FollowMode::Normal` and remeasures
+    /// with `ScrollAnchorMode::Absolute`.
+    pub(crate) fn remeasure_anchored(&mut self, cx: &mut Context<Self>) {
+        self.wheel.borrow_mut().cancel();
+        let offset = self.list.offset();
+        self.list.set_follow_mode(FollowMode::Normal);
+        self.list.set_offset_from_scrollbar(offset);
+        let count = self.item_count();
+        if count > 0 {
+            self.list.remeasure_items(0..count);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn remeasure_items(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         if range.start <= range.end && range.end <= self.item_count() {
             self.list.remeasure_items(range);

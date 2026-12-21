@@ -30,17 +30,18 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-# The embedded browser panel hosts Microsoft WebView2 in a child window. These are
-# Windows-only (WebView2 is a Windows runtime) and must stay pinned to `windows 0.62`
-# because `webview2-com` links against `windows-core 0.62`; a second `windows-core` in
-# the graph makes every COM interface mismatch.
+# The embedded browser panel uses Tauri's cross-platform `wry` crate (WebView2 on Windows,
+# WKWebView on macOS, WebKitGTK on Linux). On Windows, `wry 0.57` links against
+# `webview2-com 0.39` and `windows 0.62`, so we share the exact same COM crate versions.
 [target.'cfg(windows)'.dependencies]
 raw-window-handle.workspace = true
+wry.workspace = true
 webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

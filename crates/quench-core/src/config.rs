@@ -17,8 +17,11 @@ pub const ENV_MODEL: &str = "QUENCH_MODEL";
 pub const DEFAULT_API_BASE: &str = "https://api.openai.com/v1";
 /// Default model name.
 pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
-/// Default hard cap on tool-calling iterations inside a single turn.
+/// Default finite fallback cap on tool-calling iterations when a numeric limit is requested.
+/// New sessions default to unlimited steps (`unlimited_steps = true`).
 pub const DEFAULT_MAX_STEPS: usize = 20;
+/// Sentinel value in persisted profiles meaning "no per-turn tool step limit".
+pub const UNLIMITED_MAX_STEPS: usize = 0;
 /// Default assumed context window of the active model, in tokens.
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u32 = 128_000;
 /// Default fraction of the context window that may be filled before auto-compaction runs.
@@ -347,6 +350,8 @@ pub struct AgentConfig {
     pub model: String,
     /// Maximum number of LLM round-trips (tool loops) inside one turn.
     pub max_steps: usize,
+    /// When `true`, turns run without a per-turn step cap unless a custom mode sets one.
+    pub unlimited_steps: bool,
     /// Assumed context window of the model, in tokens.
     pub context_window_tokens: u32,
     /// Provider-scoped metadata and tuning, resolved using the current exact model ID.
@@ -398,6 +403,8 @@ pub struct AgentConfig {
     pub turn_permission_ceiling: TurnPermissionCeiling,
     /// Backend used by the built-in `web_search` tool.
     pub web_search_backend: quench_tools::WebSearchBackend,
+    /// Embedded `billion-context` (`acp-kernel`) hierarchical context-compression config.
+    pub acp: crate::acp::AcpConfig,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -408,6 +415,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("api_key", &crate::settings::mask_api_key(&self.api_key))
             .field("model", &self.model)
             .field("max_steps", &self.max_steps)
+            .field("unlimited_steps", &self.unlimited_steps)
             .field("context_window_tokens", &self.context_window_tokens)
             .field("auto_compact_ratio", &self.auto_compact_ratio)
             .field("system_prompt_bytes", &self.system_prompt.len())
@@ -431,6 +439,8 @@ impl std::fmt::Debug for AgentConfig {
             .field("external_path_grants", &self.external_path_grants)
             .field("tool_budget", &self.tool_budget)
             .field("turn_permission_ceiling", &self.turn_permission_ceiling)
+            .field("acp_enabled", &self.acp.enabled)
+            .field("acp_ccr_enabled", &self.acp.ccr.enabled)
             .finish()
     }
 }
@@ -444,6 +454,7 @@ impl AgentConfig {
             api_key: String::new(),
             model: DEFAULT_MODEL.to_string(),
             max_steps: DEFAULT_MAX_STEPS,
+            unlimited_steps: true,
             context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
             model_request_policy: crate::settings::ModelRequestPolicy::default(),
             auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
@@ -468,7 +479,17 @@ impl AgentConfig {
             tool_budget: crate::tool_budget::ToolBudgetPolicy::default(),
             turn_permission_ceiling: TurnPermissionCeiling::Full,
             web_search_backend: quench_tools::WebSearchBackend::default(),
+            acp: crate::acp::AcpConfig {
+                enabled: false,
+                ..crate::acp::AcpConfig::default_for_window(DEFAULT_CONTEXT_WINDOW_TOKENS as usize)
+            },
         }
+    }
+
+    /// Builder helper: configures the embedded `billion-context` (`acp-kernel`) engine.
+    pub fn with_acp(mut self, acp: crate::acp::AcpConfig) -> Self {
+        self.acp = acp;
+        self
     }
 
     /// Builder helper: attaches explicitly user-approved external filesystem roots.
@@ -537,6 +558,8 @@ impl AgentConfig {
     pub fn from_env_in(workspace: impl Into<PathBuf>) -> Self {
         let mut config = Self::new(workspace);
         config.apply_env();
+        let window = config.effective_context_window_tokens() as usize;
+        config.acp = crate::acp::AcpConfig::default_for_window(window);
         config
     }
 
@@ -577,6 +600,13 @@ impl AgentConfig {
     /// Builder helper: overrides the per-turn step budget.
     pub fn with_max_steps(mut self, max_steps: usize) -> Self {
         self.max_steps = max_steps.max(1);
+        self.unlimited_steps = false;
+        self
+    }
+
+    /// Builder helper: enables or disables unlimited per-turn tool steps.
+    pub fn with_unlimited_steps(mut self, unlimited: bool) -> Self {
+        self.unlimited_steps = unlimited;
         self
     }
 
@@ -723,6 +753,18 @@ impl AgentConfig {
         }
     }
 
+    /// Effective per-turn step limit, or `None` when unlimited steps are enabled (and no custom
+    /// mode overrides it with an explicit ceiling).
+    pub fn effective_step_limit(&self) -> Option<usize> {
+        if let Some(steps) = self.custom_mode.as_ref().and_then(|mode| mode.max_steps) {
+            return Some(steps);
+        }
+        if self.unlimited_steps {
+            return None;
+        }
+        Some(self.effective_max_steps())
+    }
+
     /// Whether the active configuration forbids modifying the workspace.
     ///
     /// Plan mode is read-only by construction; a custom mode can request the same restriction.
@@ -767,6 +809,8 @@ impl AgentConfig {
     /// invoke this **once per turn** rather than once per tool step.
     pub fn full_system_prompt(&self) -> String {
         let mut prompt = self.effective_system_prompt();
+        prompt.push_str("\n\n");
+        prompt.push_str(&quench_tools::HostEnvironment::detect().render_system_prompt_block());
         if !self.project_instructions && !self.plugins {
             return prompt;
         }
@@ -853,6 +897,8 @@ mod tests {
         assert_eq!(config.api_base, DEFAULT_API_BASE);
         assert_eq!(config.model, DEFAULT_MODEL);
         assert_eq!(config.max_steps, DEFAULT_MAX_STEPS);
+        assert!(config.unlimited_steps);
+        assert_eq!(config.effective_step_limit(), None);
         assert!(config.require_api_key().is_err());
     }
 
@@ -866,6 +912,8 @@ mod tests {
             .with_system_prompt("be terse");
         assert_eq!(config.model, "deepseek-chat");
         assert_eq!(config.max_steps, 1, "max_steps is clamped to at least 1");
+        assert!(!config.unlimited_steps);
+        assert_eq!(config.effective_step_limit(), Some(1));
         assert_eq!(config.require_api_key().unwrap(), "sk-test");
         assert_eq!(config.system_prompt, "be terse");
     }

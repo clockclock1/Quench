@@ -16,6 +16,7 @@
 
 use std::time::Duration;
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// Duration of hover / press / control feedback transitions.
@@ -349,6 +350,98 @@ impl Dock {
     }
 }
 
+/// Duration of smooth measured-height disclosure expand/collapse transitions.
+pub const DISCLOSURE_MS: u64 = 220;
+/// Duration of the welcome-center to bottom-dock composer glide on first send.
+pub const COMPOSER_DOCK_MS: u64 = 380;
+
+/// Computes the bottom spacer height that optically centers the welcome hero + composer
+/// block inside a viewport of `viewport_height` logical pixels.
+pub fn welcome_composer_bottom_spacer(viewport_height: f32) -> f32 {
+    let available = (viewport_height - crate::theme::TOP_BAR_HEIGHT - 330.0).max(0.0);
+    (available * 0.46).clamp(0.0, 280.0)
+}
+
+/// Smooth, VSync-locked vertical glide controller for the composer when transitioning
+/// between a centered new-session welcome layout and the bottom-docked conversation layout.
+#[derive(Default)]
+pub(crate) struct ComposerDockMotion {
+    initialized: bool,
+    session_epoch: u64,
+    centered: bool,
+    spacer: f32,
+    from: f32,
+    target: f32,
+    start: Option<std::time::Instant>,
+}
+
+impl ComposerDockMotion {
+    /// Samples the current bottom spacer height in logical pixels.
+    ///
+    /// - Snaps immediately on initial paint, session switch (`session_epoch` change),
+    ///   `reduced_motion`, or window resize while staying in the same mode.
+    /// - Smoothly glides over [`COMPOSER_DOCK_MS`] using a quartic ease-out curve when
+    ///   `centered` flips within the same session (e.g. clicking Send on a new session).
+    pub fn sample(
+        &mut self,
+        session_epoch: u64,
+        centered: bool,
+        target: f32,
+        now: std::time::Instant,
+        snap: bool,
+    ) -> f32 {
+        let target = if centered { target.max(0.0) } else { 0.0 };
+        if !self.initialized || snap || self.session_epoch != session_epoch {
+            self.initialized = true;
+            self.session_epoch = session_epoch;
+            self.centered = centered;
+            self.spacer = target;
+            self.from = target;
+            self.target = target;
+            self.start = None;
+            return target;
+        }
+
+        if let Some(start) = self.start {
+            let t = now.saturating_duration_since(start).as_secs_f32() * 1000.0
+                / COMPOSER_DOCK_MS as f32;
+            if t >= 1.0 {
+                self.spacer = self.target;
+                self.start = None;
+            } else {
+                // Quartic ease-out: snappy launch on Send, silky zero-jerk landing at bottom.
+                let inv = 1.0 - t.clamp(0.0, 1.0);
+                let progress = 1.0 - inv * inv * inv * inv;
+                self.spacer = lerp(self.from, self.target, progress);
+            }
+        }
+
+        if self.centered != centered {
+            self.centered = centered;
+            self.from = self.spacer;
+            self.target = target;
+            self.start = ((self.spacer - target).abs() > 0.5).then_some(now);
+            if self.start.is_none() {
+                self.spacer = target;
+            }
+        } else if (self.target - target).abs() > 0.5 {
+            // Window height changed while staying in the same centered/docked state.
+            self.target = target;
+            if self.start.is_none() {
+                self.spacer = target;
+                self.from = target;
+            }
+        }
+
+        self.spacer
+    }
+
+    /// Returns `true` while the composer glide animation is in flight.
+    pub fn moving(&self) -> bool {
+        self.start.is_some()
+    }
+}
+
 /// Stable identity for an approval. Never route a click from an old rendering
 /// to a newer request, even when the same tool is called back-to-back.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -462,6 +555,169 @@ impl ApprovalMotion {
             return None;
         }
         self.snapshot.clone()
+    }
+}
+
+/// Reusable measured-height disclosure transition driven directly by GPUI's uncapped VSync clock.
+///
+/// - Already-open disclosures mount immediately at `1.0` without startup flicker.
+/// - First-time `closed -> open` transitions measure the real intrinsic height on a single hidden
+///   pass (bounded to 2 frames for 0px content), then glide smoothly `0 -> height` at full monitor
+///   refresh rate (60–360Hz+).
+/// - Collapsing smoothly glides `height -> 0` and unmounts interactive content immediately.
+pub(crate) struct DisclosureMotion {
+    natural_height: std::rc::Rc<std::cell::Cell<f32>>,
+    pub fraction: f32,
+    pub moving: bool,
+    pub needs_measure_frame: bool,
+    pub just_finished: bool,
+}
+
+#[derive(Default)]
+struct DisclosureCell {
+    natural_height: std::rc::Rc<std::cell::Cell<f32>>,
+    prev_open: std::cell::Cell<Option<bool>>,
+    measure_frames: std::cell::Cell<u8>,
+    was_moving: std::cell::Cell<bool>,
+}
+
+impl DisclosureMotion {
+    pub fn sample(
+        id: ElementId,
+        open: bool,
+        duration_ms: u64,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let cell = window
+            .use_keyed_state((id.clone(), "disclosure-cell"), cx, |_, _| {
+                std::rc::Rc::new(DisclosureCell::default())
+            })
+            .read(cx)
+            .clone();
+
+        let reduce = cx.reduce_motion();
+        let prev = cell.prev_open.get();
+        let height_known = cell.natural_height.get() > 0.5;
+        let cold_opening = !reduce
+            && open
+            && prev == Some(false)
+            && !height_known
+            && cell.measure_frames.get() < 2;
+
+        let target = if cold_opening {
+            cell.measure_frames
+                .set(cell.measure_frames.get().saturating_add(1));
+            window.request_animation_frame();
+            0.0_f32
+        } else {
+            cell.prev_open.set(Some(open));
+            if !open {
+                cell.measure_frames.set(0);
+            }
+            if open { 1.0_f32 } else { 0.0_f32 }
+        };
+
+        let sampled = gpui_kit::base::motion::transition_with_status(
+            (id, "disclosure-progress"),
+            target,
+            gpui_kit::base::motion::Transition::new(Duration::from_millis(duration_ms))
+                .ease(ease_out()),
+            window,
+            cx,
+        );
+        let moving = matches!(
+            sampled.status,
+            gpui_kit::base::motion::MotionStatus::Delayed
+                | gpui_kit::base::motion::MotionStatus::Running
+        );
+        let was_moving = cell.was_moving.replace(moving || cold_opening);
+        let just_finished = was_moving && !moving && !cold_opening;
+
+        Self {
+            natural_height: cell.natural_height.clone(),
+            fraction: sampled.value.clamp(0.0, 1.0),
+            moving,
+            needs_measure_frame: cold_opening,
+            just_finished,
+        }
+    }
+
+    /// Returns `true` when the row's height is changing (or just settled) and any virtualized
+    /// list hosting it should re-measure on the next VSync frame.
+    pub fn needs_remeasure(&self) -> bool {
+        self.moving || self.needs_measure_frame || self.just_finished
+    }
+
+    /// Wraps `content` (when open) or emits a non-interactive collapsing guide/spacer (when closed
+    /// and still animating out).
+    pub fn body(
+        self,
+        content: Option<AnyElement>,
+        leading: f32,
+        guide_color: Option<Hsla>,
+        guide_ml: f32,
+    ) -> Option<AnyElement> {
+        let measured = self.natural_height.get();
+        let height = px(measured * self.fraction);
+        if let Some(content) = content {
+            let natural_height = self.natural_height;
+            let clip = self.moving || self.needs_measure_frame;
+            let clip_h = if self.needs_measure_frame {
+                px(0.0)
+            } else {
+                height
+            };
+            let alpha = if self.needs_measure_frame {
+                0.0
+            } else {
+                self.fraction
+            };
+            return Some(
+                div()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .when(clip, |el| el.max_h(clip_h).opacity(alpha))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .flex_none()
+                            .when(leading > 0.0, |el| el.pt(px(leading)))
+                            .child(content)
+                            .child(
+                                gpui_kit::canvas(
+                                    move |bounds, _, _| {
+                                        let h = f32::from(bounds.size.height);
+                                        if h > 0.0 {
+                                            natural_height.set(h);
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .left_0(),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        (self.moving && f32::from(height) > 0.5).then(|| {
+            let mut spacer = div().h(height).w_full();
+            if let Some(color) = guide_color {
+                spacer = spacer
+                    .ml(px(guide_ml))
+                    .border_l_1()
+                    .border_color(color.opacity(self.fraction));
+            }
+            spacer.into_any_element()
+        })
     }
 }
 
@@ -676,5 +932,37 @@ mod tests {
         assert_eq!(scoped_id("sidebar-in", 3), scoped_id("sidebar-in", 3));
         // Distinct surfaces stay distinct at the same epoch.
         assert_ne!(scoped_id("sidebar-in", 0), scoped_id("settings-in", 0));
+    }
+
+    #[test]
+    fn composer_dock_motion_glides_on_send_and_snaps_on_session_switch() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let target = super::welcome_composer_bottom_spacer(780.0);
+        assert!(target > 150.0 && target <= 280.0);
+
+        let mut motion = super::ComposerDockMotion::default();
+        // Initial paint snaps straight to centered position.
+        assert_eq!(motion.sample(1, true, target, now, false), target);
+        assert!(!motion.moving());
+
+        // Sending the first message in session 1 starts a silky glide to 0.
+        let at_send = now + Duration::from_millis(16);
+        assert_eq!(motion.sample(1, false, 0.0, at_send, false), target);
+        assert!(motion.moving());
+
+        let mid = at_send + Duration::from_millis(super::COMPOSER_DOCK_MS / 2);
+        let mid_spacer = motion.sample(1, false, 0.0, mid, false);
+        // Quartic ease-out covers > 85% of the distance by the halfway point.
+        assert!(mid_spacer > 0.0 && mid_spacer < target * 0.25);
+        assert!(motion.moving());
+
+        let end = at_send + Duration::from_millis(super::COMPOSER_DOCK_MS + 10);
+        assert_eq!(motion.sample(1, false, 0.0, end, false), 0.0);
+        assert!(!motion.moving());
+
+        // Switching to a different empty session snaps cleanly without bouncing.
+        assert_eq!(motion.sample(2, true, target, end, false), target);
+        assert!(!motion.moving());
     }
 }

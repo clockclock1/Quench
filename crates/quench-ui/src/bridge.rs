@@ -20,23 +20,23 @@ use quench_core::settings::{
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, BackgroundTaskInfo,
     BackgroundTaskManager, CoreError, DEFAULT_RELEASE_REPO, DiscoveredExternalSession,
-    FileSessionStore, FileSettingsStore, GeneratedImage, McpServerConfig, McpToolSet,
-    ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode, PluginConsentScope,
+    FileSessionStore, FileSettingsStore, GeneratedImage, HostEnvironment, McpServerConfig,
+    McpToolSet, ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode, PluginConsentScope,
     PluginConsentStore, PluginMarketEntry, PluginSet, PluginSource, ProjectInstructions,
     ProjectRecord, ProjectStore, ProviderProfile, ReleaseAsset, ReleaseInfo, RemoteHost,
     RemoteProbeResult, RollbackOutcome, S3SyncConfig, ScheduledRunRecord, ScheduledStore,
     ScheduledTask, SessionId, SessionMeta, SessionPersistence, SessionRecord, SessionSearchHit,
-    SessionStore, SkillMarketEntry, SnapshotStore, StorageStats, ThinkingLevel, TurnId,
-    TurnSnapshot, UserCommand, WebUiChatSubmission, WebUiServer, WebUiStatus, WorkspacePreview,
-    WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult,
-    WorktreeRecord, build_generative_preview_html, check_latest_release, clone_git_repository,
-    default_plugins_dir, delete_workspace_mode, delete_workspace_skill, discover_external_sessions,
-    download_and_verify_release, export_session_markdown, import_external_tool_configs,
-    install_market_plugin, install_market_skill, launch_downloaded_update, load_modes,
-    mask_api_key, now_epoch_ms, probe_remote_host, read_project_memory, read_skill_document,
-    rebuild_conversation, relocate_data_directory, s3_sync_pull, s3_sync_push, save_project_memory,
-    save_workspace_mode, save_workspace_skill, sync_pull_file, sync_push_file, uninstall_plugin,
-    workspace_fs, worktree,
+    SessionStore, SkillMarketEntry, SnapshotStore, StorageStats, TerminalManager,
+    TerminalSessionInfo, ThinkingLevel, TurnId, TurnSnapshot, UserCommand, WebUiChatSubmission,
+    WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo,
+    WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, build_generative_preview_html,
+    check_latest_release, clone_git_repository, default_plugins_dir, delete_workspace_mode,
+    delete_workspace_skill, discover_external_sessions, download_and_verify_release,
+    export_session_markdown, import_external_tool_configs, install_market_plugin,
+    install_market_skill, launch_downloaded_update, load_modes, mask_api_key, now_epoch_ms,
+    probe_remote_host, read_project_memory, read_skill_document, rebuild_conversation,
+    relocate_data_directory, s3_sync_pull, s3_sync_push, save_project_memory, save_workspace_mode,
+    save_workspace_skill, sync_pull_file, sync_push_file, uninstall_plugin, workspace_fs, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch};
@@ -223,6 +223,17 @@ pub enum BridgeCommand {
         turn: usize,
         action: TurnAction,
     },
+    /// Rewind an existing session in-place to right before `turn` (0-based user message index),
+    /// optionally rolling back file changes from that turn and all later turns.
+    RewindTurn {
+        session_id: SessionId,
+        /// Zero-based user message index to rewind before.
+        turn: usize,
+        /// When `true`, restore/delete files captured in snapshots from `turn` onward.
+        rollback_files: bool,
+        /// When `true`, load the rewound prompt & images into the composer for editing.
+        restore_draft: bool,
+    },
     /// Read explicitly selected files on a blocking worker, never on the render thread.
     PrepareAttachments {
         session_id: SessionId,
@@ -327,6 +338,8 @@ pub enum BridgeCommand {
     /// Persist visual preferences without touching runtime or provider configuration.
     SaveLayout {
         reading_width: Option<u16>,
+        drawer_width_ratio: Option<f32>,
+        session_drawer_layouts: BTreeMap<String, quench_core::SessionDrawerLayout>,
         collapsed_projects: Vec<PathBuf>,
         project_order: Vec<PathBuf>,
         sidebar_sort: Option<String>,
@@ -421,12 +434,49 @@ pub enum BridgeCommand {
         /// Active workspace root.
         workspace: PathBuf,
     },
+    /// Probe host OS, installed shells (with versions), and CLI tools on the background thread.
+    LoadHostEnvironment,
+    /// Open a new built-in interactive terminal tab rooted at `workspace` / `rel_cwd`.
+    OpenTerminal {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Optional relative directory inside `workspace`.
+        rel_cwd: Option<String>,
+        /// Optional detected shell id (`pwsh`, `powershell`, `cmd`, `git-bash`, `zsh`, `bash`).
+        shell_id: Option<String>,
+    },
+    /// Send a command or input line to a running built-in terminal tab.
+    SendTerminalInput {
+        /// Terminal tab identifier (`term-1`, ...).
+        id: String,
+        /// Input line (newline appended automatically).
+        line: String,
+    },
+    /// Stop and restart a built-in terminal tab's shell process cleanly.
+    RestartTerminal {
+        /// Terminal tab identifier (`term-1`, ...).
+        id: String,
+    },
+    /// Clear the accumulated output buffer of one built-in terminal tab.
+    ClearTerminal {
+        /// Terminal tab identifier (`term-1`, ...).
+        id: String,
+    },
+    /// Close and terminate a built-in terminal tab.
+    CloseTerminal {
+        /// Terminal tab identifier (`term-1`, ...).
+        id: String,
+    },
+    /// Request the current list of open built-in terminal tabs.
+    ListTerminals,
     /// Start a background shell task managed by [`BackgroundTaskManager`].
     StartBackgroundTask {
         /// Workspace directory the command runs in.
         workspace: PathBuf,
         /// Shell command string.
         command: String,
+        /// Optional detected shell id (`pwsh`, `powershell`, `cmd`, `git-bash`, `zsh`, `bash`).
+        shell_id: Option<String>,
     },
     /// Poll the current list and rolling logs of background shell tasks.
     ListBackgroundTasks,
@@ -675,6 +725,11 @@ pub enum BridgeCommand {
         /// Session id whose snapshots are loaded.
         session_id: SessionId,
     },
+    /// Load live Billion-Context (`acp-kernel`) compression status report for `session_id`.
+    LoadAcpStatus {
+        /// Session id to inspect.
+        session_id: SessionId,
+    },
     /// Roll back one file (`file_path = Some`) or an entire turn (`file_path = None`) to its snapshot.
     RollbackTurnSnapshot {
         /// Session owning the snapshot.
@@ -709,6 +764,27 @@ pub enum BridgeCommand {
         /// Workspace root.
         workspace: PathBuf,
         /// Relative path to reveal.
+        rel_path: String,
+    },
+    /// Open a workspace file with the operating system's default application.
+    OpenWithDefaultApp {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Relative path to open.
+        rel_path: String,
+    },
+    /// Open the operating system's "Open With..." application picker for a workspace file.
+    OpenWithAppPicker {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Relative path to open.
+        rel_path: String,
+    },
+    /// Serve a workspace HTML/SVG artifact on the local preview server for the right Browser tab.
+    PreviewWorkspaceFileInBrowser {
+        /// Workspace root.
+        workspace: PathBuf,
+        /// Relative path to preview.
         rel_path: String,
     },
     /// Open an interactive OS terminal rooted at a workspace directory (or a file's parent).
@@ -840,6 +916,25 @@ pub enum BridgeCommand {
         /// Height in pixels.
         height: i32,
     },
+    /// Enable or disable mouse passthrough on the WebView child HWND during pane drags.
+    BrowserSetMousePassthrough {
+        /// `true` to let mouse events pass through to GPUI splitters.
+        enabled: bool,
+    },
+    /// Open WebView2 DevTools for the embedded browser.
+    BrowserOpenDevTools,
+    /// Set the embedded browser zoom factor (`0.5..=2.0`).
+    BrowserSetZoom {
+        /// Scale factor (`1.0` = 100%).
+        factor: f64,
+    },
+    /// Sync the embedded browser's dark/light scheme and backdrop colour with Quench.
+    BrowserSetTheme {
+        /// Whether Quench is currently in a dark theme.
+        dark: bool,
+        /// RGBA backdrop colour matching Quench's viewport frame.
+        bg: (u8, u8, u8, u8),
+    },
     /// Destroy the embedded browser and release its `msedgewebview2.exe` processes.
     BrowserClose,
 }
@@ -869,6 +964,17 @@ pub enum BridgeEvent {
         action: TurnAction,
         prompt: String,
         images: Vec<String>,
+    },
+    /// An existing session was rewound in-place before a user turn.
+    TurnRewound {
+        session_id: SessionId,
+        meta: SessionMeta,
+        records: Vec<SessionRecord>,
+        prompt: String,
+        images: Vec<String>,
+        restore_draft: bool,
+        rollback_outcome: Option<RollbackOutcome>,
+        snapshots: Vec<TurnSnapshot>,
     },
     /// Validated paths and image payloads from one picker or file drop.
     AttachmentsReady {
@@ -1082,6 +1188,20 @@ pub enum BridgeEvent {
         /// Source file paths that contributed servers.
         sources: Vec<String>,
     },
+    /// Detected host OS, installed shells (with versions), and developer CLI tools.
+    HostEnvironmentLoaded {
+        /// Probed host environment snapshot.
+        env: HostEnvironment,
+    },
+    /// Snapshot of all open built-in interactive terminal tabs.
+    TerminalsUpdated {
+        /// Current terminal tabs in creation order.
+        sessions: Vec<TerminalSessionInfo>,
+        /// Newly opened tab id to focus, if any.
+        active_id: Option<String>,
+        /// Optional error message from the last terminal action.
+        error: Option<String>,
+    },
     /// Snapshot of all managed background shell tasks.
     BackgroundTasksUpdated {
         /// Current tasks newest first.
@@ -1200,6 +1320,13 @@ pub enum BridgeEvent {
         session_id: SessionId,
         /// Ordered list of turn snapshots.
         snapshots: Vec<TurnSnapshot>,
+    },
+    /// Billion-Context (`acp-kernel`) status report loaded for `/acp`.
+    AcpStatusLoaded {
+        /// Session id.
+        session_id: SessionId,
+        /// Formatted status report text.
+        report: String,
     },
     /// Result of rolling back a turn snapshot (or one file within it).
     TurnSnapshotRolledBack {
@@ -1361,6 +1488,16 @@ pub enum BridgeEvent {
         can_go_back: bool,
         /// Whether WebView2 can navigate forward.
         can_go_forward: bool,
+    },
+    /// The embedded browser started or finished loading a document.
+    BrowserLoading {
+        /// `true` while navigation/document load is in progress.
+        loading: bool,
+    },
+    /// The embedded browser reported a new document title.
+    BrowserTitle {
+        /// Page `<title>` text.
+        title: String,
     },
     /// An approved Agent navigation is using the app-owned browser.
     BrowserReveal,
@@ -1746,6 +1883,8 @@ fn run_background_thread(
         }
         let (mcp_oauth_tx, mut mcp_oauth_rx) = tokio::sync::mpsc::unbounded_channel();
         let (browser_cdp_tx, mut browser_cdp_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (term_change_tx, mut term_change_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (bg_change_tx, mut bg_change_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut worker = Worker {
             base: base_config,
             store,
@@ -1765,7 +1904,8 @@ fn run_background_thread(
             browser: None,
             browser_cdp_tx,
             browser_parent: 0,
-            bg_tasks: BackgroundTaskManager::new(),
+            bg_tasks: BackgroundTaskManager::with_notifier(bg_change_tx),
+            terminals: TerminalManager::with_notifier(term_change_tx),
             scheduled_store,
             scheduled_inflight: HashMap::new(),
             scheduled_done_tx,
@@ -1775,6 +1915,13 @@ fn run_background_thread(
             preview_seq: 0,
             voice_recorder: None,
         };
+        {
+            let events = event_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let env = HostEnvironment::detect().clone();
+                let _ = events.send(BridgeEvent::HostEnvironmentLoaded { env });
+            });
+        }
         let mut sched_interval = tokio::time::interval(Duration::from_secs(30));
         sched_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let stop = async move {
@@ -1803,6 +1950,20 @@ fn run_background_thread(
                 }
                 Some(run) = scheduled_done_rx.recv() => {
                     worker.finish_scheduled_run(run).await;
+                }
+                Some(_) = term_change_rx.recv() => {
+                    while term_change_rx.try_recv().is_ok() {}
+                    let sessions = worker.terminals.list();
+                    worker.emit(BridgeEvent::TerminalsUpdated {
+                        sessions,
+                        active_id: None,
+                        error: None,
+                    });
+                }
+                Some(_) = bg_change_rx.recv() => {
+                    while bg_change_rx.try_recv().is_ok() {}
+                    let tasks = worker.bg_tasks.list();
+                    worker.emit(BridgeEvent::BackgroundTasksUpdated { tasks, error: None });
                 }
                 _ = sched_interval.tick() => {
                     worker.tick_scheduler().await;
@@ -1883,8 +2044,10 @@ struct Worker {
     browser_cdp_tx: UnboundedSender<quench_core::BrowserCdpRequest>,
     /// HWND of the GPUI window the browser host is parented to, or `0`.
     browser_parent: isize,
-    /// Managed background shell processes displayed in the UI TaskDock.
+    /// Managed background shell processes displayed in the UI TaskDock / Terminal.
     bg_tasks: BackgroundTaskManager,
+    /// Built-in interactive persistent terminal sessions.
+    terminals: TerminalManager,
     /// Recurring scheduled tasks store.
     scheduled_store: Option<ScheduledStore>,
     scheduled_inflight: HashMap<String, ScheduledRunRecord>,
@@ -2044,6 +2207,8 @@ impl Worker {
                     can_go_back,
                     can_go_forward,
                 },
+                BrowserHostEvent::Loading(loading) => BridgeEvent::BrowserLoading { loading },
+                BrowserHostEvent::Title(title) => BridgeEvent::BrowserTitle { title },
                 BrowserHostEvent::NavigationFailed { message } => {
                     BridgeEvent::BrowserFailed { message }
                 }
@@ -2163,6 +2328,34 @@ impl Worker {
         }
     }
 
+    /// Toggles Win32 mouse passthrough on the embedded browser child HWND.
+    fn browser_set_mouse_passthrough(&mut self, enabled: bool) {
+        if let Some(host) = self.browser.as_ref() {
+            host.set_mouse_passthrough(enabled);
+        }
+    }
+
+    /// Opens the WebView2 DevTools inspector window.
+    fn browser_open_devtools(&mut self) {
+        if let Some(host) = self.browser.as_ref() {
+            host.open_devtools();
+        }
+    }
+
+    /// Updates page zoom level on the embedded browser.
+    fn browser_set_zoom(&mut self, factor: f64) {
+        if let Some(host) = self.browser.as_ref() {
+            host.set_zoom(factor);
+        }
+    }
+
+    /// Updates dark/light colour scheme and backdrop fill on the embedded browser.
+    fn browser_set_theme(&mut self, dark: bool, bg: (u8, u8, u8, u8)) {
+        if let Some(host) = self.browser.as_ref() {
+            host.set_theme(dark, bg);
+        }
+    }
+
     /// Destroys the embedded browser and its WebView2 processes.
     fn browser_close(&mut self) {
         if self.browser.take().is_some() {
@@ -2228,6 +2421,118 @@ impl Worker {
                                 action,
                                 prompt: content,
                                 images,
+                            });
+                        }
+                    }
+                    Ok(_) => self.report(Some(session_id), "missing user prompt"),
+                    Err(err) => self.report(Some(session_id), err.to_string()),
+                }
+            }
+            BridgeCommand::RewindTurn {
+                session_id,
+                turn,
+                rollback_files,
+                restore_draft,
+            } => {
+                // Stop the live runtime first so no stale turn appends race with truncation.
+                if let Some(session) = self.sessions.remove(&session_id) {
+                    self.pending_session_modes.insert(
+                        session_id.clone(),
+                        (session.agent_mode, session.permission_mode),
+                    );
+                    session.stop().await;
+                }
+                let id = session_id.clone();
+                let rewound = store_call(self.store.clone(), move |store| {
+                    store.rewind_to_turn(&id, turn)
+                })
+                .await;
+                match rewound {
+                    Ok(quench_core::RewindResult {
+                        meta,
+                        kept_records,
+                        rewound_user_message:
+                            SessionRecord::UserMessage {
+                                content, images, ..
+                            },
+                        discarded_turn_ids,
+                    }) => {
+                        let snap_dir = self.store.snapshots_dir();
+                        let sid = session_id.clone();
+                        let workspace = meta.workspace.clone();
+                        let discarded = discarded_turn_ids.clone();
+                        let snap_result = tokio::task::spawn_blocking(move || {
+                            let snap_store = match snap_dir {
+                                Some(dir) => Ok(SnapshotStore::open(dir)),
+                                None => SnapshotStore::default_location(),
+                            }?;
+                            if rollback_files && !discarded.is_empty() {
+                                let root = WorkspaceRoot::new(&workspace)?;
+                                let (outcome, remaining) =
+                                    snap_store.rollback_turns(&root, &sid, &discarded)?;
+                                Ok::<_, CoreError>((Some(outcome), remaining))
+                            } else {
+                                let remaining = snap_store.prune_turns(&sid, &discarded)?;
+                                Ok::<_, CoreError>((None, remaining))
+                            }
+                        })
+                        .await;
+                        let (rollback_outcome, snapshots) = match snap_result {
+                            Ok(Ok(pair)) => pair,
+                            Ok(Err(err)) => {
+                                self.report(Some(session_id.clone()), err.to_string());
+                                (None, Vec::new())
+                            }
+                            Err(err) => {
+                                self.report(Some(session_id.clone()), err.to_string());
+                                (None, Vec::new())
+                            }
+                        };
+
+                        self.refresh_plugin_mcp(&meta.primary_workspace).await;
+                        if let Err(error) = self.spawn_session(&meta, &kept_records) {
+                            self.report(Some(session_id.clone()), error.to_string());
+                            return ControlFlow::Continue;
+                        }
+                        self.emit(BridgeEvent::SessionUpdated { meta: meta.clone() });
+                        self.emit(BridgeEvent::TurnSnapshotsLoaded {
+                            session_id: session_id.clone(),
+                            snapshots: snapshots.clone(),
+                        });
+                        let touched_files = rollback_outcome.as_ref().is_some_and(|o| {
+                            !o.restored_files.is_empty() || !o.deleted_files.is_empty()
+                        });
+                        let workspace_for_refresh = meta.workspace.clone();
+                        self.emit(BridgeEvent::TurnRewound {
+                            session_id,
+                            meta,
+                            records: kept_records,
+                            prompt: content,
+                            images,
+                            restore_draft,
+                            rollback_outcome,
+                            snapshots,
+                        });
+                        if touched_files {
+                            let dir = workspace_for_refresh.clone();
+                            let summary = tokio::task::spawn_blocking(move || {
+                                worktree::workspace_git_status(&dir).ok()
+                            })
+                            .await
+                            .unwrap_or(None);
+                            self.emit(BridgeEvent::WorkspaceGitStatusLoaded {
+                                workspace: workspace_for_refresh.clone(),
+                                summary,
+                            });
+                            let dir2 = workspace_for_refresh.clone();
+                            let files = tokio::task::spawn_blocking(move || {
+                                quench_core::list_workspace_files(&dir2, "", 400)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            self.emit(BridgeEvent::WorkspaceTreeLoaded {
+                                workspace: workspace_for_refresh,
+                                files,
                             });
                         }
                     }
@@ -2410,7 +2715,11 @@ impl Worker {
                     api_base: self.base.api_base.clone(),
                     model: self.base.model.clone(),
                     api_key: self.base.api_key.clone(),
-                    max_steps: self.base.max_steps,
+                    max_steps: if self.base.unlimited_steps {
+                        quench_core::UNLIMITED_MAX_STEPS
+                    } else {
+                        self.base.max_steps
+                    },
                     context_window_tokens: self.base.context_window_tokens,
                     auto_compact_ratio: self.base.auto_compact_ratio,
                     headers: self.base.headers.iter().cloned().collect(),
@@ -2485,6 +2794,12 @@ impl Worker {
                 width,
                 height,
             } => self.browser_set_bounds(x, y, width, height),
+            BridgeCommand::BrowserSetMousePassthrough { enabled } => {
+                self.browser_set_mouse_passthrough(enabled);
+            }
+            BridgeCommand::BrowserOpenDevTools => self.browser_open_devtools(),
+            BridgeCommand::BrowserSetZoom { factor } => self.browser_set_zoom(factor),
+            BridgeCommand::BrowserSetTheme { dark, bg } => self.browser_set_theme(dark, bg),
             BridgeCommand::BrowserClose => self.browser_close(),
             BridgeCommand::LoadSettings => self.load_settings().await,
             BridgeCommand::TestMcpServer { name } => self.test_mcp_server(name),
@@ -2492,6 +2807,8 @@ impl Worker {
             BridgeCommand::DisconnectMcpOAuth { name } => self.disconnect_mcp_oauth(name).await,
             BridgeCommand::SaveLayout {
                 reading_width,
+                drawer_width_ratio,
+                session_drawer_layouts,
                 collapsed_projects,
                 project_order,
                 sidebar_sort,
@@ -2504,6 +2821,8 @@ impl Worker {
                         settings
                     });
                     settings.reading_width = reading_width;
+                    settings.drawer_width_ratio = drawer_width_ratio;
+                    settings.session_drawer_layouts = session_drawer_layouts;
                     settings.collapsed_projects = collapsed_projects;
                     settings.project_order = project_order;
                     settings.sidebar_sort = sidebar_sort;
@@ -2746,10 +3065,89 @@ impl Worker {
                     sources: imported.sources,
                 });
             }
-            BridgeCommand::StartBackgroundTask { workspace, command } => {
+            BridgeCommand::LoadHostEnvironment => {
+                let events = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    let env = HostEnvironment::detect().clone();
+                    let _ = events.send(BridgeEvent::HostEnvironmentLoaded { env });
+                });
+            }
+            BridgeCommand::OpenTerminal {
+                workspace,
+                rel_cwd,
+                shell_id,
+            } => {
+                let (active_id, error) =
+                    match self
+                        .terminals
+                        .open(&workspace, rel_cwd.as_deref(), shell_id.as_deref())
+                    {
+                        Ok(info) => (Some(info.id), None),
+                        Err(err) => (None, Some(err.to_string())),
+                    };
+                let sessions = self.terminals.list();
+                self.emit(BridgeEvent::TerminalsUpdated {
+                    sessions,
+                    active_id,
+                    error,
+                });
+            }
+            BridgeCommand::SendTerminalInput { id, line } => {
+                let error = self
+                    .terminals
+                    .send_input(&id, &line)
+                    .err()
+                    .map(|err| err.to_string());
+                let sessions = self.terminals.list();
+                self.emit(BridgeEvent::TerminalsUpdated {
+                    sessions,
+                    active_id: Some(id),
+                    error,
+                });
+            }
+            BridgeCommand::RestartTerminal { id } => {
+                let error = self.terminals.restart(&id).err().map(|err| err.to_string());
+                let sessions = self.terminals.list();
+                self.emit(BridgeEvent::TerminalsUpdated {
+                    sessions,
+                    active_id: Some(id),
+                    error,
+                });
+            }
+            BridgeCommand::ClearTerminal { id } => {
+                let _ = self.terminals.clear(&id);
+                let sessions = self.terminals.list();
+                self.emit(BridgeEvent::TerminalsUpdated {
+                    sessions,
+                    active_id: Some(id),
+                    error: None,
+                });
+            }
+            BridgeCommand::CloseTerminal { id } => {
+                let _ = self.terminals.close(&id);
+                let sessions = self.terminals.list();
+                self.emit(BridgeEvent::TerminalsUpdated {
+                    sessions,
+                    active_id: None,
+                    error: None,
+                });
+            }
+            BridgeCommand::ListTerminals => {
+                let sessions = self.terminals.list();
+                self.emit(BridgeEvent::TerminalsUpdated {
+                    sessions,
+                    active_id: None,
+                    error: None,
+                });
+            }
+            BridgeCommand::StartBackgroundTask {
+                workspace,
+                command,
+                shell_id,
+            } => {
                 let error = self
                     .bg_tasks
-                    .start(&workspace, &command)
+                    .start_with_shell(&workspace, &command, shell_id.as_deref())
                     .err()
                     .map(|err| err.to_string());
                 let tasks = self.bg_tasks.list();
@@ -3068,7 +3466,11 @@ impl Worker {
                         api_base: self.base.api_base.clone(),
                         model: self.base.model.clone(),
                         api_key: self.base.api_key.clone(),
-                        max_steps: self.base.max_steps,
+                        max_steps: if self.base.unlimited_steps {
+                            quench_core::UNLIMITED_MAX_STEPS
+                        } else {
+                            self.base.max_steps
+                        },
                         context_window_tokens: self.base.context_window_tokens,
                         auto_compact_ratio: self.base.auto_compact_ratio,
                         headers: self.base.headers.iter().cloned().collect(),
@@ -3140,7 +3542,11 @@ impl Worker {
                     api_base: self.base.api_base.clone(),
                     model: self.base.model.clone(),
                     api_key: self.base.api_key.clone(),
-                    max_steps: self.base.max_steps,
+                    max_steps: if self.base.unlimited_steps {
+                        quench_core::UNLIMITED_MAX_STEPS
+                    } else {
+                        self.base.max_steps
+                    },
                     context_window_tokens: self.base.context_window_tokens,
                     auto_compact_ratio: self.base.auto_compact_ratio,
                     headers: self.base.headers.iter().cloned().collect(),
@@ -3258,10 +3664,13 @@ impl Worker {
             }
             BridgeCommand::LoadTurnSnapshots { session_id } => {
                 let sid = session_id.clone();
+                let snap_dir = self.store.snapshots_dir();
                 let snapshots = tokio::task::spawn_blocking(move || {
-                    SnapshotStore::default_location()
-                        .and_then(|store| store.load(&sid))
-                        .unwrap_or_default()
+                    let store = match snap_dir {
+                        Some(dir) => Ok(SnapshotStore::open(dir)),
+                        None => SnapshotStore::default_location(),
+                    };
+                    store.and_then(|store| store.load(&sid)).unwrap_or_default()
                 })
                 .await
                 .unwrap_or_default();
@@ -3269,6 +3678,54 @@ impl Worker {
                     session_id,
                     snapshots,
                 });
+            }
+            BridgeCommand::LoadAcpStatus { session_id } => {
+                let sid = session_id.clone();
+                let store = self.store.clone();
+                let acp_root = self.store.acp_data_root();
+                let mut acp_cfg = self.base.acp.clone();
+                acp_cfg.model_context_limit = self.base.effective_context_window_tokens() as usize;
+                let system_prompt = self.base.full_system_prompt();
+                let report = tokio::task::spawn_blocking(move || {
+                    let records = store.load_records(&sid).unwrap_or_default();
+                    let conversation = quench_core::rebuild_conversation(&system_prompt, &records);
+                    let cores = quench_core::acp::quench_messages_to_core(conversation.messages());
+                    let acp_store = acp_root
+                        .and_then(|root| quench_core::acp::AcpStore::open(root).ok())
+                        .or_else(|| {
+                            quench_core::data_root()
+                                .ok()
+                                .and_then(|root| quench_core::acp::AcpStore::open(root).ok())
+                        });
+                    let mut env = acp_store
+                        .and_then(|s| s.load(&sid).ok())
+                        .unwrap_or_default();
+                    quench_core::acp::assign_refs(
+                        &cores,
+                        &mut env.state,
+                        |m| {
+                            quench_core::acp::is_rendered_summary_message(m)
+                                || quench_core::acp::is_retrieved_message_id(&m.id)
+                        },
+                        |_| false,
+                    );
+                    let pruned = quench_core::acp::prune(&cores, &env.state);
+                    let token_count: usize = pruned
+                        .iter()
+                        .map(quench_core::acp::count_message_tokens)
+                        .sum();
+                    quench_core::acp::build_status_report(
+                        &env.state,
+                        &pruned,
+                        token_count,
+                        &acp_cfg,
+                        quench_core::acp::StatusScope::Overview,
+                        20,
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| format!("Failed to load ACP status: {e}"));
+                self.emit(BridgeEvent::AcpStatusLoaded { session_id, report });
             }
             BridgeCommand::RollbackTurnSnapshot {
                 session_id,
@@ -3278,8 +3735,12 @@ impl Worker {
             } => {
                 let sid = session_id.clone();
                 let ws = workspace.clone();
+                let snap_dir = self.store.snapshots_dir();
                 let result = tokio::task::spawn_blocking(move || {
-                    let store = SnapshotStore::default_location()?;
+                    let store = match snap_dir {
+                        Some(dir) => SnapshotStore::open(dir),
+                        None => SnapshotStore::default_location()?,
+                    };
                     let root = WorkspaceRoot::new(&ws)?;
                     let outcome = match file_path {
                         Some(path) => store.rollback_file(&root, &sid, turn_id, &path)?,
@@ -3416,6 +3877,97 @@ impl Worker {
                         ok: false,
                         message: err.to_string(),
                     });
+                }
+            }
+            BridgeCommand::OpenWithDefaultApp {
+                workspace,
+                rel_path,
+            } => {
+                let dir = workspace.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    workspace_fs::open_with_default_app(&dir, &rel_path)
+                })
+                .await;
+                if let Ok(Err(err)) = res {
+                    self.emit(BridgeEvent::WorkspaceFileMutated {
+                        workspace,
+                        ok: false,
+                        message: err.to_string(),
+                    });
+                }
+            }
+            BridgeCommand::OpenWithAppPicker {
+                workspace,
+                rel_path,
+            } => {
+                let dir = workspace.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    workspace_fs::open_with_app_picker(&dir, &rel_path)
+                })
+                .await;
+                if let Ok(Err(err)) = res {
+                    self.emit(BridgeEvent::WorkspaceFileMutated {
+                        workspace,
+                        ok: false,
+                        message: err.to_string(),
+                    });
+                }
+            }
+            BridgeCommand::PreviewWorkspaceFileInBrowser {
+                workspace,
+                rel_path,
+            } => {
+                const MAX_PREVIEW_HTML_BYTES: usize = 8 * 1024 * 1024;
+                let dir = workspace.clone();
+                let rel = rel_path.clone();
+                let loaded = tokio::task::spawn_blocking(move || {
+                    workspace_fs::read_workspace_text_file(&dir, &rel, MAX_PREVIEW_HTML_BYTES)
+                })
+                .await;
+                match loaded {
+                    Ok(Ok(raw)) => {
+                        if self.webui.is_none() && self.preview_server.is_none() {
+                            if let Ok(srv) = WebUiServer::start(
+                                "127.0.0.1:0",
+                                self.store.clone(),
+                                self.webui_chat_tx.clone(),
+                            )
+                            .await
+                            {
+                                self.preview_server = Some(srv);
+                            }
+                        }
+                        self.preview_seq = self.preview_seq.wrapping_add(1);
+                        let id = format!("f{}", self.preview_seq);
+                        let lower = rel_path.to_ascii_lowercase();
+                        let html = if lower.ends_with(".svg") {
+                            build_generative_preview_html("svg", &raw)
+                        } else {
+                            raw
+                        };
+                        let url = self
+                            .webui
+                            .as_ref()
+                            .or(self.preview_server.as_ref())
+                            .map(|srv| srv.register_preview_html(&id, html));
+                        if let Some(url) = url {
+                            self.emit(BridgeEvent::GenerativePreviewReady { url });
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        self.emit(BridgeEvent::WorkspaceFileMutated {
+                            workspace,
+                            ok: false,
+                            message: err.to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        self.emit(BridgeEvent::WorkspaceFileMutated {
+                            workspace,
+                            ok: false,
+                            message: err.to_string(),
+                        });
+                    }
                 }
             }
             BridgeCommand::OpenInTerminal {
@@ -5559,6 +6111,7 @@ impl Worker {
             server.stop();
         }
         self.bg_tasks.stop_all();
+        self.terminals.close_all();
         let sessions: Vec<RunningSession> =
             self.sessions.drain().map(|(_, session)| session).collect();
         for session in sessions {
@@ -6314,6 +6867,149 @@ mod tests {
     }
 
     #[test]
+    fn rewind_turn_edits_in_place_and_optionally_rolls_back_files() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileSessionStore::open(store_dir.path()).unwrap());
+        let source = SessionId::generate();
+        store
+            .save_meta(&SessionMeta::new(
+                source.clone(),
+                "original",
+                workspace.path(),
+                "mock",
+            ))
+            .unwrap();
+        for (turn_id, prompt, reply) in [
+            (1, "prompt 1", "reply 1"),
+            (2, "prompt 2", "reply 2"),
+            (3, "prompt 3", "reply 3"),
+        ] {
+            store
+                .append_record(
+                    &source,
+                    &SessionRecord::UserMessage {
+                        timestamp_ms: turn_id * 10,
+                        turn_id,
+                        content: prompt.into(),
+                        images: Vec::new(),
+                    },
+                )
+                .unwrap();
+            store
+                .append_record(
+                    &source,
+                    &SessionRecord::AssistantMessage {
+                        timestamp_ms: turn_id * 10 + 1,
+                        turn_id,
+                        content: reply.into(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                    },
+                )
+                .unwrap();
+        }
+        // Record real file snapshots for turns 2 and 3 inside the store's sibling snapshots dir.
+        let ws_root = WorkspaceRoot::new(workspace.path()).unwrap();
+        let snap_store = SnapshotStore::open(store.snapshots_dir().unwrap());
+        fs::write(workspace.path().join("note.txt"), "v0").unwrap();
+        let before2 = quench_core::capture_file_state(&ws_root, "note.txt").unwrap();
+        fs::write(workspace.path().join("note.txt"), "v1").unwrap();
+        let after2 = quench_core::capture_file_state(&ws_root, "note.txt").unwrap();
+        snap_store
+            .record_mutation(&source, 2, 25, "note.txt", before2, after2)
+            .unwrap();
+
+        let before3 = quench_core::capture_file_state(&ws_root, "added.txt").unwrap();
+        fs::write(workspace.path().join("added.txt"), "new file").unwrap();
+        let after3 = quench_core::capture_file_state(&ws_root, "added.txt").unwrap();
+        snap_store
+            .record_mutation(&source, 3, 35, "added.txt", before3, after3)
+            .unwrap();
+
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(workspace.path()), store.clone())
+                .unwrap();
+
+        // First rewind turn 2 (0-based index 2 = prompt 3) WITHOUT file rollback: added.txt stays.
+        bridge
+            .send(BridgeCommand::RewindTurn {
+                session_id: source.clone(),
+                turn: 2,
+                rollback_files: false,
+                restore_draft: false,
+            })
+            .unwrap();
+        let ev1 = wait_for(&mut events, |e| {
+            matches!(
+                e,
+                BridgeEvent::TurnRewound { .. } | BridgeEvent::Error { .. }
+            )
+        });
+        assert!(matches!(
+            ev1,
+            BridgeEvent::TurnRewound {
+                ref session_id,
+                ref records,
+                ref prompt,
+                restore_draft: false,
+                rollback_outcome: None,
+                ..
+            } if *session_id == source && records.len() == 4 && prompt == "prompt 3"
+        ));
+        assert!(
+            workspace.path().join("added.txt").exists(),
+            "file changes must stay untouched when rollback_files is false"
+        );
+        assert_eq!(
+            store.list_sessions().unwrap().len(),
+            1,
+            "in-place rewind must never fork a new session"
+        );
+
+        // Next rewind turn 1 (0-based index 1 = prompt 2) WITH file rollback + draft restore.
+        bridge
+            .send(BridgeCommand::RewindTurn {
+                session_id: source.clone(),
+                turn: 1,
+                rollback_files: true,
+                restore_draft: true,
+            })
+            .unwrap();
+        let ev2 = wait_for(&mut events, |e| {
+            matches!(
+                e,
+                BridgeEvent::TurnRewound { .. } | BridgeEvent::Error { .. }
+            )
+        });
+        let BridgeEvent::TurnRewound {
+            session_id,
+            records,
+            prompt,
+            restore_draft,
+            rollback_outcome,
+            snapshots,
+            ..
+        } = ev2
+        else {
+            panic!("expected TurnRewound, got {ev2:?}");
+        };
+        assert_eq!(session_id, source);
+        assert_eq!(records.len(), 2);
+        assert_eq!(prompt, "prompt 2");
+        assert!(restore_draft);
+        assert!(snapshots.is_empty());
+        let outcome = rollback_outcome.expect("expected file rollback outcome");
+        assert_eq!(outcome.restored_files, vec!["note.txt".to_string()]);
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("note.txt")).unwrap(),
+            "v0"
+        );
+        assert_eq!(store.load_records(&source).unwrap().len(), 2);
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+    }
+
+    #[test]
     fn confirmed_file_changes_recheck_contents_before_applying() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("same.rs");
@@ -7017,6 +7713,14 @@ mod tests {
         bridge
             .send(BridgeCommand::SaveLayout {
                 reading_width: Some(631),
+                drawer_width_ratio: Some(0.45),
+                session_drawer_layouts: BTreeMap::from([(
+                    "sess-a".to_string(),
+                    quench_core::SessionDrawerLayout {
+                        open: true,
+                        width_ratio: 0.52,
+                    },
+                )]),
                 collapsed_projects: vec![workspace.clone()],
                 project_order: vec![workspace.clone()],
                 sidebar_sort: Some("oldest".into()),
@@ -7029,6 +7733,14 @@ mod tests {
         });
         let saved = settings_store.load_settings().unwrap().unwrap();
         assert_eq!(saved.reading_width, Some(631));
+        assert_eq!(saved.drawer_width_ratio, Some(0.45));
+        assert_eq!(
+            saved.session_drawer_layouts.get("sess-a"),
+            Some(&quench_core::SessionDrawerLayout {
+                open: true,
+                width_ratio: 0.52,
+            })
+        );
         assert_eq!(saved.collapsed_projects, std::slice::from_ref(&workspace));
         assert_eq!(saved.project_order, [workspace]);
         assert_eq!(saved.sidebar_sort.as_deref(), Some("oldest"));

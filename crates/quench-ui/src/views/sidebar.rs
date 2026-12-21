@@ -1016,22 +1016,19 @@ pub fn render(
                 .collapsed_projects
                 .iter()
                 .any(|p| p == group.workspace);
-            let expansion = gpui_kit::base::motion::transition(
-                (
-                    SharedString::from(format!("project-chevron-{}", group.workspace.display())),
-                    "direction",
+            let group_motion = crate::motion::DisclosureMotion::sample(
+                gpui_kit::ElementId::Name(
+                    format!("sidebar-project-disc:{}", group.workspace.display()).into(),
                 ),
-                if folded { 0. } else { 1. },
-                gpui_kit::base::motion::Transition::new(std::time::Duration::from_millis(
-                    crate::motion::FAST_MS,
-                )),
+                !folded,
+                crate::motion::DISCLOSURE_MS,
                 window,
                 cx,
             );
             let header = workspace_header(
                 group.workspace,
                 group.record,
-                expansion,
+                group_motion.fraction,
                 folded,
                 locale,
                 &actions,
@@ -1063,40 +1060,39 @@ pub fn render(
             } else {
                 list = list.child(header);
             }
-            if folded {
-                continue;
-            }
-            let rows = &group.sessions;
-            let limit = page_size.saturating_mul(
-                workbench
-                    .sidebar_recent_pages
-                    .get(group.workspace)
-                    .copied()
-                    .unwrap_or(1),
-            );
-            let place = format!("sidebar-project:{}", group.workspace.display());
-            list = list.child(
-                render_rows(&rows[..rows.len().min(limit)], &place).with_animation(
-                    SharedString::from(format!("{place}:session-reveal")),
-                    crate::motion::enter(crate::motion::FAST_MS),
-                    |section, p| section.opacity(crate::motion::settle_opacity(p)),
-                ),
-            );
-            if rows.len() > limit {
-                let callback = actions.load_more.clone();
-                let workspace = group.workspace.to_path_buf();
-                list = list.child(
-                    Button::new(SharedString::from(format!(
-                        "sidebar-load-more:{}",
-                        workspace.display()
-                    )))
-                    .label(t(locale, TextKey::SettingsSidebarLoadMore))
-                    .small()
-                    .ghost()
-                    .tab_stop(true)
-                    .on_click(move |_, _, cx| callback(workspace.clone(), cx)),
+            let section = (!folded).then(|| {
+                let rows = &group.sessions;
+                let limit = page_size.saturating_mul(
+                    workbench
+                        .sidebar_recent_pages
+                        .get(group.workspace)
+                        .copied()
+                        .unwrap_or(1),
                 );
-            }
+                let place = format!("sidebar-project:{}", group.workspace.display());
+                let mut container = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(render_rows(&rows[..rows.len().min(limit)], &place));
+                if rows.len() > limit {
+                    let callback = actions.load_more.clone();
+                    let workspace = group.workspace.to_path_buf();
+                    container = container.child(
+                        Button::new(SharedString::from(format!(
+                            "sidebar-load-more:{}",
+                            workspace.display()
+                        )))
+                        .label(t(locale, TextKey::SettingsSidebarLoadMore))
+                        .small()
+                        .ghost()
+                        .tab_stop(true)
+                        .on_click(move |_, _, cx| callback(workspace.clone(), cx)),
+                    );
+                }
+                container.into_any_element()
+            });
+            list = list.children(group_motion.body(section, 0.0, None, 0.0));
         }
         if groups.is_empty() {
             list = list.child(

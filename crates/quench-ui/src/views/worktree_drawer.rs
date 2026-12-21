@@ -40,14 +40,13 @@ use crate::theme::{
     TOP_BAR_HEIGHT, ThemeTokens,
 };
 
-const DRAWER_PADDING: f32 = 14.0;
+const DRAWER_PADDING: f32 = 10.0;
 const FILES_PADDING: f32 = 8.;
-const DRAWER_STACK_GAP: f32 = 12.0;
+const DRAWER_STACK_GAP: f32 = 8.0;
 const DRAWER_TAB_STRIP_HEIGHT: f32 = 30.0;
-const DRAWER_TAB_HEADER_PADDING: f32 = 10.0;
+const DRAWER_TAB_HEADER_PADDING: f32 = 6.0;
 const DRAWER_TAB_HEADER_HEIGHT: f32 = DRAWER_TAB_STRIP_HEIGHT + DRAWER_TAB_HEADER_PADDING + 1.0;
-const BROWSER_ADDRESS_HEIGHT: f32 = 32.0;
-const BROWSER_CONTROLS_HEIGHT: f32 = 32.0;
+const BROWSER_ADDRESS_HEIGHT: f32 = 34.0;
 const BROWSER_STACK_GAP: f32 = 8.0;
 /// Insets of the reserved WebView2 content box within the right dock.
 pub(crate) const BROWSER_PANEL_TOP: f32 = TOP_BAR_HEIGHT
@@ -55,9 +54,9 @@ pub(crate) const BROWSER_PANEL_TOP: f32 = TOP_BAR_HEIGHT
     + DRAWER_TAB_HEADER_HEIGHT
     + DRAWER_STACK_GAP
     + BROWSER_ADDRESS_HEIGHT
-    + BROWSER_STACK_GAP;
-pub(crate) const BROWSER_PANEL_BOTTOM: f32 =
-    DRAWER_PADDING + BROWSER_CONTROLS_HEIGHT + BROWSER_STACK_GAP;
+    + BROWSER_STACK_GAP
+    + 1.0;
+pub(crate) const BROWSER_PANEL_BOTTOM: f32 = DRAWER_PADDING + 1.0;
 pub(crate) const BROWSER_PANEL_SIDE: f32 = DRAWER_PADDING + 1.0;
 
 /// Largest preview body the drawer renders before clamping the text run.
@@ -220,10 +219,22 @@ pub struct DrawerExtras<'a> {
     pub file_manager_status: Option<(bool, &'a str)>,
     /// Input state for creating a new file or folder inside the Files tab.
     pub new_entry_input: Entity<InputState>,
+    /// Read-only syntax-highlighted code editor state for the Files preview pane.
+    pub preview_editor: Entity<gpui_kit::component::input::EditorState>,
     /// When `true`, `.md` files in the Files preview render as Markdown instead of raw lines.
     pub preview_markdown_rendered: bool,
     /// Active GPUI theme used for `TextView::markdown` syntax highlighting and table styling.
     pub gpui_theme: &'a gpui_kit::component::Theme,
+    /// Snapshot for the built-in Terminal tab.
+    pub terminal_state: crate::views::terminal_panel::TerminalPanelState<'a>,
+    /// Actions for the built-in Terminal tab.
+    pub terminal_actions: Rc<crate::views::terminal_panel::TerminalPanelActions>,
+    /// Whether the embedded WRY browser is actively loading a document.
+    pub browser_loading: bool,
+    /// Latest page `<title>` reported by the embedded WRY browser.
+    pub browser_title: Option<&'a str>,
+    /// Current zoom scale (`0.5..=2.0`) applied to the embedded WRY browser.
+    pub browser_zoom: f64,
 }
 
 /// Actions emitted by the right Worktree & Files inspector drawer.
@@ -262,6 +273,12 @@ pub struct WorktreePanelActions {
     pub delete_workspace_entry: Option<PreviewHandler>,
     /// Reveal a workspace file in the OS file manager.
     pub reveal_in_explorer: Option<PreviewHandler>,
+    /// Open a workspace file with the OS default application.
+    pub open_default_app: Option<PreviewHandler>,
+    /// Open the OS "Open With..." application picker for a workspace file.
+    pub open_with_app: Option<PreviewHandler>,
+    /// Preview a workspace HTML/SVG artifact inside the right-side embedded browser.
+    pub preview_in_browser: Option<PreviewHandler>,
     /// Open an interactive OS terminal rooted at a workspace directory (or file's parent).
     pub open_in_terminal: Option<PreviewHandler>,
     /// Close the currently selected diff in the Git Review tab.
@@ -290,6 +307,16 @@ pub struct WorktreePanelActions {
     pub browser_forward: Option<Handler>,
     /// Reload the current page.
     pub browser_reload: Option<Handler>,
+    /// Open WebView2 DevTools inspector window.
+    pub browser_open_devtools: Option<Handler>,
+    /// Increase page zoom by 10%.
+    pub browser_zoom_in: Option<Handler>,
+    /// Decrease page zoom by 10%.
+    pub browser_zoom_out: Option<Handler>,
+    /// Reset page zoom to 100%.
+    pub browser_zoom_reset: Option<Handler>,
+    /// Open the current address in the OS default browser.
+    pub browser_open_external: Option<Handler>,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -330,15 +357,102 @@ pub fn render(
 ) -> impl IntoElement {
     let actions = Rc::new(actions);
     let home = active_tab == WorkDrawerTab::Home;
-    let panel_surface = if tokens.mode == crate::UiThemeMode::PiDark {
-        gpui_kit::rgb(0x202020).into()
-    } else {
-        tokens.sidebar
-    };
-    let show_body_header = !home && !tab_in_titlebar;
-    let header = show_body_header.then(|| {
-        let close_tab = actions.clone();
+    let panel_surface = tokens.sidebar;
+    let header = (!home).then(|| {
         let close_drawer = actions.clone();
+        // Keep all 6 dock tabs identically sized regardless of which tab is selected,
+        // so switching tabs never shifts tab positions or widths.
+        let show_labels = drawer_width >= 350.0;
+        let tab_bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .flex_1()
+            .min_w(px(0.0))
+            .p(px(2.0))
+            .rounded(px(8.0))
+            .bg(tokens.surface_deep)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .overflow_hidden()
+            .children(
+                [
+                    (
+                        WorkDrawerTab::Review,
+                        "drawer-tab-review",
+                        TextKey::DrawerHomeReview,
+                        match locale {
+                            Locale::ZhCn => "审阅",
+                            Locale::ZhTw => "審閱",
+                            _ => "Review",
+                        },
+                    ),
+                    (
+                        WorkDrawerTab::Files,
+                        "drawer-tab-files",
+                        TextKey::DrawerHomeFiles,
+                        match locale {
+                            Locale::ZhCn => "文件",
+                            Locale::ZhTw => "檔案",
+                            _ => "Files",
+                        },
+                    ),
+                    (
+                        WorkDrawerTab::Terminal,
+                        "drawer-tab-terminal",
+                        TextKey::TerminalTab,
+                        match locale {
+                            Locale::ZhCn => "终端",
+                            Locale::ZhTw => "終端",
+                            _ => "Term",
+                        },
+                    ),
+                    (
+                        WorkDrawerTab::Worktree,
+                        "drawer-tab-worktree",
+                        TextKey::WorktreeTab,
+                        match locale {
+                            Locale::ZhCn => "分支",
+                            Locale::ZhTw => "分支",
+                            _ => "Git",
+                        },
+                    ),
+                    (
+                        WorkDrawerTab::Subagents,
+                        "drawer-tab-subagents",
+                        TextKey::SubagentsTab,
+                        match locale {
+                            Locale::ZhCn => "代理",
+                            Locale::ZhTw => "代理",
+                            _ => "Agents",
+                        },
+                    ),
+                    (
+                        WorkDrawerTab::Browser,
+                        "drawer-tab-browser",
+                        TextKey::BrowserTab,
+                        match locale {
+                            Locale::ZhCn => "浏览",
+                            Locale::ZhTw => "瀏覽",
+                            _ => "Web",
+                        },
+                    ),
+                ]
+                .into_iter()
+                .map(|(tab, id, key, short_label)| {
+                    drawer_dock_tab(
+                        tab,
+                        id,
+                        short_label,
+                        i18n::t(locale, key),
+                        tab == active_tab,
+                        show_labels,
+                        &actions,
+                        tokens,
+                    )
+                }),
+            );
         div()
             .flex()
             .flex_row()
@@ -350,27 +464,21 @@ pub fn render(
             .pb(px(DRAWER_TAB_HEADER_PADDING))
             .border_b_1()
             .border_color(tokens.border_subtle)
-            .child(active_tab_chip(
-                locale,
-                active_tab,
-                tab_close_focus,
-                tokens,
-                move |window, cx| {
-                    if let Some(select) = &close_tab.select_tab {
-                        select(WorkDrawerTab::Home, window, cx);
-                    }
-                },
-            ))
-            .child(
-                Button::new("drawer-close")
-                    .icon(Icons::panel_right(14.0, tokens.text_secondary))
-                    .small()
-                    .ghost()
-                    .tab_stop(true)
-                    .tooltip(i18n::t(locale, TextKey::CloseDrawer))
-                    .accessibility_label(i18n::t(locale, TextKey::CloseDrawer))
-                    .on_click(move |_, window, cx| call(&close_drawer.close, window, cx)),
-            )
+            .child(tab_bar)
+            .when(!tab_in_titlebar, |row| {
+                row.child(
+                    Button::new("drawer-close")
+                        .icon(Icons::panel_right(14.0, tokens.text_secondary))
+                        .small()
+                        .ghost()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .tab_stop(true)
+                        .tooltip(i18n::t(locale, TextKey::CloseDrawer))
+                        .accessibility_label(i18n::t(locale, TextKey::CloseDrawer))
+                        .on_click(move |_, window, cx| call(&close_drawer.close, window, cx)),
+                )
+            })
     });
 
     let body = match active_tab {
@@ -409,15 +517,31 @@ pub fn render(
             tokens,
         )
         .into_any_element(),
+        WorkDrawerTab::Terminal => crate::views::terminal_panel::render(
+            locale,
+            &extras.terminal_state,
+            &extras.terminal_actions,
+            tokens,
+        )
+        .into_any_element(),
         WorkDrawerTab::Subagents => {
             render_subagents_tab(locale, worker_sessions, inspected_worker, &actions, tokens)
                 .into_any_element()
         }
-        WorkDrawerTab::Browser => {
-            render_browser_tab(locale, browser_address, &actions, tokens).into_any_element()
-        }
+        WorkDrawerTab::Browser => render_browser_tab(
+            locale,
+            drawer_width,
+            browser_address,
+            extras.browser_loading,
+            extras.browser_title,
+            extras.browser_zoom,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
     };
 
+    let _ = tab_close_focus;
     div()
         .id("worktree-drawer")
         .flex_none()
@@ -432,14 +556,17 @@ pub fn render(
             DRAWER_PADDING
         }))
         .bg(panel_surface)
+        .border_l_1()
+        .border_color(tokens.border_subtle)
         .children(header)
-        // Keep the native WebView2 inset unchanged when its tab moves up.
-        .children(
-            (tab_in_titlebar && active_tab == WorkDrawerTab::Browser)
-                .then(|| div().flex_none().h(px(DRAWER_TAB_HEADER_HEIGHT))),
-        )
         .child({
-            let content = div().flex_1().min_h(px(0.0)).w_full().child(body);
+            let content = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(body);
             if active_tab == WorkDrawerTab::Browser {
                 // The native HWND isn't painted by GPUI. Do not fade or mount a
                 // transition shield over the WebView2 chrome, host or input area.
@@ -472,6 +599,7 @@ pub(super) fn active_tab_chip(
         WorkDrawerTab::Home => (TextKey::SettingsGroupWorkspace, Icons::panel_right(14., fg)),
         WorkDrawerTab::Review => (TextKey::DrawerHomeReview, Icons::file(14., fg)),
         WorkDrawerTab::Files => (TextKey::DrawerHomeFiles, Icons::folder(14., fg)),
+        WorkDrawerTab::Terminal => (TextKey::TerminalTab, Icons::square_terminal(14., fg)),
         WorkDrawerTab::Worktree => (TextKey::WorktreeTab, Icons::branch(14., fg)),
         WorkDrawerTab::Subagents => (TextKey::SubagentsTab, Icons::bot(14., fg)),
         WorkDrawerTab::Browser => (TextKey::BrowserTab, Icons::globe(14., fg)),
@@ -526,21 +654,54 @@ fn drawer_home(
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let mut primary = div().w_full().max_w(px(224.)).flex().flex_col().gap(px(8.));
-    for (tab, id, label, icon) in [
+    let mut primary = div().w_full().max_w(px(268.)).flex().flex_col().gap(px(8.));
+    let cards: [(WorkDrawerTab, &'static str, TextKey, &'static str, _); 4] = [
         (
             WorkDrawerTab::Review,
             "drawer-home-review",
             TextKey::DrawerHomeReview,
-            Icons::file(17., tokens.text_primary),
+            match locale {
+                Locale::ZhCn => "查看 Git 变更与按轮次文件快照",
+                Locale::ZhTw => "檢視 Git 變更與按輪次檔案快照",
+                _ => "Inspect Git diffs & per-turn snapshots",
+            },
+            Icons::file(16., tokens.accent),
         ),
         (
             WorkDrawerTab::Files,
             "drawer-home-files",
             TextKey::DrawerHomeFiles,
-            Icons::folder(17., tokens.text_primary),
+            match locale {
+                Locale::ZhCn => "浏览工作区文件树与只读代码预览",
+                Locale::ZhTw => "瀏覽工作區檔案樹與唯讀程式碼預覽",
+                _ => "Browse workspace tree & preview files",
+            },
+            Icons::folder(16., tokens.accent),
         ),
-    ] {
+        (
+            WorkDrawerTab::Terminal,
+            "drawer-home-terminal",
+            TextKey::TerminalTab,
+            match locale {
+                Locale::ZhCn => "内置多 Shell 终端、版本探测与后台进程",
+                Locale::ZhTw => "內建多 Shell 終端機、版本偵測與背景程序",
+                _ => "Built-in multi-shell terminal & background tasks",
+            },
+            Icons::square_terminal(16., tokens.accent),
+        ),
+        (
+            WorkDrawerTab::Browser,
+            "drawer-home-browser",
+            TextKey::BrowserTab,
+            match locale {
+                Locale::ZhCn => "内置预览本地网页、HTML 与开发服务",
+                Locale::ZhTw => "內建預覽本地網頁、HTML 與開發服務",
+                _ => "Preview localhost apps & HTML pages",
+            },
+            Icons::globe(16., tokens.accent),
+        ),
+    ];
+    for (tab, id, label, desc, icon) in cards {
         let actions = actions.clone();
         let label = i18n::t(locale, label);
         let hover_border = tokens.border_focus.opacity(0.45);
@@ -548,9 +709,10 @@ fn drawer_home(
             div()
                 .w_full()
                 .rounded(px(12.))
-                .bg(tokens.tile)
+                .bg(tokens.surface)
                 .border_1()
                 .border_color(tokens.border_subtle)
+                .shadow(tokens.shadow_card())
                 .hover(move |s| s.border_color(hover_border))
                 .child(
                     Button::new(id)
@@ -559,9 +721,9 @@ fn drawer_home(
                         .when(tab == WorkDrawerTab::Review, |button| {
                             button.track_focus(launcher_focus)
                         })
-                        .h(px(46.))
+                        .h(px(54.))
                         .w_full()
-                        .px(px(14.))
+                        .px(px(12.))
                         .rounded(px(11.))
                         .accessibility_label(label)
                         .on_click(move |_, window, cx| {
@@ -574,11 +736,11 @@ fn drawer_home(
                                 .flex()
                                 .w_full()
                                 .items_center()
-                                .gap(px(12.))
+                                .gap(px(11.))
                                 .child(
                                     div()
                                         .flex_none()
-                                        .size(px(28.))
+                                        .size(px(30.))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -586,7 +748,29 @@ fn drawer_home(
                                         .bg(tokens.accent_tint)
                                         .child(icon),
                                 )
-                                .child(div().flex_1().text_size(px(TEXT_UI_PX)).child(label))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.))
+                                        .child(
+                                            div()
+                                                .text_size(tokens.ui_text(TEXT_UI_PX))
+                                                .text_color(tokens.text_primary)
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                                .text_color(tokens.text_muted)
+                                                .child(desc),
+                                        ),
+                                )
                                 .child(Icons::chevron_right(12., tokens.text_muted)),
                         ),
                 ),
@@ -596,50 +780,125 @@ fn drawer_home(
         .relative()
         .size_full()
         .flex()
+        .flex_col()
         .items_center()
         .justify_center()
+        .gap(px(14.))
+        .px(px(6.))
         .child(primary)
         .child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .gap(px(4.))
-                .children(
-                    [
-                        (
-                            WorkDrawerTab::Worktree,
-                            "drawer-home-worktree",
-                            TextKey::WorktreeTab,
-                        ),
-                        (
-                            WorkDrawerTab::Subagents,
-                            "drawer-home-subagents",
-                            TextKey::SubagentsTab,
-                        ),
-                        (
-                            WorkDrawerTab::Browser,
-                            "drawer-home-browser",
-                            TextKey::BrowserTab,
-                        ),
-                    ]
-                    .into_iter()
-                    .map(|(tab, id, label)| {
-                        drawer_tab_button(
-                            tab,
-                            id,
-                            i18n::t(locale, label).to_string(),
-                            false,
-                            true,
-                            actions,
-                            tokens,
+            div().flex().justify_center().gap(px(6.)).children(
+                [
+                    (
+                        WorkDrawerTab::Worktree,
+                        "drawer-home-worktree",
+                        TextKey::WorktreeTab,
+                    ),
+                    (
+                        WorkDrawerTab::Subagents,
+                        "drawer-home-subagents",
+                        TextKey::SubagentsTab,
+                    ),
+                ]
+                .into_iter()
+                .map(|(tab, id, label)| {
+                    drawer_tab_button(
+                        tab,
+                        id,
+                        i18n::t(locale, label).to_string(),
+                        false,
+                        true,
+                        actions,
+                        tokens,
+                    )
+                }),
+            ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drawer_dock_tab(
+    tab: WorkDrawerTab,
+    id: &'static str,
+    short_label: &'static str,
+    full_label: &'static str,
+    selected: bool,
+    show_label: bool,
+    actions: &Rc<WorktreePanelActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let actions_ref = actions.clone();
+    let fg = if selected {
+        tokens.text_primary
+    } else {
+        tokens.text_secondary
+    };
+    let icon_fg = if selected {
+        tokens.accent
+    } else {
+        tokens.text_muted
+    };
+    let icon = match tab {
+        WorkDrawerTab::Home => Icons::panel_right(12.5, icon_fg),
+        WorkDrawerTab::Review => Icons::check(12.5, icon_fg),
+        WorkDrawerTab::Worktree => Icons::branch(12.5, icon_fg),
+        WorkDrawerTab::Files => Icons::files(12.5, icon_fg),
+        WorkDrawerTab::Terminal => Icons::square_terminal(12.5, icon_fg),
+        WorkDrawerTab::Subagents => Icons::bot(12.5, icon_fg),
+        WorkDrawerTab::Browser => Icons::globe(12.5, icon_fg),
+    };
+    div().flex_1().min_w(px(0.)).child(
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .tab_stop(true)
+            .selected(selected)
+            .w_full()
+            .min_w(px(0.))
+            .h(px(26.))
+            .px(px(4.))
+            .rounded(px(6.))
+            .bg(if selected {
+                tokens.surface
+            } else {
+                tokens.sidebar.opacity(0.0)
+            })
+            .border_1()
+            .border_color(if selected {
+                tokens.border_subtle
+            } else {
+                tokens.sidebar.opacity(0.0)
+            })
+            .accessibility_label(full_label)
+            .tooltip(full_label)
+            .on_click(move |_, window, cx| {
+                if !selected && let Some(cb) = &actions_ref.select_tab {
+                    cb(tab, window, cx);
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .min_w(px(0.))
+                    .gap(px(4.))
+                    .text_color(fg)
+                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(div().flex_none().child(icon))
+                    .when(show_label, |el| {
+                        el.child(
+                            div()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(short_label),
                         )
                     }),
-                ),
-        )
+            ),
+    )
 }
 
 fn drawer_tab_button(
@@ -687,6 +946,7 @@ fn drawer_tab_button(
                     WorkDrawerTab::Review => Icons::check(11., fg),
                     WorkDrawerTab::Worktree => Icons::branch(11., fg),
                     WorkDrawerTab::Files => Icons::files(11., fg),
+                    WorkDrawerTab::Terminal => Icons::square_terminal(11., fg),
                     WorkDrawerTab::Subagents => Icons::bot(11., fg),
                     WorkDrawerTab::Browser => Icons::globe(11., fg),
                 }))
@@ -719,11 +979,16 @@ fn pending_row(id: &'static str, label: &'static str, tokens: &ThemeTokens) -> i
 
 /// Draws the browser tab body.
 ///
-/// The page itself is a native WebView2 child window the app positions over this area, so the
-/// element only reserves that space and shows the hint text underneath it.
+/// The page itself is a native `wry` (`WebView2`) child window the app positions over the bordered
+/// viewport box below the unified top navigation bar.
+#[allow(clippy::too_many_arguments)]
 fn render_browser_tab(
     locale: Locale,
+    drawer_width: f32,
     address: Entity<InputState>,
+    browser_loading: bool,
+    browser_title: Option<&str>,
+    browser_zoom: f64,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -731,7 +996,287 @@ fn render_browser_tab(
     let reload = actions.clone();
     let go = actions.clone();
     let back = actions.clone();
+    let devtools = actions.clone();
+    let zoom_out = actions.clone();
+    let zoom_reset = actions.clone();
+    let zoom_in = actions.clone();
+    let open_external = actions.clone();
     let address_go = address.clone();
+    let address_copy = address.clone();
+
+    let copy_url_tip = match locale {
+        Locale::ZhCn => "复制网址",
+        Locale::ZhTw => "複製網址",
+        _ => "Copy URL",
+    };
+    let devtools_tip = match locale {
+        Locale::ZhCn => "开发者工具 (DevTools)",
+        Locale::ZhTw => "開發者工具 (DevTools)",
+        _ => "Open DevTools",
+    };
+    let external_tip = match locale {
+        Locale::ZhCn => "在外部浏览器中打开",
+        Locale::ZhTw => "在外部瀏覽器中開啟",
+        _ => "Open in external browser",
+    };
+    let zoom_out_tip = match locale {
+        Locale::ZhCn => "缩小页面",
+        Locale::ZhTw => "縮小頁面",
+        _ => "Zoom out",
+    };
+    let zoom_in_tip = match locale {
+        Locale::ZhCn => "放大页面",
+        Locale::ZhTw => "放大頁面",
+        _ => "Zoom in",
+    };
+    let zoom_reset_tip = match locale {
+        Locale::ZhCn => "重置缩放到 100%",
+        Locale::ZhTw => "重設縮放到 100%",
+        _ => "Reset zoom to 100%",
+    };
+    let zoom_pct = (browser_zoom * 100.0).round() as i32;
+    let show_zoom_controls = drawer_width >= 520.0 && actions.browser_zoom_in.is_some();
+    let show_zoom_badge = zoom_pct != 100 && actions.browser_zoom_reset.is_some();
+    let show_status_icon = drawer_width >= 380.0 || browser_loading;
+    let show_copy_button = drawer_width >= 400.0;
+    let status_tip = if browser_loading {
+        match locale {
+            Locale::ZhCn => "正在加载页面…".to_string(),
+            Locale::ZhTw => "正在載入頁面…".to_string(),
+            _ => "Loading page…".to_string(),
+        }
+    } else if let Some(title) = browser_title {
+        title.to_string()
+    } else {
+        "WRY Embedded Browser".to_string()
+    };
+
+    let nav_cluster = div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(1.0))
+        .p(px(2.0))
+        .rounded(px(ITEM_RADIUS))
+        .bg(tokens.surface_deep)
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .child(
+            Button::new("drawer-browser-back")
+                .icon(Icons::chevron_left(
+                    13.0,
+                    if back.browser_back.is_some() {
+                        tokens.text_secondary
+                    } else {
+                        tokens.text_muted.opacity(0.45)
+                    },
+                ))
+                .disabled(back.browser_back.is_none())
+                .xsmall()
+                .ghost()
+                .w(px(24.0))
+                .h(px(24.0))
+                .tab_stop(true)
+                .tooltip(i18n::t(locale, TextKey::BrowserBack))
+                .accessibility_label(i18n::t(locale, TextKey::BrowserBack))
+                .on_click(move |_, window, cx| call(&back.browser_back, window, cx)),
+        )
+        .child(
+            Button::new("drawer-browser-forward")
+                .icon(Icons::chevron_right(
+                    13.0,
+                    if forward.browser_forward.is_some() {
+                        tokens.text_secondary
+                    } else {
+                        tokens.text_muted.opacity(0.45)
+                    },
+                ))
+                .disabled(forward.browser_forward.is_none())
+                .xsmall()
+                .ghost()
+                .w(px(24.0))
+                .h(px(24.0))
+                .tab_stop(true)
+                .tooltip(i18n::t(locale, TextKey::BrowserForward))
+                .accessibility_label(i18n::t(locale, TextKey::BrowserForward))
+                .on_click(move |_, window, cx| call(&forward.browser_forward, window, cx)),
+        )
+        .child(
+            Button::new("drawer-browser-reload")
+                .icon(Icons::refresh(
+                    12.0,
+                    if browser_loading {
+                        tokens.accent
+                    } else if reload.browser_reload.is_some() {
+                        tokens.text_secondary
+                    } else {
+                        tokens.text_muted.opacity(0.45)
+                    },
+                ))
+                .disabled(reload.browser_reload.is_none())
+                .xsmall()
+                .ghost()
+                .w(px(24.0))
+                .h(px(24.0))
+                .tab_stop(true)
+                .tooltip(i18n::t(locale, TextKey::BrowserReload))
+                .accessibility_label(i18n::t(locale, TextKey::BrowserReload))
+                .on_click(move |_, window, cx| call(&reload.browser_reload, window, cx)),
+        );
+
+    let omnibox = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(BROWSER_ADDRESS_HEIGHT - 2.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .pl(px(if show_status_icon { 6.0 } else { 8.0 }))
+        .pr(px(3.0))
+        .rounded(px(9.0))
+        .bg(tokens.surface_deep)
+        .border_1()
+        .border_color(if browser_loading {
+            tokens.accent.opacity(0.55)
+        } else {
+            tokens.border_subtle
+        })
+        .when(show_status_icon, |el| {
+            el.child(
+                Button::new("drawer-browser-status-icon")
+                    .icon(Icons::globe(
+                        12.0,
+                        if browser_loading {
+                            tokens.accent
+                        } else {
+                            tokens.text_muted
+                        },
+                    ))
+                    .xsmall()
+                    .ghost()
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .tooltip(status_tip),
+            )
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(Input::new(&address).appearance(false).small()),
+        )
+        .when(show_copy_button, |el| {
+            el.child(
+                Button::new("drawer-browser-copy-url")
+                    .icon(Icons::copy(12.0, tokens.text_muted))
+                    .xsmall()
+                    .ghost()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .tooltip(copy_url_tip)
+                    .accessibility_label(copy_url_tip)
+                    .on_click(move |_, _, cx| {
+                        let url = address_copy.read(cx).value().trim().to_owned();
+                        if !url.is_empty() {
+                            cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(url));
+                        }
+                    }),
+            )
+        });
+
+    let tools_cluster = div()
+        .id("drawer-browser-tools")
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(1.0))
+        .p(px(2.0))
+        .rounded(px(ITEM_RADIUS))
+        .bg(tokens.surface_deep)
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .when(show_zoom_controls, |el| {
+            el.child(
+                Button::new("drawer-browser-zoom-out")
+                    .label("-")
+                    .xsmall()
+                    .ghost()
+                    .w(px(20.0))
+                    .h(px(24.0))
+                    .tooltip(zoom_out_tip)
+                    .on_click(move |_, window, cx| call(&zoom_out.browser_zoom_out, window, cx)),
+            )
+            .child(
+                Button::new("drawer-browser-zoom-reset-inline")
+                    .label(format!("{zoom_pct}%"))
+                    .xsmall()
+                    .ghost()
+                    .h(px(24.0))
+                    .tooltip(zoom_reset_tip)
+                    .on_click(move |_, window, cx| {
+                        call(&zoom_reset.browser_zoom_reset, window, cx)
+                    }),
+            )
+            .child(
+                Button::new("drawer-browser-zoom-in")
+                    .label("+")
+                    .xsmall()
+                    .ghost()
+                    .w(px(20.0))
+                    .h(px(24.0))
+                    .tooltip(zoom_in_tip)
+                    .on_click(move |_, window, cx| call(&zoom_in.browser_zoom_in, window, cx)),
+            )
+        })
+        .when(!show_zoom_controls && show_zoom_badge, |el| {
+            let zoom_reset_compact = actions.clone();
+            el.child(
+                Button::new("drawer-browser-zoom-reset-compact")
+                    .label(format!("{zoom_pct}%"))
+                    .xsmall()
+                    .ghost()
+                    .h(px(24.0))
+                    .tooltip(zoom_reset_tip)
+                    .on_click(move |_, window, cx| {
+                        call(&zoom_reset_compact.browser_zoom_reset, window, cx)
+                    }),
+            )
+        })
+        .child(
+            Button::new("drawer-browser-devtools")
+                .icon(Icons::code(
+                    12.0,
+                    if devtools.browser_open_devtools.is_some() {
+                        tokens.text_secondary
+                    } else {
+                        tokens.text_muted.opacity(0.45)
+                    },
+                ))
+                .disabled(devtools.browser_open_devtools.is_none())
+                .xsmall()
+                .ghost()
+                .w(px(24.0))
+                .h(px(24.0))
+                .tooltip(devtools_tip)
+                .accessibility_label(devtools_tip)
+                .on_click(move |_, window, cx| call(&devtools.browser_open_devtools, window, cx)),
+        )
+        .child(
+            Button::new("drawer-browser-external")
+                .icon(Icons::external_link(12.0, tokens.text_secondary))
+                .xsmall()
+                .ghost()
+                .w(px(24.0))
+                .h(px(24.0))
+                .tooltip(external_tip)
+                .accessibility_label(external_tip)
+                .on_click(move |_, window, cx| {
+                    call(&open_external.browser_open_external, window, cx)
+                }),
+        );
 
     div()
         .id("drawer-browser-body")
@@ -750,19 +1295,16 @@ fn render_browser_tab(
                 .items_center()
                 .gap(px(6.0))
                 .w_full()
-                .child(
-                    div().flex_1().min_w(px(0.)).child(
-                        Input::new(&address)
-                            .bg(tokens.surface_deep)
-                            .border_color(tokens.border),
-                    ),
-                )
+                .child(nav_cluster)
+                .child(omnibox)
+                .child(tools_cluster)
                 .child(
                     Button::new("drawer-browser-go")
                         .label(i18n::t(locale, TextKey::BrowserOpen))
                         .tab_stop(true)
                         .primary()
                         .small()
+                        .h(px(BROWSER_ADDRESS_HEIGHT - 4.0))
                         .on_click(move |_, window, cx| {
                             let url = address_go.read(cx).value();
                             if !url.trim().is_empty()
@@ -773,42 +1315,16 @@ fn render_browser_tab(
                         }),
                 ),
         )
-        .child(div().flex_1().min_h(px(0.)).w_full())
         .child(
             div()
-                .flex_none()
-                .h(px(BROWSER_CONTROLS_HEIGHT))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    Button::new("drawer-browser-back")
-                        .label(i18n::t(locale, TextKey::BrowserBack).to_string())
-                        .disabled(back.browser_back.is_none())
-                        .small()
-                        .ghost()
-                        .tab_stop(true)
-                        .on_click(move |_, window, cx| call(&back.browser_back, window, cx)),
-                )
-                .child(
-                    Button::new("drawer-browser-forward")
-                        .label(i18n::t(locale, TextKey::BrowserForward).to_string())
-                        .disabled(forward.browser_forward.is_none())
-                        .small()
-                        .ghost()
-                        .tab_stop(true)
-                        .on_click(move |_, window, cx| call(&forward.browser_forward, window, cx)),
-                )
-                .child(
-                    Button::new("drawer-browser-reload")
-                        .label(i18n::t(locale, TextKey::BrowserReload).to_string())
-                        .disabled(reload.browser_reload.is_none())
-                        .small()
-                        .ghost()
-                        .tab_stop(true)
-                        .on_click(move |_, window, cx| call(&reload.browser_reload, window, cx)),
-                ),
+                .id("drawer-browser-viewport-frame")
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .rounded(px(10.0))
+                .bg(tokens.canvas)
+                .border_1()
+                .border_color(tokens.border_subtle),
         )
 }
 
@@ -869,6 +1385,19 @@ fn render_review_tab(
     let git_cb = actions.set_review_snapshots_mode.clone();
     let snap_cb = actions.set_review_snapshots_mode.clone();
     let snap_count = extras.turn_snapshots.len();
+    let git_label = match locale {
+        Locale::ZhCn => "Git 改动",
+        Locale::ZhTw => "Git 變更",
+        _ => "Git",
+    };
+    let snap_label = match locale {
+        Locale::ZhCn if snap_count > 0 => format!("按轮快照 ({snap_count})"),
+        Locale::ZhCn => "按轮快照".to_string(),
+        Locale::ZhTw if snap_count > 0 => format!("按輪快照 ({snap_count})"),
+        Locale::ZhTw => "按輪快照".to_string(),
+        _ if snap_count > 0 => format!("Snapshots ({snap_count})"),
+        _ => "Snapshots".to_string(),
+    };
     let mode_switch = div()
         .flex()
         .flex_row()
@@ -876,7 +1405,7 @@ fn render_review_tab(
         .gap(px(4.0))
         .child(
             Button::new("review-mode-git")
-                .label("Git")
+                .label(git_label)
                 .xsmall()
                 .ghost()
                 .bg(if !extras.review_show_snapshots {
@@ -892,11 +1421,7 @@ fn render_review_tab(
         )
         .child(
             Button::new("review-mode-snapshots")
-                .label(SharedString::from(if snap_count > 0 {
-                    format!("Snapshots ({snap_count})")
-                } else {
-                    "Snapshots".to_string()
-                }))
+                .label(SharedString::from(snap_label))
                 .xsmall()
                 .ghost()
                 .bg(if extras.review_show_snapshots {
@@ -959,6 +1484,7 @@ fn render_review_tab(
         );
 
     let Some(summary) = summary else {
+        let to_snaps = actions.set_review_snapshots_mode.clone();
         return div()
             .flex()
             .flex_col()
@@ -967,15 +1493,46 @@ fn render_review_tab(
             .child(header)
             .child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(10.0))
                     .p(px(14.0))
                     .rounded(px(CARD_RADIUS))
                     .bg(tokens.surface)
                     .border_1()
                     .border_color(tokens.border_subtle)
                     .child(
-                        Label::new(i18n::t(locale, TextKey::ChangesEmpty))
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_muted),
+                        Label::new(match locale {
+                            Locale::ZhCn => "当前目录不是 Git 仓库。可切换到「按轮快照」查看本会话的文件改动并一键还原。",
+                            Locale::ZhTw => "目前目錄不是 Git 倉庫。可切換到「按輪快照」檢視本會話的檔案改動並一鍵還原。",
+                            _ => "This workspace is not a Git repository. Switch to Snapshots to inspect and roll back per-turn edits.",
+                        })
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary),
+                    )
+                    .child(
+                        Button::new("review-switch-to-snapshots")
+                            .icon(Icons::clock(12.0, tokens.accent))
+                            .label(match locale {
+                                Locale::ZhCn if snap_count > 0 => {
+                                    format!("查看按轮快照 ({snap_count})")
+                                }
+                                Locale::ZhCn => "切换到按轮快照".to_string(),
+                                Locale::ZhTw if snap_count > 0 => {
+                                    format!("檢視按輪快照 ({snap_count})")
+                                }
+                                Locale::ZhTw => "切換到按輪快照".to_string(),
+                                _ if snap_count > 0 => format!("View Snapshots ({snap_count})"),
+                                _ => "Switch to Snapshots".to_string(),
+                            })
+                            .small()
+                            .outline()
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &to_snaps {
+                                    cb(true, window, cx);
+                                }
+                            }),
                     ),
             )
             .into_any_element();
@@ -1455,13 +2012,14 @@ fn render_review_tab(
 }
 
 fn render_snapshots_review(
-    _locale: Locale,
+    locale: Locale,
     mode_switch: impl IntoElement,
     file_error: Option<&str>,
     extras: &DrawerExtras<'_>,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let refresh_snap = actions.clone();
     let mut root = div().flex().flex_col().gap(px(10.0)).size_full().child(
         div()
             .flex()
@@ -1471,12 +2029,30 @@ fn render_snapshots_review(
             .gap(px(8.0))
             .child(mode_switch)
             .child(
-                Label::new(SharedString::from(format!(
-                    "{} turn(s)",
-                    extras.turn_snapshots.len()
-                )))
-                .text_size(px(TEXT_MICRO_PX))
-                .text_color(tokens.text_muted),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        Label::new(SharedString::from(match locale {
+                            Locale::ZhCn => format!("{} 轮快照", extras.turn_snapshots.len()),
+                            Locale::ZhTw => format!("{} 輪快照", extras.turn_snapshots.len()),
+                            _ => format!("{} turn(s)", extras.turn_snapshots.len()),
+                        }))
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted),
+                    )
+                    .child(
+                        Button::new("snap-review-refresh")
+                            .icon(Icons::refresh(12.0, tokens.text_secondary))
+                            .xsmall()
+                            .ghost()
+                            .tooltip(i18n::t(locale, TextKey::RefreshTip))
+                            .on_click(move |_, window, cx| {
+                                call(&refresh_snap.refresh_review, window, cx)
+                            }),
+                    ),
             ),
     );
 
@@ -1491,15 +2067,31 @@ fn render_snapshots_review(
     if extras.turn_snapshots.is_empty() {
         return root.child(
             div()
-                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.0))
+                .p(px(18.0))
                 .rounded(px(CARD_RADIUS))
                 .bg(tokens.surface)
                 .border_1()
                 .border_color(tokens.border_subtle)
                 .child(
-                    Label::new(
-                        "No per-turn snapshots recorded yet. File edits and writes in this session will appear here with 1-click rollback (works even outside Git).",
-                    )
+                    div()
+                        .size(px(32.0))
+                        .rounded(px(9.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(tokens.accent_tint)
+                        .child(Icons::clock(16.0, tokens.accent)),
+                )
+                .child(
+                    Label::new(match locale {
+                        Locale::ZhCn => "当前会话尚未记录文件快照。编辑或写入文件后会按轮次自动归档，支持一键还原（非 Git 目录也可用）。",
+                        Locale::ZhTw => "目前會話尚未記錄檔案快照。編輯或寫入檔案後會按輪次自動歸檔，支援一鍵還原（非 Git 目錄亦可用）。",
+                        _ => "No per-turn snapshots recorded yet. File edits and writes in this session will appear here with 1-click rollback (works even outside Git).",
+                    })
                     .text_size(px(TEXT_SMALL_PX))
                     .text_color(tokens.text_muted),
                 ),
@@ -1514,7 +2106,14 @@ fn render_snapshots_review(
         .max_h(px(280.0))
         .overflow_y_scroll();
 
-    let mut selected_diff: Option<(String, String)> = None;
+    let mut selected_diff: Option<(String, String, usize, usize)> = None;
+    let effective_sel = extras.selected_snapshot_file.or_else(|| {
+        extras
+            .turn_snapshots
+            .iter()
+            .rev()
+            .find_map(|snap| snap.files.first().map(|f| (snap.turn_id, f.path.as_str())))
+    });
 
     for snap in extras.turn_snapshots.iter().rev() {
         let tid = snap.turn_id;
@@ -1535,18 +2134,37 @@ fn render_snapshots_review(
                     .items_center()
                     .justify_between()
                     .child(
-                        Label::new(SharedString::from(format!(
-                            "Turn #{tid} · {} file(s) · +{} -{}",
-                            snap.files.len(),
-                            snap.total_insertions(),
-                            snap.total_deletions()
-                        )))
+                        Label::new(SharedString::from(match locale {
+                            Locale::ZhCn => format!(
+                                "第 #{tid} 轮 · {} 个文件 · +{} -{}",
+                                snap.files.len(),
+                                snap.total_insertions(),
+                                snap.total_deletions()
+                            ),
+                            Locale::ZhTw => format!(
+                                "第 #{tid} 輪 · {} 個檔案 · +{} -{}",
+                                snap.files.len(),
+                                snap.total_insertions(),
+                                snap.total_deletions()
+                            ),
+                            _ => format!(
+                                "Turn #{tid} · {} file(s) · +{} -{}",
+                                snap.files.len(),
+                                snap.total_insertions(),
+                                snap.total_deletions()
+                            ),
+                        }))
                         .text_size(px(TEXT_MICRO_PX))
                         .text_color(tokens.text_primary),
                     )
                     .child(
                         Button::new(SharedString::from(format!("snap-rb-turn-{tid}")))
-                            .label("Rollback turn")
+                            .icon(Icons::undo(11.0, tokens.text_secondary))
+                            .label(match locale {
+                                Locale::ZhCn => "回滚本轮",
+                                Locale::ZhTw => "還原本輪",
+                                _ => "Rollback turn",
+                            })
                             .xsmall()
                             .ghost()
                             .on_click(move |_, window, cx| {
@@ -1558,15 +2176,27 @@ fn render_snapshots_review(
             );
 
         for (fidx, file) in snap.files.iter().enumerate() {
-            let is_sel = extras.selected_snapshot_file == Some((tid, file.path.as_str()));
+            let is_sel = effective_sel == Some((tid, file.path.as_str()));
             if is_sel {
-                selected_diff = Some((file.path.clone(), file.unified_diff.clone()));
+                selected_diff = Some((
+                    file.path.clone(),
+                    file.unified_diff.clone(),
+                    file.insertions,
+                    file.deletions,
+                ));
             }
             let sel_cb = actions.select_snapshot_file.clone();
             let rb_file_cb = actions.rollback_snapshot.clone();
+            let open_cb = actions.open_editor.clone();
             let path_sel = file.path.clone();
             let path_rb = file.path.clone();
+            let path_open = file.path.clone();
             let hover_bg = tokens.tile_hover;
+            let restored_suffix = match locale {
+                Locale::ZhCn => "已还原",
+                Locale::ZhTw => "已還原",
+                _ => "restored",
+            };
             card = card.child(
                 div()
                     .id(SharedString::from(format!("snap-file-{tid}-{fidx}")))
@@ -1593,7 +2223,7 @@ fn render_snapshots_review(
                     .child(
                         div().flex_1().min_w(px(0.0)).overflow_hidden().child(
                             Label::new(SharedString::from(if file.rolled_back {
-                                format!("{} (restored)", file.path)
+                                format!("{} ({restored_suffix})", file.path)
                             } else {
                                 file.path.clone()
                             }))
@@ -1624,8 +2254,26 @@ fn render_snapshots_review(
                                 .text_color(tokens.text_muted),
                             )
                             .child(
+                                Button::new(SharedString::from(format!("snap-open-{tid}-{fidx}")))
+                                    .icon(Icons::external_link(11.0, tokens.text_muted))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(i18n::t(locale, TextKey::OpenInEditor))
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cb) = &open_cb {
+                                            cb(path_open.clone(), None, window, cx);
+                                        }
+                                    }),
+                            )
+                            .child(
                                 Button::new(SharedString::from(format!("snap-rb-{tid}-{fidx}")))
-                                    .label("Undo")
+                                    .icon(Icons::undo(11.0, tokens.text_secondary))
+                                    .label(match locale {
+                                        Locale::ZhCn => "还原",
+                                        Locale::ZhTw => "還原",
+                                        _ => "Undo",
+                                    })
                                     .xsmall()
                                     .ghost()
                                     .on_click(move |_, window, cx| {
@@ -1643,7 +2291,7 @@ fn render_snapshots_review(
 
     root = root.child(turns_list);
 
-    if let Some((path, unified)) = selected_diff {
+    if let Some((path, unified, insertions, deletions)) = selected_diff {
         let parsed = cached_parsed_diff(&unified);
         let count = parsed.len();
         let diff_add_bg = tokens.diff_add_bg;
@@ -1699,6 +2347,11 @@ fn render_snapshots_review(
                 .overflow_hidden()
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
                         .px(px(8.0))
                         .py(px(5.0))
                         .border_b_1()
@@ -1707,6 +2360,24 @@ fn render_snapshots_review(
                             Label::new(SharedString::from(path))
                                 .text_size(px(TEXT_MONO_PX))
                                 .text_color(tokens.text_primary),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    Label::new(SharedString::from(format!("+{insertions}")))
+                                        .text_size(px(TEXT_MICRO_PX))
+                                        .text_color(tokens.diff_add_fg),
+                                )
+                                .child(
+                                    Label::new(SharedString::from(format!("-{deletions}")))
+                                        .text_size(px(TEXT_MICRO_PX))
+                                        .text_color(tokens.diff_del_fg),
+                                ),
                         ),
                 )
                 .child(lines_col),
@@ -1738,6 +2409,7 @@ fn render_files_tab(
             extras.preview_highlight_line,
             extras.preview_markdown_rendered,
             tabs.is_empty(),
+            extras.preview_editor.clone(),
             extras.gpui_theme,
             actions,
             tokens,
@@ -1804,23 +2476,38 @@ fn render_files_tab(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(8.))
+        .gap(px(9.))
         .size_full()
-        .px(px(6.))
+        .px(px(14.))
+        .rounded(px(10.))
+        .bg(tokens.surface_deep)
+        .border_1()
+        .border_color(tokens.border_subtle)
         .text_center()
-        .text_size(px(TEXT_SMALL_PX))
-        .text_color(tokens.text_muted)
-        .child(Icons::file(24., tokens.text_muted))
-        .child(empty_document_title)
+        .child(
+            div()
+                .size(px(36.))
+                .rounded(px(10.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(tokens.accent_tint)
+                .child(Icons::file(18., tokens.accent)),
+        )
+        .child(
+            Label::new(empty_document_title)
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_primary),
+        )
         .child(
             div()
                 .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                .text_color(tokens.text_secondary)
+                .text_color(tokens.text_muted)
                 .child(super::settings::model_copy(
                     locale,
                     "Select a file to preview it here.",
-                    "选择一个文件，即可在这里预览。",
-                    "選擇檔案後會在這裡預覽。",
+                    "在左侧文件树中点击任意文件即可预览，右键可打开所在目录或终端。",
+                    "在左側檔案樹點擊任意檔案即可預覽，右鍵可開啟目錄或終端機。",
                 )),
         );
     let tree = render_manageable_file_tree(
@@ -1871,7 +2558,7 @@ fn files_split(
                 .min_h(px(0.))
                 .min_w(px(0.))
                 .overflow_hidden()
-                .border_color(tokens.border)
+                .border_color(tokens.border_subtle)
                 .when_some(tree_width, |tree, width| {
                     tree.w(px(width)).h_full().border_r_1().pr(px(4.))
                 })
@@ -1907,16 +2594,22 @@ fn files_management_bar(
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .pb(px(4.0))
+        .mb(px(6.0))
+        .p(px(4.0))
+        .rounded(px(9.0))
+        .bg(tokens.surface_deep)
+        .border_1()
+        .border_color(tokens.border_subtle)
         .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .child(Input::new(&extras.new_entry_input).small()),
+            div().flex_1().min_w(px(0.0)).pl(px(4.0)).child(
+                Input::new(&extras.new_entry_input)
+                    .appearance(false)
+                    .small(),
+            ),
         )
         .child(
             Button::new("ws-fm-new-file")
-                .icon(Icons::plus(10., tokens.text_secondary))
+                .icon(Icons::file(11., tokens.text_secondary))
                 .label(new_file)
                 .tooltip(new_file)
                 .xsmall()
@@ -1930,7 +2623,7 @@ fn files_management_bar(
         )
         .child(
             Button::new("ws-fm-new-dir")
-                .icon(Icons::plus(10., tokens.text_secondary))
+                .icon(Icons::folder(11., tokens.accent))
                 .label(new_folder)
                 .tooltip(new_folder)
                 .xsmall()
@@ -2351,19 +3044,69 @@ fn render_manageable_file_tree(
                     )
                     .context_menu(move |menu, _, _| {
                         let open_cb = ctx_actions.open_editor.clone();
+                        let default_app_cb = ctx_actions.open_default_app.clone();
+                        let open_with_cb = ctx_actions.open_with_app.clone();
+                        let browser_cb = ctx_actions.preview_in_browser.clone();
                         let reveal_cb = ctx_actions.reveal_in_explorer.clone();
                         let term_cb = ctx_actions.open_in_terminal.clone();
                         let mention_cb = ctx_actions.insert_file_mention.clone();
                         let delete_cb = ctx_actions.delete_workspace_entry.clone();
+                        let is_web_previewable =
+                            crate::views::timeline::is_browser_previewable_artifact(&ctx_path);
                         let p_open = ctx_path.clone();
+                        let p_default = ctx_path.clone();
+                        let p_with = ctx_path.clone();
+                        let p_browser = ctx_path.clone();
                         let p_reveal = ctx_path.clone();
                         let p_term = ctx_path.clone();
                         let p_mention = ctx_path.clone();
                         let p_copy = ctx_path.clone();
                         let p_del = ctx_path.clone();
+                        let mut menu = menu;
+                        if is_web_previewable {
+                            menu = menu.item(
+                                PopupMenuItem::new(match locale {
+                                    Locale::ZhCn => "在内置浏览器预览",
+                                    Locale::ZhTw => "在內建瀏覽器預覽",
+                                    _ => "Preview in built-in browser",
+                                })
+                                .icon(Icons::globe(13., icon_muted))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &browser_cb {
+                                        cb(p_browser.clone(), window, cx);
+                                    }
+                                }),
+                            );
+                        }
                         menu.item(
+                            PopupMenuItem::new(match locale {
+                                Locale::ZhCn => "使用默认应用打开",
+                                Locale::ZhTw => "使用預設應用程式開啟",
+                                _ => "Open with default app",
+                            })
+                            .icon(Icons::external_link(13., icon_muted))
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &default_app_cb {
+                                    cb(p_default.clone(), window, cx);
+                                }
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new(match locale {
+                                Locale::ZhCn => "用其他应用打开…",
+                                Locale::ZhTw => "使用其他應用程式開啟…",
+                                _ => "Open with another app…",
+                            })
+                            .icon(Icons::settings(13., icon_muted))
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &open_with_cb {
+                                    cb(p_with.clone(), window, cx);
+                                }
+                            }),
+                        )
+                        .item(
                             PopupMenuItem::new(i18n::t(locale, TextKey::OpenInEditor))
-                                .icon(Icons::external_link(13., icon_muted))
+                                .icon(Icons::code(13., icon_muted))
                                 .on_click(move |_, window, cx| {
                                     if let Some(cb) = &open_cb {
                                         cb(p_open.clone(), None, window, cx);
@@ -2372,9 +3115,9 @@ fn render_manageable_file_tree(
                         )
                         .item(
                             PopupMenuItem::new(match locale {
-                                Locale::ZhCn => "在文件夹中显示",
-                                Locale::ZhTw => "在資料夾中顯示",
-                                _ => "Reveal in folder",
+                                Locale::ZhCn => "在资源管理器中显示",
+                                Locale::ZhTw => "在檔案管理員中顯示",
+                                _ => "Reveal in File Explorer",
                             })
                             .icon(Icons::folder_open(13., icon_muted))
                             .on_click(move |_, window, cx| {
@@ -2477,12 +3220,19 @@ fn preview_tabs_strip(
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(1.))
+                .gap(px(2.))
+                .pr(px(3.))
                 .rounded(px(ITEM_RADIUS))
-                .bg(if selected {
-                    tokens.tile_hover
+                .border_1()
+                .border_color(if selected {
+                    tokens.accent.opacity(0.32)
                 } else {
+                    tokens.border_subtle
+                })
+                .bg(if selected {
                     tokens.surface
+                } else {
+                    tokens.tile
                 })
                 .child(
                     Button::new(SharedString::from(format!("select-preview-tab-{tab}")))
@@ -2633,23 +3383,78 @@ fn preview_file_tree(
                                 )
                                 .context_menu(move |menu, _, _| {
                                     let open_cb = ctx_actions.open_editor.clone();
+                                    let default_app_cb = ctx_actions.open_default_app.clone();
+                                    let open_with_cb = ctx_actions.open_with_app.clone();
+                                    let browser_cb = ctx_actions.preview_in_browser.clone();
                                     let reveal_cb = ctx_actions.reveal_in_explorer.clone();
                                     let term_cb = ctx_actions.open_in_terminal.clone();
                                     let mention_cb = ctx_actions.insert_file_mention.clone();
                                     let delete_cb = ctx_actions.delete_workspace_entry.clone();
+                                    let is_web_previewable = !is_dir
+                                        && crate::views::timeline::is_browser_previewable_artifact(
+                                            &ctx_path,
+                                        );
                                     let p_open = ctx_path.clone();
+                                    let p_default = ctx_path.clone();
+                                    let p_with = ctx_path.clone();
+                                    let p_browser = ctx_path.clone();
                                     let p_reveal = ctx_path.clone();
                                     let p_term = ctx_path.clone();
                                     let p_mention = ctx_path.clone();
                                     let p_copy = ctx_path.clone();
                                     let p_del = ctx_path.clone();
-                                    let mut menu = menu
+                                    let mut menu = menu;
+                                    if is_web_previewable {
+                                        menu = menu.item(
+                                            PopupMenuItem::new(match locale {
+                                                Locale::ZhCn => "在内置浏览器预览",
+                                                Locale::ZhTw => "在內建瀏覽器預覽",
+                                                _ => "Preview in built-in browser",
+                                            })
+                                            .icon(Icons::globe(13., icon_muted))
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &browser_cb {
+                                                    cb(p_browser.clone(), window, cx);
+                                                }
+                                            }),
+                                        );
+                                    }
+                                    if !is_dir {
+                                        menu = menu
+                                            .item(
+                                                PopupMenuItem::new(match locale {
+                                                    Locale::ZhCn => "使用默认应用打开",
+                                                    Locale::ZhTw => "使用預設應用程式開啟",
+                                                    _ => "Open with default app",
+                                                })
+                                                .icon(Icons::external_link(13., icon_muted))
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(cb) = &default_app_cb {
+                                                        cb(p_default.clone(), window, cx);
+                                                    }
+                                                }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(match locale {
+                                                    Locale::ZhCn => "用其他应用打开…",
+                                                    Locale::ZhTw => "使用其他應用程式開啟…",
+                                                    _ => "Open with another app…",
+                                                })
+                                                .icon(Icons::settings(13., icon_muted))
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(cb) = &open_with_cb {
+                                                        cb(p_with.clone(), window, cx);
+                                                    }
+                                                }),
+                                            );
+                                    }
+                                    menu = menu
                                         .item(
                                             PopupMenuItem::new(i18n::t(
                                                 locale,
                                                 TextKey::OpenInEditor,
                                             ))
-                                            .icon(Icons::external_link(13., icon_muted))
+                                            .icon(Icons::code(13., icon_muted))
                                             .on_click(move |_, window, cx| {
                                                 if let Some(cb) = &open_cb {
                                                     cb(p_open.clone(), None, window, cx);
@@ -2658,9 +3463,9 @@ fn preview_file_tree(
                                         )
                                         .item(
                                             PopupMenuItem::new(match locale {
-                                                Locale::ZhCn => "在文件夹中显示",
-                                                Locale::ZhTw => "在資料夾中顯示",
-                                                _ => "Reveal in folder",
+                                                Locale::ZhCn => "在资源管理器中显示",
+                                                Locale::ZhTw => "在檔案管理員中顯示",
+                                                _ => "Reveal in File Explorer",
                                             })
                                             .icon(Icons::folder_open(13., icon_muted))
                                             .on_click(move |_, window, cx| {
@@ -2778,52 +3583,72 @@ fn cached_parsed_diff(diff_text: &str) -> std::sync::Arc<Vec<crate::state::DiffL
     })
 }
 
-/// Caches split preview source lines on the UI thread for O(visible rows) virtualized rendering.
-fn cached_preview_lines(content: &str) -> std::sync::Arc<Vec<SharedString>> {
-    use std::cell::RefCell;
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    type LinesCacheEntry = (u64, usize, std::sync::Arc<Vec<SharedString>>);
-    const MAX_ENTRIES: usize = 8;
-
-    thread_local! {
-        static CACHE: RefCell<Vec<LinesCacheEntry>> = const { RefCell::new(Vec::new()) };
+/// Maps a workspace file path to the `syntect` language token understood by `gpui-kit`.
+pub(crate) fn syntax_language_for_path(path: &str) -> &'static str {
+    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path).trim();
+    let lower_name = file_name.to_ascii_lowercase();
+    match lower_name.as_str() {
+        "dockerfile" => return "dockerfile",
+        "makefile" | "gnumakefile" => return "make",
+        "cmakelists.txt" => return "cmake",
+        "cargo.lock" | "cargo.toml" => return "toml",
+        ".gitignore" | ".gitattributes" | ".env" | ".env.local" => return "bash",
+        _ => {}
     }
-
-    let mut hasher = DefaultHasher::new();
-    let bytes = content.as_bytes();
-    bytes.len().hash(&mut hasher);
-    if bytes.len() <= 512 {
-        bytes.hash(&mut hasher);
-    } else {
-        bytes[..256].hash(&mut hasher);
-        bytes[bytes.len() - 256..].hash(&mut hasher);
+    let ext = lower_name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .unwrap_or("");
+    match ext {
+        "rs" => "rust",
+        "html" | "htm" => "html",
+        "svg" | "xml" | "xhtml" | "plist" | "csproj" | "xaml" => "xml",
+        "css" => "css",
+        "scss" => "scss",
+        "less" => "less",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "jsx",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "json" | "jsonc" | "jsonl" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" | "markdown" | "mdx" => "markdown",
+        "py" | "pyi" | "pyw" => "python",
+        "go" => "go",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "cs" => "csharp",
+        "rb" => "ruby",
+        "php" => "php",
+        "swift" => "swift",
+        "sh" | "bash" | "zsh" | "fish" => "bash",
+        "ps1" | "psm1" | "psd1" => "powershell",
+        "bat" | "cmd" => "batch",
+        "sql" => "sql",
+        "lua" => "lua",
+        "graphql" | "gql" => "graphql",
+        "proto" => "protobuf",
+        "diff" | "patch" => "diff",
+        "ini" | "cfg" | "conf" => "ini",
+        "vue" => "html",
+        "svelte" => "html",
+        "astro" => "html",
+        "zig" => "zig",
+        "scala" => "scala",
+        "ex" | "exs" => "elixir",
+        "r" => "r",
+        "dart" => "dart",
+        "tex" => "latex",
+        _ => "text",
     }
-    let key_hash = hasher.finish();
-    let key_len = bytes.len();
+}
 
-    CACHE.with(|cache| {
-        let mut entries = cache.borrow_mut();
-        if let Some(pos) = entries
-            .iter()
-            .position(|(h, l, _)| *h == key_hash && *l == key_len)
-        {
-            return std::sync::Arc::clone(&entries[pos].2);
-        }
-        let clamped = clamp_preview_text(content, PREVIEW_MAX_CHARS);
-        let lines: Vec<SharedString> = clamped
-            .lines()
-            .take(10_000)
-            .map(|l| SharedString::from(l.to_owned()))
-            .collect();
-        let arc = std::sync::Arc::new(lines);
-        if entries.len() >= MAX_ENTRIES {
-            entries.remove(0);
-        }
-        entries.push((key_hash, key_len, std::sync::Arc::clone(&arc)));
-        arc
-    })
+/// Clamps preview source text to [`PREVIEW_MAX_CHARS`] for fast syntax highlighting.
+pub(crate) fn clamp_preview_source(content: &str) -> String {
+    clamp_preview_text(content, PREVIEW_MAX_CHARS)
 }
 
 /// First `max_chars` characters, so a large preview never builds a giant text run.
@@ -2852,12 +3677,16 @@ fn render_preview_pane(
     highlight_line: Option<usize>,
     markdown_rendered: bool,
     show_single_close: bool,
+    preview_editor: Entity<gpui_kit::component::input::EditorState>,
     gpui_theme: &gpui_kit::component::Theme,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let close = actions.close_preview.clone();
     let toggle_md = actions.toggle_preview_markdown.clone();
+    let syntax_lang = syntax_language_for_path(&path);
+    let is_web_previewable =
+        cfg!(windows) && crate::views::timeline::is_browser_previewable_artifact(&path);
     let is_markdown = crate::state::is_markdown_path(&path)
         && matches!(
             preview,
@@ -2887,9 +3716,11 @@ fn render_preview_pane(
         .items_center()
         .justify_between()
         .gap(px(6.0))
-        .pb(px(8.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .bg(tokens.surface)
         .border_b_1()
-        .border_color(tokens.border)
+        .border_color(tokens.border_subtle)
         .child(
             div()
                 .flex()
@@ -2909,13 +3740,28 @@ fn render_preview_pane(
                             .text_size(px(TEXT_MONO_PX))
                             .text_color(tokens.text_primary),
                     ),
-                ),
+                )
+                .children((syntax_lang != "text").then(|| {
+                    div()
+                        .flex_none()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(tokens.tile)
+                        .border_1()
+                        .border_color(tokens.border_subtle)
+                        .text_size(px(10.0))
+                        .text_color(tokens.text_muted)
+                        .child(SharedString::from(syntax_lang.to_ascii_uppercase()))
+                })),
         )
         .child({
             let open_cb = actions.open_editor.clone();
             let reveal_cb = actions.reveal_in_explorer.clone();
+            let browser_cb = actions.preview_in_browser.clone();
             let p_open = path.clone();
             let p_reveal = path.clone();
+            let p_browser = path.clone();
             let p_copy = path.clone();
             div()
                 .flex_none()
@@ -2923,6 +3769,22 @@ fn render_preview_pane(
                 .flex_row()
                 .items_center()
                 .gap(px(2.0))
+                .children(is_web_previewable.then(|| {
+                    Button::new("drawer-preview-browser")
+                        .icon(Icons::globe(12.0, tokens.accent))
+                        .xsmall()
+                        .ghost()
+                        .tooltip(match locale {
+                            Locale::ZhCn => "在内置浏览器预览",
+                            Locale::ZhTw => "在內建瀏覽器預覽",
+                            _ => "Preview in built-in browser",
+                        })
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &browser_cb {
+                                cb(p_browser.clone(), window, cx);
+                            }
+                        })
+                }))
                 .children(md_toggle)
                 .child(
                     Button::new("drawer-preview-copy-path")
@@ -3036,50 +3898,26 @@ fn render_preview_pane(
                     );
                 column.child(md_body).into_any_element()
             } else {
-                let lines = cached_preview_lines(content);
-                let count = lines.len();
-                let active_bg = tokens.active;
-                let accent = tokens.accent;
-                let text_muted = tokens.text_muted;
-                let text_primary = tokens.text_primary;
-                let code_lines =
-                    gpui_kit::uniform_list("drawer-preview-body", count, move |range, _, _| {
-                        range
-                            .map(|idx| {
-                                let line_no = idx + 1;
-                                let is_hi = highlight_line == Some(line_no);
-                                let mut row = div()
-                                    .id(("drawer-preview-source-row", idx))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .h(px(19.0))
-                                    .min_w_full()
-                                    .px(px(4.0));
-                                if is_hi {
-                                    row = row.bg(active_bg);
-                                }
-                                row.child(
-                                    Label::new(SharedString::from(format!("{line_no:>4}")))
-                                        .id(("source-line-number", idx))
-                                        .text_size(px(TEXT_MICRO_PX))
-                                        .text_color(if is_hi { accent } else { text_muted }),
-                                )
-                                .child(
-                                    Label::new(lines[idx].clone())
-                                        .id(("source-line-content", idx))
-                                        .whitespace_nowrap()
-                                        .text_size(px(TEXT_MONO_PX))
-                                        .text_color(text_primary),
-                                )
-                            })
-                            .collect()
-                    })
+                let code_view = div()
+                    .id("drawer-preview-syntax-body")
                     .flex_1()
                     .min_h(px(0.0))
-                    .w_full();
-                column.child(code_lines).into_any_element()
+                    .w_full()
+                    .child(
+                        gpui_kit::component::input::Editor::new(&preview_editor)
+                            .readonly(true)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(gpui_kit::relative(1.0))
+                            .text_size(px(TEXT_MONO_PX))
+                            .gutter_style(
+                                gpui_kit::component::input::GutterStyle::default()
+                                    .with_line_number_color(tokens.text_muted)
+                                    .with_active_line_number_color(tokens.accent)
+                                    .with_line_number_font_size(px(TEXT_MICRO_PX)),
+                            ),
+                    );
+                column.child(code_view).into_any_element()
             }
         }
         Some(PreviewState::Ready(WorkspacePreview::Image { mime, bytes, .. })) => {
@@ -3148,9 +3986,20 @@ fn render_preview_pane(
         .flex()
         .flex_col()
         .size_full()
-        .gap(px(8.0))
+        .rounded(px(10.0))
+        .bg(tokens.surface_deep)
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .overflow_hidden()
         .child(header)
-        .child(body)
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .p(px(4.0))
+                .child(body),
+        )
         .with_animation(
             SharedString::from(format!("preview-pane-in-{path}")),
             crate::motion::pop_in(),
@@ -3707,5 +4556,20 @@ mod tests {
 
         let failed = WorktreeMergeFeedback::Failed("boom".to_string());
         assert_eq!(feedback_text(Locale::En, &Some(failed), false), "boom");
+    }
+
+    #[test]
+    fn syntax_language_for_path_maps_common_source_and_markup_files() {
+        assert_eq!(syntax_language_for_path("pelican-bike.html"), "html");
+        assert_eq!(
+            syntax_language_for_path("crates/quench-ui/src/app.rs"),
+            "rust"
+        );
+        assert_eq!(syntax_language_for_path("web/App.tsx"), "tsx");
+        assert_eq!(syntax_language_for_path("scripts/build.ps1"), "powershell");
+        assert_eq!(syntax_language_for_path("Cargo.toml"), "toml");
+        assert_eq!(syntax_language_for_path("Dockerfile"), "dockerfile");
+        assert_eq!(syntax_language_for_path("diagram.svg"), "xml");
+        assert_eq!(syntax_language_for_path("notes.unknownext"), "text");
     }
 }

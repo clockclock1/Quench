@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-21
+
+- Migrate the embedded Windows browser host to Tauri `wry` (`0.57`) with Win32 mouse passthrough (`EnableWindow`) and coalesced bounds updates, eliminating the black screen and drag stalls while resizing the right drawer splitter; add theme/backdrop sync, in-panel popup interception, live loading/title indicators, zoom controls, DevTools button, and open-in-external-browser action.
+- Add a built-in full-height IDE Terminal & Background Process drawer tab with automatic host OS, shell, and developer CLI detection (automatically selecting the newest installed PowerShell 7 `pwsh` on Windows with exact version metadata in the system prompt, zero console window popups via `CREATE_NO_WINDOW`, and full process-tree teardown).
+- Integrate a pure-Rust Billion-Context (`acp-kernel`) hierarchical context compaction engine with `/acp` status inspection alongside safe tool-pair-preserving checkpoints.
+- Add true in-place message edit & rewind (`rewind_modal`) with optional per-turn file snapshot rollback, plus fixed Review tab rollback usability and session-level right-drawer width ratio persistence.
+- Add workspace artifact hyperlinks (`quench-file://`) in assistant replies (left-click previews HTML/SVG in the right browser or code in the Files tab; right-click opens a context menu with default app, app picker, editor, Explorer reveal, and copy path) and `syntect` syntax highlighting in the right-side file preview pane.
+- Add 18 curated symmetric dark/light theme palettes with visual color swatches, VSync-paced animations across tool disclosures and welcome-to-chat composer transitions, automatic collapse of finished tool groups, scroll-anchored disclosure expansion without vertical jump, default unlimited tool steps per turn, automatic provider model list discovery, and structured retryable turn-error cards.
+
 ## [0.6.8] - 2026-12-21
 
 - Add desktop right-click context menus across sidebar projects, sessions, file trees, preview trees, and git review rows (Open folder, Open in editor, Open in terminal, Copy path, Pin/Unpin, Rename, Archive, Fork, Export Markdown, and Delete), plus persistent session pinning and double-click inline rename.

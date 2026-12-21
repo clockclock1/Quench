@@ -197,6 +197,72 @@ pub fn render_providers_studio_header_and_cards(
 
     let mut presets = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
     let mut templates = AppSettings::preset_templates();
+    templates.extend([
+        ProviderProfile {
+            kind: quench_core::ProviderKind::Anthropic,
+            id: "anthropic".into(),
+            name: "Anthropic".into(),
+            api_base: "https://api.anthropic.com".into(),
+            model: "claude-sonnet-4-20250514".into(),
+            api_key: String::new(),
+            max_steps: quench_core::UNLIMITED_MAX_STEPS,
+            context_window_tokens: 200_000,
+            auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
+            headers: Default::default(),
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: true,
+            available_models: Vec::new(),
+        },
+        ProviderProfile {
+            kind: quench_core::ProviderKind::GoogleGemini,
+            id: "gemini".into(),
+            name: "Google Gemini".into(),
+            api_base: "https://generativelanguage.googleapis.com/v1beta".into(),
+            model: "gemini-2.5-pro".into(),
+            api_key: String::new(),
+            max_steps: quench_core::UNLIMITED_MAX_STEPS,
+            context_window_tokens: 1_000_000,
+            auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
+            headers: Default::default(),
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: true,
+            available_models: Vec::new(),
+        },
+        ProviderProfile {
+            kind: quench_core::ProviderKind::OpenAiResponses,
+            id: "openai-responses".into(),
+            name: "OpenAI Responses".into(),
+            api_base: "https://api.openai.com/v1".into(),
+            model: "gpt-5.2".into(),
+            api_key: String::new(),
+            max_steps: quench_core::UNLIMITED_MAX_STEPS,
+            context_window_tokens: 200_000,
+            auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
+            headers: Default::default(),
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: true,
+            available_models: Vec::new(),
+        },
+        ProviderProfile {
+            kind: quench_core::ProviderKind::OpenAi,
+            id: "lm-studio".into(),
+            name: "LM Studio (local)".into(),
+            api_base: "http://127.0.0.1:1234/v1".into(),
+            model: "local-model".into(),
+            api_key: "lm-studio".into(),
+            max_steps: quench_core::UNLIMITED_MAX_STEPS,
+            context_window_tokens: 32_768,
+            auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
+            headers: Default::default(),
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: false,
+            available_models: Vec::new(),
+        },
+    ]);
     if let Some(mut custom) = templates.first().cloned() {
         custom.id = "custom".into();
         custom.name =
@@ -909,6 +975,55 @@ pub fn render_ai_tab(
     let (session_defaults, sessions, quench_defaults) = behavior_section_labels(locale);
     let mode_label = t(locale, TextKey::DefaultAgentModeLabel);
     let permission_label = t(locale, TextKey::PermissionLabel);
+    let max_steps_label = match locale {
+        Locale::ZhCn => "单轮最大工具步数",
+        Locale::ZhTw => "單輪最大工具步數",
+        _ => "Max tool steps per turn",
+    };
+    let max_steps_help = match locale {
+        Locale::ZhCn => {
+            "单轮对话允许模型连续调用工具的最大往返步数；默认「不限制」，也可按需设定上限防止死循环。"
+        }
+        Locale::ZhTw => {
+            "單輪對話允許模型連續呼叫工具的最大往返步數；預設「不限制」，也可按需設定上限防止死循環。"
+        }
+        _ => {
+            "Maximum tool-calling round-trips allowed in a single turn; Unlimited by default, or set a safety cap."
+        }
+    };
+    let current_max_steps = settings
+        .active_profile()
+        .or_else(|| settings.profiles.first())
+        .map(|profile| profile.max_steps)
+        .unwrap_or(quench_core::UNLIMITED_MAX_STEPS);
+    let mut finite_choices: Vec<usize> = vec![20, 40, 60, 100, 200];
+    if current_max_steps != quench_core::UNLIMITED_MAX_STEPS
+        && !finite_choices.contains(&current_max_steps)
+    {
+        finite_choices.push(current_max_steps);
+        finite_choices.sort_unstable();
+    }
+    let mut step_choices: Vec<usize> = Vec::with_capacity(finite_choices.len() + 1);
+    step_choices.push(quench_core::UNLIMITED_MAX_STEPS);
+    step_choices.extend(finite_choices);
+    let step_options: Vec<(usize, SharedString)> = step_choices
+        .into_iter()
+        .map(|steps| {
+            let label = if steps == quench_core::UNLIMITED_MAX_STEPS {
+                match locale {
+                    Locale::ZhCn => "不限制（默认）".to_string(),
+                    Locale::ZhTw => "不限制（預設）".to_string(),
+                    _ => "Unlimited (default)".to_string(),
+                }
+            } else {
+                match locale {
+                    Locale::ZhCn | Locale::ZhTw => format!("{steps} 步"),
+                    _ => format!("{steps} steps"),
+                }
+            };
+            (steps, SharedString::from(label))
+        })
+        .collect();
     let archive_label = t(locale, TextKey::SessionAutoArchiveLabel);
     let default_thinking_label = t(locale, TextKey::DefaultThinkingLabel);
 
@@ -1004,6 +1119,23 @@ pub fn render_ai_tab(
                 tokens,
             ),
             &[TextKey::PermissionLabel],
+            tokens,
+        ))
+        .child(actions.focus.mark(
+            settings_row(
+                max_steps_label,
+                Some(SharedString::from(max_steps_help)),
+                behavior_menu(
+                    "studio-ai-max-steps",
+                    max_steps_label,
+                    current_max_steps,
+                    step_options,
+                    actions.set_max_steps.clone(),
+                    tokens,
+                ),
+                tokens,
+            ),
+            &[TextKey::MaxStepsLabel],
             tokens,
         ));
 
@@ -1136,6 +1268,124 @@ pub fn render_ai_tab(
                 )
         }));
 
+    // 2.5 Billion-Context (`acp-kernel`) Hierarchical Context Compression
+    let acp_on = settings.is_acp_enabled();
+    let acp_ccr_on = settings.acp_ccr_enabled;
+    let a_acp_en = actions.clone();
+    let a_acp_ccr = actions.clone();
+    let acp_title = match locale {
+        Locale::ZhCn => "Billion-Context 分层上下文压缩 (ACP)",
+        Locale::ZhTw => "Billion-Context 分層上下文壓縮 (ACP)",
+        _ => "Billion-Context Hierarchical Compression (ACP)",
+    };
+    let acp_desc = match locale {
+        Locale::ZhCn => {
+            "纯 Rust 内置 3 层 LSM 模型驱动压缩（compress / decompress / search_context / acp_status），按需折叠已消费区间并保持前缀缓存命中；输入 /acp 可随时查看状态。"
+        }
+        Locale::ZhTw => {
+            "純 Rust 內建 3 層 LSM 模型驅動壓縮（compress / decompress / search_context / acp_status），按需摺疊已消費區間並保持前綴快取命中；輸入 /acp 可隨時檢視狀態。"
+        }
+        _ => {
+            "Pure-Rust 3-tier LSM model-driven compression (compress / decompress / search_context / acp_status) with prefix-cache-friendly folding; run /acp anytime to inspect status."
+        }
+    };
+    let ccr_title = match locale {
+        Locale::ZhCn => "无损大工具输出卸载 (CCR / acp_retrieve)",
+        Locale::ZhTw => "無損大工具輸出卸載 (CCR / acp_retrieve)",
+        _ => "Lossless Large Tool-Output Offload (CCR / acp_retrieve)",
+    };
+    let ccr_desc = match locale {
+        Locale::ZhCn => {
+            "将 ≥4K token 的工具输出内容寻址去重存储并替换为确定性占位符，模型按需通过 acp_retrieve 无损取回。"
+        }
+        Locale::ZhTw => {
+            "將 ≥4K token 的工具輸出內容定址去重儲存並替換為確定性佔位符，模型按需透過 acp_retrieve 無損取回。"
+        }
+        _ => {
+            "Content-addressed dedup offload for tool outputs >=4K tokens with deterministic placeholders; model retrieves verbatim via acp_retrieve."
+        }
+    };
+    let acp_card = settings_card(tokens)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            Label::new(acp_title)
+                                .id("studio-acp-heading")
+                                .text_size(px(TEXT_UI_PX))
+                                .text_color(tokens.text_primary),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(tokens.text_muted)
+                                .child(acp_desc),
+                        ),
+                )
+                .child(
+                    AnimatedSwitch::new("studio-acp-toggle")
+                        .accessibility_label(acp_title)
+                        .checked(acp_on)
+                        .on_change(move |next, window, cx| {
+                            if let Some(cb) = &a_acp_en.toggle_acp_enabled {
+                                cb(*next, window, cx);
+                            }
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .pt(px(8.0))
+                .border_t_1()
+                .border_color(tokens.border_subtle)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            Label::new(ccr_title)
+                                .id("studio-acp-ccr-heading")
+                                .text_size(px(TEXT_UI_PX - 0.5))
+                                .text_color(tokens.text_primary),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(tokens.text_muted)
+                                .child(ccr_desc),
+                        ),
+                )
+                .child(
+                    AnimatedSwitch::new("studio-acp-ccr-toggle")
+                        .accessibility_label(ccr_title)
+                        .checked(acp_ccr_on)
+                        .on_change(move |next, window, cx| {
+                            if let Some(cb) = &a_acp_ccr.toggle_acp_ccr {
+                                cb(*next, window, cx);
+                            }
+                        }),
+                ),
+        );
+
     // 3. Dynamic Tool Budget (`ToolBudgetPolicy`)
     let budget_on = settings.tool_budget.enabled;
     let a_budget = actions.clone();
@@ -1240,6 +1490,7 @@ pub fn render_ai_tab(
         .child(sessions_card)
         .child(quench_settings_card)
         .child(web_search_card)
+        .child(acp_card)
         .child(tool_budget_card)
         .child(image_gen_card)
 }

@@ -1,6 +1,7 @@
 //! Quench core: the agent state machine, conversation context and the streaming LLM client.
 //!
 //! This crate is GUI-free by design (see `AGENTS.md`): the desktop shell lives in `quench-ui`.
+pub mod acp;
 pub mod browser;
 pub mod browser_cdp;
 pub mod compaction;
@@ -58,7 +59,7 @@ pub use compaction::{
 pub use config::{
     AgentConfig, AgentMode, DEFAULT_API_BASE, DEFAULT_AUTO_COMPACT_RATIO,
     DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_STEPS, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT,
-    ENV_API_BASE, ENV_API_KEY, ENV_MODEL, PermissionMode,
+    ENV_API_BASE, ENV_API_KEY, ENV_MODEL, PermissionMode, UNLIMITED_MAX_STEPS,
 };
 pub use config::{
     DEFAULT_MAX_SUBAGENT_DEPTH, NetworkProxyConfig, ProviderKind, ThinkingLevel, ToolPermission,
@@ -140,11 +141,13 @@ pub use plugin_runtime::{
 };
 pub use projects::{ProjectRecord, ProjectStore, clone_git_repository, validate_git_clone_url};
 pub use quench_tools::{
-    AskQuestion, BackgroundTaskInfo, BackgroundTaskManager, DiffPreview, LOCAL_SKILLS_PLUGIN,
-    MAX_BG_LOG_BYTES, MAX_CONCURRENT_BG_TASKS, MAX_SKILL_CATALOG_BYTES,
-    MAX_SKILL_DESCRIPTION_CHARS, McpOAuthMetadata, McpServerConfig, OutputStream, PkcePair, Plugin,
-    PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME, SkillTool, TodoItem, TodoStatus,
-    ToolRegistry, WebSearchBackend, WorkspacePreview, WorkspaceRoot, build_mcp_oauth_authorize_url,
+    AskQuestion, BackgroundTaskInfo, BackgroundTaskManager, DetectedShell, DetectedTool,
+    DiffPreview, HostEnvironment, HostOs, LOCAL_SKILLS_PLUGIN, MAX_BG_LOG_BYTES,
+    MAX_CONCURRENT_BG_TASKS, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS,
+    MAX_TERMINAL_BUFFER_BYTES, MAX_TERMINAL_SESSIONS, McpOAuthMetadata, McpServerConfig,
+    OutputStream, PkcePair, Plugin, PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME,
+    ShellKind, SkillTool, TerminalManager, TerminalSessionInfo, TodoItem, TodoStatus, ToolRegistry,
+    WebSearchBackend, WorkspacePreview, WorkspaceRoot, build_mcp_oauth_authorize_url,
     builtin_registry, builtin_tool_names, computer_tools, default_plugins_dir,
     delete_workspace_skill, derive_pkce_s256, discover_mcp_oauth_metadata, edit_workspace_skill,
     load_workspace_skill, parse_ask_questions, read_skill_document, render_todo_list,
@@ -161,15 +164,15 @@ pub use scheduler::{
     CronSchedule, ScheduledRunRecord, ScheduledStore, ScheduledTask, now_epoch_ms,
 };
 pub use session::{
-    FileSessionStore, SessionId, SessionMeta, SessionRecord, SessionSearchHit, SessionStore,
-    StorageStats, rebuild_conversation,
+    FileSessionStore, RewindResult, SessionId, SessionMeta, SessionRecord, SessionSearchHit,
+    SessionStore, StorageStats, rebuild_conversation,
 };
 pub use settings::{
     AppSettings, ConnectionTestResult, CustomSubagent, FileSettingsStore, MAX_FETCHED_MODELS,
     ModelTuningConfig, ProviderModelCatalog, ProviderModelMetadata, ProviderModelOverride,
-    ProviderProfile, ProviderTlsConfig, SettingsStore, VendorAccount, fetch_provider_model_catalog,
-    fetch_provider_models, mask_api_key, parse_model_list, parse_provider_model_catalog,
-    test_provider_connection,
+    ProviderProfile, ProviderTlsConfig, SessionDrawerLayout, SettingsStore, VendorAccount,
+    fetch_provider_model_catalog, fetch_provider_models, mask_api_key, parse_model_list,
+    parse_provider_model_catalog, test_provider_connection,
 };
 pub use snapshots::{
     FileSnapshotState, FileTurnSnapshot, MAX_SNAPSHOT_TEXT_BYTES, RollbackOutcome, SnapshotStore,

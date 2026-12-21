@@ -151,6 +151,112 @@ pub fn open_in_terminal(workspace_dir: &Path, rel_path: Option<&str>) -> Result<
     }
 }
 
+/// Opens `rel_path` inside `workspace_dir` using the operating system's default application.
+pub fn open_with_default_app(workspace_dir: &Path, rel_path: &str) -> Result<(), CoreError> {
+    let root = WorkspaceRoot::new(workspace_dir)?;
+    let resolved = root.resolve_existing(Path::new(rel_path))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/C", "start", ""])
+            .arg(&resolved)
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn().map_err(|e| {
+            CoreError::Session(format!("failed to open file with default app: {e}"))
+        })?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&resolved)
+            .spawn()
+            .map_err(|e| {
+                CoreError::Session(format!("failed to open file with default app: {e}"))
+            })?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&resolved)
+            .spawn()
+            .map_err(|e| {
+                CoreError::Session(format!("failed to open file with default app: {e}"))
+            })?;
+        Ok(())
+    }
+}
+
+/// Prompts the user to choose another application to open `rel_path` inside `workspace_dir`.
+pub fn open_with_app_picker(workspace_dir: &Path, rel_path: &str) -> Result<(), CoreError> {
+    let root = WorkspaceRoot::new(workspace_dir)?;
+    let resolved = root.resolve_existing(Path::new(rel_path))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new("rundll32.exe");
+        cmd.arg("shell32.dll,OpenAs_RunDLL")
+            .arg(&resolved)
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| CoreError::Session(format!("failed to open app picker: {e}")))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R"])
+            .arg(&resolved)
+            .spawn()
+            .map_err(|e| CoreError::Session(format!("failed to reveal file in Finder: {e}")))?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&resolved)
+            .spawn()
+            .map_err(|e| CoreError::Session(format!("failed to launch xdg-open: {e}")))?;
+        Ok(())
+    }
+}
+
+/// Reads a sandboxed workspace text file up to `max_bytes` for local preview rendering.
+pub fn read_workspace_text_file(
+    workspace_dir: &Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<String, CoreError> {
+    let root = WorkspaceRoot::new(workspace_dir)?;
+    let resolved = root.resolve_existing(Path::new(rel_path))?;
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|e| CoreError::Session(format!("failed to stat preview file: {e}")))?;
+    if !meta.is_file() {
+        return Err(CoreError::Session(format!(
+            "cannot preview non-file path: {rel_path}"
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(CoreError::Session(format!(
+            "preview file exceeds {} byte limit: {rel_path}",
+            max_bytes
+        )));
+    }
+    let bytes = std::fs::read(&resolved)
+        .map_err(|e| CoreError::Session(format!("failed to read preview file: {e}")))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +266,21 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let err = open_in_terminal(dir.path(), Some("../outside"));
         assert!(err.is_err(), "sandbox must reject path traversal");
+    }
+
+    #[test]
+    fn external_open_and_preview_helpers_reject_path_escape() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(open_with_default_app(dir.path(), "../outside.html").is_err());
+        assert!(open_with_app_picker(dir.path(), "../outside.html").is_err());
+        assert!(read_workspace_text_file(dir.path(), "../outside.html", 1024).is_err());
+    }
+
+    #[test]
+    fn read_workspace_text_file_reads_sandboxed_html() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("demo.html"), "<h1>hello</h1>").expect("write");
+        let body = read_workspace_text_file(dir.path(), "demo.html", 1024).expect("read");
+        assert_eq!(body, "<h1>hello</h1>");
     }
 }

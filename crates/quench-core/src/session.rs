@@ -768,6 +768,63 @@ pub trait SessionStore: Send + Sync {
         copy_session_records(self, id, title, &self.load_records(id)?)
     }
 
+    /// Directory where sibling per-turn file snapshots should live, if backed by disk.
+    fn snapshots_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Data root directory where sibling ACP compression sidecars (`acp/<id>.acp.json`) live.
+    fn acp_data_root(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Replaces a session's transcript atomically and recalculates its metadata counters.
+    fn replace_records(
+        &self,
+        _id: &SessionId,
+        _records: &[SessionRecord],
+    ) -> Result<SessionMeta, CoreError> {
+        Err(CoreError::Session(
+            "this session store does not support replacing transcript records".to_string(),
+        ))
+    }
+
+    /// Rewinds a session in-place to right before the zero-based `turn`-th user message.
+    ///
+    /// Discards that user turn and every subsequent record from the session transcript,
+    /// recalculates token counters, and returns the rewound user message plus all discarded
+    /// turn IDs in descending order (newest first) so callers can optionally roll back file
+    /// snapshots cleanly. Never splits a tool-call pair because `start` is strictly a
+    /// [`SessionRecord::UserMessage`] boundary.
+    fn rewind_to_turn(&self, id: &SessionId, turn: usize) -> Result<RewindResult, CoreError> {
+        let records = self.load_records(id)?;
+        let start = records
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| matches!(r, SessionRecord::UserMessage { .. }).then_some(i))
+            .nth(turn)
+            .ok_or_else(|| CoreError::Session("turn not found".into()))?;
+        let rewound_user_message = records[start].clone();
+        let kept_records = records[..start].to_vec();
+        let mut discarded_turn_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for record in &records[start..] {
+            if let Some(turn_id) = record.turn_id()
+                && seen.insert(turn_id)
+            {
+                discarded_turn_ids.push(turn_id);
+            }
+        }
+        discarded_turn_ids.sort_unstable_by(|a, b| b.cmp(a));
+        let meta = self.replace_records(id, &kept_records)?;
+        Ok(RewindResult {
+            meta,
+            kept_records,
+            rewound_user_message,
+            discarded_turn_ids,
+        })
+    }
+
     /// Fork at a zero-based user-message boundary. With `include_turn`, copy through
     /// the end of that turn. Otherwise return its prompt for editing or retrying.
     /// Never truncate the original session or split tool calls from their results.
@@ -887,6 +944,19 @@ pub trait SessionStore: Send + Sync {
         }
         Ok(count)
     }
+}
+
+/// Result of rewinding a session in-place before a user turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RewindResult {
+    /// Updated session metadata with recalculated token counts and timestamp.
+    pub meta: SessionMeta,
+    /// Transcript records kept before the rewound user turn.
+    pub kept_records: Vec<SessionRecord>,
+    /// The `SessionRecord::UserMessage` that was rewound.
+    pub rewound_user_message: SessionRecord,
+    /// Distinct turn IDs removed by the rewind, ordered newest-first for file rollback.
+    pub discarded_turn_ids: Vec<TurnId>,
 }
 
 /// Disk usage summary of a [`FileSessionStore`].
@@ -1101,6 +1171,85 @@ impl SessionStore for FileSessionStore {
             self.write_index(&sessions)?;
         }
         Ok(())
+    }
+
+    fn snapshots_dir(&self) -> Option<PathBuf> {
+        Some(self.root.join("snapshots"))
+    }
+
+    fn acp_data_root(&self) -> Option<PathBuf> {
+        Some(self.root.clone())
+    }
+
+    fn replace_records(
+        &self,
+        id: &SessionId,
+        records: &[SessionRecord],
+    ) -> Result<SessionMeta, CoreError> {
+        validate_session_id(id.as_str())?;
+        let _guard = self.guard()?;
+        let path = self.records_path(id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(io_error)?;
+        }
+        let mut buf = String::new();
+        for record in records {
+            let line = serde_json::to_string(record).map_err(|error| {
+                CoreError::Session(format!("could not serialize session record: {error}"))
+            })?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        let temp = self
+            .root
+            .join(SESSIONS_DIR)
+            .join(format!("{}.jsonl.tmp", id.as_str()));
+        fs::write(&temp, buf.as_bytes()).map_err(io_error)?;
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                fs::remove_file(&path).map_err(io_error)?;
+            }
+        }
+        fs::rename(&temp, &path)
+            .or_else(|_| fs::write(&path, buf.as_bytes()))
+            .map_err(io_error)?;
+
+        // Rewriting a transcript invalidates positional message refs in the ACP sidecar.
+        if let Ok(acp_store) = crate::acp::AcpStore::open(&self.root) {
+            let _ = acp_store.delete(id);
+        }
+
+        let mut sessions = self.read_index()?;
+        let meta = sessions
+            .iter_mut()
+            .find(|meta| meta.id == *id)
+            .ok_or_else(|| CoreError::Session(format!("unknown session `{id}`")))?;
+        let mut prompt_tokens = 0u64;
+        let mut completion_tokens = 0u64;
+        for record in records {
+            if let SessionRecord::UsageUpdated {
+                prompt_tokens: p,
+                completion_tokens: c,
+                ..
+            } = record
+            {
+                prompt_tokens += u64::from(*p);
+                completion_tokens += u64::from(*c);
+            }
+        }
+        meta.prompt_tokens = prompt_tokens;
+        meta.completion_tokens = completion_tokens;
+        if !records
+            .iter()
+            .any(|record| matches!(record, SessionRecord::UserMessage { .. }))
+        {
+            meta.title = DEFAULT_SESSION_TITLE.to_string();
+        }
+        meta.updated_at_ms = meta.updated_at_ms.max(now_ms());
+        let updated = meta.clone();
+        self.write_index(&sessions)?;
+        Ok(updated)
     }
 
     fn load_records(&self, id: &SessionId) -> Result<Vec<SessionRecord>, CoreError> {

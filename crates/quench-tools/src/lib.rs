@@ -13,6 +13,8 @@ pub mod plugins;
 pub mod registry;
 pub mod render;
 pub mod sandbox;
+pub mod shell_env;
+pub mod terminal;
 pub mod tool;
 pub mod worktree;
 
@@ -72,6 +74,15 @@ pub use sandbox::{
     WORKSPACE_PREVIEW_MAX_BYTES, WORKSPACE_PREVIEW_MAX_IMAGE_BYTES, WorkspacePreview,
     WorkspaceRoot, create_workspace_entry, delete_workspace_entry, list_workspace_files,
     preview_image_mime, read_workspace_preview, rename_workspace_entry,
+};
+pub use shell_env::{
+    DetectedShell, DetectedTool, HostEnvironment, HostOs, ShellKind,
+    build_default_one_shot_command, build_one_shot_command, find_in_path, hide_console_window,
+    hide_std_console_window, parse_powershell_major,
+};
+pub use terminal::{
+    MAX_TERMINAL_BUFFER_BYTES, MAX_TERMINAL_SESSIONS, TerminalManager, TerminalSessionInfo,
+    strip_ansi_and_cr,
 };
 pub use tool::{
     CommandOutputChunk, DiffPreview, OutputStream, StagedWrite, Tool, ToolContext, ToolOutput,

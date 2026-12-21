@@ -1312,3 +1312,128 @@ async fn automatic_model_catalog_applies_to_real_agent_request_without_fetch() {
     );
     harness.shutdown().await;
 }
+
+struct FlakyStreamProvider {
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for FlakyStreamProvider {
+    async fn stream(
+        &self,
+        _request: LlmRequest,
+        _cancel: CancellationToken,
+        sink: tokio::sync::mpsc::UnboundedSender<LlmStreamEvent>,
+    ) -> Result<(), LlmError> {
+        let attempt = self
+            .attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if attempt == 0 {
+            return Err(LlmError::Stream("unexpected EOF".into()));
+        }
+        let _ = sink.send(LlmStreamEvent::TextDelta("after stream retry".into()));
+        let _ = sink.send(LlmStreamEvent::Done);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn pre_output_stream_interruption_retries_automatically_and_completes() {
+    let temp = TempDir::new().expect("temp dir");
+    let config = AgentConfig::new(temp.path())
+        .with_api_key("sk-test")
+        .with_model("mock-model")
+        .with_max_steps(20);
+    let provider = Arc::new(FlakyStreamProvider {
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let runtime = AgentRuntime::new(
+        config,
+        ToolRegistry::with_builtin(),
+        provider.clone(),
+        cmd_rx,
+        event_tx,
+    );
+    let handle = tokio::spawn(runtime.run());
+
+    cmd_tx
+        .send(UserCommand::SendMessage {
+            content: "hello".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(200), event_rx.recv()).await
+        {
+            let done = matches!(event, AgentEvent::TurnCompleted { .. });
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        provider.attempts.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Retrying {
+            attempt: 1,
+            reason,
+            ..
+        } if reason.contains("unexpected EOF")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::TurnCompleted { final_text, .. } if final_text == "after stream retry"
+    )));
+    let _ = cmd_tx.send(UserCommand::Shutdown);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn unlimited_steps_runs_past_default_cap_and_completes() {
+    let mut responses = Vec::new();
+    for step in 0..25 {
+        responses.push(vec![
+            LlmStreamEvent::ToolCall(ToolCall::new(
+                format!("call_{step}"),
+                "read_file",
+                r#"{"path":"note.txt"}"#,
+            )),
+            LlmStreamEvent::Done,
+        ]);
+    }
+    responses.push(text_response("finished after 25 tool steps"));
+    let provider = Arc::new(ScriptedProvider::new(responses));
+    let mut harness = Harness::start_with(provider.clone(), |workspace| {
+        std::fs::write(workspace.join("note.txt"), "ok").unwrap();
+        AgentConfig::new(workspace)
+            .with_api_key("sk-test")
+            .with_model("mock-model")
+    });
+
+    harness.send(UserCommand::SendMessage {
+        content: "keep going".into(),
+        images: Vec::new(),
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+            )
+        })
+        .await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::TurnCompleted { final_text, .. } if final_text == "finished after 25 tool steps"
+    )));
+    harness.shutdown().await;
+}

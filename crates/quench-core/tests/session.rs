@@ -542,3 +542,137 @@ fn set_pinned_persists_across_reloads_and_protects_placeholder() {
     let unpinned = store.set_pinned(&id, false).expect("unpin");
     assert!(!unpinned.pinned);
 }
+
+#[test]
+fn rewind_to_turn_truncates_transcript_recalculates_tokens_and_lists_discarded_turns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FileSessionStore::open(dir.path()).expect("store");
+    let id = SessionId::new("sess-rewind").expect("id");
+    seed_session(&store, dir.path(), &id);
+
+    let records = vec![
+        SessionRecord::UserMessage {
+            timestamp_ms: 100,
+            turn_id: 1,
+            content: "first prompt".into(),
+            images: Vec::new(),
+        },
+        SessionRecord::AssistantMessage {
+            timestamp_ms: 110,
+            turn_id: 1,
+            content: "first reply".into(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+        },
+        SessionRecord::UsageUpdated {
+            timestamp_ms: 111,
+            turn_id: 1,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+        },
+        SessionRecord::UserMessage {
+            timestamp_ms: 200,
+            turn_id: 2,
+            content: "second prompt".into(),
+            images: vec!["data:image/png;base64,AA==".into()],
+        },
+        SessionRecord::AssistantMessage {
+            timestamp_ms: 210,
+            turn_id: 2,
+            content: "second reply".into(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+        },
+        SessionRecord::UsageUpdated {
+            timestamp_ms: 211,
+            turn_id: 2,
+            prompt_tokens: 25,
+            completion_tokens: 15,
+        },
+        SessionRecord::UserMessage {
+            timestamp_ms: 300,
+            turn_id: 3,
+            content: "third prompt".into(),
+            images: Vec::new(),
+        },
+        SessionRecord::AssistantMessage {
+            timestamp_ms: 310,
+            turn_id: 3,
+            content: "third reply".into(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+        },
+    ];
+    for record in &records {
+        store.append_record(&id, record).expect("append");
+    }
+
+    let rewound = store.rewind_to_turn(&id, 1).expect("rewind before turn 2");
+    assert_eq!(rewound.kept_records.len(), 3);
+    assert_eq!(rewound.discarded_turn_ids, vec![3, 2]);
+    assert_eq!(rewound.meta.prompt_tokens, 10);
+    assert_eq!(rewound.meta.completion_tokens, 5);
+    assert!(matches!(
+        rewound.rewound_user_message,
+        SessionRecord::UserMessage {
+            turn_id: 2,
+            ref content,
+            ref images,
+            ..
+        } if content == "second prompt" && images.len() == 1
+    ));
+
+    let reloaded = store.load_records(&id).expect("reload");
+    assert_eq!(reloaded, rewound.kept_records);
+    let conv = rebuild_conversation("sys", &reloaded);
+    assert_eq!(conv.len(), 3, "system + turn 1 user + turn 1 assistant");
+}
+
+#[test]
+fn rewind_to_turn_zero_resets_session_title_to_default() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FileSessionStore::open(dir.path()).expect("store");
+    let id = SessionId::new("sess-rewind-zero").expect("id");
+    seed_session(&store, dir.path(), &id);
+
+    store
+        .append_record(
+            &id,
+            &SessionRecord::UserMessage {
+                timestamp_ms: 100,
+                turn_id: 1,
+                content: "build a pelican svg".into(),
+                images: Vec::new(),
+            },
+        )
+        .expect("append user");
+    store
+        .append_record(
+            &id,
+            &SessionRecord::AssistantMessage {
+                timestamp_ms: 120,
+                turn_id: 1,
+                content: "done".into(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            },
+        )
+        .expect("append assistant");
+    assert_eq!(
+        store.load_meta(&id).expect("meta").expect("exists").title,
+        "build a pelican svg"
+    );
+
+    let rewound = store.rewind_to_turn(&id, 0).expect("rewind to turn 0");
+    assert!(rewound.kept_records.is_empty());
+    assert_eq!(rewound.discarded_turn_ids, vec![1]);
+    assert_eq!(
+        rewound.meta.title,
+        quench_core::session::DEFAULT_SESSION_TITLE
+    );
+    let reloaded_meta = store.load_meta(&id).expect("reload").expect("exists");
+    assert_eq!(
+        reloaded_meta.title,
+        quench_core::session::DEFAULT_SESSION_TITLE
+    );
+}

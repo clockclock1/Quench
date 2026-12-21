@@ -1,14 +1,14 @@
-//! Windows WebView2 host for the embedded browser panel.
+//! Embedded browser host powered by Tauri's `wry` (`WebView2` on Windows).
 //!
-//! The panel cannot render itself inside GPUI: GPUI owns a D3D-backed surface and offers no
-//! web engine. Instead this module creates a **real Win32 window** running WebView2, and the
-//! UI calls [`BrowserHost::reparent`] to move that window into the GPUI window via
-//! `SetParent`. From then on it is an ordinary child window, so the UI only has to keep its
-//! position and size in sync (see [`BrowserHost::set_bounds`]).
+//! GPUI owns a GPU-backed surface and offers no built-in web engine. Instead this module runs a
+//! `wry::WebView` as a native child window on a dedicated STA OS thread, and the UI calls
+//! [`BrowserHost::reparent`] to attach it to the GPUI window and [`BrowserHost::set_bounds`] to
+//! keep its position and size synchronized — including live resize dragging via Win32 mouse
+//! passthrough (`EnableWindow`).
 //!
 //! Threading: WebView2 is COM plus a Win32 message loop, so a dedicated OS thread owns the
-//! host window, the message pump and every COM interface. The UI thread never touches COM;
-//! it sends commands over a channel and reads a plain `isize` window handle back.
+//! `wry::WebView`, `wry::WebContext`, message pump and COM callbacks. The UI thread never touches
+//! COM; it sends commands over a channel and receives plain events back.
 
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -24,6 +24,10 @@ pub(crate) enum BrowserHostEvent {
         can_go_back: bool,
         can_go_forward: bool,
     },
+    /// Whether the main frame is actively loading a document.
+    Loading(bool),
+    /// Latest document title reported by the page.
+    Title(String),
     NavigationFailed {
         message: String,
     },
@@ -45,6 +49,8 @@ mod imp {
     use super::{BrowserHostEvent, BrowserReply};
     use serde_json::{Value, json};
     use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::num::NonZeroIsize;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::Arc;
@@ -55,29 +61,47 @@ mod imp {
 
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::{
-        CallDevToolsProtocolMethodCompletedHandler, CreateCoreWebView2ControllerCompletedHandler,
-        CreateCoreWebView2EnvironmentCompletedHandler, HistoryChangedEventHandler,
+        CallDevToolsProtocolMethodCompletedHandler, HistoryChangedEventHandler,
         NavigationCompletedEventHandler, NavigationStartingEventHandler, SourceChangedEventHandler,
         take_pwstr,
     };
-    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_HIDE,
-        SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetParent, SetWindowPos, ShowWindow,
-        TranslateMessage, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        SW_SHOWNA, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
     };
-    use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
+    use windows::core::{BOOL, HSTRING, PWSTR, w};
+    use wry::WebViewExtWindows as _;
+    use wry::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
+    use wry::raw_window_handle::{
+        HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
+    };
+    use wry::{NewWindowResponse, PageLoadEvent, Rect, Theme, WebContext, WebView, WebViewBuilder};
 
-    /// How long [`BrowserHost::spawn`] waits for WebView2 to hand back a controller.
+    /// How long [`BrowserHost::spawn`] waits for WRY / WebView2 to initialise.
     const CONTROLLER_TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// How long the host thread sleeps between message-pump passes.
-    const PUMP_INTERVAL: Duration = Duration::from_millis(8);
+    /// How long the host thread sleeps between message-pump passes (tracks up to 240Hz+ drags).
+    const PUMP_INTERVAL: Duration = Duration::from_millis(4);
 
-    /// Window text for the host window; the class is the built-in `STATIC`, so no
-    /// `RegisterClassW`/`WNDPROC` thunk is needed.
+    /// Window text for the hidden placeholder parent used before reparenting under GPUI.
     const HOST_WINDOW_TITLE: &str = "QuenchBrowserHost";
+
+    /// Minimal `HasWindowHandle` wrapper around a Win32 `HWND` for `wry::WebViewBuilder::build_as_child`.
+    struct RawHwnd(HWND);
+
+    impl HasWindowHandle for RawHwnd {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            let Some(hwnd) = NonZeroIsize::new(self.0.0 as isize) else {
+                return Err(HandleError::Unavailable);
+            };
+            let handle = Win32WindowHandle::new(hwnd);
+            // Safety: the HWND remains alive for the full duration of `build_as_child`.
+            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
+        }
+    }
 
     /// A window rectangle in parent-client pixels.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,27 +124,37 @@ mod imp {
         DevTools(String, Value, BrowserReply),
         Reload,
         SetBounds(HostRect),
-        /// Move the host window under the given parent HWND.
+        /// Move the WRY child window under the given parent HWND.
         Reparent(isize),
         /// Show or hide the web view without destroying it.
         SetVisible(bool),
+        /// Temporarily disable mouse hit-testing on the WebView HWND so splitter drags glide smoothly.
+        SetMousePassthrough(bool),
+        /// Open WebView2 DevTools inspector window.
+        OpenDevTools,
+        /// Update page zoom factor (`0.5..=2.0`).
+        SetZoom(f64),
+        /// Synchronise WebView dark/light theme and backdrop colour with Quench.
+        SetTheme {
+            dark: bool,
+            bg: (u8, u8, u8, u8),
+        },
         Close,
     }
 
-    /// A live WebView2 child window.
+    /// A live `wry` (`WebView2`) child window.
     ///
-    /// Dropping it closes the controller, destroys the host window and joins the thread, so no
-    /// `msedgewebview2.exe` process is left behind.
+    /// Dropping it closes the WebView controller, destroys the host window and joins the thread,
+    /// so no `msedgewebview2.exe` process is left behind.
     pub struct BrowserHost {
-        /// HWND of the host window as an integer, keeping the struct `Send`.
+        /// HWND of the WRY container window as an integer, keeping the struct `Send`.
         hwnd: AtomicIsize,
         commands: Sender<HostCommand>,
         worker: Option<JoinHandle<()>>,
     }
 
     impl BrowserHost {
-        /// Creates the host window and its WebView2 controller, blocking until the controller is
-        /// ready.
+        /// Creates the `wry` WebView host, blocking until the WebView2 controller is ready.
         ///
         /// The returned error is user-presentable prose: it covers a missing WebView2 runtime, a
         /// failed COM initialisation and a controller that never arrives.
@@ -141,12 +175,22 @@ mod imp {
         ) -> Result<Self, String> {
             let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
             let (cmd_tx, cmd_rx) = mpsc::channel::<HostCommand>();
+            let popup_cmd_tx = cmd_tx.clone();
             let address = initial_address.to_string();
 
             let worker = thread::Builder::new()
-                .name("quench-webview2-host".to_string())
-                .spawn(move || run_host(&address, &profile, on_event, &ready_tx, &cmd_rx))
-                .map_err(|error| format!("could not start the WebView2 host thread: {error}"))?;
+                .name("quench-wry-browser".to_string())
+                .spawn(move || {
+                    run_host(
+                        &address,
+                        &profile,
+                        on_event,
+                        &ready_tx,
+                        &cmd_rx,
+                        popup_cmd_tx,
+                    );
+                })
+                .map_err(|error| format!("could not start the WRY browser host thread: {error}"))?;
 
             match ready_rx.recv_timeout(CONTROLLER_TIMEOUT) {
                 Ok(Ok(hwnd)) => Ok(Self {
@@ -168,7 +212,7 @@ mod imp {
             }
         }
 
-        /// The host window handle, or `0` once it has been torn down.
+        /// The WRY container window handle, or `0` once it has been torn down.
         pub fn hwnd(&self) -> isize {
             self.hwnd.load(Ordering::Acquire)
         }
@@ -205,12 +249,12 @@ mod imp {
             let _ = self.commands.send(HostCommand::Reload);
         }
 
-        /// Moves and resizes the host window inside its current parent.
+        /// Moves and resizes the WRY web view inside its current parent.
         pub fn set_bounds(&self, rect: HostRect) {
             let _ = self.commands.send(HostCommand::SetBounds(rect));
         }
 
-        /// Re-parents the host window under `parent`, a top-level HWND.
+        /// Re-parents the WRY web view under `parent`, a top-level HWND.
         ///
         /// Repeating the same parent is a no-op, so this is safe to call from every layout pass.
         pub fn reparent(&self, parent: isize) {
@@ -220,6 +264,28 @@ mod imp {
         /// Shows or hides the web view without tearing it down.
         pub fn set_visible(&self, visible: bool) {
             let _ = self.commands.send(HostCommand::SetVisible(visible));
+        }
+
+        /// Enables or disables Win32 mouse passthrough so dragging adjacent splitters stays fluid.
+        pub fn set_mouse_passthrough(&self, enabled: bool) {
+            let _ = self
+                .commands
+                .send(HostCommand::SetMousePassthrough(enabled));
+        }
+
+        /// Opens the WebView2 DevTools inspector window.
+        pub fn open_devtools(&self) {
+            let _ = self.commands.send(HostCommand::OpenDevTools);
+        }
+
+        /// Adjusts the page zoom level (`0.5..=2.0`).
+        pub fn set_zoom(&self, factor: f64) {
+            let _ = self.commands.send(HostCommand::SetZoom(factor));
+        }
+
+        /// Updates the WebView colour scheme and background fill to prevent flash on resize/load.
+        pub fn set_theme(&self, dark: bool, bg: (u8, u8, u8, u8)) {
+            let _ = self.commands.send(HostCommand::SetTheme { dark, bg });
         }
     }
 
@@ -233,60 +299,73 @@ mod imp {
         }
     }
 
-    /// The COM objects the host thread owns once WebView2 reports ready.
+    /// The `wry` objects the host thread owns once WebView2 reports ready.
     struct HostState {
-        hwnd: HWND,
-        controller: ICoreWebView2Controller,
-        webview: ICoreWebView2,
+        // Drop `webview` before `_web_context` so the profile handle outlives the controller.
+        webview: WebView,
+        _web_context: WebContext,
         parent: Option<HWND>,
         visible: bool,
+        mouse_passthrough: bool,
         bounds: HostRect,
     }
 
     impl HostState {
-        /// Applies the current bounds to both the web view and the host window.
+        fn core_webview(&self) -> ICoreWebView2 {
+            self.webview.webview()
+        }
+
+        /// Applies the current physical pixel bounds via WRY's async-safe `SetWindowPos`.
         fn apply_bounds(&self) {
+            let rect = Rect {
+                position: Position::Physical(PhysicalPosition::new(self.bounds.x, self.bounds.y)),
+                size: Size::Physical(PhysicalSize::new(
+                    self.bounds.width.max(1) as u32,
+                    self.bounds.height.max(1) as u32,
+                )),
+            };
+            let _ = self.webview.set_bounds(rect);
+        }
+
+        /// Moves the WRY child window under `parent`, then applies bounds and input state.
+        fn adopt(&mut self, parent: HWND) {
+            if self.parent != Some(parent) {
+                let _ = self.webview.reparent(parent.0 as isize);
+                self.parent = Some(parent);
+            }
+            self.apply_bounds();
+            self.apply_mouse_passthrough();
+            if self.visible {
+                unsafe {
+                    let _ = ShowWindow(self.webview.hwnd(), SW_SHOWNA);
+                }
+            }
+        }
+
+        /// Shows or hides the web view without stealing keyboard focus from GPUI inputs.
+        fn set_visible(&mut self, visible: bool) {
+            self.visible = visible;
             unsafe {
-                let _ = self.controller.SetBounds(RECT {
-                    left: 0,
-                    top: 0,
-                    right: self.bounds.width,
-                    bottom: self.bounds.height,
-                });
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    self.bounds.x,
-                    self.bounds.y,
-                    self.bounds.width,
-                    self.bounds.height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                let _ = self.webview.controller().SetIsVisible(visible);
+                let _ = ShowWindow(
+                    self.webview.hwnd(),
+                    if visible { SW_SHOWNA } else { SW_HIDE },
                 );
             }
         }
 
-        /// Moves the host window under `parent`, then applies bounds.
-        fn adopt(&mut self, parent: HWND) {
-            if self.parent != Some(parent) {
-                unsafe {
-                    let _ = SetParent(self.hwnd, Some(parent));
-                }
-                self.parent = Some(parent);
+        /// Toggles Win32 `EnableWindow` so pointer drags cross the WebView cleanly without stalling.
+        fn set_mouse_passthrough(&mut self, enabled: bool) {
+            if self.mouse_passthrough == enabled {
+                return;
             }
-            self.apply_bounds();
-            if self.visible {
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_SHOWNA);
-                }
-            }
+            self.mouse_passthrough = enabled;
+            self.apply_mouse_passthrough();
         }
 
-        /// Shows or hides the web view and its host window together.
-        fn set_visible(&mut self, visible: bool) {
-            self.visible = visible;
+        fn apply_mouse_passthrough(&self) {
             unsafe {
-                let _ = self.controller.SetIsVisible(visible);
-                let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+                let _ = EnableWindow(self.webview.hwnd(), !self.mouse_passthrough);
             }
         }
     }
@@ -880,14 +959,15 @@ mod imp {
         }
     }
 
-    /// Host-thread entry point: initialise COM, build the WebView2 stack, then pump messages and
-    /// service commands until [`HostCommand::Close`].
+    /// Host-thread entry point: initialise COM, build the `wry` WebView2 stack, then pump
+    /// messages and service commands until [`HostCommand::Close`].
     fn run_host(
         initial_address: &str,
         profile: &Path,
         emit: EventSink,
         ready_tx: &Sender<Result<isize, String>>,
         cmd_rx: &Receiver<HostCommand>,
+        popup_cmd_tx: Sender<HostCommand>,
     ) {
         // Safety: `CoInitializeEx` is per-thread; the matching `CoUninitialize` runs on exit.
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -898,7 +978,7 @@ mod imp {
             return;
         }
 
-        let hwnd = match create_host_window() {
+        let placeholder_hwnd = match create_host_window() {
             Ok(hwnd) => hwnd,
             Err(error) => {
                 let _ = ready_tx.send(Err(error));
@@ -906,47 +986,55 @@ mod imp {
                 return;
             }
         };
-        let Some(mut host) = create_webview(hwnd, profile, ready_tx) else {
-            destroy(hwnd);
+        let Some(mut host) =
+            create_wry_webview(placeholder_hwnd, profile, &emit, popup_cmd_tx, ready_tx)
+        else {
+            destroy(placeholder_hwnd);
             com_guard();
             return;
         };
 
+        let core_webview = host.core_webview();
         let pending = Rc::new(RefCell::new(None));
         let history = Rc::new(RefCell::new(LinkHistory::default()));
-        if let Err(error) = bind_navigation_events(&host.webview, &emit, &pending, &history) {
+        if let Err(error) = bind_navigation_events(&core_webview, &emit, &pending, &history) {
             let _ = ready_tx.send(Err(error));
-            unsafe {
-                let _ = host.controller.Close();
-            }
-            destroy(hwnd);
+            drop(host);
+            destroy(placeholder_hwnd);
             com_guard();
             return;
         }
-        let _ = ready_tx.send(Ok(hwnd.0 as isize));
+        let _ = ready_tx.send(Ok(host.webview.hwnd().0 as isize));
         if !initial_address.is_empty() && initial_address != "about:blank" {
-            if let Err(error) = unsafe { host.webview.Navigate(&HSTRING::from(initial_address)) } {
+            if let Err(error) = unsafe { core_webview.Navigate(&HSTRING::from(initial_address)) } {
                 fail_navigation(
                     &emit,
                     format!("Could not open the embedded browser address: {error}"),
                 );
             }
         } else {
-            report_state(&host.webview, &emit, &history.borrow());
+            report_state(&core_webview, &emit, &history.borrow());
         }
 
         // Command loop. The Win32 queue is pumped between commands so WebView2 keeps painting
-        // and keeps dispatching its own callbacks on this thread.
+        // and keeps dispatching its own callbacks on this thread. Consecutive `SetBounds`
+        // messages are coalesced so rapid 144Hz–240Hz splitter drags never build a backlog.
+        let mut queued = VecDeque::<HostCommand>::new();
         loop {
             pump_messages();
-            match cmd_rx.recv_timeout(PUMP_INTERVAL) {
+            let next = if let Some(cmd) = queued.pop_front() {
+                Ok(cmd)
+            } else {
+                cmd_rx.recv_timeout(PUMP_INTERVAL)
+            };
+            match next {
                 Ok(HostCommand::Navigate(address)) => {
                     history.borrow_mut().invalidate();
                     end_agent_navigation(
                         &pending,
                         "Navigation was superseded from the address bar.",
                     );
-                    if let Err(error) = unsafe { host.webview.Navigate(&HSTRING::from(address)) } {
+                    if let Err(error) = unsafe { core_webview.Navigate(&HSTRING::from(address)) } {
                         fail_navigation(
                             &emit,
                             format!("Could not open the embedded browser address: {error}"),
@@ -965,7 +1053,7 @@ mod imp {
                         requested_address: address.clone(),
                         reply,
                     });
-                    if let Err(error) = unsafe { host.webview.Navigate(&HSTRING::from(address)) } {
+                    if let Err(error) = unsafe { core_webview.Navigate(&HSTRING::from(address)) } {
                         let message =
                             format!("Could not open the embedded browser address: {error}");
                         end_agent_navigation(&pending, &message);
@@ -982,7 +1070,7 @@ mod imp {
                         && let Some((from, to)) = hint["from"].as_str().zip(hint["to"].as_str())
                         && from != to
                         && is_browser_address(to)
-                        && source(&host.webview).as_deref() == Some(from)
+                        && source(&core_webview).as_deref() == Some(from)
                     {
                         let mut state = history.borrow_mut();
                         state.serial = state.serial.wrapping_add(1);
@@ -999,42 +1087,65 @@ mod imp {
                             completed: false,
                         });
                         let (webview, history, emit) =
-                            (host.webview.clone(), history.clone(), emit.clone());
+                            (core_webview.clone(), history.clone(), emit.clone());
                         done = Some(Box::new(move |confirmed| {
                             finish_link_click(&webview, &history, &emit, click_id, confirmed);
                         }));
                     }
-                    call_page_method(&host.webview, method, params, reply, done);
+                    call_page_method(&core_webview, method, params, reply, done);
                 }
                 Ok(HostCommand::Go(delta)) => {
                     end_agent_navigation(&pending, "Navigation was superseded by browser history.");
-                    go_in_history(&host.webview, &history, &emit, delta);
+                    go_in_history(&core_webview, &history, &emit, delta);
                 }
                 Ok(HostCommand::Reload) => {
                     history.borrow_mut().invalidate();
                     end_agent_navigation(&pending, "Navigation was superseded by a reload.");
-                    unsafe {
-                        let _ = host.webview.Reload();
-                    }
+                    let _ = host.webview.reload();
                 }
-                Ok(HostCommand::SetBounds(bounds)) => {
-                    host.bounds = bounds;
-                    host.apply_bounds();
+                Ok(HostCommand::SetBounds(mut bounds)) => {
+                    while let Ok(more) = cmd_rx.try_recv() {
+                        match more {
+                            HostCommand::SetBounds(newer) => bounds = newer,
+                            other => {
+                                queued.push_back(other);
+                                break;
+                            }
+                        }
+                    }
+                    if host.bounds != bounds {
+                        host.bounds = bounds;
+                        host.apply_bounds();
+                    }
                 }
                 Ok(HostCommand::Reparent(parent)) => {
                     host.adopt(HWND(parent as *mut _));
                 }
                 Ok(HostCommand::SetVisible(visible)) => host.set_visible(visible),
+                Ok(HostCommand::SetMousePassthrough(enabled)) => {
+                    host.set_mouse_passthrough(enabled);
+                }
+                Ok(HostCommand::OpenDevTools) => {
+                    host.webview.open_devtools();
+                }
+                Ok(HostCommand::SetZoom(factor)) => {
+                    let _ = host.webview.zoom(factor.clamp(0.5, 2.0));
+                }
+                Ok(HostCommand::SetTheme { dark, bg }) => {
+                    let _ = host
+                        .webview
+                        .set_theme(if dark { Theme::Dark } else { Theme::Light });
+                    let _ = host.webview.set_background_color(bg);
+                }
                 Ok(HostCommand::Close) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
 
         end_agent_navigation(&pending, "Embedded browser closed during navigation.");
-        unsafe {
-            let _ = host.controller.Close();
-        }
-        destroy(hwnd);
+        drop(core_webview);
+        drop(host);
+        destroy(placeholder_hwnd);
         com_guard();
     }
 
@@ -1045,12 +1156,8 @@ mod imp {
         }
     }
 
-    /// Creates the host window as a 1x1 hidden top-level window; it is re-parented before
-    /// becoming visible.
-    ///
-    /// It must NOT start with `WS_CHILD`: a child window without a parent is rejected by
-    /// `CreateWindowExW`, and `SetParent` turns this window into a child of the app window once
-    /// the UI reports its handle.
+    /// Creates a hidden 1x1 placeholder parent window so `wry::WebViewBuilder::build_as_child`
+    /// can initialise before GPUI reports its top-level HWND.
     fn create_host_window() -> Result<HWND, String> {
         unsafe {
             CreateWindowExW(
@@ -1077,10 +1184,7 @@ mod imp {
         }
     }
 
-    /// Drains every pending Win32 message.
-    ///
-    /// This is what actually runs the WebView2 completion handlers, so the wait loop below must
-    /// call it on every pass.
+    /// Drains every pending Win32 message so WebView2 keeps painting and delivering callbacks.
     fn pump_messages() {
         unsafe {
             let mut message = MSG::default();
@@ -1091,117 +1195,66 @@ mod imp {
         }
     }
 
-    /// Builds the WebView2 environment and controller, handshaking with the callbacks.
-    ///
-    /// Returns `None` after reporting the failure through `ready_tx`.
-    fn create_webview(
-        hwnd: HWND,
+    /// Builds the `wry` WebView2 instance with isolated profile, DevTools, dark backdrop,
+    /// title/loading callbacks and in-panel popup interception.
+    fn create_wry_webview(
+        placeholder_hwnd: HWND,
         profile: &Path,
+        emit: &EventSink,
+        popup_cmd_tx: Sender<HostCommand>,
         ready_tx: &Sender<Result<isize, String>>,
     ) -> Option<HostState> {
-        // Channels already carry the results, so no shared mutex is needed.
-        let (controller_tx, controller_rx) =
-            mpsc::channel::<(ICoreWebView2Controller, ICoreWebView2)>();
-        let (failed_tx, failed_rx) = mpsc::channel::<String>();
-
-        let env_failed = failed_tx.clone();
-        let controller_tx_for_env = controller_tx.clone();
-        let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
-            move |error_code, environment| {
-                if let Err(error) = error_code {
-                    let _ = env_failed.send(format!("WebView2 environment failed: {error:?}"));
-                    return Ok(());
+        let mut web_context = WebContext::new(Some(profile.to_path_buf()));
+        let emit_title = emit.clone();
+        let emit_load = emit.clone();
+        let raw_parent = RawHwnd(placeholder_hwnd);
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context)
+            .with_visible(false)
+            .with_devtools(true)
+            .with_background_color((24, 24, 27, 255))
+            .with_bounds(Rect {
+                position: Position::Physical(PhysicalPosition::new(0, 0)),
+                size: Size::Physical(PhysicalSize::new(1, 1)),
+            })
+            .with_document_title_changed_handler(move |title| {
+                emit_title(BrowserHostEvent::Title(title));
+            })
+            .with_on_page_load_handler(move |event, _url| {
+                emit_load(BrowserHostEvent::Loading(matches!(
+                    event,
+                    PageLoadEvent::Started
+                )));
+            })
+            .with_new_window_req_handler(move |url, _features| {
+                if is_browser_address(&url) {
+                    let _ = popup_cmd_tx.send(HostCommand::Navigate(url));
                 }
-                let Some(environment) = environment else {
-                    let _ = env_failed.send("WebView2 returned no environment".to_string());
-                    return Ok(());
-                };
-                let ctl_failed = env_failed.clone();
-                let ctl_tx = controller_tx_for_env.clone();
-                let controller_handler = CreateCoreWebView2ControllerCompletedHandler::create(
-                    Box::new(move |error_code, controller| {
-                        if let Err(error) = error_code {
-                            let _ =
-                                ctl_failed.send(format!("WebView2 controller failed: {error:?}"));
-                            return Ok(());
-                        }
-                        let Some(controller) = controller else {
-                            let _ = ctl_failed.send("WebView2 returned no controller".to_string());
-                            return Ok(());
-                        };
-                        unsafe {
-                            let _ = controller.SetBounds(RECT {
-                                left: 0,
-                                top: 0,
-                                right: 1,
-                                bottom: 1,
-                            });
-                            let _ = controller.SetIsVisible(false);
-                            let webview = match controller.CoreWebView2() {
-                                Ok(webview) => webview,
-                                Err(error) => {
-                                    let _ = ctl_failed
-                                        .send(format!("WebView2 core is unavailable: {error}"));
-                                    return Ok(());
-                                }
-                            };
-                            let _ = ctl_tx.send((controller, webview));
-                        }
-                        Ok(())
-                    }),
-                );
-                unsafe {
-                    let _ = environment.CreateCoreWebView2Controller(hwnd, &controller_handler);
-                }
-                Ok(())
-            },
-        ));
+                NewWindowResponse::Deny
+            });
 
-        unsafe {
-            if let Err(error) = CreateCoreWebView2EnvironmentWithOptions(
-                PCWSTR::null(),
-                &HSTRING::from(profile.as_os_str()),
-                None,
-                &env_handler,
-            ) {
-                let _ = failed_tx.send(format!("WebView2 could not start: {error}"));
-            }
-        }
-
-        let deadline = Instant::now() + CONTROLLER_TIMEOUT;
-        // The environment and controller callbacks arrive as COM callbacks, which only run
-        // while this STA thread pumps its message queue. Sleeping here without pumping is why
-        // the runtime never started in the first version of this host.
-        loop {
-            pump_messages();
-            if let Ok(error) = failed_rx.try_recv() {
-                let _ = ready_tx.send(Err(error));
-                return None;
-            }
-            if let Ok((controller, webview)) = controller_rx.try_recv() {
-                let host = HostState {
-                    hwnd,
-                    controller,
+        match builder.build_as_child(&raw_parent) {
+            Ok(webview) => {
+                let _ = webview.set_theme(Theme::Dark);
+                Some(HostState {
                     webview,
+                    _web_context: web_context,
                     parent: None,
                     visible: false,
+                    mouse_passthrough: false,
                     bounds: HostRect {
                         x: 0,
                         y: 0,
                         width: 1,
                         height: 1,
                     },
-                };
-                return Some(host);
+                })
             }
-            if Instant::now() >= deadline {
-                let _ = ready_tx.send(Err(
-                "WebView2 was found but never produced a controller; is the WebView2 runtime installed?"
-                    .to_string(),
-            ));
-                return None;
+            Err(error) => {
+                let _ = ready_tx.send(Err(format!(
+                    "WRY could not start WebView2 (is the WebView2 runtime installed?): {error}"
+                )));
+                None
             }
-            thread::sleep(PUMP_INTERVAL);
         }
     }
     #[cfg(test)]
@@ -1437,6 +1490,18 @@ impl BrowserHost {
 
     /// Ignored on this platform.
     pub fn set_visible(&self, _visible: bool) {}
+
+    /// Ignored on this platform.
+    pub fn set_mouse_passthrough(&self, _enabled: bool) {}
+
+    /// Ignored on this platform.
+    pub fn open_devtools(&self) {}
+
+    /// Ignored on this platform.
+    pub fn set_zoom(&self, _factor: f64) {}
+
+    /// Ignored on this platform.
+    pub fn set_theme(&self, _dark: bool, _bg: (u8, u8, u8, u8)) {}
 }
 
 /// A window rectangle in parent-client pixels (platform-neutral mirror of the Windows type).

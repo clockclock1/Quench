@@ -29,6 +29,7 @@ pub async fn send_desktop_notification(title: &str, body: &str) {
              $n.Dispose();"
         );
         let mut cmd = Command::new("powershell.exe");
+        cmd.creation_flags(0x0800_0000);
         cmd.kill_on_drop(true)
             .args([
                 "-NoProfile",

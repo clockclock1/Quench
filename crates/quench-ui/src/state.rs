@@ -17,13 +17,13 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::{
     AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest, AskQuestion,
     BackgroundTaskInfo, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS,
-    DiscoveredExternalSession, ImageGenConfig, MarketplaceCatalog, MergeStrategy, ModeDefinition,
-    ModelTuningConfig, PermissionMode, PluginConsentScope, ProjectRecord, ProviderTlsConfig,
-    ReleaseInfo, RemoteProbeResult, ScheduledTask, SessionId, SessionMeta, SessionRecord,
-    SessionSearchHit, StorageStats, ThinkingLevel, ToolBudgetPolicy, TurnId, TurnPermissionCeiling,
-    TurnSnapshot, UserCommand, VendorAccount, VoiceConfig, WebSearchBackend, WebUiStatus,
-    WorktreeDiffSummary, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
-    builtin_marketplace, parse_ask_questions,
+    DiscoveredExternalSession, HostEnvironment, ImageGenConfig, MarketplaceCatalog, MergeStrategy,
+    ModeDefinition, ModelTuningConfig, PermissionMode, PluginConsentScope, ProjectRecord,
+    ProviderTlsConfig, ReleaseInfo, RemoteProbeResult, ScheduledTask, SessionId, SessionMeta,
+    SessionRecord, SessionSearchHit, StorageStats, TerminalSessionInfo, ThinkingLevel,
+    ToolBudgetPolicy, TurnId, TurnPermissionCeiling, TurnSnapshot, UserCommand, VendorAccount,
+    VoiceConfig, WebSearchBackend, WebUiStatus, WorktreeDiffSummary, WorktreeMergeOptions,
+    WorktreeMergeResult, WorktreeRecord, builtin_marketplace, parse_ask_questions,
 };
 use serde_json::Value;
 
@@ -336,6 +336,13 @@ impl ReduceEffect {
         repaint: true,
         appended: false,
         updated_last: false,
+    };
+
+    /// The trailing timeline block changed height/disclosure state in place and must remeasure.
+    pub const UPDATED_LAST: Self = Self {
+        repaint: true,
+        appended: false,
+        updated_last: true,
     };
 
     /// Whether the view has to repaint at all.
@@ -851,6 +858,72 @@ impl AppState {
         }
     }
 
+    /// Resets in-flight disclosure pins and expanded tool/thinking drawers for a
+    /// finished turn so both the turn process group and inner activity groups
+    /// auto-collapse on completion. Subsequent manual clicks after completion
+    /// remain untouched.
+    fn collapse_finished_turn_disclosures(
+        &mut self,
+        turn_id: TurnId,
+        auto_collapse_thinking: bool,
+    ) {
+        self.process_disclosures
+            .remove(&ProcessDisclosure::Turn(turn_id));
+        let mut collapse_rows = Vec::new();
+        let mut clear_reveal = false;
+        for (index, item) in self.items.iter().enumerate() {
+            match item {
+                TimelineItem::AssistantMessage {
+                    id,
+                    turn_id: owner,
+                    reasoning_expanded,
+                    ..
+                } if *owner == turn_id => {
+                    self.process_disclosures
+                        .remove(&ProcessDisclosure::Activity(*id));
+                    if auto_collapse_thinking {
+                        self.process_disclosures
+                            .remove(&ProcessDisclosure::Thinking(*id));
+                        if *reasoning_expanded {
+                            collapse_rows.push(index);
+                        }
+                    }
+                    if self.process_search_reveal == Some(index) {
+                        clear_reveal = true;
+                    }
+                }
+                TimelineItem::ToolCallCard {
+                    id,
+                    turn_id: owner,
+                    expanded,
+                    ..
+                } if *owner == turn_id => {
+                    self.process_disclosures
+                        .remove(&ProcessDisclosure::Activity(*id));
+                    if *expanded {
+                        collapse_rows.push(index);
+                    }
+                    if self.process_search_reveal == Some(index) {
+                        clear_reveal = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for index in collapse_rows {
+            match self.items.row_mut(index) {
+                Some(TimelineItem::ToolCallCard { expanded, .. }) => *expanded = false,
+                Some(TimelineItem::AssistantMessage {
+                    reasoning_expanded, ..
+                }) if auto_collapse_thinking => *reasoning_expanded = false,
+                _ => {}
+            }
+        }
+        if clear_reveal {
+            self.process_search_reveal = None;
+        }
+    }
+
     /// Toggles the collapsible thinking block on assistant message `id`.
     pub fn toggle_reasoning(&mut self, item_id: ItemId) -> bool {
         let index = self.items.iter().position(
@@ -1336,6 +1409,20 @@ impl AppState {
             .flatten()
     }
 
+    /// Zero-based user turn index that owns the failure card `target`, if one exists.
+    pub(crate) fn failure_user_turn_index(&self, target: ItemId) -> Option<usize> {
+        let pos = self.items.iter().position(|item| {
+            matches!(item, TimelineItem::TurnFailure { id, dismissed: false, .. } if *id == target)
+        })?;
+        let user_count = self
+            .items
+            .iter()
+            .take(pos)
+            .filter(|item| matches!(item, TimelineItem::UserMessage { .. }))
+            .count();
+        user_count.checked_sub(1)
+    }
+
     /// Collapse or hide the card without changing the stored transcript or the turn outcome.
     pub(crate) fn change_failure_presentation(&mut self, target: ItemId, dismiss: bool) -> bool {
         let index = self.items.iter().position(|item| {
@@ -1430,6 +1517,7 @@ impl AppState {
             AgentEvent::StateChanged { state } => {
                 let changed = self.agent_state != state;
                 let thinking = state == AgentState::Thinking;
+                let settled = changed && state == AgentState::Idle;
                 self.agent_state = state;
                 if thinking {
                     self.has_error = false;
@@ -1439,7 +1527,9 @@ impl AppState {
                     }
                 }
                 let cleared_retry = self.retry_status.take().is_some();
-                if changed || thinking || cleared_retry {
+                if settled {
+                    ReduceEffect::UPDATED_LAST
+                } else if changed || thinking || cleared_retry {
                     ReduceEffect::REPAINT
                 } else {
                     ReduceEffect::NONE
@@ -1630,7 +1720,7 @@ impl AppState {
                         .take()
                         .map(|started| started.elapsed().as_millis());
                 }
-                ReduceEffect::UPDATED
+                ReduceEffect::UPDATED_LAST
             }
             AgentEvent::UsageUpdated {
                 prompt_tokens,
@@ -1658,7 +1748,8 @@ impl AppState {
                     },
                 );
                 let usage_snap = self.turn_latest_usage.take();
-                let mut effect = ReduceEffect::NONE;
+                self.collapse_finished_turn_disclosures(turn_id, auto_collapse_thinking);
+                let mut effect = ReduceEffect::UPDATED_LAST;
                 let has_streaming = matches!(
                     self.items.last(),
                     Some(TimelineItem::AssistantMessage { turn_id: id, streaming: true, .. })
@@ -1708,7 +1799,8 @@ impl AppState {
                         elapsed_ms: self.turn_started_at.take().map(|s| s.elapsed().as_millis()),
                     },
                 );
-                let mut effect = ReduceEffect::NONE;
+                self.collapse_finished_turn_disclosures(turn_id, auto_collapse_thinking);
+                let mut effect = ReduceEffect::UPDATED_LAST;
                 if self.seal_streaming() {
                     effect = ReduceEffect::UPDATED;
                 }
@@ -1762,9 +1854,10 @@ impl AppState {
                             elapsed_ms,
                         },
                     );
+                    self.collapse_finished_turn_disclosures(turn_id, auto_collapse_thinking);
                 }
                 self.has_error = true;
-                let mut effect = ReduceEffect::NONE;
+                let mut effect = ReduceEffect::UPDATED_LAST;
                 if self.seal_streaming() {
                     effect = ReduceEffect::UPDATED;
                 }
@@ -2174,15 +2267,39 @@ fn derive_session_title(text: &str) -> String {
 /// Palette mode for the desktop workbench (defaults to [`Self::PiDark`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiThemeMode {
-    /// Neutral monochrome dark palette aligned with PI-Desktop (`#181818` canvas, `#0D0D0D` sidebar).
+    /// Neutral monochrome dark palette aligned with PI-Desktop (`#151923` canvas).
     #[default]
     PiDark,
-    /// Crisp neutral light palette aligned with PI-Desktop (`#FFFFFF` canvas, `#F7F7F8` sidebar).
+    /// Crisp neutral light palette aligned with PI-Desktop (`#F6F8FC` canvas).
     PiLight,
     /// Warm charcoal palette aligned with Claude Dark (`#262624` canvas, terracotta accent).
     WarmDark,
     /// Warm cream palette aligned with Claude Light (`#FAF9F5` canvas, terracotta accent).
     WarmLight,
+    /// Deep indigo midnight palette inspired by Tokyo Night.
+    TokyoNight,
+    /// Crisp cool daylight counterpart to Tokyo Night.
+    TokyoLight,
+    /// Velvet plum-slate dark palette inspired by Catppuccin Mocha.
+    CatppuccinMocha,
+    /// Soft cool daylight palette inspired by Catppuccin Latte.
+    CatppuccinLatte,
+    /// Arctic frost slate dark palette inspired by Nord.
+    Nord,
+    /// Crisp snowstorm light counterpart to Nord.
+    NordLight,
+    /// Classic charcoal & sky-blue developer palette inspired by One Dark Pro.
+    OneDark,
+    /// Clean daylight counterpart to One Dark Pro.
+    OneLight,
+    /// Warm retro espresso & amber gold palette inspired by Gruvbox Dark.
+    GruvboxDark,
+    /// Warm vintage parchment counterpart to Gruvbox Dark.
+    GruvboxLight,
+    /// Calm moss slate & sage green palette inspired by Everforest Dark.
+    EverforestDark,
+    /// Soft botanical daylight counterpart to Everforest Dark.
+    EverforestLight,
     /// Pure black workbench with neutral elevated fills.
     PureBlack,
     /// Pure white workbench with neutral elevated fills.
@@ -2190,12 +2307,24 @@ pub enum UiThemeMode {
 }
 
 impl UiThemeMode {
-    /// All shipped theme presets in display order.
-    pub const ALL: [Self; 6] = [
+    /// All shipped theme presets in display order (every dark palette pairs with a light twin).
+    pub const ALL: [Self; 18] = [
         Self::PiDark,
         Self::PiLight,
         Self::WarmDark,
         Self::WarmLight,
+        Self::TokyoNight,
+        Self::TokyoLight,
+        Self::CatppuccinMocha,
+        Self::CatppuccinLatte,
+        Self::Nord,
+        Self::NordLight,
+        Self::OneDark,
+        Self::OneLight,
+        Self::GruvboxDark,
+        Self::GruvboxLight,
+        Self::EverforestDark,
+        Self::EverforestLight,
         Self::PureBlack,
         Self::PureWhite,
     ];
@@ -2210,6 +2339,18 @@ impl UiThemeMode {
             Some(s) if s.eq_ignore_ascii_case("warm-light") || s.eq_ignore_ascii_case("light") => {
                 Self::WarmLight
             }
+            Some(s) if s.eq_ignore_ascii_case("tokyo-night") => Self::TokyoNight,
+            Some(s) if s.eq_ignore_ascii_case("tokyo-light") => Self::TokyoLight,
+            Some(s) if s.eq_ignore_ascii_case("catppuccin-mocha") => Self::CatppuccinMocha,
+            Some(s) if s.eq_ignore_ascii_case("catppuccin-latte") => Self::CatppuccinLatte,
+            Some(s) if s.eq_ignore_ascii_case("nord") => Self::Nord,
+            Some(s) if s.eq_ignore_ascii_case("nord-light") => Self::NordLight,
+            Some(s) if s.eq_ignore_ascii_case("one-dark") => Self::OneDark,
+            Some(s) if s.eq_ignore_ascii_case("one-light") => Self::OneLight,
+            Some(s) if s.eq_ignore_ascii_case("gruvbox-dark") => Self::GruvboxDark,
+            Some(s) if s.eq_ignore_ascii_case("gruvbox-light") => Self::GruvboxLight,
+            Some(s) if s.eq_ignore_ascii_case("everforest-dark") => Self::EverforestDark,
+            Some(s) if s.eq_ignore_ascii_case("everforest-light") => Self::EverforestLight,
             Some(s) if s.eq_ignore_ascii_case("pure-black") => Self::PureBlack,
             Some(s) if s.eq_ignore_ascii_case("pure-white") => Self::PureWhite,
             _ => Self::PiDark,
@@ -2223,6 +2364,18 @@ impl UiThemeMode {
             Self::PiLight => "pi-light",
             Self::WarmDark => "warm-dark",
             Self::WarmLight => "warm-light",
+            Self::TokyoNight => "tokyo-night",
+            Self::TokyoLight => "tokyo-light",
+            Self::CatppuccinMocha => "catppuccin-mocha",
+            Self::CatppuccinLatte => "catppuccin-latte",
+            Self::Nord => "nord",
+            Self::NordLight => "nord-light",
+            Self::OneDark => "one-dark",
+            Self::OneLight => "one-light",
+            Self::GruvboxDark => "gruvbox-dark",
+            Self::GruvboxLight => "gruvbox-light",
+            Self::EverforestDark => "everforest-dark",
+            Self::EverforestLight => "everforest-light",
             Self::PureBlack => "pure-black",
             Self::PureWhite => "pure-white",
         }
@@ -2235,6 +2388,18 @@ impl UiThemeMode {
             Self::PiLight => Self::PiDark,
             Self::WarmDark => Self::WarmLight,
             Self::WarmLight => Self::WarmDark,
+            Self::TokyoNight => Self::TokyoLight,
+            Self::TokyoLight => Self::TokyoNight,
+            Self::CatppuccinMocha => Self::CatppuccinLatte,
+            Self::CatppuccinLatte => Self::CatppuccinMocha,
+            Self::Nord => Self::NordLight,
+            Self::NordLight => Self::Nord,
+            Self::OneDark => Self::OneLight,
+            Self::OneLight => Self::OneDark,
+            Self::GruvboxDark => Self::GruvboxLight,
+            Self::GruvboxLight => Self::GruvboxDark,
+            Self::EverforestDark => Self::EverforestLight,
+            Self::EverforestLight => Self::EverforestDark,
             Self::PureBlack => Self::PureWhite,
             Self::PureWhite => Self::PureBlack,
         }
@@ -2247,6 +2412,18 @@ impl UiThemeMode {
             Self::PiLight => "Quench Light",
             Self::WarmDark => "Warm Dark",
             Self::WarmLight => "Warm Light",
+            Self::TokyoNight => "Tokyo Night",
+            Self::TokyoLight => "Tokyo Day",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::CatppuccinLatte => "Catppuccin Latte",
+            Self::Nord => "Nord Dark",
+            Self::NordLight => "Nord Light",
+            Self::OneDark => "One Dark Pro",
+            Self::OneLight => "One Light",
+            Self::GruvboxDark => "Gruvbox Dark",
+            Self::GruvboxLight => "Gruvbox Light",
+            Self::EverforestDark => "Everforest Dark",
+            Self::EverforestLight => "Everforest Light",
             Self::PureBlack => "Pure Black",
             Self::PureWhite => "Pure White",
         }
@@ -2259,6 +2436,18 @@ impl UiThemeMode {
             Self::PiLight => "Soft daylight surfaces with a blue accent",
             Self::WarmDark => "Warm charcoal surfaces (#262624) with terracotta accents",
             Self::WarmLight => "Warm parchment canvas (#FAF9F5) with terracotta accents",
+            Self::TokyoNight => "Midnight indigo surfaces with electric blue accents",
+            Self::TokyoLight => "Crisp cool daylight surfaces with indigo blue accents",
+            Self::CatppuccinMocha => "Velvet plum-slate dark surfaces with lavender mauve accents",
+            Self::CatppuccinLatte => "Soft cool daylight surfaces with vibrant purple accents",
+            Self::Nord => "Arctic slate surfaces with frost cyan accents",
+            Self::NordLight => "Snowstorm frost surfaces with deep fjord blue accents",
+            Self::OneDark => "Classic Atom/Zed charcoal surfaces with sky blue accents",
+            Self::OneLight => "Clean neutral light surfaces with crisp cobalt accents",
+            Self::GruvboxDark => "Warm retro espresso surfaces with amber gold accents",
+            Self::GruvboxLight => "Warm vintage cream surfaces with burnt ochre accents",
+            Self::EverforestDark => "Calm forest moss surfaces with sage green accents",
+            Self::EverforestLight => "Soft botanical paper surfaces with deep pine green accents",
             Self::PureBlack => "Pure black canvas (#000000) with neutral surfaces",
             Self::PureWhite => "Pure white canvas (#FFFFFF) with neutral surfaces",
         }
@@ -2266,7 +2455,18 @@ impl UiThemeMode {
 
     /// Whether this mode uses dark surfaces.
     pub fn is_dark(self) -> bool {
-        matches!(self, Self::PiDark | Self::WarmDark | Self::PureBlack)
+        matches!(
+            self,
+            Self::PiDark
+                | Self::WarmDark
+                | Self::TokyoNight
+                | Self::CatppuccinMocha
+                | Self::Nord
+                | Self::OneDark
+                | Self::GruvboxDark
+                | Self::EverforestDark
+                | Self::PureBlack
+        )
     }
 }
 
@@ -3093,6 +3293,18 @@ pub fn matching_settings_tabs(query: &str, locale: Locale) -> Vec<SettingsTab> {
     SettingsTab::matching_tabs(query, locale)
 }
 
+/// Active sub-view inside the built-in Terminal workspace drawer tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerminalSubTab {
+    /// Full-height interactive multi-tab shell console.
+    #[default]
+    Console,
+    /// Dedicated background process manager with live streaming logs.
+    Background,
+    /// Host OS, detected shell versions, CLI tools & recent Agent commands.
+    Environment,
+}
+
 /// Active tab inside the collapsible right Work Panel drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkDrawerTab {
@@ -3105,6 +3317,8 @@ pub enum WorkDrawerTab {
     Worktree,
     /// Workspace file tree & files read/edited during the active session.
     Files,
+    /// Built-in interactive multi-shell terminal & background process runner.
+    Terminal,
     /// Subagent / worker transcript inspector.
     Subagents,
     /// Embedded WebView2 browser panel (Windows only; elsewhere the system browser opens).
@@ -3119,6 +3333,7 @@ impl WorkDrawerTab {
             Self::Review => "Review",
             Self::Worktree => "Worktree",
             Self::Files => "Files",
+            Self::Terminal => "Terminal",
             Self::Subagents => "Subagents",
             Self::Browser => "Browser",
         }
@@ -3202,7 +3417,11 @@ impl ComposerCompletion {
 }
 
 /// Built-in workbench slash commands (English fallback for headless tests).
-pub const SLASH_COMMANDS: [SlashCommand; 13] = [
+pub const SLASH_COMMANDS: [SlashCommand; 14] = [
+    SlashCommand {
+        name: "/acp",
+        description: "Inspect Billion-Context compression blocks & compressible ranges",
+    },
     SlashCommand {
         name: "/compact",
         description: "Summarize older turns to free context budget",
@@ -3258,8 +3477,16 @@ pub const SLASH_COMMANDS: [SlashCommand; 13] = [
 ];
 
 /// Localized built-in workbench slash commands.
-pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 13] {
+pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 14] {
     [
+        SlashCommand {
+            name: "/acp",
+            description: match locale {
+                Locale::ZhCn => "查看 Billion-Context 分层压缩状态与可折叠区间",
+                Locale::ZhTw => "檢視 Billion-Context 分層壓縮狀態與可摺疊區間",
+                _ => "Inspect Billion-Context compression blocks & compressible ranges",
+            },
+        },
         SlashCommand {
             name: "/compact",
             description: t(locale, TextKey::SlashCompactDesc),
@@ -3716,6 +3943,60 @@ pub fn plan_age_label(modified_ms: u64, now_ms: u64) -> String {
 ///
 /// The shell owns exactly one of these. It is GPUI-free, so the multi-session rules (background
 /// streams, sidebar badges, delete confirmation, editor path resolution) are unit tested headless.
+/// Net workspace file action performed when rolling back from a user turn onward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindFileAction {
+    /// Restore an existing file to its pre-turn contents.
+    Restore,
+    /// Remove a file that did not exist prior to the rewound turn.
+    Delete,
+    /// Binary or oversized file whose body was not captured verbatim.
+    Skip,
+}
+
+/// One workspace file shown in the Rewind & Edit confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindFilePreview {
+    /// Workspace-relative path.
+    pub path: String,
+    /// Net rollback action across all rewound turns.
+    pub action: RewindFileAction,
+    /// Cumulative insertions across the rewound turns.
+    pub insertions: usize,
+    /// Cumulative deletions across the rewound turns.
+    pub deletions: usize,
+}
+
+/// Pending in-place rewind / edit confirmation for a user turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRewind {
+    /// Active session owning the rewound turn.
+    pub session_id: SessionId,
+    /// Zero-based user message index to rewind before.
+    pub turn: usize,
+    /// Number of user turns removed from conversation history (`turn` and all later turns).
+    pub turns_removed: usize,
+    /// Compact preview of the selected user message.
+    pub prompt_preview: String,
+    /// Distinct turn IDs from `turn` onward used to preview file snapshots.
+    pub affected_turn_ids: Vec<TurnId>,
+    /// Whether to also roll back recorded file changes from `turn` onward.
+    pub rollback_files: bool,
+    /// True once the user manually toggles `rollback_files`.
+    pub user_toggled_files: bool,
+}
+
+/// Active right-click context menu anchored to a workspace artifact hyperlink in the timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileLinkContextMenu {
+    /// Workspace-relative file path.
+    pub rel_path: String,
+    /// Optional 1-based line number carried by the link.
+    pub line: Option<u32>,
+    /// Window-local anchor coordinates `(x, y)` in logical pixels.
+    pub position: (f32, f32),
+}
+
 #[derive(Debug)]
 pub struct WorkbenchState {
     /// Persisted metadata, newest first.
@@ -3776,6 +4057,12 @@ pub struct WorkbenchState {
     pub browser_can_go_back: bool,
     /// Whether the native browser has a forward entry.
     pub browser_can_go_forward: bool,
+    /// Whether the embedded browser is currently loading a page.
+    pub browser_loading: bool,
+    /// Latest document title reported by the embedded browser.
+    pub browser_title: Option<String>,
+    /// Current zoom factor applied to the embedded browser (`0.5..=2.0`).
+    pub browser_zoom: f64,
     /// Why the browser panel failed to start or load, if it did.
     pub browser_error: Option<String>,
     /// Whether the plan-artifact panel is on screen.
@@ -3888,6 +4175,9 @@ pub struct WorkbenchState {
     pub drawer_width: f32,
     /// Files has its own dock width so resizing it cannot change Browser or Review.
     files_drawer_width: Option<f32>,
+    /// Proportional right drawer width relative to window width (`0.15..=0.85`), remembered per
+    /// session and globally so resizing the window preserves the split ratio.
+    pub drawer_width_ratio: Option<f32>,
     /// Session row currently showing its overflow (`⋯` / right-click) action popover.
     pub session_menu: Option<SessionId>,
     /// Multi-step activity groups manually expanded by the user.
@@ -3921,6 +4211,8 @@ pub struct WorkbenchState {
     pub review_file_error: Option<String>,
     /// Message-owned per-turn snapshots for the active session (works in non-Git workspaces too).
     pub turn_snapshots: Vec<TurnSnapshot>,
+    /// Active in-place Rewind & Edit confirmation dialog state, if open.
+    pub pending_rewind: Option<PendingRewind>,
     /// When `true`, the Review tab shows per-turn snapshots & rollback instead of Git working tree.
     pub review_show_snapshots: bool,
     /// Selected `(turn_id, rel_path)` inside the Turn Snapshots review pane.
@@ -3947,6 +4239,8 @@ pub struct WorkbenchState {
     pub radial_menu_open: bool,
     /// Sorted workspace relative file paths for the Files tab directory tree.
     pub workspace_tree_files: Vec<String>,
+    /// Active right-click context menu for an artifact hyperlink in the timeline.
+    pub file_link_menu: Option<FileLinkContextMenu>,
     /// Total connected MCP tools across healthy servers.
     pub mcp_connected_tools: usize,
     /// MCP server connection failures as `(server_name, error)`.
@@ -3963,12 +4257,30 @@ pub struct WorkbenchState {
     pub skill_save_feedback: Option<(bool, String)>,
     /// Data URL of an image currently zoomed in the full-screen lightbox, if any.
     pub lightbox_image: Option<String>,
-    /// Managed background shell tasks displayed in the bottom TaskDock.
+    /// Managed background shell tasks displayed in the bottom TaskDock & Terminal panel.
     pub background_tasks: Vec<BackgroundTaskInfo>,
     /// Currently expanded background task id showing its live log box.
     pub expanded_bg_task: Option<String>,
     /// Last error from starting/stopping a background task.
     pub bg_task_error: Option<String>,
+    /// Probed host OS, installed shells (with versions), and CLI tools.
+    pub host_env: Option<HostEnvironment>,
+    /// Open built-in interactive terminal tabs.
+    pub terminal_sessions: Vec<TerminalSessionInfo>,
+    /// Currently selected built-in terminal tab id (`term-1`, ...).
+    pub active_terminal_id: Option<String>,
+    /// Selected shell id for newly opened terminal tabs or background commands.
+    pub selected_terminal_shell: Option<String>,
+    /// Active sub-view inside the built-in Terminal panel (Console / Background / Environment).
+    pub terminal_sub_tab: TerminalSubTab,
+    /// Whether the compact inline shell-picker bar is expanded in the Console tab.
+    pub terminal_shell_picker_open: bool,
+    /// Last error from a built-in terminal operation.
+    pub terminal_error: Option<String>,
+    /// Local command history for the built-in terminal input box.
+    pub terminal_history: Vec<String>,
+    /// Active cursor inside [`Self::terminal_history`] when stepping with Up/Down.
+    pub terminal_history_cursor: Option<usize>,
     /// Full-text transcript search hits for the active `Ctrl+K` query.
     pub transcript_hits: Vec<SessionSearchHit>,
     /// Persisted session store disk usage summary for Settings -> Tools/Storage.
@@ -4063,6 +4375,9 @@ impl WorkbenchState {
             browser_host_hwnd: 0,
             browser_can_go_back: false,
             browser_can_go_forward: false,
+            browser_loading: false,
+            browser_title: None,
+            browser_zoom: 1.0,
             settings: AppSettings::default(),
             settings_open: false,
             scheduled_page_open: false,
@@ -4135,6 +4450,7 @@ impl WorkbenchState {
             sidebar_width: crate::theme::SIDEBAR_WIDTH,
             drawer_width: crate::theme::DRAWER_WIDTH,
             files_drawer_width: None,
+            drawer_width_ratio: None,
             session_menu: None,
             expanded_activity_groups: HashSet::new(),
             collapsed_activity_groups: HashSet::new(),
@@ -4153,6 +4469,7 @@ impl WorkbenchState {
             review_file_diff: None,
             review_file_error: None,
             turn_snapshots: Vec::new(),
+            pending_rewind: None,
             review_show_snapshots: false,
             selected_snapshot_file: None,
             preview_highlight_line: None,
@@ -4165,6 +4482,7 @@ impl WorkbenchState {
             drawer_tab_order: vec![
                 WorkDrawerTab::Review,
                 WorkDrawerTab::Files,
+                WorkDrawerTab::Terminal,
                 WorkDrawerTab::Worktree,
                 WorkDrawerTab::Subagents,
                 WorkDrawerTab::Browser,
@@ -4172,6 +4490,7 @@ impl WorkbenchState {
             session_drawer_tabs: HashMap::new(),
             radial_menu_open: false,
             workspace_tree_files: Vec::new(),
+            file_link_menu: None,
             mcp_connected_tools: 0,
             mcp_failures: Vec::new(),
             mcp_oauth_status: std::collections::HashMap::new(),
@@ -4183,6 +4502,15 @@ impl WorkbenchState {
             background_tasks: Vec::new(),
             expanded_bg_task: None,
             bg_task_error: None,
+            host_env: None,
+            terminal_sessions: Vec::new(),
+            active_terminal_id: None,
+            selected_terminal_shell: None,
+            terminal_sub_tab: TerminalSubTab::default(),
+            terminal_shell_picker_open: false,
+            terminal_error: None,
+            terminal_history: Vec::new(),
+            terminal_history_cursor: None,
             transcript_hits: Vec::new(),
             storage_stats: None,
             external_import_feedback: None,
@@ -4320,9 +4648,9 @@ impl WorkbenchState {
         self.sidebar_width = width.clamp(crate::theme::SIDEBAR_WIDTH_MIN, 440.0);
     }
 
-    /// Updates the resizable right drawer width clamped within `[300.0, 640.0]`.
+    /// Updates the resizable right drawer width in pixels (no artificial 640px cap).
     pub fn set_drawer_width(&mut self, width: f32) {
-        let width = width.clamp(300., 640.);
+        let width = width.clamp(300., 2400.);
         if self.drawer_tab == WorkDrawerTab::Files {
             self.files_drawer_width = Some(width);
         } else {
@@ -4330,7 +4658,72 @@ impl WorkbenchState {
         }
     }
 
+    /// Updates the resizable right drawer width and remembers its proportional ratio for both the
+    /// active session and as the fallback ratio for future sessions.
+    pub fn set_drawer_width_for_viewport(&mut self, width: f32, viewport: f32) {
+        let clamped_px = width.clamp(300., viewport.max(300.));
+        self.set_drawer_width(clamped_px);
+        if viewport > 1.0 {
+            let ratio = (clamped_px / viewport).clamp(0.15, 0.85);
+            self.drawer_width_ratio = Some(ratio);
+            self.settings.drawer_width_ratio = Some(ratio);
+            if let Some(sid) = self.active_session_id.as_ref() {
+                self.settings.session_drawer_layouts.insert(
+                    sid.as_str().to_string(),
+                    quench_core::SessionDrawerLayout {
+                        open: self.drawer_open,
+                        width_ratio: ratio,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Records the active session's current right drawer open state and width ratio so switching
+    /// sessions or restarting restores it faithfully.
+    pub fn record_active_session_drawer_layout(&mut self, viewport: f32) {
+        let Some(sid) = self.active_session_id.as_ref() else {
+            return;
+        };
+        let key = sid.as_str().to_string();
+        let ratio = self
+            .settings
+            .session_drawer_layouts
+            .get(&key)
+            .map(|layout| layout.width_ratio)
+            .or(self.drawer_width_ratio)
+            .or(self.settings.drawer_width_ratio)
+            .unwrap_or_else(|| {
+                if viewport > 1.0 {
+                    (self.requested_drawer_width(viewport) / viewport).clamp(0.15, 0.85)
+                } else {
+                    0.32
+                }
+            })
+            .clamp(0.15, 0.85);
+        self.settings.session_drawer_layouts.insert(
+            key,
+            quench_core::SessionDrawerLayout {
+                open: self.drawer_open,
+                width_ratio: ratio,
+            },
+        );
+    }
+
     pub fn requested_drawer_width(&self, viewport: f32) -> f32 {
+        if let Some(sid) = self.active_session_id.as_ref()
+            && let Some(saved) = self.settings.session_drawer_layouts.get(sid.as_str())
+            && saved.width_ratio.is_finite()
+            && viewport > 1.0
+        {
+            return (saved.width_ratio.clamp(0.15, 0.85) * viewport).clamp(300., viewport);
+        }
+        if let Some(ratio) = self.drawer_width_ratio
+            && ratio.is_finite()
+            && viewport > 1.0
+        {
+            return (ratio.clamp(0.15, 0.85) * viewport).clamp(300., viewport);
+        }
         if self.drawer_tab == WorkDrawerTab::Files {
             self.files_drawer_width
                 .unwrap_or_else(|| 351. + ((viewport - 800.) / 360.).clamp(0., 1.) * 8.)
@@ -4393,6 +4786,104 @@ impl WorkbenchState {
     /// Metadata of the session on screen.
     pub fn active_meta(&self) -> Option<&SessionMeta> {
         self.session_meta(self.active_session_id.as_ref()?)
+    }
+
+    /// Opens the in-place Rewind & Edit confirmation prompt for zero-based user turn `turn`.
+    ///
+    /// Returns the active [`SessionId`] so the caller can refresh its turn snapshots on the bridge.
+    pub fn open_rewind_prompt(&mut self, turn: usize) -> Option<SessionId> {
+        let session_id = self.active_session_id.clone()?;
+        let state = self.states.get(&session_id)?;
+        if state.is_busy() {
+            return None;
+        }
+        let user_positions: Vec<(usize, &str)> = state
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| match item {
+                TimelineItem::UserMessage { text, .. } => Some((idx, text.as_str())),
+                _ => None,
+            })
+            .collect();
+        let &(start_idx, raw_prompt) = user_positions.get(turn)?;
+        let turns_removed = user_positions.len().saturating_sub(turn);
+        let mut affected_turn_ids = Vec::new();
+        for item in state.items.iter().skip(start_idx) {
+            let tid = match item {
+                TimelineItem::AssistantMessage { turn_id, .. }
+                | TimelineItem::ToolCallCard { turn_id, .. }
+                | TimelineItem::TurnFailure { turn_id, .. } => Some(*turn_id),
+                _ => None,
+            };
+            if let Some(tid) = tid
+                && !affected_turn_ids.contains(&tid)
+            {
+                affected_turn_ids.push(tid);
+            }
+        }
+        affected_turn_ids.sort_unstable();
+        let single_line = raw_prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let prompt_preview = if single_line.chars().count() > 140 {
+            let truncated: String = single_line.chars().take(140).collect();
+            format!("{truncated}…")
+        } else {
+            single_line
+        };
+        let mut pending = PendingRewind {
+            session_id: session_id.clone(),
+            turn,
+            turns_removed,
+            prompt_preview,
+            affected_turn_ids,
+            rollback_files: false,
+            user_toggled_files: false,
+        };
+        pending.rollback_files = !self.rewind_affected_files(&pending).is_empty();
+        self.pending_rewind = Some(pending);
+        Some(session_id)
+    }
+
+    /// Dismisses the Rewind & Edit confirmation dialog without modifying history or files.
+    pub fn close_rewind_prompt(&mut self) -> bool {
+        self.pending_rewind.take().is_some()
+    }
+
+    /// Computes the deduplicated workspace file actions that rolling back `pending` will perform.
+    pub fn rewind_affected_files(&self, pending: &PendingRewind) -> Vec<RewindFilePreview> {
+        let mut matching: Vec<&TurnSnapshot> = self
+            .turn_snapshots
+            .iter()
+            .filter(|snap| pending.affected_turn_ids.contains(&snap.turn_id))
+            .collect();
+        // Walk newest-first so the earliest pre-turn state determines the net final action,
+        // matching `SnapshotStore::rollback_turns`.
+        matching.sort_by_key(|b| std::cmp::Reverse(b.turn_id));
+
+        let mut by_path: BTreeMap<String, RewindFilePreview> = BTreeMap::new();
+        for snap in matching {
+            for file in &snap.files {
+                let action = match file.before {
+                    quench_core::FileSnapshotState::Missing => RewindFileAction::Delete,
+                    quench_core::FileSnapshotState::Text { .. } => RewindFileAction::Restore,
+                    quench_core::FileSnapshotState::BinaryOrLarge { .. } => RewindFileAction::Skip,
+                };
+                by_path
+                    .entry(file.path.clone())
+                    .and_modify(|entry| {
+                        entry.action = action;
+                        entry.insertions += file.insertions;
+                        entry.deletions += file.deletions;
+                    })
+                    .or_insert(RewindFilePreview {
+                        path: file.path.clone(),
+                        action,
+                        insertions: file.insertions,
+                        deletions: file.deletions,
+                    });
+            }
+        }
+        by_path.into_values().collect()
     }
 
     /// View model of the session on screen, once it has been hydrated.
@@ -5342,6 +5833,7 @@ impl WorkbenchState {
         self.worktree_merge_feedback = None;
         self.worktree_diff_error = None;
         self.turn_snapshots.clear();
+        self.pending_rewind = None;
         self.selected_snapshot_file = None;
         self.inspected_worker = None;
         self.collapsed_tree_dirs.clear();
@@ -5431,12 +5923,28 @@ impl WorkbenchState {
         true
     }
 
-    /// Restores the remembered right-drawer tab for `session_id` when available.
+    /// Restores the remembered right-drawer tab, open state, and proportional width for
+    /// `session_id` when available.
     pub fn restore_session_drawer_tab(&mut self, session_id: &SessionId) {
         if let Some(&tab) = self.session_drawer_tabs.get(session_id) {
             self.drawer_tab = tab;
-            self.sync_worktree_panel_flag();
         }
+        if let Some(saved) = self
+            .settings
+            .session_drawer_layouts
+            .get(session_id.as_str())
+            .copied()
+        {
+            self.drawer_open = saved.open;
+            self.drawer_width_ratio = Some(saved.width_ratio.clamp(0.15, 0.85));
+        } else {
+            self.drawer_open = false;
+            self.drawer_width_ratio = self
+                .settings
+                .drawer_width_ratio
+                .map(|r| r.clamp(0.15, 0.85));
+        }
+        self.sync_worktree_panel_flag();
     }
 
     fn current_preview_scope(&self) -> PreviewScope {
@@ -6180,7 +6688,17 @@ impl WorkbenchState {
                 self.browser_error = None;
                 WorkbenchEffect::REPAINT
             }
+            BridgeEvent::BrowserLoading { loading } => {
+                self.browser_loading = loading;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::BrowserTitle { title } => {
+                let trimmed = title.trim();
+                self.browser_title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                WorkbenchEffect::REPAINT
+            }
             BridgeEvent::BrowserFailed { message } => {
+                self.browser_loading = false;
                 self.browser_error = Some(message);
                 WorkbenchEffect::REPAINT
             }
@@ -6244,6 +6762,32 @@ impl WorkbenchState {
                     WorkbenchEffect::REPAINT
                 }
             }
+            BridgeEvent::TurnRewound {
+                session_id,
+                meta,
+                records,
+                snapshots,
+                ..
+            } => {
+                self.keep_live_transcript(&session_id);
+                let mut state = AppState::from_meta_and_records(&meta, &records);
+                state.locale = self.locale;
+                self.states.insert(session_id.clone(), state);
+                self.upsert_meta(meta);
+                if self
+                    .pending_rewind
+                    .as_ref()
+                    .is_some_and(|p| p.session_id == session_id)
+                {
+                    self.pending_rewind = None;
+                }
+                if self.active_session_id.as_ref() == Some(&session_id) {
+                    self.turn_snapshots = snapshots;
+                    WorkbenchEffect::RESET
+                } else {
+                    WorkbenchEffect::REPAINT
+                }
+            }
             BridgeEvent::SessionUpdated { meta } => {
                 self.upsert_meta(meta);
                 WorkbenchEffect::REPAINT
@@ -6258,6 +6802,10 @@ impl WorkbenchState {
                 self.queued_prompts.remove(&session_id);
                 self.pinned_sessions.retain(|id| id != &session_id);
                 self.session_execution_settings.remove(&session_id);
+                self.session_drawer_tabs.remove(&session_id);
+                self.settings
+                    .session_drawer_layouts
+                    .remove(session_id.as_str());
                 if self
                     .dirty_delete_prompt
                     .as_ref()
@@ -6360,6 +6908,19 @@ impl WorkbenchState {
                 // interrupt the user's typing or move focus into an unexpected modal.
                 self.apply_settings_preferences();
                 self.apply_settings_budget();
+                self.drawer_width_ratio = self
+                    .settings
+                    .drawer_width_ratio
+                    .filter(|r| r.is_finite())
+                    .map(|r| r.clamp(0.15, 0.85));
+                if let Some(active) = self.active_session_id.clone()
+                    && self
+                        .settings
+                        .session_drawer_layouts
+                        .contains_key(active.as_str())
+                {
+                    self.restore_session_drawer_tab(&active);
+                }
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::AgentDefaultsSaved { settings } => {
@@ -6371,6 +6932,19 @@ impl WorkbenchState {
                 self.settings_onboarding = self.settings.needs_onboarding();
                 self.apply_settings_preferences();
                 self.apply_settings_budget();
+                self.drawer_width_ratio = self
+                    .settings
+                    .drawer_width_ratio
+                    .filter(|r| r.is_finite())
+                    .map(|r| r.clamp(0.15, 0.85));
+                if let Some(active) = self.active_session_id.clone()
+                    && self
+                        .settings
+                        .session_drawer_layouts
+                        .contains_key(active.as_str())
+                {
+                    self.restore_session_drawer_tab(&active);
+                }
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::ConnectionTestFinished {
@@ -6489,7 +7063,11 @@ impl WorkbenchState {
             }
             BridgeEvent::WorkspaceGitStatusLoaded { workspace, summary } => {
                 if workspace == self.active_workspace_path() {
+                    let is_non_git = summary.is_none();
                     self.workspace_git_status = summary;
+                    if is_non_git && !self.turn_snapshots.is_empty() {
+                        self.review_show_snapshots = true;
+                    }
                     WorkbenchEffect::REPAINT
                 } else {
                     WorkbenchEffect::NONE
@@ -6575,6 +7153,35 @@ impl WorkbenchState {
                 } else {
                     "All discovered MCP servers already configured".to_string()
                 });
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::HostEnvironmentLoaded { env } => {
+                if self.selected_terminal_shell.is_none() {
+                    self.selected_terminal_shell = env
+                        .default_interactive_shell()
+                        .map(|shell| shell.id.clone());
+                }
+                self.host_env = Some(env);
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::TerminalsUpdated {
+                sessions,
+                active_id,
+                error,
+            } => {
+                if let Some(id) = active_id
+                    && sessions.iter().any(|s| s.id == id)
+                {
+                    self.active_terminal_id = Some(id);
+                } else if self
+                    .active_terminal_id
+                    .as_deref()
+                    .is_none_or(|cur| !sessions.iter().any(|s| s.id == cur))
+                {
+                    self.active_terminal_id = sessions.first().map(|s| s.id.clone());
+                }
+                self.terminal_sessions = sessions;
+                self.terminal_error = error;
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::BackgroundTasksUpdated { tasks, error } => {
@@ -6759,12 +7366,51 @@ impl WorkbenchState {
                 self.relocate_feedback = Some((ok, message));
                 WorkbenchEffect::REPAINT
             }
+            BridgeEvent::AcpStatusLoaded { session_id, report } => {
+                if let Some(state) = self.states.get_mut(&session_id) {
+                    state.push_notice(NoticeLevel::Info, report);
+                }
+                if self.active_session_id.as_ref() == Some(&session_id) {
+                    WorkbenchEffect::REPAINT
+                } else {
+                    WorkbenchEffect::NONE
+                }
+            }
             BridgeEvent::TurnSnapshotsLoaded {
                 session_id,
                 snapshots,
             } => {
                 if self.active_session_id.as_ref() == Some(&session_id) {
                     self.turn_snapshots = snapshots;
+                    if !self.turn_snapshots.is_empty() && self.workspace_git_status.is_none() {
+                        self.review_show_snapshots = true;
+                    }
+                    let selection_valid =
+                        self.selected_snapshot_file
+                            .as_ref()
+                            .is_some_and(|(tid, path)| {
+                                self.turn_snapshots.iter().any(|snap| {
+                                    snap.turn_id == *tid
+                                        && snap.files.iter().any(|f| f.path == *path)
+                                })
+                            });
+                    if !selection_valid {
+                        self.selected_snapshot_file =
+                            self.turn_snapshots.iter().rev().find_map(|snap| {
+                                snap.files
+                                    .first()
+                                    .map(|file| (snap.turn_id, file.path.clone()))
+                            });
+                    }
+                    if let Some(pending) = self.pending_rewind.clone()
+                        && pending.session_id == session_id
+                        && !pending.user_toggled_files
+                    {
+                        let has_files = !self.rewind_affected_files(&pending).is_empty();
+                        if let Some(live) = self.pending_rewind.as_mut() {
+                            live.rollback_files = has_files;
+                        }
+                    }
                     WorkbenchEffect::REPAINT
                 } else {
                     WorkbenchEffect::NONE
@@ -6781,13 +7427,19 @@ impl WorkbenchState {
                     } else if let Some(out) = outcome {
                         self.review_file_error = None;
                         let count = out.restored_files.len() + out.deleted_files.len();
-                        self.file_manager_status = Some((
-                            true,
-                            format!(
+                        let status = match self.locale {
+                            Locale::ZhCn => {
+                                format!("已回滚第 #{} 轮（还原 {} 个文件）", out.turn_id, count)
+                            }
+                            Locale::ZhTw => {
+                                format!("已還原第 #{} 輪（還原 {} 個檔案）", out.turn_id, count)
+                            }
+                            _ => format!(
                                 "Rolled back turn #{} ({count} file(s) restored)",
                                 out.turn_id
                             ),
-                        ));
+                        };
+                        self.file_manager_status = Some((true, status));
                     }
                     WorkbenchEffect::REPAINT
                 } else {
@@ -8071,6 +8723,23 @@ mod tests {
             Some(TimelineItem::TurnFailure { turn_id: 1, message, expanded: true, dismissed: false, .. })
                 if message == "provider unreachable"
         ));
+    }
+
+    #[test]
+    fn failure_user_turn_index_maps_to_owning_user_prompt() {
+        let mut state = AppState::new(".", "gpt-4o-mini");
+        let _ = state.submit_user_message("first prompt");
+        state.apply_event(AgentEvent::TurnCompleted {
+            turn_id: 1,
+            final_text: "done".into(),
+        });
+        let _ = state.submit_user_message("second prompt");
+        state.apply_event(AgentEvent::Error {
+            turn_id: Some(2),
+            message: "maximum of 20 steps reached without a final answer; turn aborted".into(),
+        });
+        let failure_id = state.continuable_failure().expect("latest failure");
+        assert_eq!(state.failure_user_turn_index(failure_id), Some(1));
     }
 
     #[test]
@@ -9796,6 +10465,50 @@ mod workbench_tests {
     }
 
     #[test]
+    fn right_drawer_remembers_ratio_and_open_state_per_session() {
+        let mut workbench = WorkbenchState::new("project", "model");
+        let a = preview_fixture_session("sess-a", "project");
+        let b = preview_fixture_session("sess-b", "project");
+        let c = preview_fixture_session("sess-c", "project");
+        workbench.sessions = vec![a.clone(), b.clone(), c.clone()];
+
+        workbench.active_session_id = Some(a.id.clone());
+        workbench.open_drawer(WorkDrawerTab::Browser);
+        // Drag past legacy 640px cap on a 1600px viewport -> 960px (60% ratio).
+        workbench.set_drawer_width_for_viewport(960., 1600.);
+        workbench.record_active_session_drawer_layout(1600.);
+        assert!((workbench.requested_drawer_width(1600.) - 960.).abs() < 0.5);
+        // Resizing window to 2000px preserves the 60% proportion (1200px).
+        assert!((workbench.requested_drawer_width(2000.) - 1200.).abs() < 0.5);
+
+        // Session B has its own drawer state: open at 30% (480px on 1600px).
+        workbench.active_session_id = Some(b.id.clone());
+        workbench.restore_session_drawer_tab(&b.id);
+        assert!(!workbench.drawer_open);
+        workbench.open_drawer(WorkDrawerTab::Files);
+        workbench.set_drawer_width_for_viewport(480., 1600.);
+        workbench.record_active_session_drawer_layout(1600.);
+        assert!((workbench.requested_drawer_width(1600.) - 480.).abs() < 0.5);
+
+        // Session C never opened the drawer -> stays closed, inherits fallback ratio.
+        workbench.active_session_id = Some(c.id.clone());
+        workbench.restore_session_drawer_tab(&c.id);
+        assert!(!workbench.drawer_open);
+
+        // Switching back to A restores open + 60% ratio.
+        workbench.active_session_id = Some(a.id.clone());
+        workbench.restore_session_drawer_tab(&a.id);
+        assert!(workbench.drawer_open);
+        assert!((workbench.requested_drawer_width(1600.) - 960.).abs() < 0.5);
+
+        // Switching back to B restores open + 30% ratio.
+        workbench.active_session_id = Some(b.id.clone());
+        workbench.restore_session_drawer_tab(&b.id);
+        assert!(workbench.drawer_open);
+        assert!((workbench.requested_drawer_width(1600.) - 480.).abs() < 0.5);
+    }
+
+    #[test]
     fn drawer_opens_to_launcher_and_preserves_the_selected_panel_on_toggle() {
         let mut workbench = WorkbenchState::new("project", "model");
         assert!(!workbench.drawer_open);
@@ -10800,6 +11513,68 @@ mod plan_panel_tests {
     }
 
     #[test]
+    fn finished_turn_auto_collapses_turn_activity_and_tool_disclosures() {
+        let mut state = AppState::new("workspace", "model");
+        state.submit_user_message("build svg").unwrap();
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+        state.apply_event(AgentEvent::ToolCallRequested {
+            turn_id: 1,
+            call_id: "call-1".into(),
+            tool_name: "run_command".into(),
+            arguments: serde_json::json!({ "command": "echo hi" }),
+        });
+        let tool_id = state.items.last().expect("tool").id();
+        state.toggle_tool_card("call-1");
+        state.set_process_disclosure(ProcessDisclosure::Turn(1), true);
+        state.set_process_disclosure(ProcessDisclosure::Activity(tool_id), true);
+        state.apply_event(AgentEvent::ToolCallFinished {
+            turn_id: 1,
+            call_id: "call-1".into(),
+            tool_name: "run_command".into(),
+            output: "hi".into(),
+            is_error: false,
+        });
+
+        let effect = state.apply_event(AgentEvent::TurnCompleted {
+            turn_id: 1,
+            final_text: String::new(),
+        });
+        assert!(effect.repaint);
+        assert!(effect.updated_last);
+        assert!(
+            !state
+                .process_disclosures
+                .contains_key(&ProcessDisclosure::Turn(1))
+        );
+        assert!(
+            !state
+                .process_disclosures
+                .contains_key(&ProcessDisclosure::Activity(tool_id))
+        );
+        assert!(matches!(
+            state.items.last(),
+            Some(TimelineItem::ToolCallCard {
+                expanded: false,
+                ..
+            })
+        ));
+
+        let idle_effect = state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Idle,
+        });
+        assert!(idle_effect.updated_last);
+
+        // Manual expansion after completion stays preserved.
+        state.set_process_disclosure(ProcessDisclosure::Turn(1), true);
+        assert_eq!(
+            state.process_disclosures.get(&ProcessDisclosure::Turn(1)),
+            Some(&true)
+        );
+    }
+
+    #[test]
     fn replay_keeps_reasoning_only_steps_and_denial_after_tool_result() {
         let records = [
             SessionRecord::UserMessage {
@@ -10987,6 +11762,80 @@ mod plan_panel_tests {
                 .iter()
                 .any(|c| c.action == CommandAction::OpenInEditor)
         );
+    }
+
+    #[test]
+    fn non_git_review_auto_switches_to_snapshots_and_selects_newest_file() {
+        let mut wb = WorkbenchState::new("/tmp/non-git", "m");
+        let meta = SessionMeta::new(
+            SessionId::new("sess-snap").expect("id"),
+            "Snap Session",
+            "/tmp/non-git",
+            "m",
+        );
+        wb.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![meta.clone()],
+        });
+        wb.select_session(&meta.id);
+        assert!(!wb.review_show_snapshots);
+
+        let snapshots = vec![
+            quench_core::TurnSnapshot {
+                turn_id: 1,
+                created_at_ms: 100,
+                files: vec![quench_core::FileTurnSnapshot {
+                    path: "a.html".into(),
+                    before: quench_core::FileSnapshotState::Missing,
+                    after: quench_core::FileSnapshotState::Text {
+                        content: "<svg/>".into(),
+                        sha256: "abc".into(),
+                    },
+                    unified_diff: "--- a/a.html\n+++ b/a.html\n@@ -0,0 +1 @@\n+<svg/>\n".into(),
+                    insertions: 1,
+                    deletions: 0,
+                    rolled_back: false,
+                }],
+            },
+            quench_core::TurnSnapshot {
+                turn_id: 2,
+                created_at_ms: 200,
+                files: vec![quench_core::FileTurnSnapshot {
+                    path: "b.js".into(),
+                    before: quench_core::FileSnapshotState::Text {
+                        content: "old".into(),
+                        sha256: "111".into(),
+                    },
+                    after: quench_core::FileSnapshotState::Text {
+                        content: "new".into(),
+                        sha256: "222".into(),
+                    },
+                    unified_diff: "--- a/b.js\n+++ b/b.js\n@@ -1 +1 @@\n-old\n+new\n".into(),
+                    insertions: 1,
+                    deletions: 1,
+                    rolled_back: false,
+                }],
+            },
+        ];
+
+        // Non-Git status arrives before snapshots.
+        wb.apply_bridge_event(BridgeEvent::WorkspaceGitStatusLoaded {
+            workspace: PathBuf::from("/tmp/non-git"),
+            summary: None,
+        });
+        wb.apply_bridge_event(BridgeEvent::TurnSnapshotsLoaded {
+            session_id: meta.id.clone(),
+            snapshots: snapshots.clone(),
+        });
+        assert!(wb.review_show_snapshots);
+        assert_eq!(wb.selected_snapshot_file, Some((2, "b.js".into())));
+
+        // Also works when snapshots arrive before non-Git status.
+        wb.review_show_snapshots = false;
+        wb.apply_bridge_event(BridgeEvent::WorkspaceGitStatusLoaded {
+            workspace: PathBuf::from("/tmp/non-git"),
+            summary: None,
+        });
+        assert!(wb.review_show_snapshots);
     }
 }
 

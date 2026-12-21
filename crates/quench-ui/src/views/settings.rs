@@ -29,11 +29,11 @@ use gpui_kit::{
 use quench_core::settings::SidebarModule;
 use quench_core::{
     AgentMode, AppSettings, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS,
-    DEFAULT_MAX_STEPS, DiscoveredExternalSession, MarketplaceCatalog, McpMarketEntry,
-    ModeDefinition, ModeSource, ModelTuningConfig, PluginConsentScope, PluginMarketEntry,
-    PluginSource, ProjectRecord, ProviderKind, ProviderProfile, ProviderTlsConfig, ReleaseAsset,
-    ReleaseInfo, ScheduledTask, SkillMarketEntry, StorageStats, ThinkingLevel, ToolPermission,
-    TurnPermissionCeiling, WebSearchBackend, WebUiStatus,
+    DiscoveredExternalSession, MarketplaceCatalog, McpMarketEntry, ModeDefinition, ModeSource,
+    ModelTuningConfig, PluginConsentScope, PluginMarketEntry, PluginSource, ProjectRecord,
+    ProviderKind, ProviderProfile, ProviderTlsConfig, ReleaseAsset, ReleaseInfo, ScheduledTask,
+    SkillMarketEntry, StorageStats, ThinkingLevel, ToolPermission, TurnPermissionCeiling,
+    UNLIMITED_MAX_STEPS, WebSearchBackend, WebUiStatus,
 };
 
 use super::settings_controls::AnimatedSwitch;
@@ -778,7 +778,7 @@ impl SettingsInputs {
                 ))
             }),
             provider_manual_model: cx.new(|cx| InputState::new(window, cx).placeholder("model-id")),
-            max_steps: cx.new(|cx| InputState::new(window, cx)),
+            max_steps: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
             context_window: cx.new(|cx| InputState::new(window, cx)),
             compact_ratio: cx.new(|cx| InputState::new(window, cx)),
             editor_command: cx
@@ -1104,7 +1104,7 @@ impl SettingsInputs {
         profile.max_steps = read(&self.max_steps, cx)
             .trim()
             .parse()
-            .unwrap_or(DEFAULT_MAX_STEPS);
+            .unwrap_or(UNLIMITED_MAX_STEPS);
         profile.context_window_tokens = read(&self.context_window, cx)
             .trim()
             .parse()
@@ -1446,10 +1446,16 @@ pub struct SettingsActions {
     pub set_session_archive_days: Option<ArchiveDaysHandler>,
     /// Sets the default ThinkingLevel persisted in settings.
     pub set_default_thinking_level: Option<ThinkingLevelHandler>,
+    /// Sets the active profile's per-turn tool step limit (`max_steps`).
+    pub set_max_steps: Option<DepthHandler>,
     /// Switches the active WebSearchBackend variant (`duckduckgo` / `searxng` / `tavily` / `brave`).
     pub select_web_search_backend: Option<ProfileHandler>,
     /// Toggles dynamic tool budget policy.
     pub toggle_tool_budget: Option<BoolHandler>,
+    /// Toggles embedded Billion-Context (`acp-kernel`) 3-tier context compression.
+    pub toggle_acp_enabled: Option<BoolHandler>,
+    /// Toggles opt-in CCR lossless offload of oversized tool outputs (`acp_retrieve`).
+    pub toggle_acp_ccr: Option<BoolHandler>,
     /// Toggles local whisper-cli preference.
     pub toggle_local_whisper: Option<BoolHandler>,
     /// Saves AI & Capabilities form fields (web search arg, tool budget, image gen, voice).
@@ -3480,7 +3486,12 @@ fn render_providers_tab(
                                 .gap(px(10.0))
                                 .child(field(
                                     "max_steps",
-                                    t(locale, TextKey::MaxStepsLabel),
+                                    model_copy(
+                                        locale,
+                                        "Max steps (0 = unlimited)",
+                                        "最大步数（0 = 不限制）",
+                                        "最大步數（0 = 不限制）",
+                                    ),
                                     &inputs.max_steps,
                                     tokens,
                                 ))
@@ -4774,9 +4785,9 @@ fn render_provider_model_panes(
         } else if discovered.is_empty() {
             model_copy(
                 locale,
-                "Fetch models from this service, or add one by ID.",
-                "从服务拉取模型，也可以按 ID 手动添加。",
-                "從服務拉取模型，也可以依 ID 手動新增。",
+                "Models fetch automatically once API URL & key are filled (or local endpoint is set).",
+                "填好接口地址与 API Key（本地服务无需 Key）后会自动拉取模型，也可手动刷新或按 ID 添加。",
+                "填好介面位址與 API Key（本機服務無需 Key）後會自動拉取模型，也可手動重新整理或依 ID 新增。",
             )
         } else {
             model_copy(
@@ -5139,7 +5150,17 @@ fn render_provider_model_panes(
                                         "該服務的模型",
                                     )
                                     .into(),
-                                )),
+                                ))
+                                .children((!discovered.is_empty()).then(|| {
+                                    div()
+                                        .rounded(px(5.))
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .bg(tokens.tile_deep)
+                                        .text_color(tokens.text_secondary)
+                                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                        .child(discovered.len().to_string())
+                                })),
                         )
                         .child(
                             Button::new("settings-fetch-models")
@@ -5148,14 +5169,13 @@ fn render_provider_model_panes(
                                 .tab_stop(true)
                                 .disabled(fetching || missing_endpoint)
                                 .icon(Icons::refresh(13., tokens.text_secondary))
-                                .label(t(
-                                    locale,
-                                    if fetching {
-                                        TextKey::FetchingModels
-                                    } else {
-                                        TextKey::FetchModels
-                                    },
-                                ))
+                                .label(if fetching {
+                                    t(locale, TextKey::FetchingModels)
+                                } else if !discovered.is_empty() {
+                                    model_copy(locale, "Refresh", "刷新", "重新整理")
+                                } else {
+                                    t(locale, TextKey::FetchModels)
+                                })
                                 .on_click(move |_, window, cx| {
                                     call(&fetch_actions.fetch_models, window, cx)
                                 }),
@@ -8156,6 +8176,102 @@ fn render_appearance_tab(
             menu
         },
     );
+    let theme_swatches = {
+        let mut grid = div().flex().flex_row().flex_wrap().gap(px(8.)).pt(px(4.));
+        for (idx, mode) in UiThemeMode::ALL.into_iter().enumerate() {
+            let active = mode == theme_mode;
+            let p = crate::theme::palette_hex(mode);
+            let cb = actions.set_theme.clone();
+            let hover_border = tokens.accent.opacity(0.55);
+            grid = grid.child(
+                div()
+                    .id(("settings-theme-swatch", idx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.))
+                    .px(px(9.))
+                    .py(px(6.))
+                    .rounded(px(9.))
+                    .bg(if active {
+                        tokens.accent_tint
+                    } else {
+                        tokens.surface_deep
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        tokens.accent.opacity(0.75)
+                    } else {
+                        tokens.border_subtle
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(hover_border))
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &cb {
+                            cb(mode, window, cx);
+                        }
+                    })
+                    .child(
+                        // Mini live palette preview chip: [sidebar | canvas] + accent dot.
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .w(px(28.))
+                            .h(px(16.))
+                            .rounded(px(4.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .child(div().w(px(8.)).h_full().bg(rgb(p.sidebar)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .bg(rgb(p.canvas))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(div().size(px(6.)).rounded_full().bg(rgb(p.accent))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                            .text_color(if active {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            })
+                            .whitespace_nowrap()
+                            .child(theme_label(locale, mode)),
+                    ),
+            );
+        }
+        grid
+    };
+    let theme_card = settings_card(tokens)
+        .w_full()
+        .gap(px(10.))
+        .px(px(16.))
+        .py(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_size(tokens.ui_text(TEXT_UI_PX))
+                        .text_color(tokens.text_primary)
+                        .child(theme_caption),
+                )
+                .child(theme),
+        )
+        .child(theme_swatches);
     div()
         .flex()
         .flex_col()
@@ -8163,11 +8279,11 @@ fn render_appearance_tab(
         .child(
             settings_section()
                 .child(settings_heading(locale, TextKey::SettingsInterface, tokens))
-                .child(actions.focus.mark(
-                    interface_row(theme_caption, theme, tokens),
-                    &[TextKey::ThemePaletteSection],
-                    tokens,
-                ))
+                .child(
+                    actions
+                        .focus
+                        .mark(theme_card, &[TextKey::ThemePaletteSection], tokens),
+                )
                 .child(actions.focus.mark(
                     interface_row(language_caption, language, tokens),
                     &[TextKey::LanguageSection],

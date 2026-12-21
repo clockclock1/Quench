@@ -14,7 +14,13 @@ use crate::conversation::{ProviderContinuation, Role, ToolCall};
 use crate::error::LlmError;
 use crate::settings::ModelRequestPolicy;
 
-use super::{LlmProvider, LlmRequest, LlmStreamEvent, openai::is_local_endpoint};
+use super::{
+    LlmProvider, LlmRequest, LlmStreamEvent, RetryPolicy,
+    openai::{
+        backoff_delay, is_local_endpoint, is_retryable_error, is_retryable_status,
+        parse_retry_after,
+    },
+};
 
 const PROTOCOL: &str = "openai-responses";
 const IDLE: Duration = Duration::from_secs(75);
@@ -53,6 +59,15 @@ pub struct OpenAiResponsesProvider {
     key: String,
     headers: Vec<(String, String)>,
     policy: ModelRequestPolicy,
+    retry: RetryPolicy,
+}
+
+impl OpenAiResponsesProvider {
+    /// Builder helper: overrides the transient HTTP retry policy.
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
 }
 
 impl From<&AgentConfig> for OpenAiResponsesProvider {
@@ -72,6 +87,7 @@ impl From<&AgentConfig> for OpenAiResponsesProvider {
             key: config.api_key.clone(),
             headers: config.headers.clone(),
             policy: config.model_request_policy.clone(),
+            retry: RetryPolicy::default(),
         }
     }
 }
@@ -305,12 +321,7 @@ impl LlmProvider for OpenAiResponsesProvider {
             ));
         }
         request.apply_model_policy(&self.policy);
-        let mut http = client
-            .post(endpoint.clone())
-            .header(header::ACCEPT, "text/event-stream");
-        if !self.key.trim().is_empty() {
-            http = http.bearer_auth(&self.key);
-        }
+        let mut validated_headers = Vec::with_capacity(self.headers.len());
         for (name, value) in &self.headers {
             // Always keep the configured route and selected authentication authoritative.
             let name = header::HeaderName::from_bytes(name.as_bytes())
@@ -324,7 +335,7 @@ impl LlmProvider for OpenAiResponsesProvider {
                     | header::ACCEPT
                     | header::TRANSFER_ENCODING
             ) {
-                http = http.header(name, value);
+                validated_headers.push((name, value.as_str()));
             }
         }
         let body = build_body(
@@ -332,21 +343,77 @@ impl LlmProvider for OpenAiResponsesProvider {
             endpoint.as_str(),
             self.policy.sends_reasoning_effort(&request.model),
         );
-        let reply = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-            result = tokio::time::timeout(IDLE, http.json(&body).send()) => result,
-        }
-        .map_err(|_| LlmError::Http("Responses request timed out".into()))?
-        .map_err(|_| {
-            LlmError::Http("Responses request could not reach the configured API".into())
-        })?;
-        if !reply.status().is_success() {
-            return Err(LlmError::Api(format!(
-                "Responses endpoint returned HTTP {}",
-                reply.status().as_u16()
-            )));
-        }
+        let mut attempt: u32 = 0;
+        let reply = loop {
+            let mut http = client
+                .post(endpoint.clone())
+                .header(header::ACCEPT, "text/event-stream");
+            if !self.key.trim().is_empty() {
+                http = http.bearer_auth(&self.key);
+            }
+            for (name, value) in &validated_headers {
+                http = http.header(name.clone(), *value);
+            }
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                result = tokio::time::timeout(IDLE, http.json(&body).send()) => result,
+            };
+            let (delay, reason) = match outcome {
+                Ok(Ok(response)) => {
+                    let status = response.status();
+                    if status.is_success() {
+                        break response;
+                    }
+                    if !is_retryable_status(status) || attempt >= self.retry.max_retries {
+                        return Err(LlmError::Api(format!(
+                            "Responses endpoint returned HTTP {}",
+                            status.as_u16()
+                        )));
+                    }
+                    let delay = parse_retry_after(response.headers(), self.retry.max_retry_after)
+                        .unwrap_or_else(|| backoff_delay(&self.retry, attempt));
+                    (delay, format!("HTTP {}", status.as_u16()))
+                }
+                Ok(Err(error)) => {
+                    if !is_retryable_error(&error) || attempt >= self.retry.max_retries {
+                        return Err(LlmError::Http(
+                            "Responses request could not reach the configured API".into(),
+                        ));
+                    }
+                    (
+                        backoff_delay(&self.retry, attempt),
+                        "transport error".to_string(),
+                    )
+                }
+                Err(_) => {
+                    if attempt >= self.retry.max_retries {
+                        return Err(LlmError::Http("Responses request timed out".into()));
+                    }
+                    (
+                        backoff_delay(&self.retry, attempt),
+                        "request timeout".to_string(),
+                    )
+                }
+            };
+            let _ = sink.send(LlmStreamEvent::Retrying {
+                attempt: attempt + 1,
+                max_attempts: self.retry.max_retries.saturating_add(1),
+                delay_ms: delay.as_millis() as u64,
+                reason,
+            });
+            tracing::debug!(
+                attempt,
+                delay_ms = delay.as_millis(),
+                "retrying responses request"
+            );
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                _ = tokio::time::sleep(delay) => {}
+            }
+            attempt += 1;
+        };
         if !reply
             .headers()
             .get(header::CONTENT_TYPE)
@@ -625,5 +692,68 @@ mod tests {
             assert!(rx.try_recv().is_err());
             server.await.unwrap();
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_transient_429_and_emits_retrying_event() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = read_wire(&mut socket).await;
+                socket
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy")
+                    .await
+                    .unwrap();
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = read_wire(&mut socket).await;
+                reply_wire(
+                    &mut socket,
+                    &[
+                        json!({"type":"response.output_text.delta","delta":"recovered"}),
+                        json!({"type":"response.completed","response":{"output":[]}}),
+                    ],
+                )
+                .await;
+            });
+            let mut cfg = AgentConfig::new(".")
+                .with_api_base(format!("http://{addr}/v1"))
+                .with_api_key("local-fixture");
+            cfg.proxy.set_mode(crate::config::NetworkProxyMode::Direct);
+            let provider = OpenAiResponsesProvider::from(&cfg).with_retry_policy(RetryPolicy {
+                max_retries: 2,
+                base_delay: Duration::from_millis(10),
+                max_delay: Duration::from_millis(20),
+                max_retry_after: Duration::from_millis(20),
+            });
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            provider
+                .stream(
+                    LlmRequest::new("fixture", vec![Message::user("hi")], vec![]),
+                    CancellationToken::new(),
+                    tx,
+                )
+                .await
+                .unwrap();
+            let mut saw_retry = false;
+            let mut text = String::new();
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    LlmStreamEvent::Retrying {
+                        attempt: 1,
+                        reason,
+                        ..
+                    } if reason == "HTTP 429" => saw_retry = true,
+                    LlmStreamEvent::TextDelta(delta) => text.push_str(&delta),
+                    _ => {}
+                }
+            }
+            assert!(saw_retry);
+            assert_eq!(text, "recovered");
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

@@ -15,10 +15,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::error::ToolError;
 use crate::sandbox::WorkspaceRoot;
+use crate::shell_env::{
+    HostEnvironment, build_default_one_shot_command, build_one_shot_command, hide_console_window,
+};
 
 /// Maximum log bytes retained in memory per background task.
 pub const MAX_BG_LOG_BYTES: usize = 64 * 1024;
@@ -32,6 +35,9 @@ pub struct BackgroundTaskInfo {
     pub id: String,
     /// Original shell command string.
     pub command: String,
+    /// Human-readable shell label (e.g. `PowerShell 7.7.1 (pwsh)` or `Windows PowerShell 5.1`).
+    #[serde(default)]
+    pub shell_name: String,
     /// Workspace directory the command runs in.
     pub workspace: PathBuf,
     /// OS process id, if known.
@@ -56,6 +62,7 @@ struct TaskEntry {
 pub struct BackgroundTaskManager {
     inner: Arc<Mutex<BTreeMap<String, TaskEntry>>>,
     next_id: Arc<AtomicU64>,
+    on_change: Option<mpsc::UnboundedSender<String>>,
 }
 
 impl std::fmt::Debug for BackgroundTaskManager {
@@ -73,8 +80,30 @@ impl BackgroundTaskManager {
         Self::default()
     }
 
-    /// Spawns `command` inside `workspace` and tracks its live output until exit or [`Self::stop`].
+    /// Creates a manager that pushes the affected `bg-N` task id whenever logs arrive or task
+    /// state changes.
+    pub fn with_notifier(on_change: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BTreeMap::new())),
+            next_id: Arc::new(AtomicU64::new(0)),
+            on_change: Some(on_change),
+        }
+    }
+
+    /// Spawns `command` inside `workspace` using the default shell and tracks its live output
+    /// until exit or [`Self::stop`].
     pub fn start(&self, workspace: &Path, command: &str) -> Result<BackgroundTaskInfo, ToolError> {
+        self.start_with_shell(workspace, command, None)
+    }
+
+    /// Spawns `command` inside `workspace` using an optional detected shell id (e.g. `pwsh`,
+    /// `powershell`, `cmd`, `git-bash`, `zsh`, `bash`) with `CREATE_NO_WINDOW` on Windows.
+    pub fn start_with_shell(
+        &self,
+        workspace: &Path,
+        command: &str,
+        shell_id: Option<&str>,
+    ) -> Result<BackgroundTaskInfo, ToolError> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return Err(ToolError::InvalidInput(
@@ -97,11 +126,26 @@ impl BackgroundTaskManager {
             }
         }
 
-        let mut cmd = build_shell_command(&cwd, trimmed);
+        let env = HostEnvironment::detect();
+        let selected_shell = shell_id
+            .and_then(|id| env.find_shell(id))
+            .or_else(|| env.default_tool_shell());
+        let shell_name = selected_shell
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Shell".to_string());
+
+        let mut cmd = match selected_shell {
+            Some(shell) => build_one_shot_command(shell, &cwd, trimmed),
+            None => build_default_one_shot_command(&cwd, trimmed),
+        };
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         let mut child = cmd
             .spawn()
@@ -115,6 +159,7 @@ impl BackgroundTaskManager {
         let info = BackgroundTaskInfo {
             id: id.clone(),
             command: trimmed.to_string(),
+            shell_name,
             workspace: cwd,
             pid,
             running: true,
@@ -139,13 +184,14 @@ impl BackgroundTaskManager {
         }
 
         if let Some(out) = stdout {
-            spawn_log_reader(self.inner.clone(), id.clone(), out);
+            spawn_log_reader(self.inner.clone(), self.on_change.clone(), id.clone(), out);
         }
         if let Some(err) = stderr {
-            spawn_log_reader(self.inner.clone(), id.clone(), err);
+            spawn_log_reader(self.inner.clone(), self.on_change.clone(), id.clone(), err);
         }
 
         let inner = self.inner.clone();
+        let on_change = self.on_change.clone();
         let task_id = id.clone();
         tokio::spawn(async move {
             let exit_code = tokio::select! {
@@ -162,8 +208,14 @@ impl BackgroundTaskManager {
                 entry.info.exit_code = exit_code;
                 entry.stop_tx = None;
             }
+            if let Some(tx) = &on_change {
+                let _ = tx.send(task_id);
+            }
         });
 
+        if let Some(tx) = &self.on_change {
+            let _ = tx.send(id.clone());
+        }
         Ok(info)
     }
 
@@ -220,8 +272,12 @@ impl BackgroundTaskManager {
     }
 }
 
-fn spawn_log_reader<R>(inner: Arc<Mutex<BTreeMap<String, TaskEntry>>>, id: String, mut reader: R)
-where
+fn spawn_log_reader<R>(
+    inner: Arc<Mutex<BTreeMap<String, TaskEntry>>>,
+    on_change: Option<mpsc::UnboundedSender<String>>,
+    id: String,
+    mut reader: R,
+) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
@@ -231,10 +287,11 @@ where
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let chunk = String::from_utf8_lossy(&buf[..n]);
+                    let clean = crate::terminal::strip_ansi_and_cr(&chunk);
                     if let Ok(mut guard) = inner.lock()
                         && let Some(entry) = guard.get_mut(&id)
                     {
-                        entry.info.logs.push_str(&chunk);
+                        entry.info.logs.push_str(&clean);
                         if entry.info.logs.len() > MAX_BG_LOG_BYTES {
                             let trim_at = entry.info.logs.len() - MAX_BG_LOG_BYTES;
                             let mut start = trim_at;
@@ -246,43 +303,31 @@ where
                             entry.info.logs.drain(..start);
                         }
                     }
+                    if let Some(tx) = &on_change {
+                        let _ = tx.send(id.clone());
+                    }
                 }
             }
         }
     });
 }
 
-#[cfg(windows)]
-fn build_shell_command(cwd: &Path, command: &str) -> Command {
-    const UTF8_PREFIX: &str = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; ";
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        &format!("{UTF8_PREFIX}{command}"),
-    ])
-    .current_dir(cwd);
-    cmd
-}
-
-#[cfg(not(windows))]
-fn build_shell_command(cwd: &Path, command: &str) -> Command {
-    let mut cmd = Command::new("sh");
-    cmd.args(["-c", command]).current_dir(cwd);
-    cmd
-}
-
 async fn terminate_process_tree(child: &mut tokio::process::Child) {
     #[cfg(windows)]
     if let Some(pid) = child.id() {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
+        let mut kill = Command::new("taskkill");
+        kill.args(["/T", "/F", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+            .stderr(Stdio::null());
+        hide_console_window(&mut kill);
+        let _ = kill.status().await;
+    }
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::killpg(pid as i32, libc::SIGKILL);
+        }
     }
     let _ = child.kill().await;
     let _ = child.wait().await;

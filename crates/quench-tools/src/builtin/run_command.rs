@@ -11,6 +11,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::{optional_str, optional_u64_or, required_str};
 use crate::error::ToolError;
+use crate::shell_env::{
+    HostEnvironment, build_default_one_shot_command, build_one_shot_command, hide_console_window,
+};
 use crate::tool::{
     CommandOutputChunk, OutputStream, Tool, ToolContext, ToolOutput, ToolPreparation, ToolSpec,
 };
@@ -35,17 +38,19 @@ impl Tool for RunCommandTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "run_command".to_string(),
-            description: "Run a command in the workspace (PowerShell on Windows, `sh -c` \
-                          elsewhere). Returns combined stdout/stderr, truncated at 64 KiB. \
-                          Default timeout is 60s; the run is killed when it times out or the \
-                          turn is cancelled."
+            description: "Run a command inside Quench's built-in hidden terminal engine (PowerShell \
+                          on Windows, `sh -c` elsewhere, or an explicit detected `shell` such as \
+                          `pwsh`, `powershell`, `cmd`, `git-bash`, `zsh`, `bash`). Returns combined \
+                          stdout/stderr, truncated at 64 KiB. Default timeout is 60s; the run is \
+                          killed when it times out or the turn is cancelled."
                 .to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Command line to execute" },
                     "cwd": { "type": "string", "description": "Workspace-relative working directory (default workspace root)" },
-                    "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds (default 60000, max 600000)" }
+                    "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds (default 60000, max 600000)" },
+                    "shell": { "type": "string", "description": "Optional detected shell id (e.g. `powershell`, `pwsh`, `cmd`, `git-bash`, `zsh`, `bash`, `sh`)" }
                 },
                 "required": ["command"],
                 "additionalProperties": false
@@ -74,6 +79,23 @@ impl Tool for RunCommandTool {
         }
         let timeout_ms =
             optional_u64_or(input, "timeout_ms", DEFAULT_TIMEOUT_MS)?.min(MAX_TIMEOUT_MS);
+        let shell_req = optional_str(input, "shell")?;
+        let env = HostEnvironment::detect();
+        let resolved_shell = match shell_req {
+            Some(name) if !name.trim().is_empty() => {
+                Some(env.find_shell(name).ok_or_else(|| {
+                    let avail: Vec<&str> = env.shells.iter().map(|s| s.id.as_str()).collect();
+                    ToolError::InvalidInput(format!(
+                        "unknown or unavailable shell `{name}`; available: {}",
+                        avail.join(", ")
+                    ))
+                })?)
+            }
+            _ => env.default_tool_shell(),
+        };
+        let shell_label = resolved_shell
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "default".to_string());
 
         Ok(ToolPreparation::NeedsExecutionApproval {
             summary: format!(
@@ -84,6 +106,7 @@ impl Tool for RunCommandTool {
                 "command": command,
                 "cwd": ctx.workspace.display_path(&resolved),
                 "timeout_ms": timeout_ms,
+                "shell": shell_label,
             }),
         })
     }
@@ -98,15 +121,31 @@ impl Tool for RunCommandTool {
         let cwd_rel = optional_str(&input, "cwd")?.unwrap_or(".");
         let timeout_ms =
             optional_u64_or(&input, "timeout_ms", DEFAULT_TIMEOUT_MS)?.min(MAX_TIMEOUT_MS);
+        let shell_req = optional_str(&input, "shell")?;
         let cwd = ctx.workspace.resolve_existing(cwd_rel)?;
 
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
 
-        let mut cmd = build_shell(command);
-        cmd.current_dir(&cwd)
-            .stdin(Stdio::null())
+        let env = HostEnvironment::detect();
+        let selected_shell = match shell_req {
+            Some(name) if !name.trim().is_empty() => {
+                Some(env.find_shell(name).ok_or_else(|| {
+                    ToolError::InvalidInput(format!("unknown or unavailable shell `{name}`"))
+                })?)
+            }
+            _ => env.default_tool_shell(),
+        };
+        let shell_label = selected_shell
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "default".to_string());
+
+        let mut cmd = match selected_shell {
+            Some(shell) => build_one_shot_command(shell, &cwd, command),
+            None => build_default_one_shot_command(&cwd, command),
+        };
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -229,6 +268,7 @@ impl Tool for RunCommandTool {
             metadata: Some(json!({
                 "command": command,
                 "cwd": ctx.workspace.display_path(&cwd),
+                "shell": shell_label,
                 "exit_code": code,
                 "success": success,
                 "truncated": truncated,
@@ -237,49 +277,17 @@ impl Tool for RunCommandTool {
     }
 }
 
-/// Appended to every Windows command so the shell reports the *command's* status.
-///
-/// PowerShell turns a native program's stderr output into an `ErrorRecord`, and a non-empty error
-/// stream makes the process exit `1` even when the command succeeded. `cargo test 2>&1` is the
-/// common trigger: cargo writes its progress to stderr, so a passing run was reported to the model
-/// as a failure. Re-exiting with `$LASTEXITCODE` restores the real status; when no native command
-/// ran, `$LASTEXITCODE` is unset and `$?` carries the cmdlet outcome instead.
-#[cfg(windows)]
-const EXIT_CODE_EPILOGUE: &str =
-    "; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } elseif ($?) { exit 0 } else { exit 1 }";
-
-fn build_shell(command: &str) -> Command {
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new("powershell.exe");
-        cmd.arg("-NoProfile")
-            .arg("-NonInteractive")
-            .arg("-Command")
-            .arg(format!(
-                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-                 $OutputEncoding = [Console]::OutputEncoding; {command}{EXIT_CODE_EPILOGUE}"
-            ));
-        cmd
-    }
-    #[cfg(not(windows))]
-    {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(command);
-        cmd
-    }
-}
-
 async fn terminate(child: &mut Child, pid: Option<u32>) {
     #[cfg(windows)]
     {
         if let Some(pid) = pid {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
+            let mut kill = Command::new("taskkill");
+            kill.args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+                .stderr(Stdio::null());
+            hide_console_window(&mut kill);
+            let _ = kill.status().await;
         }
     }
     #[cfg(unix)]
@@ -371,11 +379,12 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{EXIT_CODE_EPILOGUE, build_shell};
+    use crate::shell_env::{PS_EXIT_CODE_EPILOGUE, build_default_one_shot_command};
 
     /// Runs `command` through the exact wrapper the tool uses and returns its exit code.
     async fn run(command: &str) -> i32 {
-        let output = build_shell(command)
+        let cwd = std::env::current_dir().expect("cwd");
+        let output = build_default_one_shot_command(&cwd, command)
             .output()
             .await
             .expect("the wrapper shell should start");
@@ -387,7 +396,7 @@ mod tests {
 
     #[test]
     fn epilogue_reports_the_native_exit_code() {
-        assert!(EXIT_CODE_EPILOGUE.contains("$LASTEXITCODE"));
+        assert!(PS_EXIT_CODE_EPILOGUE.contains("$LASTEXITCODE"));
     }
 
     #[tokio::test]

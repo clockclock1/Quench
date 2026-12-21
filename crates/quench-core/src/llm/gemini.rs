@@ -15,7 +15,9 @@ use crate::{
 };
 
 use super::{
-    LlmProvider, LlmRequest, LlmStreamEvent, build_http_client_builder, is_local_endpoint,
+    LlmProvider, LlmRequest, LlmStreamEvent, RetryPolicy, build_http_client_builder,
+    is_local_endpoint,
+    openai::{backoff_delay, is_retryable_error, is_retryable_status, parse_retry_after},
 };
 
 /// Default base of the Gemini Developer API.
@@ -116,6 +118,15 @@ pub struct GeminiProvider {
     api_key: String,
     headers: Vec<(String, String)>,
     model_policy: ModelRequestPolicy,
+    retry: RetryPolicy,
+}
+
+impl GeminiProvider {
+    /// Builder helper: overrides the transient HTTP retry policy.
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
 }
 
 impl From<&AgentConfig> for GeminiProvider {
@@ -136,6 +147,7 @@ impl From<&AgentConfig> for GeminiProvider {
             api_key: config.api_key.clone(),
             headers: config.headers.clone(),
             model_policy: config.model_request_policy.clone(),
+            retry: RetryPolicy::default(),
         }
     }
 }
@@ -545,22 +557,63 @@ impl LlmProvider for GeminiProvider {
         let model = model_id(&request.model)
             .ok_or_else(|| LlmError::Config("invalid Gemini model name".into()))?;
         let body = build_request(&request, base.as_str(), model)?;
-        let req = authenticate(
-            client.post(generate_url(base, model, true)).json(&body),
-            &self.api_key,
-            &self.headers,
-        );
-        let mut res = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-            result = req.send() => result.map_err(|_| LlmError::Http("Gemini request failed".into()))?,
+        let url = generate_url(base, model, true);
+        let mut attempt: u32 = 0;
+        let mut res = loop {
+            let req = authenticate(
+                client.post(url.clone()).json(&body),
+                &self.api_key,
+                &self.headers,
+            );
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                result = req.send() => result,
+            };
+            let (delay, reason) = match outcome {
+                Ok(response) => {
+                    let status = response.status();
+                    if status.is_success() {
+                        break response;
+                    }
+                    if !is_retryable_status(status) || attempt >= self.retry.max_retries {
+                        return Err(LlmError::Api(format!(
+                            "HTTP {} from Gemini",
+                            status.as_u16()
+                        )));
+                    }
+                    let delay = parse_retry_after(response.headers(), self.retry.max_retry_after)
+                        .unwrap_or_else(|| backoff_delay(&self.retry, attempt));
+                    (delay, format!("HTTP {}", status.as_u16()))
+                }
+                Err(error) => {
+                    if !is_retryable_error(&error) || attempt >= self.retry.max_retries {
+                        return Err(LlmError::Http("Gemini request failed".into()));
+                    }
+                    (
+                        backoff_delay(&self.retry, attempt),
+                        "transport error".to_string(),
+                    )
+                }
+            };
+            let _ = sink.send(LlmStreamEvent::Retrying {
+                attempt: attempt + 1,
+                max_attempts: self.retry.max_retries.saturating_add(1),
+                delay_ms: delay.as_millis() as u64,
+                reason,
+            });
+            tracing::debug!(
+                attempt,
+                delay_ms = delay.as_millis(),
+                "retrying gemini request"
+            );
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                _ = tokio::time::sleep(delay) => {}
+            }
+            attempt += 1;
         };
-        if !res.status().is_success() {
-            return Err(LlmError::Api(format!(
-                "HTTP {} from Gemini",
-                res.status().as_u16()
-            )));
-        }
         let mut parser = GeminiStream::default();
         loop {
             let chunk = tokio::select! {
@@ -984,5 +1037,63 @@ mod tests {
             endpoint("https://example.com/").unwrap().as_str(),
             "https://example.com/v1beta"
         );
+    }
+
+    #[tokio::test]
+    async fn retries_transient_503_and_emits_retrying_event() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy")
+                .await
+                .unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut buf).await;
+            let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let mut cfg = AgentConfig::new(".")
+            .with_api_base(format!("http://{addr}/v1beta"))
+            .with_api_key("fixture-key");
+        cfg.proxy.set_mode(crate::config::NetworkProxyMode::Direct);
+        let provider = GeminiProvider::from(&cfg).with_retry_policy(RetryPolicy {
+            max_retries: 2,
+            base_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(20),
+            max_retry_after: Duration::from_millis(20),
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        provider
+            .stream(
+                LlmRequest::new("gemini-2.5-flash", vec![Message::user("hi")], vec![]),
+                CancellationToken::new(),
+                tx,
+            )
+            .await
+            .unwrap();
+        let mut saw_retry = false;
+        let mut text = String::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                LlmStreamEvent::Retrying {
+                    attempt: 1, reason, ..
+                } if reason == "HTTP 503" => saw_retry = true,
+                LlmStreamEvent::TextDelta(delta) => text.push_str(&delta),
+                _ => {}
+            }
+        }
+        assert!(saw_retry);
+        assert_eq!(text, "ok");
+        server.await.unwrap();
     }
 }

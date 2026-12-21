@@ -20,19 +20,18 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::timeline_scroll::{self, MessageScrollerState};
-use gpui_kit::base::motion::{MotionStatus, Transition, transition_with_status};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::theme::Theme;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div,
-    px, rems,
+    MouseButton, ParentElement, Pixels, Point, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Window, div, px, rems,
 };
 
 use crate::i18n::{self, Locale, TextKey};
@@ -116,19 +115,9 @@ fn tool_status_icon(
     .into_any_element()
 }
 
-fn caret(id: &str, open: bool, color: gpui_kit::Hsla) -> impl IntoElement {
-    Icons::chevron_right(12., color).with_animation(
-        SharedString::from(format!(
-            "{}-{id}",
-            if open { "arrow-open" } else { "arrow-close" }
-        )),
-        crate::motion::enter(crate::motion::FAST_MS),
-        move |icon, p| {
-            icon.rotate(gpui_kit::radians(
-                std::f32::consts::FRAC_PI_2 * if open { p } else { 1. - p },
-            ))
-        },
-    )
+fn caret_fraction(fraction: f32, color: gpui_kit::Hsla) -> impl IntoElement {
+    Icons::chevron_right(12., color)
+        .rotate(gpui_kit::radians(std::f32::consts::FRAC_PI_2 * fraction))
 }
 
 /// Splits a tool invocation into `(Verb, target_summary)` for Claude Code style step rows.
@@ -187,6 +176,50 @@ pub fn tool_verb_and_target(
             truncate_chars(clean, 72),
         ),
         "activate_tools" => (i18n::t(locale, TextKey::ActivateToolsTitle), String::new()),
+        "compress" => (
+            match locale {
+                Locale::ZhCn => "折叠上下文",
+                Locale::ZhTw => "摺疊上下文",
+                _ => "Compress context",
+            },
+            truncate_chars(clean, 56),
+        ),
+        "decompress" => (
+            match locale {
+                Locale::ZhCn => "展开上下文块",
+                Locale::ZhTw => "展開上下文塊",
+                _ => "Decompress block",
+            },
+            truncate_chars(clean, 48),
+        ),
+        "search_context" => (
+            match locale {
+                Locale::ZhCn => "检索压缩上下文",
+                Locale::ZhTw => "檢索壓縮上下文",
+                _ => "Search context",
+            },
+            if clean.is_empty() {
+                String::new()
+            } else {
+                format!("\"{}\"", truncate_chars(clean, 48))
+            },
+        ),
+        "acp_status" => (
+            match locale {
+                Locale::ZhCn => "查看上下文状态",
+                Locale::ZhTw => "檢視上下文狀態",
+                _ => "Inspect ACP status",
+            },
+            String::new(),
+        ),
+        "acp_retrieve" => (
+            match locale {
+                Locale::ZhCn => "取回卸载输出",
+                Locale::ZhTw => "取回卸載輸出",
+                _ => "Retrieve stored output",
+            },
+            truncate_chars(clean, 48),
+        ),
         _ => (
             i18n::t(locale, TextKey::TouchTool),
             truncate_chars(clean, 56),
@@ -199,7 +232,8 @@ pub fn tool_verb_summary(locale: Locale, tool_name: &str, summary: &str) -> Stri
     let (verb, target) = tool_verb_and_target(locale, tool_name, summary);
     if target.is_empty() {
         match tool_name {
-            "activate_tools" | "browser_navigate" => verb.to_string(),
+            "activate_tools" | "browser_navigate" | "compress" | "decompress"
+            | "search_context" | "acp_status" | "acp_retrieve" => verb.to_string(),
             _ => tool_name.to_string(),
         }
     } else {
@@ -271,10 +305,370 @@ type ToggleGroupFn = std::rc::Rc<dyn Fn(ProcessDisclosure, bool, &mut App)>;
 type CopyFn = std::rc::Rc<dyn Fn(String, &mut App)>;
 type OpenFn = std::rc::Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
 type OpenLinkFn = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
+type OpenFileLinkFn = Arc<dyn Fn(String, Option<u32>, &mut Window, &mut App) + Send + Sync>;
+type FileLinkContextFn =
+    Arc<dyn Fn(String, Option<u32>, Point<Pixels>, &mut Window, &mut App) + Send + Sync>;
 type CodeCopyFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
+
+const FILE_LINK_SCHEME: &str = "quench-file://";
+
+/// Returns `true` when `rel_path` is a browser-previewable HTML/SVG artifact.
+pub(crate) fn is_browser_previewable_artifact(rel_path: &str) -> bool {
+    let lower = rel_path.trim().to_ascii_lowercase();
+    lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".svg")
+}
+
+fn percent_encode_file_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/');
+        if safe {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn percent_decode_file_path(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn encode_file_link_url(rel_path: &str, line: Option<u32>) -> String {
+    let mut url = format!("{FILE_LINK_SCHEME}{}", percent_encode_file_path(rel_path));
+    if let Some(line) = line {
+        use std::fmt::Write as _;
+        let _ = write!(url, "#L{line}");
+    }
+    url
+}
+
+fn decode_file_link_url(url: &str) -> Option<(String, Option<u32>)> {
+    let rest = url.strip_prefix(FILE_LINK_SCHEME)?;
+    let (encoded_path, line) = match rest.rsplit_once("#L") {
+        Some((path, num)) => match num.parse::<u32>() {
+            Ok(line) if line > 0 => (path, Some(line)),
+            _ => (rest, None),
+        },
+        None => (rest, None),
+    };
+    let rel_path = percent_decode_file_path(encoded_path);
+    if rel_path.trim().is_empty() {
+        return None;
+    }
+    Some((rel_path, line))
+}
+
+fn normalize_slashes(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+fn split_path_and_line(raw: &str) -> (&str, Option<u32>) {
+    let s = raw.trim();
+    if let Some((base, anchor)) = s.rsplit_once("#L") {
+        let digits = anchor.split('-').next().unwrap_or(anchor);
+        if let Ok(line) = digits.parse::<u32>()
+            && line > 0
+        {
+            return (base, Some(line));
+        }
+    }
+    // Match `path:line` or `path:line:col` while preserving Windows drive letters (`C:/...`).
+    if let Some((prefix, last)) = s.rsplit_once(':')
+        && prefix.len() > 1
+        && let Ok(last_num) = last.parse::<u32>()
+        && last_num > 0
+    {
+        if let Some((base, mid)) = prefix.rsplit_once(':')
+            && base.len() > 1
+            && let Ok(line_num) = mid.parse::<u32>()
+            && line_num > 0
+        {
+            return (base, Some(line_num));
+        }
+        return (prefix, Some(last_num));
+    }
+    (s, None)
+}
+
+#[derive(Default)]
+struct ArtifactLinkIndex {
+    workspace_prefix_lower: String,
+    exact: HashMap<String, String>,
+    basenames: HashMap<String, Option<String>>,
+    fingerprint: u64,
+}
+
+impl ArtifactLinkIndex {
+    fn build(workspace_root: &Path, touched_files: &[String], tree_files: &[String]) -> Self {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut index = Self::default();
+        let ws = normalize_slashes(&workspace_root.to_string_lossy())
+            .trim_end_matches('/')
+            .to_string();
+        if !ws.is_empty() {
+            index.workspace_prefix_lower = format!("{}/", ws.to_ascii_lowercase());
+        }
+
+        let mut hasher = DefaultHasher::new();
+        index.workspace_prefix_lower.hash(&mut hasher);
+
+        let mut register = |raw: &str, preferred: bool| {
+            let norm = normalize_slashes(raw);
+            if norm.is_empty() || norm.ends_with('/') {
+                return;
+            }
+            let key = norm.to_ascii_lowercase();
+            key.hash(&mut hasher);
+            index.exact.entry(key).or_insert_with(|| norm.clone());
+            if let Some(base) = norm.rsplit('/').next().filter(|b| !b.is_empty()) {
+                let base_key = base.to_ascii_lowercase();
+                if preferred {
+                    index.basenames.insert(base_key, Some(norm));
+                } else {
+                    match index.basenames.get(&base_key) {
+                        None => {
+                            index.basenames.insert(base_key, Some(norm));
+                        }
+                        Some(Some(existing)) if existing.eq_ignore_ascii_case(&norm) => {}
+                        Some(_) => {
+                            index.basenames.insert(base_key, None);
+                        }
+                    }
+                }
+            }
+        };
+
+        for path in tree_files {
+            register(path, false);
+        }
+        for path in touched_files {
+            register(path, true);
+        }
+        index.fingerprint = hasher.finish();
+        index
+    }
+
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
+    fn resolve_candidate(&self, raw: &str) -> Option<(String, Option<u32>)> {
+        let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+        if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+            return None;
+        }
+        let lower_prefix = trimmed.to_ascii_lowercase();
+        let candidate = if let Some(rest) = trimmed
+            .strip_prefix("file:///")
+            .or_else(|| trimmed.strip_prefix("FILE:///"))
+        {
+            percent_decode_file_path(rest)
+        } else if lower_prefix.starts_with("http://")
+            || lower_prefix.starts_with("https://")
+            || lower_prefix.starts_with("mailto:")
+            || lower_prefix.starts_with("data:")
+            || lower_prefix.starts_with("javascript:")
+            || lower_prefix.starts_with(FILE_LINK_SCHEME)
+        {
+            return None;
+        } else {
+            trimmed.to_string()
+        };
+
+        let (path_part, line) = split_path_and_line(&candidate);
+        let mut normalized = normalize_slashes(path_part);
+        if normalized.is_empty() {
+            return None;
+        }
+        let mut lower = normalized.to_ascii_lowercase();
+        if !self.workspace_prefix_lower.is_empty()
+            && lower.starts_with(&self.workspace_prefix_lower)
+        {
+            normalized = normalized[self.workspace_prefix_lower.len()..].to_string();
+            lower = normalized.to_ascii_lowercase();
+        }
+
+        if let Some(found) = self.exact.get(&lower) {
+            return Some((found.clone(), line));
+        }
+        if !lower.contains('/')
+            && let Some(Some(found)) = self.basenames.get(&lower)
+        {
+            return Some((found.clone(), line));
+        }
+        None
+    }
+}
+
+/// Rewrites inline code spans that match known workspace artifacts or files (such as
+/// `` `pelican-bike.html` `` or `` `src/app.rs:42` ``) into interactive `quench-file://`
+/// Markdown links while leaving fenced code blocks and ordinary code tokens untouched.
+fn linkify_artifact_markdown<'a>(
+    markdown: &'a str,
+    index: &ArtifactLinkIndex,
+) -> std::borrow::Cow<'a, str> {
+    if index.is_empty() || !markdown.contains('`') {
+        return std::borrow::Cow::Borrowed(markdown);
+    }
+
+    let mut out = String::new();
+    let mut changed = false;
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for segment in markdown.split_inclusive('\n') {
+        let trimmed = segment.trim_start();
+        let fence_marker = if let Some(first) = trimmed.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let count = trimmed.chars().take_while(|&c| c == first).count();
+            (count >= 3).then_some((first, count))
+        } else {
+            None
+        };
+
+        if let Some((ch, count)) = fence_marker {
+            match in_fence {
+                None => in_fence = Some((ch, count)),
+                Some((open_ch, open_count))
+                    if open_ch == ch
+                        && count >= open_count
+                        && trimmed[count..].trim().is_empty() =>
+                {
+                    in_fence = None;
+                }
+                _ => {}
+            }
+            if changed {
+                out.push_str(segment);
+            }
+            continue;
+        }
+
+        if in_fence.is_some() || !segment.contains('`') {
+            if changed {
+                out.push_str(segment);
+            }
+            continue;
+        }
+
+        let rewritten = linkify_line_inline_code(segment, index);
+        if let std::borrow::Cow::Owned(line_owned) = rewritten {
+            if !changed {
+                let prefix_len = segment.as_ptr() as usize - markdown.as_ptr() as usize;
+                out.reserve(markdown.len() + 64);
+                out.push_str(&markdown[..prefix_len]);
+                changed = true;
+            }
+            out.push_str(&line_owned);
+        } else if changed {
+            out.push_str(segment);
+        }
+    }
+
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(markdown)
+    }
+}
+
+fn linkify_line_inline_code<'a>(
+    line: &'a str,
+    index: &ArtifactLinkIndex,
+) -> std::borrow::Cow<'a, str> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut last_copied = 0;
+    let mut out: Option<String> = None;
+
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let open_start = i;
+        while i < bytes.len() && bytes[i] == b'`' {
+            i += 1;
+        }
+        let ticks = i - open_start;
+        // Find matching closing backtick run of exact same length.
+        let mut search = i;
+        let mut close_start = None;
+        while search < bytes.len() {
+            if bytes[search] == b'`' {
+                let run_start = search;
+                while search < bytes.len() && bytes[search] == b'`' {
+                    search += 1;
+                }
+                if search - run_start == ticks {
+                    close_start = Some(run_start);
+                    break;
+                }
+            } else {
+                search += 1;
+            }
+        }
+        let Some(close_pos) = close_start else {
+            break;
+        };
+        let span_end = close_pos + ticks;
+        let inner = &line[i..close_pos];
+
+        // Skip spans already wrapped inside a markdown link (`[`...`](...)`).
+        let already_in_link =
+            line[..open_start].ends_with('[') && line[span_end..].starts_with("](");
+        if ticks == 1
+            && !already_in_link
+            && let Some((rel_path, line_no)) = index.resolve_candidate(inner)
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(line.len() + 48));
+            buf.push_str(&line[last_copied..open_start]);
+            buf.push('[');
+            buf.push_str(&line[open_start..span_end]);
+            buf.push_str("](");
+            buf.push_str(&encode_file_link_url(&rel_path, line_no));
+            buf.push(')');
+            last_copied = span_end;
+        }
+        i = span_end;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&line[last_copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(line),
+    }
+}
 type CodePreviewFn = Arc<dyn Fn(String, String, &mut Window, &mut App) + Send + Sync>;
 type InspectSubagentFn = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
-type FailureFn = std::rc::Rc<dyn Fn(crate::state::ItemId, FailureAction, &mut App)>;
+type FailureFn = std::rc::Rc<dyn Fn(crate::state::ItemId, FailureAction, &mut Window, &mut App)>;
 
 /// User action on a turn-owned error card.
 #[derive(Clone, Copy)]
@@ -283,8 +677,12 @@ pub enum FailureAction {
     Toggle,
     /// Hide this card without deleting any message or record.
     Dismiss,
+    /// Rewind this failed turn in-place and re-send its original prompt & images.
+    Retry,
     /// Send a new prompt; never replays the original tool call.
     Continue,
+    /// Open Settings directly on the per-turn tool step limit control.
+    OpenStepSettings,
 }
 
 // Keep recently read rich documents warm through a direction reversal. This
@@ -309,6 +707,7 @@ struct DynamicCachedDocument {
     id: crate::state::ItemId,
     len: usize,
     hash: u64,
+    artifact_hash: u64,
     state: Entity<TextViewState>,
 }
 
@@ -330,6 +729,7 @@ fn fast_text_fingerprint(text: &str) -> u64 {
 struct CachedDocument {
     row: std::sync::Weak<TimelineItem>,
     id: crate::state::ItemId,
+    artifact_hash: u64,
     source_cost: usize,
     state: Entity<TextViewState>,
 }
@@ -341,6 +741,7 @@ impl RichCache {
         id: crate::state::ItemId,
         row: &Arc<TimelineItem>,
         text: &str,
+        artifacts: &ArtifactLinkIndex,
         cx: &mut App,
     ) -> TextView {
         if self.scope != scope {
@@ -352,15 +753,18 @@ impl RichCache {
         if let Some(position) = self.entries.iter().position(|entry| entry.id == id)
             && let Some(entry) = self.entries.remove(position)
         {
-            if entry.row.as_ptr() == Arc::as_ptr(row) {
+            if entry.row.as_ptr() == Arc::as_ptr(row)
+                && entry.artifact_hash == artifacts.fingerprint
+            {
                 let view = TextView::new(&entry.state);
                 self.entries.push_back(entry);
                 return view;
             }
             self.cost -= entry.source_cost;
         }
-        let state = cx.new(|cx| TextViewState::markdown(text, cx));
-        let source_cost = text.len().saturating_add(256);
+        let prepared = linkify_artifact_markdown(text, artifacts);
+        let state = cx.new(|cx| TextViewState::markdown(prepared.as_ref(), cx));
+        let source_cost = prepared.len().saturating_add(256);
         while self.entries.len() >= RICH_CACHE_ROWS || self.cost + source_cost > RICH_CACHE_BYTES {
             let Some(old) = self.entries.pop_front() else {
                 break;
@@ -372,6 +776,7 @@ impl RichCache {
         self.entries.push_back(CachedDocument {
             row: Arc::downgrade(row),
             id,
+            artifact_hash: artifacts.fingerprint,
             source_cost,
             state,
         });
@@ -383,6 +788,7 @@ impl RichCache {
         scope: u64,
         id: crate::state::ItemId,
         text: &str,
+        artifacts: &ArtifactLinkIndex,
         cx: &mut App,
     ) -> TextView {
         let len = text.len();
@@ -392,16 +798,19 @@ impl RichCache {
             && entry.id == id
             && entry.len == len
             && entry.hash == hash
+            && entry.artifact_hash == artifacts.fingerprint
         {
             return TextView::new(&entry.state);
         }
-        let state = cx.new(|cx| TextViewState::markdown(text, cx));
+        let prepared = linkify_artifact_markdown(text, artifacts);
+        let state = cx.new(|cx| TextViewState::markdown(prepared.as_ref(), cx));
         let view = TextView::new(&state);
         self.dynamic = Some(DynamicCachedDocument {
             scope,
             id,
             len,
             hash,
+            artifact_hash: artifacts.fingerprint,
             state,
         });
         view
@@ -440,15 +849,55 @@ struct TimelineRenderCtx<'a> {
     auto_collapse_thinking: bool,
     command_first: bool,
     open_embedded_link: Option<&'a OpenLinkFn>,
+    artifact_index: &'a Arc<ArtifactLinkIndex>,
+    on_open_file_link: &'a OpenFileLinkFn,
+    on_file_link_context: &'a FileLinkContextFn,
     process_running: bool,
     embedded_assistant: bool,
     content_width: f32,
+    block_idx: usize,
+    remeasure_scheduled: Cell<bool>,
     tokens: &'a ThemeTokens,
 }
 
 impl TimelineRenderCtx<'_> {
     fn disclosure_open(&self, key: ProcessDisclosure, automatic: bool) -> bool {
         self.disclosures.get(&key).copied().unwrap_or(automatic)
+    }
+
+    fn request_row_remeasure(&self, window: &mut Window) {
+        if self.remeasure_scheduled.replace(true) {
+            return;
+        }
+        let scroller = self.scroller.clone();
+        let idx = self.block_idx;
+        window.on_next_frame(move |_, cx| {
+            scroller.update(cx, |s, cx| {
+                if idx < s.item_count() {
+                    s.remeasure_items(idx..idx + 1, cx);
+                }
+            });
+        });
+    }
+
+    fn sample_disclosure(
+        &self,
+        id: &str,
+        open: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> crate::motion::DisclosureMotion {
+        let motion = crate::motion::DisclosureMotion::sample(
+            ElementId::Name(format!("tl-disc-{}-{id}", self.motion_scope).into()),
+            open,
+            crate::motion::DISCLOSURE_MS,
+            window,
+            cx,
+        );
+        if motion.needs_remeasure() {
+            self.request_row_remeasure(window);
+        }
+        motion
     }
 
     fn message_markdown(
@@ -463,34 +912,93 @@ impl TimelineRenderCtx<'_> {
             && text.len() <= RICH_CACHE_MAX_SOURCE
             && let Some(row) = self.snapshot.row_handle(index)
         {
-            return self
-                .rich_cache
-                .borrow_mut()
-                .view(self.motion_scope, id, row, text, cx);
+            return self.rich_cache.borrow_mut().view(
+                self.motion_scope,
+                id,
+                row,
+                text,
+                self.artifact_index,
+                cx,
+            );
         }
-        self.rich_cache
-            .borrow_mut()
-            .view_dynamic(self.motion_scope, id, text, cx)
+        self.rich_cache.borrow_mut().view_dynamic(
+            self.motion_scope,
+            id,
+            text,
+            self.artifact_index,
+            cx,
+        )
     }
 
     fn route_message_links(&self, view: TextView) -> TextView {
-        let Some(open) = self.open_embedded_link.cloned() else {
-            return view;
-        };
-        view.link(|link, _| {
-            quench_core::browser::explicit_web_link(&link.url).map(|_| link.clone())
+        let open_web = self.open_embedded_link.cloned();
+        let allow_web = open_web.is_some();
+        let artifacts = self.artifact_index.clone();
+        let open_file = self.on_open_file_link.clone();
+        let context_menu = self.on_file_link_context.clone();
+        let locale = self.locale;
+        view.link(move |link, _| {
+            if decode_file_link_url(&link.url).is_some() {
+                return Some(link.clone());
+            }
+            if let Some((rel_path, line)) = artifacts.resolve_candidate(&link.url) {
+                let mut rewritten = link.clone();
+                rewritten.url = SharedString::from(encode_file_link_url(&rel_path, line));
+                return Some(rewritten);
+            }
+            if allow_web && quench_core::browser::explicit_web_link(&link.url).is_some() {
+                return Some(link.clone());
+            }
+            None
+        })
+        .link_tooltip(move |url, window, cx| {
+            let label = if let Some((rel_path, line)) = decode_file_link_url(url) {
+                let target = match line {
+                    Some(line) => format!("{rel_path}:{line}"),
+                    None => rel_path,
+                };
+                match locale {
+                    Locale::ZhCn => format!("{target} · 左键在右侧打开 · 右键更多操作"),
+                    Locale::ZhTw => format!("{target} · 左鍵在右側開啟 · 右鍵更多操作"),
+                    _ => format!("{target} · Click to open on right · Right-click for more"),
+                }
+            } else {
+                url.to_string()
+            };
+            Tooltip::new(label).build(window, cx)
         })
         .on_link_click(move |url, event, window, cx| {
-            let activated = match event {
-                gpui_kit::ClickEvent::Mouse(click) => matches!(
-                    click.up.button,
-                    gpui_kit::MouseButton::Left | gpui_kit::MouseButton::Middle
-                ),
-                gpui_kit::ClickEvent::Keyboard(_) => true,
-                gpui_kit::ClickEvent::Touch(click) => !click.long_press,
-            };
-            if activated && let Some(url) = quench_core::browser::explicit_web_link(url) {
-                open(url, window, cx);
+            if let Some((rel_path, line)) = decode_file_link_url(url) {
+                match event {
+                    gpui_kit::ClickEvent::Mouse(click) if click.up.button == MouseButton::Right => {
+                        context_menu(rel_path, line, click.up.position, window, cx);
+                    }
+                    gpui_kit::ClickEvent::Mouse(click)
+                        if matches!(click.up.button, MouseButton::Left | MouseButton::Middle) =>
+                    {
+                        open_file(rel_path, line, window, cx);
+                    }
+                    gpui_kit::ClickEvent::Keyboard(_) => {
+                        open_file(rel_path, line, window, cx);
+                    }
+                    gpui_kit::ClickEvent::Touch(click) if !click.long_press => {
+                        open_file(rel_path, line, window, cx);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if let Some(open) = &open_web {
+                let activated = match event {
+                    gpui_kit::ClickEvent::Mouse(click) => {
+                        matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+                    }
+                    gpui_kit::ClickEvent::Keyboard(_) => true,
+                    gpui_kit::ClickEvent::Touch(click) => !click.long_press,
+                };
+                if activated && let Some(url) = quench_core::browser::explicit_web_link(url) {
+                    open(url, window, cx);
+                }
             }
         })
     }
@@ -516,12 +1024,19 @@ pub(crate) fn render(
     command_first: bool,
     embed_transcript_links: bool,
     open_embedded_link: impl Fn(String, &mut Window, &mut App) + Send + Sync + 'static,
+    workspace_root: std::path::PathBuf,
+    workspace_tree_files: Vec<String>,
+    on_open_file_link: impl Fn(String, Option<u32>, &mut Window, &mut App) + Send + Sync + 'static,
+    on_file_link_context: impl Fn(String, Option<u32>, Point<Pixels>, &mut Window, &mut App)
+    + Send
+    + Sync
+    + 'static,
     turn_presentation: Arc<HashMap<quench_core::TurnId, TurnPresentation>>,
     turn_elapsed_ms: Option<u128>,
     width: f32,
     busy: bool,
     continuable_failure: Option<crate::state::ItemId>,
-    on_failure: impl Fn(crate::state::ItemId, FailureAction, &mut App) + 'static,
+    on_failure: impl Fn(crate::state::ItemId, FailureAction, &mut Window, &mut App) + 'static,
     context_readout: Option<(f32, bool)>,
     live: Option<LiveActivity>,
     on_image: impl Fn(String, &mut App) + 'static,
@@ -543,6 +1058,18 @@ pub(crate) fn render(
     let on_failure: FailureFn = std::rc::Rc::new(on_failure);
     let open_embedded_link =
         embed_transcript_links.then(|| Arc::new(open_embedded_link) as OpenLinkFn);
+    let touched_paths: Vec<String> = snapshot
+        .touched_files()
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    let artifact_index = Arc::new(ArtifactLinkIndex::build(
+        &workspace_root,
+        &touched_paths,
+        &workspace_tree_files,
+    ));
+    let on_open_file_link: OpenFileLinkFn = Arc::new(on_open_file_link);
+    let on_file_link_context: FileLinkContextFn = Arc::new(on_file_link_context);
     let blocks = snapshot.blocks();
     let block_count = blocks.len();
     let live_block = live.as_ref().map(|_| block_count);
@@ -636,9 +1163,14 @@ pub(crate) fn render(
                         auto_collapse_thinking,
                         command_first,
                         open_embedded_link: open_embedded_link.as_ref(),
+                        artifact_index: &artifact_index,
+                        on_open_file_link: &on_open_file_link,
+                        on_file_link_context: &on_file_link_context,
                         process_running: false,
                         embedded_assistant: false,
                         content_width: width.min(tokens.reading_width) - 2.0 * CONTENT_PX,
+                        block_idx,
+                        remeasure_scheduled: Cell::new(false),
                         tokens: &tokens,
                     };
                     return render_live_activity(live, block_idx, &ctx);
@@ -676,9 +1208,14 @@ pub(crate) fn render(
                     auto_collapse_thinking,
                     command_first,
                     open_embedded_link: open_embedded_link.as_ref(),
+                    artifact_index: &artifact_index,
+                    on_open_file_link: &on_open_file_link,
+                    on_file_link_context: &on_file_link_context,
                     process_running: false,
                     embedded_assistant: false,
                     content_width: width.min(tokens.reading_width) - 2.0 * CONTENT_PX,
+                    block_idx,
+                    remeasure_scheduled: Cell::new(false),
                     tokens: &tokens,
                     snapshot: &snapshot,
                     scroller: &nested_scroller,
@@ -856,6 +1393,15 @@ fn turn_button(
     )
 }
 
+fn turn_process_is_active(
+    active: bool,
+    has_final_answer: bool,
+    has_pending_tools: bool,
+    thinking_now: bool,
+) -> bool {
+    active && (!has_final_answer || has_pending_tools || thinking_now)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_turn(
     indices: std::ops::Range<usize>,
@@ -879,8 +1425,6 @@ fn render_assistant_turn(
             Some(TimelineItem::AssistantMessage { text, reasoning, streaming: true, .. })
                 if text.trim().is_empty() && !reasoning.trim().is_empty()
         );
-    let key = ProcessDisclosure::Turn(turn_id);
-    let open = reveal_turn || ctx.disclosure_open(key, active);
     let summary = summarize_turn(
         ctx.snapshot,
         indices.clone(),
@@ -888,6 +1432,10 @@ fn render_assistant_turn(
         ctx.show_thinking,
         thinking_now,
     );
+    let key = ProcessDisclosure::Turn(turn_id);
+    let process_active =
+        turn_process_is_active(active, final_index.is_some(), summary.pending, thinking_now);
+    let open = reveal_turn || ctx.disclosure_open(key, process_active);
     let mut stack = div().w_full().flex().flex_col().gap(px(6.0));
     ctx.embedded_assistant = true;
     ctx.process_running = active;
@@ -915,7 +1463,7 @@ fn render_assistant_turn(
             title.push_str(&duration);
         }
         let header_id = format!("turn-process-{turn_id}");
-        let motion = ProcessMotion::sample(ctx.motion_scope, &header_id, open, window, cx);
+        let motion = ctx.sample_disclosure(&header_id, open, window, cx);
         let mut process = div().w_full().flex().flex_col().child(process_header(
             ctx.tokens,
             header_id,
@@ -932,7 +1480,7 @@ fn render_assistant_turn(
                 if let [ProcessPart::Narration(i)] = part.as_slice() {
                     body = body.child(render_item(&ctx.snapshot[*i], *i, &ctx, window, cx));
                 } else {
-                    let owns_tail = active
+                    let owns_tail = process_active
                         && part.last().is_some_and(|p| p.index() == tail)
                         && final_index.is_none();
                     body = body.child(render_activity_group(
@@ -947,7 +1495,7 @@ fn render_assistant_turn(
             }
             body.into_any_element()
         });
-        process = process.children(motion.body(body, 6., ctx.tokens));
+        process = process.children(motion.body(body, 6., Some(ctx.tokens.border_subtle), 8.));
         stack = stack.child(process);
     }
     if let Some(i) = final_index {
@@ -1140,93 +1688,6 @@ fn process_indented(tokens: &ThemeTokens) -> gpui_kit::Div {
         .border_color(tokens.border_subtle)
 }
 
-/// A disclosure animates its real measured vertical allocation, not a fixed row
-/// estimate. Once closed, controls are immediately gone from the tree: only a
-/// noninteractive guide fades while the following content moves into place.
-struct ProcessMotion {
-    natural_height: Rc<Cell<f32>>,
-    fraction: f32,
-    moving: bool,
-}
-
-impl ProcessMotion {
-    fn sample(scope: u64, id: &str, open: bool, window: &mut Window, cx: &mut App) -> Self {
-        let natural_height = window
-            .use_keyed_state(
-                ElementId::Name(format!("process-measure-{scope}-{id}").into()),
-                cx,
-                |_, _| Rc::new(Cell::new(0.)),
-            )
-            .read(cx)
-            .clone();
-        let value = transition_with_status(
-            ElementId::Name(format!("process-progress-{scope}-{id}").into()),
-            if open { 1_f32 } else { 0_f32 },
-            Transition::new(Duration::from_millis(crate::motion::NORMAL_MS))
-                .ease(|p| p * p * (3. - 2. * p)),
-            window,
-            cx,
-        );
-        Self {
-            natural_height,
-            fraction: value.value.clamp(0., 1.),
-            moving: matches!(value.status, MotionStatus::Delayed | MotionStatus::Running),
-        }
-    }
-
-    fn body(
-        self,
-        content: Option<gpui_kit::AnyElement>,
-        leading: f32,
-        tokens: &ThemeTokens,
-    ) -> Option<gpui_kit::AnyElement> {
-        let height = px(self.natural_height.get() * self.fraction);
-        if let Some(content) = content {
-            let natural_height = self.natural_height;
-            return Some(
-                div()
-                    .w_full()
-                    .min_h(px(0.))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .when(self.moving, |el| el.max_h(height).opacity(self.fraction))
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .flex_none()
-                            .pt(px(leading))
-                            .child(content)
-                            .child(
-                                gpui_kit::canvas(
-                                    move |bounds, _, _| {
-                                        natural_height.set(f32::from(bounds.size.height));
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .bottom_0()
-                                .left_0(),
-                            ),
-                    )
-                    .into_any_element(),
-            );
-        }
-        (self.moving && f32::from(height) > 0.).then(|| {
-            div()
-                .h(height)
-                .w_full()
-                .ml(px(8.))
-                .border_l_1()
-                .border_color(tokens.border_subtle.opacity(self.fraction))
-                .into_any_element()
-        })
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn process_header(
     tokens: &ThemeTokens,
@@ -1238,18 +1699,81 @@ fn process_header(
     key: ProcessDisclosure,
     toggle: ToggleGroupFn,
 ) -> impl IntoElement {
-    Button::new(SharedString::from(id))
-        .ghost()
-        .small()
-        .icon(
-            Icons::chevron_right(13.0, color)
-                .rotate(gpui_kit::radians(std::f32::consts::FRAC_PI_2 * fraction)),
+    let is_error = color == tokens.status_error;
+    let is_running = color == tokens.status_running;
+    let is_warning = color == tokens.status_approval;
+    let (bg, border, hover_bg) = if is_error {
+        (
+            tokens.status_error.opacity(0.08),
+            tokens.status_error.opacity(0.24),
+            tokens.status_error.opacity(0.14),
         )
-        .label(SharedString::from(title))
-        .toggled(open)
-        .text_color(color)
-        .bg(tokens.tile.opacity(0.42))
-        .on_click(move |_, _, cx| toggle(key, !open, cx))
+    } else if is_running {
+        (
+            tokens.status_running.opacity(0.08),
+            tokens.status_running.opacity(0.24),
+            tokens.status_running.opacity(0.14),
+        )
+    } else if is_warning {
+        (
+            tokens.status_approval.opacity(0.08),
+            tokens.status_approval.opacity(0.24),
+            tokens.status_approval.opacity(0.14),
+        )
+    } else if open {
+        (tokens.tile.opacity(0.65), tokens.border, tokens.tile_hover)
+    } else {
+        (
+            tokens.tile.opacity(0.45),
+            tokens.border_subtle,
+            tokens.tile_hover,
+        )
+    };
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .child(
+            div()
+                .id(SharedString::from(id))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .max_w_full()
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(7.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_, _, cx| toggle(key, !open, cx))
+                .child(
+                    div().flex_none().flex().items_center().child(
+                        Icons::chevron_right(12.0, color)
+                            .rotate(gpui_kit::radians(std::f32::consts::FRAC_PI_2 * fraction)),
+                    ),
+                )
+                .child(div().flex_none().size(px(6.0)).rounded(px(999.0)).bg(color))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(if is_error || is_running || is_warning {
+                            color
+                        } else {
+                            tokens.text_secondary
+                        })
+                        .child(SharedString::from(title)),
+                ),
+        )
 }
 
 enum ProcessLabel {
@@ -1397,7 +1921,8 @@ fn render_thinking_row(
     index: usize,
     active: bool,
     ctx: &TimelineRenderCtx<'_>,
-    window: &Window,
+    window: &mut Window,
+    cx: &mut App,
 ) -> gpui_kit::AnyElement {
     let TimelineItem::AssistantMessage { id, reasoning, .. } = item else {
         return div().into_any_element();
@@ -1408,6 +1933,7 @@ fn render_thinking_row(
     let open = ctx.show_thinking
         && (ctx.reveal == Some(index)
             || ctx.disclosure_open(key, active || !ctx.auto_collapse_thinking));
+    let motion = ctx.sample_disclosure(&format!("thinking-{id}"), open, window, cx);
     let color = if active {
         tokens.status_running
     } else {
@@ -1523,11 +2049,11 @@ fn render_thinking_row(
                             .overflow_hidden()
                             .children(spill),
                     )
-                    .child(div().flex_none().child(caret(
-                        &format!("think-{id}"),
-                        open,
-                        tokens.text_muted,
-                    ))),
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(caret_fraction(motion.fraction, tokens.text_muted)),
+                    ),
             )
             .into_any_element()
     } else {
@@ -1547,33 +2073,29 @@ fn render_thinking_row(
             }))
             .into_any_element()
     };
+    let body = open.then(|| {
+        process_indented(tokens)
+            .id(SharedString::from(format!("thinking-body-{id}")))
+            .max_h(px(240.0))
+            .overflow_y_scroll()
+            .child(
+                TextView::markdown(
+                    ElementId::Name(format!("thinking-md-{id}").into()),
+                    clamp_for_display(reasoning, ctx.locale),
+                )
+                .style(ctx.rich_style.clone())
+                .selectable(true)
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_secondary),
+            )
+            .into_any_element()
+    });
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(4.0))
         .child(row)
-        .children(open.then(|| {
-            process_indented(tokens)
-                .id(SharedString::from(format!("thinking-body-{id}")))
-                .max_h(px(240.0))
-                .overflow_y_scroll()
-                .child(
-                    TextView::markdown(
-                        ElementId::Name(format!("thinking-md-{id}").into()),
-                        clamp_for_display(reasoning, ctx.locale),
-                    )
-                    .style(ctx.rich_style.clone())
-                    .selectable(true)
-                    .text_size(px(TEXT_SMALL_PX))
-                    .text_color(tokens.text_secondary),
-                )
-                .with_animation(
-                    SharedString::from(format!("thinking-body-in-{id}")),
-                    crate::motion::pop_in(),
-                    |el, p| el.opacity(crate::motion::fade(p)),
-                )
-        }))
+        .children(motion.body(body, 4.0, Some(tokens.border_subtle), 8.0))
         .into_any_element()
 }
 
@@ -1601,6 +2123,11 @@ fn render_activity_group(
         .collect();
     let any_running = ctx.process_running && indices.iter().any(|&i|
         matches!(&snapshot[i], TimelineItem::ToolCallCard { status, .. } if status.is_pending()));
+    let any_thinking_now = active_thinking.is_some_and(|t| {
+        parts
+            .iter()
+            .any(|p| matches!(p, ProcessPart::Thinking(i) if *i == t))
+    });
     let mut stack = div().flex().flex_col().w_full();
     let key = ProcessDisclosure::Activity(first_id);
     let grouped = parts.len() > 1;
@@ -1608,10 +2135,9 @@ fn render_activity_group(
         || ctx
             .reveal
             .is_some_and(|row| parts.iter().any(|p| p.index() == row))
-        || ctx.disclosure_open(key, owns_tail || any_running);
+        || ctx.disclosure_open(key, owns_tail || any_running || any_thinking_now);
     let header_id = format!("activity-group-{first_id}");
-    let motion =
-        grouped.then(|| ProcessMotion::sample(ctx.motion_scope, &header_id, open, window, cx));
+    let motion = grouped.then(|| ctx.sample_disclosure(&header_id, open, window, cx));
     if let Some(motion) = &motion {
         let mut buckets: Vec<(&'static str, usize)> = Vec::new();
         let mut outcomes = ToolOutcomes::default();
@@ -1670,7 +2196,9 @@ fn render_activity_group(
     }
     if !open {
         return stack
-            .children(motion.and_then(|motion| motion.body(None, 4., tokens)))
+            .children(
+                motion.and_then(|motion| motion.body(None, 4., Some(tokens.border_subtle), 8.)),
+            )
             .into_any_element();
     }
     let mut body = if grouped {
@@ -1687,6 +2215,7 @@ fn render_activity_group(
                     active_thinking == Some(i),
                     ctx,
                     window,
+                    cx,
                 ))
             }
             ProcessPart::Tool(i) => {
@@ -1826,8 +2355,10 @@ fn render_activity_group(
                 .gap(px(6.0))
                 .w_full();
             for (f_idx, file) in modified.into_iter().enumerate() {
-                let open_cb = ctx.open.clone();
+                let open_cb = ctx.on_open_file_link.clone();
+                let ctx_cb = ctx.on_file_link_context.clone();
                 let path = file.path.clone();
+                let ctx_path = file.path.clone();
                 let line = file.line;
                 let short = short_path_label(&file.path);
                 let tag_color = match file.kind {
@@ -1854,6 +2385,10 @@ fn render_activity_group(
                         .hover(move |s| s.bg(chip_hover))
                         .cursor_pointer()
                         .on_click(move |_, window, cx| open_cb(path.clone(), line, window, cx))
+                        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                            cx.stop_propagation();
+                            ctx_cb(ctx_path.clone(), line, event.position, window, cx);
+                        })
                         .child(Icons::file(11.0, tag_color))
                         .child(
                             Label::new(SharedString::from(short))
@@ -1919,7 +2454,12 @@ fn render_activity_group(
 
     match motion {
         Some(motion) => stack
-            .children(motion.body(Some(body.into_any_element()), 4., tokens))
+            .children(motion.body(
+                Some(body.into_any_element()),
+                4.,
+                Some(tokens.border_subtle),
+                8.,
+            ))
             .into_any_element(),
         None => stack.child(body).into_any_element(),
     }
@@ -2382,7 +2922,7 @@ fn render_item(
                     index,
                     px(6.),
                     px(6.),
-                    render_turn_failure(*id, *turn_id, message, *expanded, ctx),
+                    render_turn_failure(*id, *turn_id, message, *expanded, ctx, window, cx),
                 )
                 .into_any_element()
             }
@@ -2480,25 +3020,38 @@ fn render_item(
                         )
                         .child(div().flex_1().h(px(1.0)).bg(tokens.border_subtle)),
                 );
-            if expanded && !summary_preview.trim().is_empty() {
-                block = block.child(
-                    div()
-                        .w_full()
-                        .max_w(px(620.0))
-                        .p(px(10.0))
-                        .rounded(px(ITEM_RADIUS))
-                        .bg(tokens.tile)
-                        .text_size(px(TEXT_UI_PX))
-                        .child(
-                            TextView::markdown(
-                                ElementId::Name(format!("compact-summary-{id}").into()),
-                                summary_preview.clone(),
-                            )
-                            .style(rich_style)
-                            .selectable(true),
-                        ),
-                );
-            }
+            let has_summary = !summary_preview.trim().is_empty();
+            let compact_motion = ctx.sample_disclosure(
+                &format!("compact-{id}"),
+                expanded && has_summary,
+                window,
+                cx,
+            );
+            let compact_body = (expanded && has_summary).then(|| {
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(620.0))
+                            .p(px(10.0))
+                            .rounded(px(ITEM_RADIUS))
+                            .bg(tokens.tile)
+                            .text_size(px(TEXT_UI_PX))
+                            .child(
+                                TextView::markdown(
+                                    ElementId::Name(format!("compact-summary-{id}").into()),
+                                    summary_preview.clone(),
+                                )
+                                .style(rich_style)
+                                .selectable(true),
+                            ),
+                    )
+                    .into_any_element()
+            });
+            block = block.children(compact_motion.body(compact_body, 2.0, None, 0.0));
             centered_row(tokens, index, px(10.0), px(10.0), block).into_any_element()
         }
     }
@@ -2569,6 +3122,7 @@ fn render_tool_step(
         .flatten();
     let open_target = file_path.clone().map(|path| (path, line));
     let card_id = call_id.clone();
+    let tool_motion = ctx.sample_disclosure(&format!("tool-{card_id}"), expanded, window, cx);
     let hover_bg = tokens.tile_hover;
 
     let is_subagent = tool_name == "task";
@@ -2738,23 +3292,14 @@ fn render_tool_step(
                                     .text_size(px(TEXT_MICRO_PX))
                                     .text_color(tokens.text_muted)
                             }))
-                            .child(caret(
-                                &format!("tool-{card_id}"),
-                                expanded,
-                                tokens.text_muted,
-                            )),
+                            .child(caret_fraction(tool_motion.fraction, tokens.text_muted)),
                     ),
                 ),
         );
 
-    let mut container = div()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .w_full()
-        .child(step_bar);
+    let container = div().flex().flex_col().w_full().child(step_bar);
 
-    if expanded {
+    let details_body = expanded.then(|| {
         let details_owner = ctx.scroller.clone();
         let console_owner = ctx.scroller.clone();
         let source = if arguments_pretty.trim().is_empty() {
@@ -2922,22 +3467,15 @@ fn render_tool_step(
             );
         }
 
-        container = container.child(
-            gpui_kit::base::ScrollBounce::new(
-                ("tool-detail-wheel", index),
-                &detail_scroll,
-                details.with_animation(
-                    SharedString::from(format!("details-in-{call_id}")),
-                    crate::motion::surface_in(),
-                    |el, p| el.opacity(p),
-                ),
-            )
+        gpui_kit::base::ScrollBounce::new(("tool-detail-wheel", index), &detail_scroll, details)
             .enabled(false)
-            .on_scroll(move |_, cx| details_owner.read(cx).cancel_wheel()),
-        );
-    }
+            .on_scroll(move |_, cx| details_owner.read(cx).cancel_wheel())
+            .into_any_element()
+    });
 
-    container.into_any_element()
+    container
+        .children(tool_motion.body(details_body, 4.0, Some(tokens.border_subtle), 18.0))
+        .into_any_element()
 }
 
 fn centered_row(
@@ -3016,42 +3554,87 @@ fn render_turn_failure(
     message: &str,
     expanded: bool,
     ctx: &TimelineRenderCtx<'_>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     let locale = ctx.locale;
     let tokens = ctx.tokens;
-    let [title, reveal, hide, continue_label, dismiss, turn] = match locale {
+    let failure_motion = ctx.sample_disclosure(&format!("failure-{id}"), expanded, window, cx);
+    let is_steps_exceeded = message.contains("steps reached without a final answer");
+    let [
+        title,
+        reveal,
+        hide,
+        retry_label,
+        continue_label,
+        dismiss,
+        turn,
+    ] = match locale {
         Locale::ZhCn => [
-            "本轮未完成。",
+            if is_steps_exceeded {
+                "已达单轮最大步数上限"
+            } else {
+                "本轮未完成"
+            },
             "显示详情",
             "隐藏详情",
+            "重试",
             "继续",
             "关闭错误卡片",
             "轮次",
         ],
         Locale::ZhTw => [
-            "本輪未完成。",
+            if is_steps_exceeded {
+                "已達單輪最大步數上限"
+            } else {
+                "本輪未完成"
+            },
             "顯示詳情",
             "隱藏詳情",
+            "重試",
             "繼續",
             "關閉錯誤卡片",
             "輪次",
         ],
         _ => [
-            "This turn did not finish.",
+            if is_steps_exceeded {
+                "Step limit reached"
+            } else {
+                "This turn did not finish"
+            },
             "Show details",
             "Hide details",
+            "Retry",
             "Continue",
             "Dismiss error card",
             "Turn",
         ],
     };
-    let action = |key: &'static str, kind: FailureAction| {
+    let steps_hint = is_steps_exceeded.then_some(match locale {
+        Locale::ZhCn => {
+            "单轮工具调用次数已达当前设定的上限。可点「继续」沿当前进度往下做，或点「步数设置」在「设置 → 行为」中改为「不限制」或调大上限。"
+        }
+        Locale::ZhTw => {
+            "單輪工具呼叫次數已達目前設定的上限。可點「繼續」沿目前進度往下做，或點「步數設定」在「設定 → 行為」中改為「不限制」或調大上限。"
+        }
+        _ => {
+            "Per-turn tool loop cap reached. Click Continue to keep going from here, or Step settings to switch to Unlimited or raise the limit in Settings → Behavior."
+        }
+    });
+    let step_settings_label = match locale {
+        Locale::ZhCn => "步数设置",
+        Locale::ZhTw => "步數設定",
+        _ => "Step settings",
+    };
+    let action = |key: &'static str, kind: FailureAction, emphasized: bool| {
         let cb = ctx.on_failure.clone();
-        Button::new((key, id as usize))
-            .small()
-            .ghost()
-            .tab_stop(true)
-            .on_click(move |_, _, cx| cb(id, kind, cx))
+        let btn = Button::new((key, id as usize)).small().tab_stop(true);
+        let btn = if emphasized {
+            btn.outline()
+        } else {
+            btn.ghost()
+        };
+        btn.on_click(move |_, window, cx| cb(id, kind, window, cx))
     };
     let details = if expanded { hide } else { reveal };
     let ready = ctx.continuable_failure == Some(id);
@@ -3061,14 +3644,14 @@ fn render_turn_failure(
         .id(("turn-failure", id as usize))
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(8.))
         .min_w(px(0.))
         .w_full()
         .p(px(12.))
         .rounded(px(CARD_RADIUS))
         .border_1()
-        .border_color(tokens.status_error.opacity(0.30))
-        .bg(tokens.status_error.opacity(0.06))
+        .border_color(tokens.status_error.opacity(0.28))
+        .bg(tokens.status_error.opacity(0.05))
         .child(
             div()
                 .flex()
@@ -3082,7 +3665,12 @@ fn render_turn_failure(
                         .items_center()
                         .gap(px(6.))
                         .child(Icons::alert(14., tokens.status_error))
-                        .child(div().text_color(tokens.status_error).child(title)),
+                        .child(
+                            div()
+                                .text_color(tokens.status_error)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .child(title),
+                        ),
                 )
                 .child(
                     div()
@@ -3091,68 +3679,101 @@ fn render_turn_failure(
                         .items_center()
                         .gap(px(4.))
                         .child(
-                            action("failure-details", FailureAction::Toggle)
+                            action("failure-retry", FailureAction::Retry, !is_steps_exceeded)
+                                .icon(Icons::rotate_cw(12., tokens.text_primary))
+                                .label(retry_label)
+                                .accessibility_label(retry_label)
+                                .disabled(!ready),
+                        )
+                        .child(
+                            action(
+                                "failure-continue",
+                                FailureAction::Continue,
+                                is_steps_exceeded,
+                            )
+                            .label(continue_label)
+                            .accessibility_label(continue_label)
+                            .disabled(!ready),
+                        )
+                        .children(is_steps_exceeded.then(|| {
+                            action(
+                                "failure-step-settings",
+                                FailureAction::OpenStepSettings,
+                                false,
+                            )
+                            .label(step_settings_label)
+                            .accessibility_label(step_settings_label)
+                        }))
+                        .child(
+                            action("failure-details", FailureAction::Toggle, false)
                                 .label(details)
                                 .accessibility_label(details),
                         )
                         .child(
-                            action("failure-continue", FailureAction::Continue)
-                                .label(continue_label)
-                                .accessibility_label(continue_label)
-                                .disabled(!ready),
-                        )
-                        .child(
-                            action("failure-dismiss", FailureAction::Dismiss)
+                            action("failure-dismiss", FailureAction::Dismiss, false)
                                 .icon(Icons::close(12., tokens.text_muted))
                                 .accessibility_label(dismiss)
                                 .tooltip(dismiss),
                         ),
                 ),
         )
-        .children(expanded.then(|| {
-            let copy_label = i18n::t(locale, TextKey::Copy);
+        .children(steps_hint.map(|hint| {
             div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .min_w(px(0.))
-                .w_full()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_color(tokens.text_muted)
-                                .text_size(px(TEXT_SMALL_PX))
-                                .child(format!("{turn} {turn_id}")),
-                        )
-                        .child(
-                            Button::new(("failure-copy", id as usize))
-                                .small()
-                                .ghost()
-                                .tab_stop(true)
-                                .icon(Icons::copy(12., tokens.text_secondary))
-                                .accessibility_label(copy_label)
-                                .tooltip(copy_label)
-                                .on_click(move |_, _, cx| copy(raw.clone(), cx)),
-                        ),
-                )
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .w_full()
-                        .p(px(8.))
-                        .rounded(px(ITEM_RADIUS))
-                        .bg(tokens.canvas)
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_primary)
-                        .whitespace_normal()
-                        .child(SharedString::from(message.to_owned())),
-                )
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_secondary)
+                .whitespace_normal()
+                .child(hint)
         }))
+        .children(failure_motion.body(
+            expanded.then(|| {
+                let copy_label = i18n::t(locale, TextKey::Copy);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .min_w(px(0.))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_color(tokens.text_muted)
+                                    .text_size(px(TEXT_SMALL_PX))
+                                    .child(format!("{turn} {turn_id}")),
+                            )
+                            .child(
+                                Button::new(("failure-copy", id as usize))
+                                    .small()
+                                    .ghost()
+                                    .tab_stop(true)
+                                    .icon(Icons::copy(12., tokens.text_secondary))
+                                    .accessibility_label(copy_label)
+                                    .tooltip(copy_label)
+                                    .on_click(move |_, _, cx| copy(raw.clone(), cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .w_full()
+                            .p(px(8.))
+                            .rounded(px(ITEM_RADIUS))
+                            .bg(tokens.canvas)
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_primary)
+                            .whitespace_normal()
+                            .child(SharedString::from(message.to_owned())),
+                    )
+                    .into_any_element()
+            }),
+            0.0,
+            None,
+            0.0,
+        ))
 }
 
 const NOTICE_RULE_GAP: f32 = 10.;
@@ -3514,5 +4135,54 @@ mod tests {
         assert_eq!(header, "read_file · src/main.rs · succeeded · 42 ms");
         let header = card_header_text("run_command", "", ToolCardStatus::Running, None);
         assert_eq!(header, "run_command · running");
+    }
+
+    #[test]
+    fn turn_process_auto_collapses_once_tools_finish_or_turn_completes() {
+        // Stays open while actively thinking or running tools before final answer.
+        assert!(turn_process_is_active(true, false, true, false));
+        assert!(turn_process_is_active(true, false, false, true));
+        assert!(turn_process_is_active(true, false, false, false));
+        // Auto-collapses once tools are done and final answer begins streaming.
+        assert!(!turn_process_is_active(true, true, false, false));
+        // Stays collapsed once the turn is no longer active.
+        assert!(!turn_process_is_active(false, false, false, false));
+        assert!(!turn_process_is_active(false, true, false, false));
+    }
+
+    #[test]
+    fn artifact_markdown_linkifies_workspace_files_and_skips_code_tokens() {
+        let index = ArtifactLinkIndex::build(
+            Path::new(r"D:\code\测试\测试22"),
+            &["pelican-bike.html".into(), "docs/报告 1.md".into()],
+            &["src/main.rs".into(), "pelican-bike.html".into()],
+        );
+        let md = concat!(
+            "已完成，文件为 `pelican-bike.html` 和 `src/main.rs:42`，还有 `docs/报告 1.md`。\n",
+            "纯 SVG 绘制 + `<script>` 用 `requestAnimationFrame`，运行 `node --check`。\n",
+            "```html\n`pelican-bike.html`\n```\n",
+            "已有链接 [`pelican-bike.html`](pelican-bike.html)。\n",
+        );
+        let rewritten = linkify_artifact_markdown(md, &index);
+        assert!(rewritten.contains("[`pelican-bike.html`](quench-file://pelican-bike.html)"));
+        assert!(rewritten.contains("[`src/main.rs:42`](quench-file://src/main.rs#L42)"));
+        assert!(rewritten.contains("[`docs/报告 1.md`](quench-file://docs/"));
+        assert!(rewritten.contains("`<script>`"));
+        assert!(rewritten.contains("`requestAnimationFrame`"));
+        assert!(rewritten.contains("`node --check`"));
+        // Inside fenced code block stays literal.
+        assert!(rewritten.contains("```html\n`pelican-bike.html`\n```"));
+        // Already-linked markdown label is not double-wrapped.
+        assert!(rewritten.contains("已有链接 [`pelican-bike.html`](pelican-bike.html)。"));
+
+        let encoded = encode_file_link_url("docs/报告 1.md", Some(15));
+        assert_eq!(
+            decode_file_link_url(&encoded),
+            Some(("docs/报告 1.md".into(), Some(15)))
+        );
+        assert_eq!(
+            index.resolve_candidate(r"D:\code\测试\测试22\pelican-bike.html"),
+            Some(("pelican-bike.html".into(), None))
+        );
     }
 }

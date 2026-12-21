@@ -311,6 +311,8 @@ pub struct ComposerActions {
     pub toggle_model_menu: Option<Handler>,
     pub select_model: Option<ComposerModelHandler>,
     pub select_model_source: Option<ModelSourceHandler>,
+    /// Refreshes the active/selected provider's model catalog in the background.
+    pub refresh_models: Option<Handler>,
     /// Opens Settings -> Providers from the popover.
     pub open_settings: Option<Handler>,
     /// Runs a slash command chosen from the `/` autocomplete popup.
@@ -360,6 +362,7 @@ pub struct ComposerProps<'a> {
     pub model_source: Option<&'a ComposerModelSource>,
     pub model_recents: &'a [(String, String)],
     pub model_save_pending: bool,
+    pub refreshing_models: bool,
     pub model_picker_focus: gpui_kit::FocusHandle,
     pub mode_picker_focus: gpui_kit::FocusHandle,
     pub mode_row_focus: [gpui_kit::FocusHandle; 3],
@@ -704,6 +707,7 @@ fn render_capsule(
         model_source,
         model_recents,
         model_save_pending,
+        refreshing_models,
         model_picker_focus,
         mode_picker_focus,
         mode_row_focus,
@@ -1715,6 +1719,60 @@ fn render_capsule(
                             .text_color(tokens.text_muted)
                     }))
                     .child(segments),
+            );
+        }
+        {
+            let refresh_actions = actions.clone();
+            let manage_actions = actions.clone();
+            let refresh_label = match (locale, refreshing_models) {
+                (Locale::ZhCn, true) => "正在刷新…",
+                (Locale::ZhCn, false) => "刷新模型目录",
+                (Locale::ZhTw, true) => "正在重新整理…",
+                (Locale::ZhTw, false) => "重新整理模型目錄",
+                (_, true) => "Refreshing…",
+                (_, false) => "Refresh directory",
+            };
+            let manage_label = match locale {
+                Locale::ZhCn => "管理模型",
+                Locale::ZhTw => "管理模型",
+                _ => "Manage models",
+            };
+            menu = menu.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .px(px(4.))
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(tokens.border_subtle)
+                    .child(
+                        Button::new("composer-model-refresh")
+                            .xsmall()
+                            .ghost()
+                            .tab_stop(true)
+                            .disabled(refreshing_models)
+                            .icon(Icons::refresh(11., tokens.text_muted))
+                            .label(refresh_label)
+                            .accessibility_label(refresh_label)
+                            .on_click(move |_, window, cx| {
+                                call(&refresh_actions.refresh_models, window, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("composer-model-manage")
+                            .xsmall()
+                            .ghost()
+                            .tab_stop(true)
+                            .icon(Icons::settings(11., tokens.text_muted))
+                            .label(manage_label)
+                            .accessibility_label(manage_label)
+                            .on_click(move |_, window, cx| {
+                                call(&manage_actions.open_settings, window, cx);
+                            }),
+                    ),
             );
         }
         menu.with_animation(
