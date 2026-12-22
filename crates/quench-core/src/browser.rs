@@ -8,6 +8,7 @@
 //! honours the `AGENTS.md` topology — `quench-core` never depends on a GUI crate.
 
 use std::fmt;
+use std::path::Path;
 
 /// Scheme assumed when the user types a bare host such as `example.com`.
 pub const DEFAULT_BROWSER_SCHEME: &str = "https://";
@@ -111,7 +112,7 @@ impl fmt::Display for BrowserAddressError {
             ),
             Self::UnsupportedScheme(scheme) => write!(
                 f,
-                "the `{scheme}` scheme cannot be loaded in the browser panel; use http or https"
+                "the `{scheme}` scheme cannot be loaded in the browser panel; use http, https, or local file:///"
             ),
         }
     }
@@ -121,9 +122,11 @@ impl std::error::Error for BrowserAddressError {}
 
 /// Turns user input from the address bar into a URL the panel can load.
 ///
-/// Accepts `https://…`, `http://…`, `about:blank`, and bare hosts or local paths such as
-/// `example.com/docs` or `localhost:3000`, which get [`DEFAULT_BROWSER_SCHEME`] prepended.
-/// Other schemes (`file:`, `javascript:`, …) are rejected rather than silently rewritten.
+/// Accepts `https://…`, `http://…`, local `file:///…` URLs, direct local file paths such as
+/// `C:\vibecode\pelican-bike.html`, `about:blank`, and bare hosts such as `example.com/docs` or
+/// `localhost:3000` (which get [`DEFAULT_BROWSER_SCHEME`] prepended).
+/// Dangerous or remote schemes (`javascript:`, `data:`, `file://remote-host/...`, slashless
+/// `file:C:/...`, …) are rejected rather than silently rewritten.
 pub fn normalize_browser_address(raw: &str) -> Result<String, BrowserAddressError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -135,17 +138,96 @@ pub fn normalize_browser_address(raw: &str) -> Result<String, BrowserAddressErro
     if trimmed.eq_ignore_ascii_case("about:blank") {
         return Ok("about:blank".to_string());
     }
+    if let Some(file_url) = windows_drive_path_to_file_url(trimmed) {
+        return Ok(file_url);
+    }
 
     match scheme_of(trimmed) {
         Some(scheme) => {
             if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
                 Ok(trimmed.to_string())
+            } else if scheme.eq_ignore_ascii_case("file") {
+                normalize_local_file_url(trimmed)
+                    .ok_or(BrowserAddressError::UnsupportedScheme(scheme))
             } else {
                 Err(BrowserAddressError::UnsupportedScheme(scheme))
             }
         }
         None => Ok(format!("{DEFAULT_BROWSER_SCHEME}{trimmed}")),
     }
+}
+
+/// Converts a local filesystem path into a canonical `file:///` URL suitable for WebView2 / WRY.
+///
+/// Strips Windows extended-length `\\?\` prefixes and percent-encodes spaces and non-ASCII
+/// characters so local HTML/SVG files open directly without needing an HTTP server.
+pub fn path_to_file_url(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    if raw.contains('\0') {
+        return None;
+    }
+    let simplified = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    if let Some(url) = windows_drive_path_to_file_url(simplified) {
+        return Some(url);
+    }
+    reqwest::Url::from_file_path(Path::new(simplified))
+        .ok()
+        .map(String::from)
+}
+
+/// Returns `true` when `address` is a well-formed local `file:///` (or `file://localhost/...`)
+/// URL without remote UNC hosts, empty paths, or control characters.
+pub fn is_safe_local_file_url(address: &str) -> bool {
+    if address.is_empty()
+        || address.chars().count() > MAX_BROWSER_ADDRESS_CHARS
+        || address.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("file") || rest.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(address) else {
+        return false;
+    };
+    let local_host = matches!(parsed.host_str(), None | Some("") | Some("localhost"));
+    local_host && parsed.path().len() > 1
+}
+
+fn normalize_local_file_url(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("file") || rest.is_empty() {
+        return None;
+    }
+    let normalized = format!("file://{}", rest.replace('\\', "/"));
+    let parsed = reqwest::Url::parse(&normalized).ok()?;
+    let result = parsed.to_string();
+    is_safe_local_file_url(&result).then_some(result)
+}
+
+fn windows_drive_path_to_file_url(path: &str) -> Option<String> {
+    if path.chars().any(char::is_control) {
+        return None;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        let slashed = path.replace('\\', "/");
+        let candidate = format!("file:///{slashed}");
+        let parsed = reqwest::Url::parse(&candidate).ok()?;
+        let result = parsed.to_string();
+        return is_safe_local_file_url(&result).then_some(result);
+    }
+    None
 }
 
 /// Validate an explicitly linked web URL without converting relative links,
@@ -369,19 +451,38 @@ mod tests {
             Err(BrowserAddressError::UnsupportedScheme("javascript".into()))
         );
         assert_eq!(
-            normalize_browser_address("file:///C:/Windows"),
+            normalize_browser_address("file://evil.example/share/a.html"),
+            Err(BrowserAddressError::UnsupportedScheme("file".into()))
+        );
+        assert_eq!(
+            normalize_browser_address("file:///"),
             Err(BrowserAddressError::UnsupportedScheme("file".into()))
         );
     }
 
     #[test]
-    fn windows_drive_paths_are_not_mistaken_for_schemes() {
-        // `C:\src` has a colon, but it is a drive letter, so it becomes a (rejected-by-server)
-        // https address rather than a `c:` scheme error.
+    fn local_file_urls_and_windows_drive_paths_open_directly() {
         assert_eq!(
-            normalize_browser_address("C:\\src\\app.rs").as_deref(),
-            Ok("https://C:\\src\\app.rs")
+            normalize_browser_address("file:///C:/vibecode/pelican-bike.html").as_deref(),
+            Ok("file:///C:/vibecode/pelican-bike.html")
         );
+        assert_eq!(
+            normalize_browser_address("file:///C:\\vibecode\\pelican-bike.html").as_deref(),
+            Ok("file:///C:/vibecode/pelican-bike.html")
+        );
+        assert_eq!(
+            normalize_browser_address("C:\\vibecode\\pelican-bike.html").as_deref(),
+            Ok("file:///C:/vibecode/pelican-bike.html")
+        );
+        assert_eq!(
+            normalize_browser_address("file:///tmp/demo.html").as_deref(),
+            Ok("file:///tmp/demo.html")
+        );
+        assert!(is_safe_local_file_url(
+            "file:///C:/vibecode/pelican-bike.html"
+        ));
+        assert!(!is_safe_local_file_url("file://remote-host/share/a.html"));
+        assert!(!is_safe_local_file_url("file:C:/Windows/win.ini"));
     }
 
     #[test]

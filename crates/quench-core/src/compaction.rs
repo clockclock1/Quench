@@ -342,13 +342,14 @@ fn summary_prompt(messages: &[Message]) -> String {
             Role::System => continue,
             Role::User => {
                 transcript.push_str("### User\n");
-                transcript.push_str(&message.content);
+                transcript.push_str(&crate::acp::strip_echoed_acp_tags(&message.content));
                 transcript.push_str("\n\n");
             }
             Role::Assistant => {
                 transcript.push_str("### Assistant\n");
-                if !message.content.trim().is_empty() {
-                    transcript.push_str(&message.content);
+                let clean = crate::acp::strip_echoed_acp_tags(&message.content);
+                if !clean.trim().is_empty() {
+                    transcript.push_str(&clean);
                     transcript.push('\n');
                 }
                 for call in &message.tool_calls {
@@ -365,7 +366,7 @@ fn summary_prompt(messages: &[Message]) -> String {
                     transcript.push_str(&format!(" ({name})"));
                 }
                 transcript.push('\n');
-                transcript.push_str(&message.content);
+                transcript.push_str(&crate::acp::strip_echoed_acp_tags(&message.content));
                 transcript.push_str("\n\n");
             }
         }
@@ -379,7 +380,7 @@ fn summary_prompt(messages: &[Message]) -> String {
          - constraints and conventions discovered,\n\
          - verification commands already run and their outcome,\n\
          - open issues and the next concrete step.\n\
-         Do not invent details. Reply with the summary only.\n\n\
+         Do not invent details and never output internal `<acp>` tags or message/block IDs (`mNNNNN`, `bN`). Reply with the summary only.\n\n\
          {transcript}"
     )
 }
@@ -652,7 +653,8 @@ pub fn hard_trim(messages: &[Message], keep_recent_turns: usize) -> Option<Compa
 
 /// Collapses `text` to a single trimmed line of at most [`HARD_TRIM_LINE_CHARS`].
 fn clamp_line(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = crate::acp::strip_echoed_acp_tags(text);
+    let flat = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= HARD_TRIM_LINE_CHARS {
         return flat;
     }

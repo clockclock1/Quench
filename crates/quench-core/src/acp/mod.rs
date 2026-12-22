@@ -53,9 +53,9 @@ pub use recommend::{
     VIABLE_RANGE_MIN_TOKENS, active_block_spans, build_recommendation, compute_protected_refs,
 };
 pub use refs::{
-    BLOCKED_REF, assign_refs, classify_tag_type, format_acp_tag, highest_used_index, index_to_ref,
-    ordered_ref_pair, raw_for_ref, ref_for_raw, ref_to_index, render_visible_refs_with_snapshot,
-    strip_echoed_acp_tags, strip_own_acp_tag,
+    AcpTagStreamFilter, BLOCKED_REF, assign_refs, classify_tag_type, format_acp_tag,
+    highest_used_index, index_to_ref, ordered_ref_pair, raw_for_ref, ref_for_raw, ref_to_index,
+    render_visible_refs_with_snapshot, strip_echoed_acp_tags, strip_own_acp_tag,
 };
 pub use report::{StatusScope, build_status_report};
 pub use rules::{

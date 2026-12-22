@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::PopupMenuItem;
@@ -974,19 +975,27 @@ pub fn render_projects_manager(
                         tokens,
                     ))
                     .children(expanded.then(|| {
-                        div().flex().justify_end().child(project_card_actions_menu(
-                            locale, project, inputs, actions, tokens,
-                        ))
-                    }))
-                    .children(expanded.then(|| {
-                        project_card_details(
-                            locale,
-                            project,
-                            &project_sessions,
-                            menu_open,
-                            actions,
-                            tokens,
-                        )
+                        let anim_id =
+                            SharedString::from(format!("proj-card-expand-{}", project.id));
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(div().flex().justify_end().child(project_card_actions_menu(
+                                locale, project, inputs, actions, tokens,
+                            )))
+                            .child(project_card_details(
+                                locale,
+                                project,
+                                &project_sessions,
+                                menu_open,
+                                actions,
+                                tokens,
+                            ))
+                            .with_animation(anim_id, crate::motion::pop_in(), |el, p| {
+                                el.opacity(crate::motion::fade(p))
+                                    .pt(px(crate::motion::slide_up(p, 4.0)))
+                            })
                     })),
             );
         }

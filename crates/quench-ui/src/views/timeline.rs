@@ -271,12 +271,24 @@ fn truncate_chars(text: &str, max: usize) -> String {
     format!("{head}…")
 }
 
-/// Formats a measured duration for the step row.
+/// Formats a measured duration for an individual tool step row.
+///
+/// Sub-minute tool steps keep millisecond / sub-second precision, while minute-scale durations
+/// switch to `HH:MM:SS`.
 pub fn format_duration(duration_ms: Option<u128>) -> String {
     match duration_ms {
         None => String::new(),
         Some(ms) if ms < 1_000 => format!("{ms} ms"),
-        Some(ms) => format!("{:.2} s", ms as f64 / 1_000.0),
+        Some(ms) if ms < 60_000 => format!("{:.2} s", ms as f64 / 1_000.0),
+        Some(ms) => i18n::format_hms((ms / 1_000) as u64),
+    }
+}
+
+/// Formats a turn/run elapsed timer as `HH:MM:SS` (`00:00:05`, `00:03:42`, `01:02:05`).
+pub fn format_elapsed_hms(duration_ms: Option<u128>) -> String {
+    match duration_ms {
+        None => String::new(),
+        Some(ms) => i18n::format_hms((ms / 1_000) as u64),
     }
 }
 
@@ -1451,7 +1463,7 @@ fn render_assistant_turn(
             }
             _ => (ProcessLabel::Completed, summary.outcomes.color(ctx.tokens)),
         };
-        let duration = format_duration(if active { elapsed } else { known.elapsed_ms });
+        let duration = format_elapsed_hms(if active { elapsed } else { known.elapsed_ms });
         let mut title = label.text(ctx.locale).to_string();
         if summary.count > 0 {
             title.push_str(" · ");
@@ -3522,7 +3534,7 @@ pub fn format_turn_stats_with_cost(
 ) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(ms) = elapsed_ms {
-        let dur = format_duration(Some(ms));
+        let dur = format_elapsed_hms(Some(ms));
         if !dur.is_empty() {
             parts.push(dur);
         }
@@ -3834,11 +3846,18 @@ fn render_live_activity(
     let secs = live.elapsed_ms.unwrap_or(0) as u64 / 1_000;
     let label = match live.kind {
         LiveActivityKind::Thinking => i18n::fmt_thinking_elapsed(locale, secs),
-        LiveActivityKind::ExecutingTool => live
-            .active_tool
-            .as_ref()
-            .map(|(tool, summary)| tool_verb_summary(locale, tool, summary))
-            .unwrap_or_else(|| i18n::t(locale, TextKey::StateExecutingTool).to_string()),
+        LiveActivityKind::ExecutingTool => {
+            let base = live
+                .active_tool
+                .as_ref()
+                .map(|(tool, summary)| tool_verb_summary(locale, tool, summary))
+                .unwrap_or_else(|| i18n::t(locale, TextKey::StateExecutingTool).to_string());
+            if live.elapsed_ms.is_some() {
+                format!("{base} · {}", i18n::format_hms(secs))
+            } else {
+                base
+            }
+        }
         LiveActivityKind::AwaitingApproval => {
             i18n::state_label(locale, quench_core::AgentState::AwaitingApproval).to_string()
         }
@@ -4049,6 +4068,18 @@ mod tests {
         assert_eq!(format_duration(None), "");
         assert_eq!(format_duration(Some(12)), "12 ms");
         assert_eq!(format_duration(Some(1_500)), "1.50 s");
+        assert_eq!(format_duration(Some(222_910)), "00:03:42");
+        assert_eq!(format_duration(Some(3_661_000)), "01:01:01");
+
+        assert_eq!(format_elapsed_hms(None), "");
+        assert_eq!(format_elapsed_hms(Some(0)), "00:00:00");
+        assert_eq!(format_elapsed_hms(Some(5_400)), "00:00:05");
+        assert_eq!(format_elapsed_hms(Some(222_910)), "00:03:42");
+        assert_eq!(format_elapsed_hms(Some(3_661_000)), "01:01:01");
+        assert_eq!(
+            i18n::fmt_thinking_elapsed(Locale::ZhCn, 125),
+            "思考中 · 00:02:05"
+        );
     }
 
     #[test]

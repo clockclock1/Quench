@@ -20,15 +20,27 @@ pub(crate) type BrowserReply = oneshot::Sender<Result<Value, String>>;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum BrowserHostEvent {
     State {
+        tab_id: u64,
         address: Option<String>,
         can_go_back: bool,
         can_go_forward: bool,
     },
-    /// Whether the main frame is actively loading a document.
-    Loading(bool),
-    /// Latest document title reported by the page.
-    Title(String),
+    /// Whether the main frame of `tab_id` is actively loading a document.
+    Loading {
+        tab_id: u64,
+        loading: bool,
+    },
+    /// Latest document title reported by `tab_id`.
+    Title {
+        tab_id: u64,
+        title: String,
+    },
+    /// A page requested opening `url` in a new window/tab (`target="_blank"` / `window.open`).
+    NewTabRequested {
+        url: String,
+    },
     NavigationFailed {
+        tab_id: u64,
         message: String,
     },
 }
@@ -118,23 +130,48 @@ mod imp {
 
     /// Commands accepted by the host thread's loop.
     enum HostCommand {
-        Navigate(String),
+        OpenTab {
+            tab_id: u64,
+            initial_address: Option<String>,
+            activate: bool,
+        },
+        SelectTab {
+            tab_id: u64,
+        },
+        CloseTab {
+            tab_id: u64,
+            fallback_active: Option<u64>,
+        },
+        Navigate {
+            tab_id: Option<u64>,
+            address: String,
+        },
         NavigateForAgent(String, BrowserReply),
-        Go(i32),
+        Go {
+            tab_id: Option<u64>,
+            delta: i32,
+        },
         DevTools(String, Value, BrowserReply),
-        Reload,
+        Reload {
+            tab_id: Option<u64>,
+        },
         SetBounds(HostRect),
-        /// Move the WRY child window under the given parent HWND.
+        /// Move the active WRY child window under the given parent HWND.
         Reparent(isize),
-        /// Show or hide the web view without destroying it.
+        /// Show or hide the active web view without destroying it.
         SetVisible(bool),
-        /// Temporarily disable mouse hit-testing on the WebView HWND so splitter drags glide smoothly.
+        /// Temporarily disable mouse hit-testing on the active WebView HWND so splitter drags glide smoothly.
         SetMousePassthrough(bool),
-        /// Open WebView2 DevTools inspector window.
-        OpenDevTools,
-        /// Update page zoom factor (`0.5..=2.0`).
-        SetZoom(f64),
-        /// Synchronise WebView dark/light theme and backdrop colour with Quench.
+        /// Open WebView2 DevTools inspector window for a tab.
+        OpenDevTools {
+            tab_id: Option<u64>,
+        },
+        /// Update page zoom factor (`0.5..=2.0`) for a tab.
+        SetZoom {
+            tab_id: Option<u64>,
+            factor: f64,
+        },
+        /// Synchronise WebView dark/light theme and backdrop colour with Quench across all tabs.
         SetTheme {
             dark: bool,
             bg: (u8, u8, u8, u8),
@@ -142,52 +179,54 @@ mod imp {
         Close,
     }
 
-    /// A live `wry` (`WebView2`) child window.
+    /// A multi-tab `wry` (`WebView2`) host running on a dedicated STA thread.
     ///
-    /// Dropping it closes the WebView controller, destroys the host window and joins the thread,
-    /// so no `msedgewebview2.exe` process is left behind.
+    /// Dropping it closes every tab's WebView controller, destroys the host window and joins the
+    /// thread, so no `msedgewebview2.exe` process is left behind.
     pub struct BrowserHost {
-        /// HWND of the WRY container window as an integer, keeping the struct `Send`.
+        /// HWND of the first WRY container window (non-zero once initialised), keeping the struct `Send`.
         hwnd: AtomicIsize,
         commands: Sender<HostCommand>,
         worker: Option<JoinHandle<()>>,
     }
 
     impl BrowserHost {
-        /// Creates the `wry` WebView host, blocking until the WebView2 controller is ready.
+        /// Creates the multi-tab `wry` WebView host with `initial_tab_id`, blocking until the
+        /// first WebView2 controller is ready.
         ///
         /// The returned error is user-presentable prose: it covers a missing WebView2 runtime, a
         /// failed COM initialisation and a controller that never arrives.
         pub(crate) fn spawn(
+            initial_tab_id: u64,
             initial_address: &str,
             on_event: impl Fn(BrowserHostEvent) + Send + Sync + 'static,
         ) -> Result<Self, String> {
             let profile = quench_core::data_root()
                 .map_err(|error| format!("Could not choose an isolated browser profile: {error}"))?
                 .join("browser-profile");
-            Self::spawn_with_profile(initial_address, profile, Arc::new(on_event))
+            Self::spawn_with_profile(initial_tab_id, initial_address, profile, Arc::new(on_event))
         }
 
         fn spawn_with_profile(
+            initial_tab_id: u64,
             initial_address: &str,
             profile: PathBuf,
             on_event: EventSink,
         ) -> Result<Self, String> {
             let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
             let (cmd_tx, cmd_rx) = mpsc::channel::<HostCommand>();
-            let popup_cmd_tx = cmd_tx.clone();
             let address = initial_address.to_string();
 
             let worker = thread::Builder::new()
                 .name("quench-wry-browser".to_string())
                 .spawn(move || {
                     run_host(
+                        initial_tab_id,
                         &address,
                         &profile,
                         on_event,
                         &ready_tx,
                         &cmd_rx,
-                        popup_cmd_tx,
                     );
                 })
                 .map_err(|error| format!("could not start the WRY browser host thread: {error}"))?;
@@ -217,9 +256,34 @@ mod imp {
             self.hwnd.load(Ordering::Acquire)
         }
 
-        /// Loads `address`; the caller validates it first (see [`quench_core::normalize_browser_address`]).
-        pub fn navigate(&self, address: impl Into<String>) {
-            let _ = self.commands.send(HostCommand::Navigate(address.into()));
+        /// Opens (or activates) a live WebView tab with `tab_id`.
+        pub fn open_tab(&self, tab_id: u64, initial_address: Option<String>, activate: bool) {
+            let _ = self.commands.send(HostCommand::OpenTab {
+                tab_id,
+                initial_address,
+                activate,
+            });
+        }
+
+        /// Switches the visible WebView to `tab_id` (creating it lazily if needed).
+        pub fn select_tab(&self, tab_id: u64) {
+            let _ = self.commands.send(HostCommand::SelectTab { tab_id });
+        }
+
+        /// Destroys `tab_id`'s WebView and optionally switches to `fallback_active`.
+        pub fn close_tab(&self, tab_id: u64, fallback_active: Option<u64>) {
+            let _ = self.commands.send(HostCommand::CloseTab {
+                tab_id,
+                fallback_active,
+            });
+        }
+
+        /// Loads `address` into `tab_id` (or the active tab when `None`).
+        pub fn navigate(&self, tab_id: Option<u64>, address: impl Into<String>) {
+            let _ = self.commands.send(HostCommand::Navigate {
+                tab_id,
+                address: address.into(),
+            });
         }
 
         pub(crate) fn navigate_for_agent(&self, address: String, reply: BrowserReply) {
@@ -240,28 +304,28 @@ mod imp {
             }
         }
 
-        pub(crate) fn go(&self, delta: i32) {
-            let _ = self.commands.send(HostCommand::Go(delta));
+        pub(crate) fn go(&self, tab_id: Option<u64>, delta: i32) {
+            let _ = self.commands.send(HostCommand::Go { tab_id, delta });
         }
 
-        /// Reloads the current page.
-        pub fn reload(&self) {
-            let _ = self.commands.send(HostCommand::Reload);
+        /// Reloads `tab_id` (or the active tab when `None`).
+        pub fn reload(&self, tab_id: Option<u64>) {
+            let _ = self.commands.send(HostCommand::Reload { tab_id });
         }
 
-        /// Moves and resizes the WRY web view inside its current parent.
+        /// Moves and resizes the active WRY web view inside its current parent.
         pub fn set_bounds(&self, rect: HostRect) {
             let _ = self.commands.send(HostCommand::SetBounds(rect));
         }
 
-        /// Re-parents the WRY web view under `parent`, a top-level HWND.
+        /// Re-parents the WRY web views under `parent`, a top-level HWND.
         ///
         /// Repeating the same parent is a no-op, so this is safe to call from every layout pass.
         pub fn reparent(&self, parent: isize) {
             let _ = self.commands.send(HostCommand::Reparent(parent));
         }
 
-        /// Shows or hides the web view without tearing it down.
+        /// Shows or hides the active web view without tearing down any tab.
         pub fn set_visible(&self, visible: bool) {
             let _ = self.commands.send(HostCommand::SetVisible(visible));
         }
@@ -273,17 +337,17 @@ mod imp {
                 .send(HostCommand::SetMousePassthrough(enabled));
         }
 
-        /// Opens the WebView2 DevTools inspector window.
-        pub fn open_devtools(&self) {
-            let _ = self.commands.send(HostCommand::OpenDevTools);
+        /// Opens the WebView2 DevTools inspector window for `tab_id` (or active tab).
+        pub fn open_devtools(&self, tab_id: Option<u64>) {
+            let _ = self.commands.send(HostCommand::OpenDevTools { tab_id });
         }
 
-        /// Adjusts the page zoom level (`0.5..=2.0`).
-        pub fn set_zoom(&self, factor: f64) {
-            let _ = self.commands.send(HostCommand::SetZoom(factor));
+        /// Adjusts the page zoom level (`0.5..=2.0`) for `tab_id` (or active tab).
+        pub fn set_zoom(&self, tab_id: Option<u64>, factor: f64) {
+            let _ = self.commands.send(HostCommand::SetZoom { tab_id, factor });
         }
 
-        /// Updates the WebView colour scheme and background fill to prevent flash on resize/load.
+        /// Updates the WebView colour scheme and background fill across all tabs.
         pub fn set_theme(&self, dark: bool, bg: (u8, u8, u8, u8)) {
             let _ = self.commands.send(HostCommand::SetTheme { dark, bg });
         }
@@ -299,23 +363,21 @@ mod imp {
         }
     }
 
-    /// The `wry` objects the host thread owns once WebView2 reports ready.
-    struct HostState {
-        // Drop `webview` before `_web_context` so the profile handle outlives the controller.
+    /// One live browser tab owned by the STA host thread.
+    struct TabSlot {
+        id: u64,
         webview: WebView,
-        _web_context: WebContext,
+        core_webview: ICoreWebView2,
+        pending: PendingNavigation,
+        history: SharedHistory,
         parent: Option<HWND>,
         visible: bool,
         mouse_passthrough: bool,
         bounds: HostRect,
+        zoom: f64,
     }
 
-    impl HostState {
-        fn core_webview(&self) -> ICoreWebView2 {
-            self.webview.webview()
-        }
-
-        /// Applies the current physical pixel bounds via WRY's async-safe `SetWindowPos`.
+    impl TabSlot {
         fn apply_bounds(&self) {
             let rect = Rect {
                 position: Position::Physical(PhysicalPosition::new(self.bounds.x, self.bounds.y)),
@@ -327,22 +389,20 @@ mod imp {
             let _ = self.webview.set_bounds(rect);
         }
 
-        /// Moves the WRY child window under `parent`, then applies bounds and input state.
-        fn adopt(&mut self, parent: HWND) {
-            if self.parent != Some(parent) {
-                let _ = self.webview.reparent(parent.0 as isize);
-                self.parent = Some(parent);
-            }
-            self.apply_bounds();
-            self.apply_mouse_passthrough();
-            if self.visible {
-                unsafe {
-                    let _ = ShowWindow(self.webview.hwnd(), SW_SHOWNA);
-                }
+        fn apply_mouse_passthrough(&self) {
+            unsafe {
+                let _ = EnableWindow(self.webview.hwnd(), !self.mouse_passthrough);
             }
         }
 
-        /// Shows or hides the web view without stealing keyboard focus from GPUI inputs.
+        fn set_mouse_passthrough(&mut self, enabled: bool) {
+            if self.mouse_passthrough == enabled {
+                return;
+            }
+            self.mouse_passthrough = enabled;
+            self.apply_mouse_passthrough();
+        }
+
         fn set_visible(&mut self, visible: bool) {
             self.visible = visible;
             unsafe {
@@ -354,19 +414,344 @@ mod imp {
             }
         }
 
-        /// Toggles Win32 `EnableWindow` so pointer drags cross the WebView cleanly without stalling.
-        fn set_mouse_passthrough(&mut self, enabled: bool) {
-            if self.mouse_passthrough == enabled {
-                return;
+        fn sync_layout(
+            &mut self,
+            parent: Option<HWND>,
+            bounds: HostRect,
+            mouse_passthrough: bool,
+            visible: bool,
+        ) {
+            if let Some(parent) = parent
+                && self.parent != Some(parent)
+            {
+                let _ = self.webview.reparent(parent.0 as isize);
+                self.parent = Some(parent);
             }
-            self.mouse_passthrough = enabled;
+            if self.bounds != bounds {
+                self.bounds = bounds;
+            }
+            self.apply_bounds();
+            self.mouse_passthrough = mouse_passthrough;
             self.apply_mouse_passthrough();
+            self.set_visible(visible);
         }
 
-        fn apply_mouse_passthrough(&self) {
-            unsafe {
-                let _ = EnableWindow(self.webview.hwnd(), !self.mouse_passthrough);
+        fn apply_theme(&self, dark: bool, bg: (u8, u8, u8, u8)) {
+            let _ = self
+                .webview
+                .set_theme(if dark { Theme::Dark } else { Theme::Light });
+            let _ = self.webview.set_background_color(bg);
+        }
+    }
+
+    /// Owns every live tab's `WebView` alongside their shared `WebContext`.
+    ///
+    /// Field drop order is load-bearing: `tabs` MUST drop before `web_context` so the profile
+    /// handle outlives every WebView2 controller.
+    struct MultiTabHost {
+        tabs: Vec<TabSlot>,
+        active_tab: u64,
+        web_context: WebContext,
+        placeholder_hwnd: HWND,
+        emit: EventSink,
+        parent: Option<HWND>,
+        visible: bool,
+        mouse_passthrough: bool,
+        bounds: HostRect,
+        dark: bool,
+        bg: (u8, u8, u8, u8),
+    }
+
+    impl MultiTabHost {
+        fn new(
+            placeholder_hwnd: HWND,
+            profile: &Path,
+            emit: EventSink,
+            initial_tab_id: u64,
+            initial_address: &str,
+        ) -> Result<Self, String> {
+            let web_context = WebContext::new(Some(profile.to_path_buf()));
+            let mut host = Self {
+                tabs: Vec::new(),
+                active_tab: initial_tab_id,
+                web_context,
+                placeholder_hwnd,
+                emit,
+                parent: None,
+                visible: false,
+                mouse_passthrough: false,
+                bounds: HostRect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+                dark: true,
+                bg: (24, 24, 27, 255),
+            };
+            host.create_tab_slot(initial_tab_id, Some(initial_address), true)?;
+            Ok(host)
+        }
+
+        fn first_hwnd(&self) -> isize {
+            self.tabs
+                .first()
+                .map(|slot| slot.webview.hwnd().0 as isize)
+                .unwrap_or(0)
+        }
+
+        fn tab_mut(&mut self, tab_id: Option<u64>) -> Option<&mut TabSlot> {
+            let target = tab_id.unwrap_or(self.active_tab);
+            self.tabs.iter_mut().find(|t| t.id == target)
+        }
+
+        fn create_tab_slot(
+            &mut self,
+            tab_id: u64,
+            initial_address: Option<&str>,
+            activate: bool,
+        ) -> Result<(), String> {
+            let emit_title = self.emit.clone();
+            let emit_load = self.emit.clone();
+            let emit_popup = self.emit.clone();
+            let raw_parent = RawHwnd(self.placeholder_hwnd);
+            let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
+                .with_visible(false)
+                .with_devtools(true)
+                .with_background_color(self.bg)
+                .with_bounds(Rect {
+                    position: Position::Physical(PhysicalPosition::new(0, 0)),
+                    size: Size::Physical(PhysicalSize::new(1, 1)),
+                })
+                .with_document_title_changed_handler(move |title| {
+                    emit_title(BrowserHostEvent::Title { tab_id, title });
+                })
+                .with_on_page_load_handler(move |event, _url| {
+                    emit_load(BrowserHostEvent::Loading {
+                        tab_id,
+                        loading: matches!(event, PageLoadEvent::Started),
+                    });
+                })
+                .with_new_window_req_handler(move |url, _features| {
+                    if is_browser_address(&url) {
+                        emit_popup(BrowserHostEvent::NewTabRequested { url });
+                    }
+                    NewWindowResponse::Deny
+                });
+
+            let webview = builder.build_as_child(&raw_parent).map_err(|error| {
+                format!(
+                    "WRY could not start WebView2 (is the WebView2 runtime installed?): {error}"
+                )
+            })?;
+            let core_webview = webview.webview();
+            let pending = Rc::new(RefCell::new(None));
+            let history = Rc::new(RefCell::new(LinkHistory::default()));
+            bind_navigation_events(tab_id, &core_webview, &self.emit, &pending, &history)?;
+
+            let mut slot = TabSlot {
+                id: tab_id,
+                webview,
+                core_webview,
+                pending,
+                history,
+                parent: None,
+                visible: false,
+                mouse_passthrough: false,
+                bounds: HostRect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+                zoom: 1.0,
+            };
+            slot.apply_theme(self.dark, self.bg);
+
+            if activate {
+                for existing in &mut self.tabs {
+                    if existing.visible {
+                        existing.set_visible(false);
+                    }
+                }
+                self.active_tab = tab_id;
+                slot.sync_layout(
+                    self.parent,
+                    self.bounds,
+                    self.mouse_passthrough,
+                    self.visible,
+                );
+            } else {
+                slot.set_visible(false);
             }
+
+            let target_url = initial_address
+                .map(str::trim)
+                .filter(|u| !u.is_empty() && *u != "about:blank");
+            if let Some(url) = target_url {
+                if let Err(error) = unsafe { slot.core_webview.Navigate(&HSTRING::from(url)) } {
+                    fail_navigation(
+                        tab_id,
+                        &self.emit,
+                        format!("Could not open the embedded browser address: {error}"),
+                    );
+                }
+            } else {
+                report_state(
+                    tab_id,
+                    &slot.core_webview,
+                    &self.emit,
+                    &slot.history.borrow(),
+                );
+            }
+
+            self.tabs.push(slot);
+            Ok(())
+        }
+
+        fn open_or_select_tab(
+            &mut self,
+            tab_id: u64,
+            initial_address: Option<&str>,
+            activate: bool,
+        ) {
+            if self.tabs.iter().any(|t| t.id == tab_id) {
+                if activate {
+                    self.select_tab(tab_id);
+                }
+                if let Some(url) = initial_address
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty() && *u != "about:blank")
+                {
+                    self.navigate(Some(tab_id), url.to_string());
+                }
+                return;
+            }
+            if let Err(message) = self.create_tab_slot(tab_id, initial_address, activate) {
+                fail_navigation(tab_id, &self.emit, message);
+            }
+        }
+
+        fn select_tab(&mut self, tab_id: u64) {
+            if !self.tabs.iter().any(|t| t.id == tab_id) {
+                if let Err(message) = self.create_tab_slot(tab_id, None, true) {
+                    fail_navigation(tab_id, &self.emit, message);
+                }
+                return;
+            }
+            self.active_tab = tab_id;
+            let parent = self.parent;
+            let bounds = self.bounds;
+            let passthrough = self.mouse_passthrough;
+            let visible = self.visible;
+            let dark = self.dark;
+            let bg = self.bg;
+            for slot in &mut self.tabs {
+                if slot.id == tab_id {
+                    slot.apply_theme(dark, bg);
+                    slot.sync_layout(parent, bounds, passthrough, visible);
+                    let _ = slot.webview.zoom(slot.zoom);
+                } else if slot.visible {
+                    slot.set_visible(false);
+                }
+            }
+        }
+
+        fn close_tab(&mut self, tab_id: u64, fallback_active: Option<u64>) {
+            if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
+                let mut slot = self.tabs.remove(pos);
+                end_agent_navigation(&slot.pending, "Browser tab was closed.");
+                slot.set_visible(false);
+                drop(slot);
+            }
+            if let Some(next_id) = fallback_active {
+                self.select_tab(next_id);
+            } else if self.active_tab == tab_id
+                && let Some(first_id) = self.tabs.first().map(|t| t.id)
+            {
+                self.select_tab(first_id);
+            }
+        }
+
+        fn navigate(&mut self, tab_id: Option<u64>, address: String) {
+            let target = tab_id.unwrap_or(self.active_tab);
+            if !self.tabs.iter().any(|t| t.id == target) {
+                if let Err(message) = self.create_tab_slot(target, Some(&address), true) {
+                    fail_navigation(target, &self.emit, message);
+                }
+                return;
+            }
+            let emit = self.emit.clone();
+            if let Some(slot) = self.tabs.iter_mut().find(|t| t.id == target) {
+                slot.history.borrow_mut().invalidate();
+                end_agent_navigation(
+                    &slot.pending,
+                    "Navigation was superseded from the address bar.",
+                );
+                if let Err(error) = unsafe { slot.core_webview.Navigate(&HSTRING::from(address)) } {
+                    fail_navigation(
+                        target,
+                        &emit,
+                        format!("Could not open the embedded browser address: {error}"),
+                    );
+                }
+            }
+        }
+
+        fn reparent(&mut self, parent: HWND) {
+            self.parent = Some(parent);
+            let bounds = self.bounds;
+            let passthrough = self.mouse_passthrough;
+            let visible = self.visible;
+            if let Some(slot) = self.tab_mut(None) {
+                slot.sync_layout(Some(parent), bounds, passthrough, visible);
+            }
+        }
+
+        fn set_bounds(&mut self, bounds: HostRect) {
+            if self.bounds == bounds {
+                return;
+            }
+            self.bounds = bounds;
+            if let Some(slot) = self.tab_mut(None) {
+                slot.bounds = bounds;
+                slot.apply_bounds();
+            }
+        }
+
+        fn set_visible(&mut self, visible: bool) {
+            self.visible = visible;
+            let active = self.active_tab;
+            for slot in &mut self.tabs {
+                let want = visible && slot.id == active;
+                if slot.visible != want {
+                    slot.set_visible(want);
+                }
+            }
+        }
+
+        fn set_mouse_passthrough(&mut self, enabled: bool) {
+            self.mouse_passthrough = enabled;
+            if let Some(slot) = self.tab_mut(None) {
+                slot.set_mouse_passthrough(enabled);
+            }
+        }
+
+        fn set_theme(&mut self, dark: bool, bg: (u8, u8, u8, u8)) {
+            self.dark = dark;
+            self.bg = bg;
+            for slot in &self.tabs {
+                slot.apply_theme(dark, bg);
+            }
+        }
+
+        fn shutdown(mut self) {
+            for slot in &mut self.tabs {
+                end_agent_navigation(&slot.pending, "Embedded browser closed during navigation.");
+                slot.set_visible(false);
+            }
+            self.tabs.clear();
+            drop(self.web_context);
         }
     }
 
@@ -393,6 +778,7 @@ mod imp {
                 !rest.is_empty()
                     && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
             })
+            || quench_core::browser::is_safe_local_file_url(address)
     }
 
     // Chromium can hide the previous entry after an unactivated synthetic
@@ -520,6 +906,7 @@ mod imp {
     }
 
     fn finish_history(
+        tab_id: u64,
         webview: &ICoreWebView2,
         history: &SharedHistory,
         emit: &EventSink,
@@ -546,10 +933,15 @@ mod imp {
             }
         }
         drop(state);
-        verify_completed_link(webview, history, emit);
+        verify_completed_link(tab_id, webview, history, emit);
     }
 
-    fn verify_completed_link(webview: &ICoreWebView2, history: &SharedHistory, emit: &EventSink) {
+    fn verify_completed_link(
+        tab_id: u64,
+        webview: &ICoreWebView2,
+        history: &SharedHistory,
+        emit: &EventSink,
+    ) {
         let mut state = history.borrow_mut();
         if !state
             .intent
@@ -577,11 +969,12 @@ mod imp {
                 from_id,
                 to_id,
             });
-            report_state(&sender, &emit, &state);
+            report_state(tab_id, &sender, &emit, &state);
         });
     }
 
     fn finish_link_click(
+        tab_id: u64,
         webview: &ICoreWebView2,
         history: &SharedHistory,
         emit: &EventSink,
@@ -599,10 +992,11 @@ mod imp {
             }
         }
         drop(state);
-        verify_completed_link(webview, history, emit);
+        verify_completed_link(tab_id, webview, history, emit);
     }
 
     fn go_in_history(
+        tab_id: u64,
         webview: &ICoreWebView2,
         history: &SharedHistory,
         emit: &EventSink,
@@ -648,7 +1042,7 @@ mod imp {
             }
             if history_pair_at(&value, &from, &to, delta) != Some(ids) {
                 state.invalidate();
-                report_state(&sender, &emit, &state);
+                report_state(tab_id, &sender, &emit, &state);
                 return;
             }
             state.travel = Some(LinkTravel {
@@ -665,6 +1059,7 @@ mod imp {
                 CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, _| {
                     if status.is_err() {
                         invalidate_failed_travel(
+                            tab_id,
                             &callback_sender,
                             &callback_history,
                             &callback_emit,
@@ -681,12 +1076,13 @@ mod imp {
                 )
             };
             if result.is_err() {
-                invalidate_failed_travel(&sender, &history, &emit, serial);
+                invalidate_failed_travel(tab_id, &sender, &history, &emit, serial);
             }
         });
     }
 
     fn invalidate_failed_travel(
+        tab_id: u64,
         webview: &ICoreWebView2,
         history: &SharedHistory,
         emit: &EventSink,
@@ -695,11 +1091,11 @@ mod imp {
         let mut state = history.borrow_mut();
         if state.serial == serial {
             state.invalidate();
-            report_state(webview, emit, &state);
+            report_state(tab_id, webview, emit, &state);
         }
     }
 
-    fn report_state(webview: &ICoreWebView2, emit: &EventSink, history: &LinkHistory) {
+    fn report_state(tab_id: u64, webview: &ICoreWebView2, emit: &EventSink, history: &LinkHistory) {
         let (mut back, mut forward) = (BOOL(0), BOOL(0));
         unsafe {
             let _ = webview.CanGoBack(&mut back);
@@ -708,6 +1104,7 @@ mod imp {
         let address = source(webview);
         let edge = history.edge.as_ref();
         emit(BrowserHostEvent::State {
+            tab_id,
             can_go_back: back.as_bool()
                 || edge.is_some_and(|edge| address.as_ref() == Some(&edge.pair.to)),
             can_go_forward: forward.as_bool()
@@ -716,8 +1113,8 @@ mod imp {
         });
     }
 
-    fn fail_navigation(emit: &EventSink, message: String) {
-        emit(BrowserHostEvent::NavigationFailed { message });
+    fn fail_navigation(tab_id: u64, emit: &EventSink, message: String) {
+        emit(BrowserHostEvent::NavigationFailed { tab_id, message });
     }
 
     fn end_agent_navigation(pending: &PendingNavigation, message: &str) {
@@ -728,6 +1125,7 @@ mod imp {
 
     /// Install events on this STA; handlers never move a COM interface off the host thread.
     fn bind_navigation_events(
+        tab_id: u64,
         webview: &ICoreWebView2,
         emit: &EventSink,
         pending: &PendingNavigation,
@@ -767,11 +1165,13 @@ mod imp {
                 unsafe {
                     args.SetCancel(true)?;
                 }
-                let message = "The embedded browser only opens HTTP and HTTPS pages.".to_owned();
+                let message =
+                    "The embedded browser only opens HTTP, HTTPS, and local file:/// pages."
+                        .to_owned();
                 if let Some(request) = pending.take() {
                     let _ = request.reply.send(Err(message.clone()));
                 }
-                fail_navigation(&start_emit, message);
+                fail_navigation(tab_id, &start_emit, message);
             }
             Ok(())
         }));
@@ -793,6 +1193,7 @@ mod imp {
             let current = source(&sender);
             let succeeded = success.as_bool();
             finish_history(
+                tab_id,
                 &sender,
                 &completion_history,
                 &completion_emit,
@@ -822,11 +1223,21 @@ mod imp {
             if latest.get() == Some(id) {
                 if let Some(message) = message {
                     if error_status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
-                        report_state(&sender, &completion_emit, &completion_history.borrow());
-                        fail_navigation(&completion_emit, message);
+                        report_state(
+                            tab_id,
+                            &sender,
+                            &completion_emit,
+                            &completion_history.borrow(),
+                        );
+                        fail_navigation(tab_id, &completion_emit, message);
                     }
                 } else {
-                    report_state(&sender, &completion_emit, &completion_history.borrow());
+                    report_state(
+                        tab_id,
+                        &sender,
+                        &completion_emit,
+                        &completion_history.borrow(),
+                    );
                 }
             }
             Ok(())
@@ -844,7 +1255,7 @@ mod imp {
                 }) {
                     history.invalidate();
                 }
-                report_state(&sender, &source_emit, &history);
+                report_state(tab_id, &sender, &source_emit, &history);
                 drop(history);
                 // Fragment changes need not have main-frame NavigationCompleted.
                 let mut new_document = BOOL(1);
@@ -872,7 +1283,7 @@ mod imp {
         let change_history = history.clone();
         let history_changed = HistoryChangedEventHandler::create(Box::new(move |sender, _| {
             if let Some(sender) = sender {
-                report_state(&sender, &history_emit, &change_history.borrow());
+                report_state(tab_id, &sender, &history_emit, &change_history.borrow());
             }
             Ok(())
         }));
@@ -959,15 +1370,15 @@ mod imp {
         }
     }
 
-    /// Host-thread entry point: initialise COM, build the `wry` WebView2 stack, then pump
-    /// messages and service commands until [`HostCommand::Close`].
+    /// Host-thread entry point: initialise COM, build the multi-tab `wry` WebView2 stack, then
+    /// pump messages and service commands until [`HostCommand::Close`].
     fn run_host(
+        initial_tab_id: u64,
         initial_address: &str,
         profile: &Path,
         emit: EventSink,
         ready_tx: &Sender<Result<isize, String>>,
         cmd_rx: &Receiver<HostCommand>,
-        popup_cmd_tx: Sender<HostCommand>,
     ) {
         // Safety: `CoInitializeEx` is per-thread; the matching `CoUninitialize` runs on exit.
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -986,35 +1397,23 @@ mod imp {
                 return;
             }
         };
-        let Some(mut host) =
-            create_wry_webview(placeholder_hwnd, profile, &emit, popup_cmd_tx, ready_tx)
-        else {
-            destroy(placeholder_hwnd);
-            com_guard();
-            return;
+        let mut host = match MultiTabHost::new(
+            placeholder_hwnd,
+            profile,
+            emit.clone(),
+            initial_tab_id,
+            initial_address,
+        ) {
+            Ok(host) => host,
+            Err(error) => {
+                let _ = ready_tx.send(Err(error));
+                destroy(placeholder_hwnd);
+                com_guard();
+                return;
+            }
         };
 
-        let core_webview = host.core_webview();
-        let pending = Rc::new(RefCell::new(None));
-        let history = Rc::new(RefCell::new(LinkHistory::default()));
-        if let Err(error) = bind_navigation_events(&core_webview, &emit, &pending, &history) {
-            let _ = ready_tx.send(Err(error));
-            drop(host);
-            destroy(placeholder_hwnd);
-            com_guard();
-            return;
-        }
-        let _ = ready_tx.send(Ok(host.webview.hwnd().0 as isize));
-        if !initial_address.is_empty() && initial_address != "about:blank" {
-            if let Err(error) = unsafe { core_webview.Navigate(&HSTRING::from(initial_address)) } {
-                fail_navigation(
-                    &emit,
-                    format!("Could not open the embedded browser address: {error}"),
-                );
-            }
-        } else {
-            report_state(&core_webview, &emit, &history.borrow());
-        }
+        let _ = ready_tx.send(Ok(host.first_hwnd()));
 
         // Command loop. The Win32 queue is pumped between commands so WebView2 keeps painting
         // and keeps dispatching its own callbacks on this thread. Consecutive `SetBounds`
@@ -1028,80 +1427,115 @@ mod imp {
                 cmd_rx.recv_timeout(PUMP_INTERVAL)
             };
             match next {
-                Ok(HostCommand::Navigate(address)) => {
-                    history.borrow_mut().invalidate();
-                    end_agent_navigation(
-                        &pending,
-                        "Navigation was superseded from the address bar.",
-                    );
-                    if let Err(error) = unsafe { core_webview.Navigate(&HSTRING::from(address)) } {
-                        fail_navigation(
-                            &emit,
-                            format!("Could not open the embedded browser address: {error}"),
-                        );
-                    }
+                Ok(HostCommand::OpenTab {
+                    tab_id,
+                    initial_address,
+                    activate,
+                }) => {
+                    host.open_or_select_tab(tab_id, initial_address.as_deref(), activate);
+                }
+                Ok(HostCommand::SelectTab { tab_id }) => {
+                    host.select_tab(tab_id);
+                }
+                Ok(HostCommand::CloseTab {
+                    tab_id,
+                    fallback_active,
+                }) => {
+                    host.close_tab(tab_id, fallback_active);
+                }
+                Ok(HostCommand::Navigate { tab_id, address }) => {
+                    host.navigate(tab_id, address);
                 }
                 Ok(HostCommand::NavigateForAgent(address, reply)) => {
                     if reply.is_closed() {
                         continue;
                     }
-                    history.borrow_mut().invalidate();
-                    end_agent_navigation(&pending, "Navigation was superseded by a newer request.");
-                    // Register the reply before Navigate in case events are delivered synchronously.
-                    *pending.borrow_mut() = Some(AgentNavigation {
-                        id: None,
-                        requested_address: address.clone(),
-                        reply,
-                    });
-                    if let Err(error) = unsafe { core_webview.Navigate(&HSTRING::from(address)) } {
-                        let message =
-                            format!("Could not open the embedded browser address: {error}");
-                        end_agent_navigation(&pending, &message);
-                        fail_navigation(&emit, message);
+                    let active_id = host.active_tab;
+                    if let Some(slot) = host.tab_mut(None) {
+                        slot.history.borrow_mut().invalidate();
+                        end_agent_navigation(
+                            &slot.pending,
+                            "Navigation was superseded by a newer request.",
+                        );
+                        *slot.pending.borrow_mut() = Some(AgentNavigation {
+                            id: None,
+                            requested_address: address.clone(),
+                            reply,
+                        });
+                        if let Err(error) =
+                            unsafe { slot.core_webview.Navigate(&HSTRING::from(address)) }
+                        {
+                            let message =
+                                format!("Could not open the embedded browser address: {error}");
+                            end_agent_navigation(&slot.pending, &message);
+                            fail_navigation(active_id, &emit, message);
+                        }
+                    } else {
+                        let _ = reply.send(Err("No active browser tab is open.".into()));
                     }
                 }
                 Ok(HostCommand::DevTools(method, mut params, reply)) => {
-                    let mut done = None::<Box<dyn FnOnce(bool)>>;
-                    if method == "Runtime.evaluate"
-                        && let Some(hint) = params
-                            .as_object_mut()
-                            .and_then(|map| map.remove("linkHistory"))
-                        && !reply.is_closed()
-                        && let Some((from, to)) = hint["from"].as_str().zip(hint["to"].as_str())
-                        && from != to
-                        && is_browser_address(to)
-                        && source(&core_webview).as_deref() == Some(from)
-                    {
-                        let mut state = history.borrow_mut();
-                        state.serial = state.serial.wrapping_add(1);
-                        let click_id = state.serial;
-                        state.intent = Some(LinkIntent {
-                            pair: LinkPair {
-                                from: from.to_owned(),
-                                to: to.to_owned(),
-                            },
-                            deadline: Instant::now() + Duration::from_secs(3),
-                            navigation: None,
-                            click_id,
-                            confirmed: false,
-                            completed: false,
-                        });
-                        let (webview, history, emit) =
-                            (core_webview.clone(), history.clone(), emit.clone());
-                        done = Some(Box::new(move |confirmed| {
-                            finish_link_click(&webview, &history, &emit, click_id, confirmed);
-                        }));
+                    let active_id = host.active_tab;
+                    if let Some(slot) = host.tab_mut(None) {
+                        let core_webview = slot.core_webview.clone();
+                        let history = slot.history.clone();
+                        let mut done = None::<Box<dyn FnOnce(bool)>>;
+                        if method == "Runtime.evaluate"
+                            && let Some(hint) = params
+                                .as_object_mut()
+                                .and_then(|map| map.remove("linkHistory"))
+                            && !reply.is_closed()
+                            && let Some((from, to)) = hint["from"].as_str().zip(hint["to"].as_str())
+                            && from != to
+                            && is_browser_address(to)
+                            && source(&core_webview).as_deref() == Some(from)
+                        {
+                            let mut state = history.borrow_mut();
+                            state.serial = state.serial.wrapping_add(1);
+                            let click_id = state.serial;
+                            state.intent = Some(LinkIntent {
+                                pair: LinkPair {
+                                    from: from.to_owned(),
+                                    to: to.to_owned(),
+                                },
+                                deadline: Instant::now() + Duration::from_secs(3),
+                                navigation: None,
+                                click_id,
+                                confirmed: false,
+                                completed: false,
+                            });
+                            let (webview, history, emit) =
+                                (core_webview.clone(), history.clone(), emit.clone());
+                            done = Some(Box::new(move |confirmed| {
+                                finish_link_click(
+                                    active_id, &webview, &history, &emit, click_id, confirmed,
+                                );
+                            }));
+                        }
+                        call_page_method(&core_webview, method, params, reply, done);
+                    } else {
+                        let _ = reply.send(Err("No active browser tab is open.".into()));
                     }
-                    call_page_method(&core_webview, method, params, reply, done);
                 }
-                Ok(HostCommand::Go(delta)) => {
-                    end_agent_navigation(&pending, "Navigation was superseded by browser history.");
-                    go_in_history(&core_webview, &history, &emit, delta);
+                Ok(HostCommand::Go { tab_id, delta }) => {
+                    let target = tab_id.unwrap_or(host.active_tab);
+                    if let Some(slot) = host.tab_mut(Some(target)) {
+                        end_agent_navigation(
+                            &slot.pending,
+                            "Navigation was superseded by browser history.",
+                        );
+                        go_in_history(target, &slot.core_webview, &slot.history, &emit, delta);
+                    }
                 }
-                Ok(HostCommand::Reload) => {
-                    history.borrow_mut().invalidate();
-                    end_agent_navigation(&pending, "Navigation was superseded by a reload.");
-                    let _ = host.webview.reload();
+                Ok(HostCommand::Reload { tab_id }) => {
+                    if let Some(slot) = host.tab_mut(tab_id) {
+                        slot.history.borrow_mut().invalidate();
+                        end_agent_navigation(
+                            &slot.pending,
+                            "Navigation was superseded by a reload.",
+                        );
+                        let _ = slot.webview.reload();
+                    }
                 }
                 Ok(HostCommand::SetBounds(mut bounds)) => {
                     while let Ok(more) = cmd_rx.try_recv() {
@@ -1113,38 +1547,36 @@ mod imp {
                             }
                         }
                     }
-                    if host.bounds != bounds {
-                        host.bounds = bounds;
-                        host.apply_bounds();
-                    }
+                    host.set_bounds(bounds);
                 }
                 Ok(HostCommand::Reparent(parent)) => {
-                    host.adopt(HWND(parent as *mut _));
+                    host.reparent(HWND(parent as *mut _));
                 }
                 Ok(HostCommand::SetVisible(visible)) => host.set_visible(visible),
                 Ok(HostCommand::SetMousePassthrough(enabled)) => {
                     host.set_mouse_passthrough(enabled);
                 }
-                Ok(HostCommand::OpenDevTools) => {
-                    host.webview.open_devtools();
+                Ok(HostCommand::OpenDevTools { tab_id }) => {
+                    if let Some(slot) = host.tab_mut(tab_id) {
+                        slot.webview.open_devtools();
+                    }
                 }
-                Ok(HostCommand::SetZoom(factor)) => {
-                    let _ = host.webview.zoom(factor.clamp(0.5, 2.0));
+                Ok(HostCommand::SetZoom { tab_id, factor }) => {
+                    let clamped = factor.clamp(0.5, 2.0);
+                    if let Some(slot) = host.tab_mut(tab_id) {
+                        slot.zoom = clamped;
+                        let _ = slot.webview.zoom(clamped);
+                    }
                 }
                 Ok(HostCommand::SetTheme { dark, bg }) => {
-                    let _ = host
-                        .webview
-                        .set_theme(if dark { Theme::Dark } else { Theme::Light });
-                    let _ = host.webview.set_background_color(bg);
+                    host.set_theme(dark, bg);
                 }
                 Ok(HostCommand::Close) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
 
-        end_agent_navigation(&pending, "Embedded browser closed during navigation.");
-        drop(core_webview);
-        drop(host);
+        host.shutdown();
         destroy(placeholder_hwnd);
         com_guard();
     }
@@ -1195,68 +1627,6 @@ mod imp {
         }
     }
 
-    /// Builds the `wry` WebView2 instance with isolated profile, DevTools, dark backdrop,
-    /// title/loading callbacks and in-panel popup interception.
-    fn create_wry_webview(
-        placeholder_hwnd: HWND,
-        profile: &Path,
-        emit: &EventSink,
-        popup_cmd_tx: Sender<HostCommand>,
-        ready_tx: &Sender<Result<isize, String>>,
-    ) -> Option<HostState> {
-        let mut web_context = WebContext::new(Some(profile.to_path_buf()));
-        let emit_title = emit.clone();
-        let emit_load = emit.clone();
-        let raw_parent = RawHwnd(placeholder_hwnd);
-        let builder = WebViewBuilder::new_with_web_context(&mut web_context)
-            .with_visible(false)
-            .with_devtools(true)
-            .with_background_color((24, 24, 27, 255))
-            .with_bounds(Rect {
-                position: Position::Physical(PhysicalPosition::new(0, 0)),
-                size: Size::Physical(PhysicalSize::new(1, 1)),
-            })
-            .with_document_title_changed_handler(move |title| {
-                emit_title(BrowserHostEvent::Title(title));
-            })
-            .with_on_page_load_handler(move |event, _url| {
-                emit_load(BrowserHostEvent::Loading(matches!(
-                    event,
-                    PageLoadEvent::Started
-                )));
-            })
-            .with_new_window_req_handler(move |url, _features| {
-                if is_browser_address(&url) {
-                    let _ = popup_cmd_tx.send(HostCommand::Navigate(url));
-                }
-                NewWindowResponse::Deny
-            });
-
-        match builder.build_as_child(&raw_parent) {
-            Ok(webview) => {
-                let _ = webview.set_theme(Theme::Dark);
-                Some(HostState {
-                    webview,
-                    _web_context: web_context,
-                    parent: None,
-                    visible: false,
-                    mouse_passthrough: false,
-                    bounds: HostRect {
-                        x: 0,
-                        y: 0,
-                        width: 1,
-                        height: 1,
-                    },
-                })
-            }
-            Err(error) => {
-                let _ = ready_tx.send(Err(format!(
-                    "WRY could not start WebView2 (is the WebView2 runtime installed?): {error}"
-                )));
-                None
-            }
-        }
-    }
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1269,8 +1639,12 @@ mod imp {
             assert!(is_browser_address("https://example.test/path"));
             assert!(is_browser_address("http://127.0.0.1:32123/"));
             assert!(is_browser_address("about:blank"));
+            assert!(is_browser_address("file:///C:/vibecode/pelican-bike.html"));
+            assert!(is_browser_address("file:///tmp/demo.html"));
+            assert!(!is_browser_address("file://evil.example/share/a.html"));
+            assert!(!is_browser_address("file:///"));
             assert!(!is_browser_address("custom:show"));
-            assert!(!is_browser_address("file:///readme"));
+            assert!(!is_browser_address("javascript:alert(1)"));
         }
 
         #[test]
@@ -1314,13 +1688,14 @@ mod imp {
                             address: Some(address),
                             can_go_back,
                             can_go_forward,
+                            ..
                         } if address == url
                             && can_go_back == can_back
                             && can_go_forward == can_forward =>
                         {
                             return;
                         }
-                        BrowserHostEvent::NavigationFailed { message } => panic!("{message}"),
+                        BrowserHostEvent::NavigationFailed { message, .. } => panic!("{message}"),
                         _ => {}
                     }
                 }
@@ -1397,6 +1772,7 @@ mod imp {
             let profile = tempfile::tempdir().unwrap();
             let (send_event, mut events) = mpsc::unbounded_channel();
             let host = BrowserHost::spawn_with_profile(
+                1,
                 "about:blank",
                 profile.path().join("wv2"),
                 Arc::new(move |event| {
@@ -1428,9 +1804,9 @@ mod imp {
             .await;
             assert_eq!(clicked["result"]["value"]["status"], "CLICKED");
             wait_for_page(&mut events, &two, true, false).await;
-            host.go(-1);
+            host.go(None, -1);
             wait_for_page(&mut events, &one, false, true).await;
-            host.go(1);
+            host.go(None, 1);
             wait_for_page(&mut events, &two, true, false).await;
             drop(host);
             serving.abort();
@@ -1455,6 +1831,7 @@ pub struct BrowserHost {
 impl BrowserHost {
     /// Always fails: there is no web engine to host.
     pub(crate) fn spawn(
+        _initial_tab_id: u64,
         _initial_address: &str,
         _on_event: impl Fn(BrowserHostEvent) + Send + Sync + 'static,
     ) -> Result<Self, String> {
@@ -1467,12 +1844,21 @@ impl BrowserHost {
     }
 
     /// Ignored on this platform.
-    pub fn navigate(&self, _address: impl Into<String>) {}
+    pub fn open_tab(&self, _tab_id: u64, _initial_address: Option<String>, _activate: bool) {}
 
     /// Ignored on this platform.
-    pub fn reload(&self) {}
+    pub fn select_tab(&self, _tab_id: u64) {}
 
-    pub(crate) fn go(&self, _delta: i32) {}
+    /// Ignored on this platform.
+    pub fn close_tab(&self, _tab_id: u64, _fallback_active: Option<u64>) {}
+
+    /// Ignored on this platform.
+    pub fn navigate(&self, _tab_id: Option<u64>, _address: impl Into<String>) {}
+
+    /// Ignored on this platform.
+    pub fn reload(&self, _tab_id: Option<u64>) {}
+
+    pub(crate) fn go(&self, _tab_id: Option<u64>, _delta: i32) {}
 
     pub(crate) fn navigate_for_agent(&self, _address: String, reply: BrowserReply) {
         let _ = reply.send(Err("Embedded browser is only available on Windows.".into()));
@@ -1495,10 +1881,10 @@ impl BrowserHost {
     pub fn set_mouse_passthrough(&self, _enabled: bool) {}
 
     /// Ignored on this platform.
-    pub fn open_devtools(&self) {}
+    pub fn open_devtools(&self, _tab_id: Option<u64>) {}
 
     /// Ignored on this platform.
-    pub fn set_zoom(&self, _factor: f64) {}
+    pub fn set_zoom(&self, _tab_id: Option<u64>, _factor: f64) {}
 
     /// Ignored on this platform.
     pub fn set_theme(&self, _dark: bool, _bg: (u8, u8, u8, u8)) {}

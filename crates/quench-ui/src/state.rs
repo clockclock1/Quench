@@ -3997,6 +3997,138 @@ pub struct FileLinkContextMenu {
     pub position: (f32, f32),
 }
 
+/// Maximum number of concurrent tabs kept open in the embedded browser.
+pub const MAX_BROWSER_TABS: usize = 16;
+
+/// One live page tab inside the right-side embedded WRY browser.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowserTabState {
+    /// Monotonic tab identifier shared with [`crate::browser_host::BrowserHost`].
+    pub id: u64,
+    /// Last reported live URL for this tab (`None` for a fresh blank tab).
+    pub url: Option<String>,
+    /// Latest document `<title>` reported by the page.
+    pub title: Option<String>,
+    /// Whether this tab's main frame is currently loading.
+    pub loading: bool,
+    /// Whether this tab has a native back entry.
+    pub can_go_back: bool,
+    /// Whether this tab has a native forward entry.
+    pub can_go_forward: bool,
+    /// Per-tab zoom factor (`0.5..=2.0`, default `1.0`).
+    pub zoom: f64,
+}
+
+impl BrowserTabState {
+    /// Creates a fresh blank browser tab.
+    pub fn blank(id: u64) -> Self {
+        Self {
+            id,
+            url: None,
+            title: None,
+            loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            zoom: 1.0,
+        }
+    }
+
+    /// Returns `true` when this tab has never loaded a page yet.
+    pub fn is_blank(&self) -> bool {
+        self.url
+            .as_deref()
+            .is_none_or(|u| u.is_empty() || u == "about:blank")
+            && self.title.as_deref().is_none_or(str::is_empty)
+    }
+
+    /// Short display title for the browser tab strip.
+    pub fn display_label(&self, locale: crate::i18n::Locale) -> String {
+        if let Some(title) = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            return title.to_owned();
+        }
+        if let Some(url) = self
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && *u != "about:blank")
+        {
+            if let Some(path) = url
+                .strip_prefix("file:///")
+                .or_else(|| url.strip_prefix("file://localhost/"))
+            {
+                let without_query = path.split(['?', '#']).next().unwrap_or(path);
+                let leaf = without_query
+                    .rsplit(['/', '\\'])
+                    .find(|seg| !seg.is_empty())
+                    .unwrap_or(without_query);
+                let decoded = decode_percent_utf8(leaf);
+                if !decoded.is_empty() {
+                    return decoded;
+                }
+            }
+            if let Some((_, rest)) = url.split_once("://") {
+                let host = rest.split(['/', '?', '#']).next().unwrap_or(rest).trim();
+                if !host.is_empty() {
+                    return host.to_owned();
+                }
+            }
+            return url.to_owned();
+        }
+        match locale {
+            crate::i18n::Locale::ZhCn => "新标签页".to_owned(),
+            crate::i18n::Locale::ZhTw => "新分頁".to_owned(),
+            _ => "New Tab".to_owned(),
+        }
+    }
+}
+
+/// Decodes `%XX` UTF-8 sequences in a `file:///` filename for human-readable tab labels.
+fn decode_percent_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Outcome of closing one browser tab in [`WorkbenchState::close_browser_tab`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserTabCloseOutcome {
+    /// Closed `closed_id`; `next_active_id` is now active (may be unchanged if an inactive tab closed).
+    Closed {
+        closed_id: u64,
+        next_active_id: u64,
+        switched: bool,
+    },
+    /// Closed the last remaining tab and replaced it with a fresh blank `new_tab_id`.
+    ReplacedWithBlank { closed_id: u64, new_tab_id: u64 },
+}
+
 #[derive(Debug)]
 pub struct WorkbenchState {
     /// Persisted metadata, newest first.
@@ -4051,7 +4183,12 @@ pub struct WorkbenchState {
     pub preview_capacity_reached: bool,
     /// Native handle of the running browser host window, `0` before it starts.
     pub browser_host_hwnd: isize,
-    /// Last address reported by the native browser, independent of the edit draft.
+    /// Open tabs in the embedded browser (always contains at least one tab).
+    pub browser_tabs: Vec<BrowserTabState>,
+    /// Currently selected tab ID in [`Self::browser_tabs`].
+    pub active_browser_tab_id: u64,
+    next_browser_tab_id: u64,
+    /// Last address reported by the active browser tab, independent of the edit draft.
     pub browser_current: Option<String>,
     /// Whether the native browser has a back entry.
     pub browser_can_go_back: bool,
@@ -4373,6 +4510,9 @@ impl WorkbenchState {
             browser_current: None,
             browser_error: None,
             browser_host_hwnd: 0,
+            browser_tabs: vec![BrowserTabState::blank(1)],
+            active_browser_tab_id: 1,
+            next_browser_tab_id: 2,
             browser_can_go_back: false,
             browser_can_go_forward: false,
             browser_loading: false,
@@ -5881,6 +6021,133 @@ impl WorkbenchState {
         self.drawer_open && self.drawer_tab == WorkDrawerTab::Browser
     }
 
+    /// Returns the currently active browser tab, if present.
+    pub fn active_browser_tab(&self) -> Option<&BrowserTabState> {
+        self.browser_tabs
+            .iter()
+            .find(|t| t.id == self.active_browser_tab_id)
+            .or_else(|| self.browser_tabs.first())
+    }
+
+    fn browser_tab_mut(&mut self, tab_id: u64) -> Option<&mut BrowserTabState> {
+        self.browser_tabs.iter_mut().find(|t| t.id == tab_id)
+    }
+
+    /// Synchronizes top-level convenience mirror fields (`browser_current`, `browser_title`, …)
+    /// from [`Self::active_browser_tab_id`].
+    fn sync_active_browser_tab_mirrors(&mut self) {
+        if let Some(tab) = self.active_browser_tab().cloned() {
+            self.active_browser_tab_id = tab.id;
+            self.browser_current = tab.url;
+            self.browser_title = tab.title;
+            self.browser_loading = tab.loading;
+            self.browser_can_go_back = tab.can_go_back;
+            self.browser_can_go_forward = tab.can_go_forward;
+            self.browser_zoom = tab.zoom;
+        }
+    }
+
+    /// Allocates and appends a new browser tab (up to [`MAX_BROWSER_TABS`]).
+    ///
+    /// When the tab cap is reached, falls back to activating the current tab and returns `None`.
+    pub fn open_browser_tab(&mut self, activate: bool) -> Option<u64> {
+        if self.browser_tabs.len() >= MAX_BROWSER_TABS {
+            return None;
+        }
+        let id = self.next_browser_tab_id;
+        self.next_browser_tab_id = self.next_browser_tab_id.saturating_add(1);
+        self.browser_tabs.push(BrowserTabState::blank(id));
+        if activate {
+            self.active_browser_tab_id = id;
+            self.browser_error = None;
+            self.sync_active_browser_tab_mirrors();
+        }
+        Some(id)
+    }
+
+    /// Picks the target tab for opening `url` (e.g. a workspace preview link):
+    /// - Reuses an already-open tab displaying the exact same URL (`(id, false)`);
+    /// - Reuses the active tab if it is completely blank (`(id, false)`);
+    /// - Otherwise allocates a brand-new tab (`(id, true)`), falling back to the active tab at cap.
+    pub fn resolve_tab_for_url(&mut self, url: &str) -> (u64, bool) {
+        if let Some(existing_id) = self
+            .browser_tabs
+            .iter()
+            .find(|t| t.url.as_deref() == Some(url))
+            .map(|t| t.id)
+        {
+            self.select_browser_tab(existing_id);
+            return (existing_id, false);
+        }
+        if let Some(active) = self.active_browser_tab()
+            && active.is_blank()
+        {
+            return (active.id, false);
+        }
+        if let Some(new_id) = self.open_browser_tab(true) {
+            return (new_id, true);
+        }
+        (self.active_browser_tab_id, false)
+    }
+
+    /// Selects an existing browser tab and updates the active mirror fields.
+    pub fn select_browser_tab(&mut self, tab_id: u64) -> bool {
+        if !self.browser_tabs.iter().any(|t| t.id == tab_id) {
+            return false;
+        }
+        self.active_browser_tab_id = tab_id;
+        self.browser_error = None;
+        self.sync_active_browser_tab_mirrors();
+        true
+    }
+
+    /// Updates the zoom factor on the active browser tab.
+    pub fn set_active_browser_zoom(&mut self, factor: f64) {
+        let active_id = self.active_browser_tab_id;
+        if let Some(tab) = self.browser_tab_mut(active_id) {
+            tab.zoom = factor;
+        }
+        self.sync_active_browser_tab_mirrors();
+    }
+
+    /// Closes `tab_id`. If it was the last tab, replaces it with a fresh blank tab.
+    pub fn close_browser_tab(&mut self, tab_id: u64) -> Option<BrowserTabCloseOutcome> {
+        let pos = self.browser_tabs.iter().position(|t| t.id == tab_id)?;
+        let was_active = self.active_browser_tab_id == tab_id;
+        self.browser_tabs.remove(pos);
+        if self.browser_tabs.is_empty() {
+            let new_tab_id = self.next_browser_tab_id;
+            self.next_browser_tab_id = self.next_browser_tab_id.saturating_add(1);
+            self.browser_tabs.push(BrowserTabState::blank(new_tab_id));
+            self.active_browser_tab_id = new_tab_id;
+            self.browser_error = None;
+            self.sync_active_browser_tab_mirrors();
+            return Some(BrowserTabCloseOutcome::ReplacedWithBlank {
+                closed_id: tab_id,
+                new_tab_id,
+            });
+        }
+        if was_active {
+            let next_idx = pos.min(self.browser_tabs.len() - 1);
+            let next_id = self.browser_tabs[next_idx].id;
+            self.active_browser_tab_id = next_id;
+            self.browser_error = None;
+            self.sync_active_browser_tab_mirrors();
+            Some(BrowserTabCloseOutcome::Closed {
+                closed_id: tab_id,
+                next_active_id: next_id,
+                switched: true,
+            })
+        } else {
+            let next_active_id = self.active_browser_tab_id;
+            Some(BrowserTabCloseOutcome::Closed {
+                closed_id: tab_id,
+                next_active_id,
+                switched: false,
+            })
+        }
+    }
+
     /// Opens the right drawer on a specific tab.
     pub fn open_drawer(&mut self, tab: WorkDrawerTab) {
         self.file_revision = self.file_revision.wrapping_add(1);
@@ -6676,30 +6943,60 @@ impl WorkbenchState {
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::BrowserState {
+                tab_id,
                 address,
                 can_go_back,
                 can_go_forward,
             } => {
-                if let Some(address) = address {
-                    self.browser_current = Some(address);
+                if let Some(tab) = self.browser_tab_mut(tab_id) {
+                    if let Some(address) = address {
+                        if address == "about:blank" {
+                            tab.url = None;
+                        } else {
+                            tab.url = Some(address);
+                        }
+                    }
+                    tab.can_go_back = can_go_back;
+                    tab.can_go_forward = can_go_forward;
                 }
-                self.browser_can_go_back = can_go_back;
-                self.browser_can_go_forward = can_go_forward;
-                self.browser_error = None;
+                if tab_id == self.active_browser_tab_id {
+                    self.browser_error = None;
+                    self.sync_active_browser_tab_mirrors();
+                }
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::BrowserLoading { loading } => {
-                self.browser_loading = loading;
+            BridgeEvent::BrowserLoading { tab_id, loading } => {
+                if let Some(tab) = self.browser_tab_mut(tab_id) {
+                    tab.loading = loading;
+                }
+                if tab_id == self.active_browser_tab_id {
+                    self.sync_active_browser_tab_mirrors();
+                }
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::BrowserTitle { title } => {
+            BridgeEvent::BrowserTitle { tab_id, title } => {
                 let trimmed = title.trim();
-                self.browser_title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                let next_title =
+                    (!trimmed.is_empty() && trimmed != "about:blank").then(|| trimmed.to_owned());
+                if let Some(tab) = self.browser_tab_mut(tab_id) {
+                    tab.title = next_title;
+                }
+                if tab_id == self.active_browser_tab_id {
+                    self.sync_active_browser_tab_mirrors();
+                }
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::BrowserFailed { message } => {
-                self.browser_loading = false;
-                self.browser_error = Some(message);
+            BridgeEvent::BrowserNewTabRequested { .. } => WorkbenchEffect::REPAINT,
+            BridgeEvent::BrowserFailed { tab_id, message } => {
+                if let Some(id) = tab_id
+                    && let Some(tab) = self.browser_tab_mut(id)
+                {
+                    tab.loading = false;
+                }
+                if tab_id.is_none() || tab_id == Some(self.active_browser_tab_id) {
+                    self.browser_loading = false;
+                    self.browser_error = Some(message);
+                }
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::SessionsLoaded { sessions } => {
@@ -7772,6 +8069,7 @@ mod tests {
             "typing or submitting does not change the live source"
         );
         work.apply_bridge_event(BridgeEvent::BrowserState {
+            tab_id: 1,
             address: Some("https://example.test/redirected".into()),
             can_go_back: false,
             can_go_forward: true,
@@ -7782,6 +8080,86 @@ mod tests {
         );
         assert!(!work.browser_can_go_back);
         assert!(work.browser_can_go_forward);
+    }
+
+    #[test]
+    fn browser_multi_tab_lifecycle_preserves_per_tab_state_and_labels() {
+        let mut work = WorkbenchState::new("C:/work", "test");
+        assert_eq!(work.browser_tabs.len(), 1);
+        assert_eq!(work.active_browser_tab_id, 1);
+
+        // Load a page in tab 1.
+        work.apply_bridge_event(BridgeEvent::BrowserState {
+            tab_id: 1,
+            address: Some("https://docs.rs/wry".into()),
+            can_go_back: true,
+            can_go_forward: false,
+        });
+        work.apply_bridge_event(BridgeEvent::BrowserTitle {
+            tab_id: 1,
+            title: "wry - Rust".into(),
+        });
+        work.set_active_browser_zoom(1.2);
+        assert_eq!(work.browser_title.as_deref(), Some("wry - Rust"));
+        assert!((work.browser_zoom - 1.2).abs() < 1e-6);
+
+        // Opening a local file preview allocates tab 2 instead of overwriting tab 1.
+        let (tab2, is_new) = work.resolve_tab_for_url("file:///C:/demo/%E9%B9%88%E9%B9%95.html");
+        assert!(is_new);
+        assert_eq!(tab2, 2);
+        assert_eq!(work.active_browser_tab_id, 2);
+        assert!(work.browser_current.is_none());
+        assert!(!work.browser_can_go_back);
+        assert!((work.browser_zoom - 1.0).abs() < 1e-6);
+
+        work.apply_bridge_event(BridgeEvent::BrowserState {
+            tab_id: 2,
+            address: Some("file:///C:/demo/%E9%B9%88%E9%B9%95.html".into()),
+            can_go_back: false,
+            can_go_forward: false,
+        });
+        assert_eq!(
+            work.active_browser_tab()
+                .unwrap()
+                .display_label(crate::i18n::Locale::ZhCn),
+            "鹈鹕.html"
+        );
+
+        // Background updates on tab 1 do not overwrite tab 2's active mirrors.
+        work.apply_bridge_event(BridgeEvent::BrowserLoading {
+            tab_id: 1,
+            loading: true,
+        });
+        assert!(!work.browser_loading);
+
+        // Switching back to tab 1 restores tab 1's URL, title, loading, history, and zoom.
+        assert!(work.select_browser_tab(1));
+        assert_eq!(work.browser_current.as_deref(), Some("https://docs.rs/wry"));
+        assert_eq!(work.browser_title.as_deref(), Some("wry - Rust"));
+        assert!(work.browser_loading);
+        assert!(work.browser_can_go_back);
+        assert!((work.browser_zoom - 1.2).abs() < 1e-6);
+
+        // Closing tab 1 activates tab 2; closing the last remaining tab replaces it with a fresh blank tab.
+        assert_eq!(
+            work.close_browser_tab(1),
+            Some(BrowserTabCloseOutcome::Closed {
+                closed_id: 1,
+                next_active_id: 2,
+                switched: true,
+            })
+        );
+        assert_eq!(work.active_browser_tab_id, 2);
+        assert_eq!(
+            work.close_browser_tab(2),
+            Some(BrowserTabCloseOutcome::ReplacedWithBlank {
+                closed_id: 2,
+                new_tab_id: 3,
+            })
+        );
+        assert_eq!(work.browser_tabs.len(), 1);
+        assert_eq!(work.active_browser_tab_id, 3);
+        assert!(work.browser_current.is_none());
     }
 
     fn diff_preview() -> DiffPreview {

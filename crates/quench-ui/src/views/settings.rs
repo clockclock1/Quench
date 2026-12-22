@@ -1254,7 +1254,6 @@ pub(crate) enum Preference {
     SidebarRunningIndicators,
     SidebarSessionTimestamps,
     SidebarModule(SidebarModule),
-    SidebarImport,
     Microphone,
 }
 
@@ -2411,8 +2410,11 @@ pub fn render(
                                 .child(body)
                                 .with_animation(
                                     ("settings-tab-in", active_tab as usize),
-                                    crate::motion::surface_in(),
-                                    |el, p| el.opacity(p),
+                                    crate::motion::pop_in(),
+                                    |el, p| {
+                                        el.opacity(crate::motion::settle_opacity(p))
+                                            .pt(px(crate::motion::slide_up(p, 5.0)))
+                                    },
                                 ),
                         ),
                 )
@@ -2591,8 +2593,16 @@ pub fn render(
                     .on_click(move |_, window, cx| call(&close_button.close, window, cx)),
             ),
         )
-        .focus_trap("settings-studio-focus", &inputs.settings_scope);
+        .focus_trap("settings-studio-focus", &inputs.settings_scope)
+        .with_animation("settings-modal-in", crate::motion::surface_in(), |el, p| {
+            el.opacity(crate::motion::fade(p))
+                .mt(px(crate::motion::slide_up(
+                    p,
+                    crate::motion::SURFACE_ENTER_OFFSET,
+                )))
+        });
 
+    let scrim_color = tokens.scrim;
     div()
         .id("settings-overlay")
         .absolute()
@@ -2600,10 +2610,10 @@ pub fn render(
         .left_0()
         .right_0()
         .bottom_0()
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
-        .bg(tokens.scrim)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| call(&close_scrim.close, window, cx))
         .child(modal)
@@ -2822,7 +2832,13 @@ pub fn render(
                         .with_animation(
                             "provider-setup-in",
                             crate::motion::surface_in(),
-                            |el, p| el.opacity(p),
+                            |el, p| {
+                                el.opacity(crate::motion::fade(p))
+                                    .mt(px(crate::motion::slide_up(
+                                        p,
+                                        crate::motion::SURFACE_ENTER_OFFSET,
+                                    )))
+                            },
                         ),
                 )
         }))
@@ -2912,7 +2928,14 @@ pub fn render(
                             .with_animation(
                                 "provider-advanced-in",
                                 crate::motion::surface_in(),
-                                |el, p| el.opacity(p),
+                                |el, p| {
+                                    el.opacity(crate::motion::fade(p)).mt(px(
+                                        crate::motion::slide_up(
+                                            p,
+                                            crate::motion::SURFACE_ENTER_OFFSET,
+                                        ),
+                                    ))
+                                },
                             ),
                     )
             }),
@@ -2931,6 +2954,11 @@ pub fn render(
                 tokens,
             )
         }))
+        .with_animation(
+            "settings-scrim-in",
+            crate::motion::pop_in(),
+            move |el, p| el.bg(scrim_color.opacity(crate::motion::fade(p))),
+        )
 }
 
 struct McpEditorState {
@@ -3149,8 +3177,19 @@ fn render_mcp_editor_dialog(
                                 }),
                         ),
                 )
-                .focus_trap("mcp-editor-focus", &inputs.mcp_scope),
+                .focus_trap("mcp-editor-focus", &inputs.mcp_scope)
+                .with_animation("mcp-editor-in", crate::motion::surface_in(), |el, p| {
+                    el.opacity(crate::motion::fade(p))
+                        .mt(px(crate::motion::slide_up(
+                            p,
+                            crate::motion::SURFACE_ENTER_OFFSET,
+                        )))
+                }),
         )
+        .with_animation("mcp-editor-scrim-in", crate::motion::pop_in(), {
+            let scrim = tokens.scrim;
+            move |el, p| el.bg(scrim.opacity(crate::motion::fade(p)))
+        })
 }
 
 fn provider_editor_visible(
@@ -7301,10 +7340,10 @@ fn render_scheduled_tasks(
         };
         let mut line = div().flex().items_center().gap(px(8.0)).child(
             Label::new(SharedString::from(format!(
-                "{} · {} · {:.1}s{}",
+                "{} · {} · {}{}",
                 run.task_name,
                 status,
-                run.duration_ms as f64 / 1000.0,
+                crate::i18n::format_hms(run.duration_ms / 1000),
                 if run.summary.is_empty() {
                     String::new()
                 } else {
@@ -7530,24 +7569,31 @@ pub(crate) fn render_scheduled_page(
                     (!tasks.is_empty() || !runs.is_empty()).then(|| {
                         render_scheduled_tasks(locale, tasks, runs, None, &actions, tokens)
                     }),
-                ),
+                )
+                .with_animation("scheduled-page-in", crate::motion::surface_in(), |el, p| {
+                    el.opacity(crate::motion::fade(p))
+                        .pt(px(12. + crate::motion::slide_up(p, 8.0)))
+                }),
         )
         .children(create_open.then(|| {
             let close = toggle.clone();
             let dismiss = toggle.clone();
+            let scrim = tokens.scrim;
             div()
                 .id("scheduled-create-overlay")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
                 .px(px(16.))
-                .bg(tokens.scrim)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, window, cx| dismiss(window, cx))
                 .child(
                     div()
                         .id("scheduled-create-sheet")
+                        .occlude()
                         .flex()
                         .flex_col()
                         .gap(px(10.))
@@ -7583,7 +7629,23 @@ pub(crate) fn render_scheduled_page(
                                 .text_color(tokens.status_error)
                                 .child(message.to_owned())
                         }))
-                        .child(scheduled_task_form(locale, inputs, &actions, tokens)),
+                        .child(scheduled_task_form(locale, inputs, &actions, tokens))
+                        .with_animation(
+                            "scheduled-create-sheet-in",
+                            crate::motion::surface_in(),
+                            |el, p| {
+                                el.opacity(crate::motion::fade(p))
+                                    .mt(px(crate::motion::slide_up(
+                                        p,
+                                        crate::motion::SURFACE_ENTER_OFFSET,
+                                    )))
+                            },
+                        ),
+                )
+                .with_animation(
+                    "scheduled-create-scrim-in",
+                    crate::motion::pop_in(),
+                    move |el, p| el.bg(scrim.opacity(crate::motion::fade(p))),
                 )
         }))
 }
@@ -8373,15 +8435,6 @@ fn render_appearance_tab(
                     None,
                     settings.sidebar_module_enabled(SidebarModule::Version),
                     Preference::SidebarModule(SidebarModule::Version),
-                    actions,
-                    tokens,
-                ))
-                .child(preference_row(
-                    locale,
-                    TextKey::ImportSession,
-                    None,
-                    settings.sidebar_import.unwrap_or(true),
-                    Preference::SidebarImport,
                     actions,
                     tokens,
                 ))

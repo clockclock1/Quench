@@ -215,7 +215,7 @@ pub fn render(
     sidebar_width: f32,
     drawer_open: bool,
     drawer_title_lane: Option<(f32, WorkDrawerTab)>,
-    drawer_tab_close_focus: &gpui_kit::FocusHandle,
+    _drawer_tab_close_focus: &gpui_kit::FocusHandle,
     worktree_branch: Option<&str>,
     worktree_diff_counts: Option<(usize, usize)>,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
@@ -224,7 +224,7 @@ pub fn render(
     on_new_task: impl Fn(&mut Window, &mut App) + 'static,
     on_open_search: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_drawer: impl Fn(&mut Window, &mut App) + 'static,
-    on_close_drawer_tab: impl Fn(&mut Window, &mut App) + 'static,
+    _on_close_drawer_tab: impl Fn(&mut Window, &mut App) + 'static,
     on_open_plans: impl Fn(&mut Window, &mut App) + 'static,
     quick_open: WorkspaceQuickActions,
     tokens: &ThemeTokens,
@@ -559,25 +559,14 @@ pub fn render(
                         .on_click(move |_, window, cx| on_open_search(window, cx)),
                 ),
         ))
-        .children(drawer_title_lane.map(|(width, tab)| {
+        .children(drawer_title_lane.map(|(width, _tab)| {
+            // Keep the titlebar space above the right drawer calm and draggable; the drawer's
+            // own flush IDE tab strip owns pane switching and closing without duplicate chrome.
             div()
                 .id("workspace-titlebar-tab-lane")
                 .flex_none()
-                .flex()
-                .items_center()
                 .w(px(width))
                 .h_full()
-                .overflow_hidden()
-                .px(px(8.))
-                .children((tab != WorkDrawerTab::Home && width >= 40.).then(|| {
-                    titlebar_interactive(super::worktree_drawer::active_tab_chip(
-                        locale,
-                        tab,
-                        drawer_tab_close_focus,
-                        tokens,
-                        on_close_drawer_tab,
-                    ))
-                }))
         }))
         .child(titlebar_interactive(
             div()

@@ -231,6 +231,28 @@ pub fn open_with_app_picker(workspace_dir: &Path, rel_path: &str) -> Result<(), 
     }
 }
 
+/// Resolves a sandboxed workspace file to a canonical `file:///` URL so the embedded browser
+/// can open local HTML/SVG artifacts directly without starting a local HTTP server.
+pub fn resolve_workspace_file_url(
+    workspace_dir: &Path,
+    rel_path: &str,
+) -> Result<String, CoreError> {
+    let root = WorkspaceRoot::new(workspace_dir)?;
+    let resolved = root.resolve_existing(Path::new(rel_path))?;
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|e| CoreError::Session(format!("failed to stat preview file: {e}")))?;
+    if !meta.is_file() {
+        return Err(CoreError::Session(format!(
+            "cannot preview non-file path: {rel_path}"
+        )));
+    }
+    crate::browser::path_to_file_url(&resolved).ok_or_else(|| {
+        CoreError::Session(format!(
+            "failed to convert workspace path to file:/// URL: {rel_path}"
+        ))
+    })
+}
+
 /// Reads a sandboxed workspace text file up to `max_bytes` for local preview rendering.
 pub fn read_workspace_text_file(
     workspace_dir: &Path,
@@ -282,5 +304,9 @@ mod tests {
         std::fs::write(dir.path().join("demo.html"), "<h1>hello</h1>").expect("write");
         let body = read_workspace_text_file(dir.path(), "demo.html", 1024).expect("read");
         assert_eq!(body, "<h1>hello</h1>");
+        let url = resolve_workspace_file_url(dir.path(), "demo.html").expect("file url");
+        assert!(url.starts_with("file:///"), "{url}");
+        assert!(url.ends_with("/demo.html"), "{url}");
+        assert!(resolve_workspace_file_url(dir.path(), "../outside.html").is_err());
     }
 }

@@ -4,7 +4,12 @@
 use std::collections::BTreeMap;
 
 use super::tokenize::{default_count_tokens, format_tokens_compact};
-use super::types::{CompressionState, CoreContentType, CoreMessage, MessageRefMap, RenderStrategy};
+use super::types::{
+    CompressionState, CoreContentType, CoreMessage, CoreRole, MessageRefMap, RenderStrategy,
+};
+
+/// Maximum byte length of a single `<acp ...>...</acp>` tag buffered while streaming.
+const MAX_STREAM_ACP_TAG_BYTES: usize = 256;
 
 /// Sentinel ref stored for messages excluded from numeric ref assignment.
 pub const BLOCKED_REF: &str = "BLOCKED";
@@ -175,38 +180,213 @@ pub fn strip_own_acp_tag<'a>(text: &'a str, reference: &str) -> &'a str {
     body.strip_prefix('\n').unwrap_or(body)
 }
 
-/// Strips any `<acp ...>mNNNNN</acp>` metadata tags that a model accidentally echoed in prose.
+/// Returns `true` when `token` is a valid single ACP metadata ID (`m00001`, `b1`, or `BLOCKED`).
+fn is_single_acp_token(token: &str) -> bool {
+    if token.eq_ignore_ascii_case(BLOCKED_REF) || ref_to_index(token).is_some() {
+        return true;
+    }
+    let rest = token.strip_prefix('b').or_else(|| token.strip_prefix('B'));
+    matches!(
+        rest,
+        Some(digits)
+            if !digits.is_empty()
+                && digits.len() <= 7
+                && digits.bytes().all(|b| b.is_ascii_digit())
+    )
+}
+
+/// Returns `true` when `inner` inside `<acp ...>inner</acp>` is a genuine ACP ref, block ID,
+/// `BLOCKED` sentinel, or range (`m00001–m00010`, `b1-b5`).
+fn is_acp_tag_inner(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_single_acp_token(trimmed) {
+        return true;
+    }
+    for sep in ["..", "–", "—", "-"] {
+        if let Some((a, b)) = trimmed.split_once(sep)
+            && is_single_acp_token(a.trim())
+            && is_single_acp_token(b.trim())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// If `s` starts with a genuine `<acp ...>...</acp>` or `<acp>...</acp>` metadata tag,
+/// returns the byte length ending right after `</acp>`.
+fn match_leading_acp_tag(s: &str) -> Option<usize> {
+    let after_open = s.strip_prefix("<acp")?;
+    let next_byte = *after_open.as_bytes().first()?;
+    if next_byte != b'>' && !next_byte.is_ascii_whitespace() {
+        return None;
+    }
+    let close_rel = after_open.find("</acp>")?;
+    let gt_rel = after_open[..close_rel].find('>')?;
+    let inner = &after_open[gt_rel + 1..close_rel];
+    if is_acp_tag_inner(inner) {
+        Some("<acp".len() + close_rel + "</acp>".len())
+    } else {
+        None
+    }
+}
+
+/// Strips any `<acp ...>mNNNNN</acp>` (or `<acp>mNNNNN</acp>`, block ID, or range) metadata
+/// tags that a model accidentally echoed in prose.
 pub fn strip_echoed_acp_tags(text: &str) -> String {
-    if !text.contains("<acp ") {
+    if !text.contains("<acp") {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
     let mut cursor = text;
-    while let Some(start) = cursor.find("<acp ") {
+    while let Some(start) = cursor.find("<acp") {
         out.push_str(&cursor[..start]);
         let tail = &cursor[start..];
-        if let Some(close_idx) = tail.find("</acp>") {
-            let candidate = &tail[..close_idx + "</acp>".len()];
-            // Only strip genuine `<acp ...>mNNNNN</acp>` tags.
-            if let Some(gt) = candidate.find('>') {
-                let inner = &candidate[gt + 1..candidate.len() - "</acp>".len()];
-                if ref_to_index(inner).is_some() {
-                    let after = &tail[close_idx + "</acp>".len()..];
-                    cursor = after.strip_prefix('\n').unwrap_or(after);
-                    continue;
-                }
-            }
+        if let Some(tag_len) = match_leading_acp_tag(tail) {
+            let after = &tail[tag_len..];
+            cursor = after
+                .strip_prefix("\r\n")
+                .or_else(|| after.strip_prefix('\n'))
+                .unwrap_or(after);
+            continue;
         }
-        // Not a valid ACP tag; preserve `<acp ` verbatim and keep scanning.
-        out.push_str("<acp ");
-        cursor = &tail["<acp ".len()..];
+        // Not a valid ACP metadata tag; preserve `<acp` verbatim and keep scanning.
+        out.push_str("<acp");
+        cursor = &tail["<acp".len()..];
     }
     out.push_str(cursor);
     out
 }
 
+/// Incremental streaming filter that strips echoed `<acp ...>...</acp>` metadata tags from
+/// chunked LLM text deltas without adding latency to ordinary prose.
+#[derive(Debug, Default, Clone)]
+pub struct AcpTagStreamFilter {
+    /// Buffered bytes starting with `<` while a potential `<acp` tag is still incomplete.
+    pending: String,
+    /// When `true`, swallow one immediately following `\r\n` or `\n` right after a stripped tag.
+    swallow_newline: bool,
+}
+
+impl AcpTagStreamFilter {
+    /// Creates an empty streaming filter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Consumes one streamed `delta` and returns the sanitized text safe to emit immediately.
+    pub fn push(&mut self, delta: &str) -> String {
+        if delta.is_empty() {
+            return String::new();
+        }
+        if self.pending.is_empty() && !self.swallow_newline && !delta.contains('<') {
+            return delta.to_string();
+        }
+
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.push_str(delta);
+        let mut out = String::with_capacity(buf.len());
+        let mut rest = buf.as_str();
+
+        loop {
+            if self.swallow_newline {
+                if rest.is_empty() {
+                    break;
+                }
+                if rest == "\r" {
+                    self.pending.push('\r');
+                    break;
+                }
+                if let Some(after) = rest.strip_prefix("\r\n") {
+                    self.swallow_newline = false;
+                    rest = after;
+                } else if let Some(after) = rest.strip_prefix('\n') {
+                    self.swallow_newline = false;
+                    rest = after;
+                } else {
+                    self.swallow_newline = false;
+                }
+            }
+
+            let Some(lt) = rest.find('<') else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..lt]);
+            let tail = &rest[lt..];
+
+            if tail.len() < 4 {
+                if "<acp".starts_with(tail) {
+                    self.pending.push_str(tail);
+                    break;
+                }
+                out.push('<');
+                rest = &tail[1..];
+                continue;
+            }
+
+            if !tail.starts_with("<acp") {
+                out.push('<');
+                rest = &tail[1..];
+                continue;
+            }
+
+            if tail.len() == 4 {
+                // Wait for the next character to distinguish `<acp>`/`<acp ` from `<acp-retrieved>`.
+                self.pending.push_str(tail);
+                break;
+            }
+
+            let fifth = tail.as_bytes()[4];
+            if fifth != b'>' && !fifth.is_ascii_whitespace() {
+                out.push_str("<acp");
+                rest = &tail[4..];
+                continue;
+            }
+
+            if let Some(close_pos) = tail.find("</acp>") {
+                let end = close_pos + "</acp>".len();
+                if match_leading_acp_tag(&tail[..end]).is_some() {
+                    rest = &tail[end..];
+                    self.swallow_newline = true;
+                    continue;
+                }
+                out.push_str("<acp");
+                rest = &tail[4..];
+                continue;
+            }
+
+            if tail.len() > MAX_STREAM_ACP_TAG_BYTES || tail.contains('\n') {
+                // Genuine `<acp>` tags are compact and single-line; never stall streaming.
+                out.push_str("<acp");
+                rest = &tail[4..];
+                continue;
+            }
+
+            self.pending.push_str(tail);
+            break;
+        }
+
+        out
+    }
+
+    /// Flushes any trailing buffered non-ACP text when the stream finishes.
+    pub fn finish(&mut self) -> String {
+        self.swallow_newline = false;
+        std::mem::take(&mut self.pending)
+    }
+}
+
 /// Renders `<acp>` tags onto `messages` using first-render token snapshots stored in
 /// `state.token_snapshot` so tags remain byte-stable for upstream prefix caching.
+///
+/// Assistant turns are intentionally left untagged: prefixing prior assistant messages with
+/// `<acp ...>mNNNNN</acp>` strongly biases autoregressive models to echo the tag or refer to
+/// themselves by message ref (`m00001`). Assistant messages still receive monotonic refs in
+/// `state.message_refs` so `compress`, `acp_status`, nudges, and `prune` cover them seamlessly.
 pub fn render_visible_refs_with_snapshot(
     messages: &[CoreMessage],
     state: &mut CompressionState,
@@ -221,6 +401,9 @@ pub fn render_visible_refs_with_snapshot(
     messages
         .iter()
         .map(|message| {
+            if message.role == CoreRole::Assistant {
+                return message.clone();
+            }
             let Some(reference) = ref_for_raw(map, &message.id) else {
                 return message.clone();
             };

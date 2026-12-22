@@ -494,22 +494,42 @@ fn validate_browser_input(input: &Value) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn navigation_url(input: &Value) -> Result<String, ToolError> {
+fn navigation_url(
+    input: &Value,
+    workspace: &quench_tools::WorkspaceRoot,
+) -> Result<String, ToolError> {
     validate_browser_input(input)?;
     let raw = input.get("url").and_then(Value::as_str).unwrap_or("");
     let normalized = normalize_browser_address(raw)
         .map_err(|error| invalid(format!("Invalid browser URL: {error}")))?;
     let parsed = reqwest::Url::parse(&normalized).map_err(|_| invalid("Invalid browser URL"))?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.has_host()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err(invalid(
-            "Use an http(s) browser URL without embedded credentials",
-        ));
+    match parsed.scheme() {
+        "http" | "https" => {
+            if !parsed.has_host() || !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(invalid(
+                    "Use an http(s) browser URL without embedded credentials",
+                ));
+            }
+            Ok(parsed.to_string())
+        }
+        "file" => {
+            if !crate::browser::is_safe_local_file_url(parsed.as_str()) {
+                return Err(invalid("Use a local file:/// URL inside the workspace"));
+            }
+            let file_path = parsed
+                .to_file_path()
+                .map_err(|()| invalid("Invalid local file:/// URL"))?;
+            let resolved = workspace.resolve_existing(&file_path)?;
+            if !resolved.is_file() {
+                return Err(invalid("Local file:/// target must be an existing file"));
+            }
+            crate::browser::path_to_file_url(&resolved)
+                .ok_or_else(|| invalid("Could not format local file:/// URL"))
+        }
+        _ => Err(invalid(
+            "Use an http(s) URL or a local workspace file:/// URL",
+        )),
     }
-    Ok(parsed.to_string())
 }
 
 struct BrowserNavigateTool(BrowserBackend);
@@ -519,11 +539,11 @@ impl Tool for BrowserNavigateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser_navigate".to_string(),
-            description: "Open an http(s) URL in the app-owned browser (or the explicitly configured external browser).".to_string(),
+            description: "Open an http(s) URL or a local workspace file:/// HTML/SVG file directly in the app-owned browser without needing a local HTTP server.".to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "Target http(s) URL." }
+                    "url": { "type": "string", "description": "Target http(s) URL or local workspace file:/// URL (e.g. file:///C:/project/index.html)." }
                 },
                 "required": ["url"],
                 "additionalProperties": false
@@ -534,9 +554,9 @@ impl Tool for BrowserNavigateTool {
     async fn prepare(
         &self,
         input: &Value,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
-        let normalized = navigation_url(input)?;
+        let normalized = navigation_url(input, &ctx.workspace)?;
         Ok(ToolPreparation::NeedsExecutionApproval {
             summary: format!("Navigate browser to {normalized}"),
             detail: input.clone(),
@@ -549,7 +569,7 @@ impl Tool for BrowserNavigateTool {
         _preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let url = navigation_url(&input)?;
+        let url = navigation_url(&input, &ctx.workspace)?;
         let result = self
             .0
             .command("Page.navigate", json!({ "url": url }), &ctx.cancel)
@@ -1174,8 +1194,18 @@ mod tests {
             "file:///tmp/a",
             "http://user:pass@localhost/",
         ] {
-            assert!(navigation_url(&json!({"url":url})).is_err(), "{url}");
+            assert!(
+                navigation_url(&json!({"url":url}), &ctx.workspace).is_err(),
+                "{url}"
+            );
         }
+        // Existing HTML files inside the workspace open directly via file:/// without an HTTP server.
+        let local_html = workspace.path().join("demo.html");
+        std::fs::write(&local_html, "<!doctype html><h1>ok</h1>").unwrap();
+        let file_url = crate::browser::path_to_file_url(&local_html).unwrap();
+        let accepted = navigation_url(&json!({"url": file_url}), &ctx.workspace).unwrap();
+        assert!(accepted.starts_with("file:///"), "{accepted}");
+        assert!(accepted.ends_with("/demo.html"), "{accepted}");
     }
 
     #[tokio::test]

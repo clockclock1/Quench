@@ -7985,18 +7985,27 @@ pub fn fmt_todo_hidden(locale: Locale, hidden: usize) -> String {
     }
 }
 
-/// Formats the live activity row shown while the model thinks (`Thinking · 3s`).
+/// Formats an elapsed duration in whole seconds as `HH:MM:SS` (`00:00:05`, `00:03:42`, `01:05:12`).
+pub fn format_hms(total_secs: u64) -> String {
+    let hours = total_secs / 3_600;
+    let minutes = (total_secs % 3_600) / 60;
+    let seconds = total_secs % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+/// Formats the live activity row shown while the model thinks (`Thinking · 00:00:03`).
 pub fn fmt_thinking_elapsed(locale: Locale, secs: u64) -> String {
+    let timer = format_hms(secs);
     match locale {
-        Locale::En => format!("Thinking · {secs}s"),
-        Locale::ZhCn => format!("思考中 · {secs}s"),
-        Locale::ZhTw => format!("思考中 · {secs}s"),
-        Locale::Ja => format!("思考中 · {secs}s"),
-        Locale::Ko => format!("생각 중 · {secs}s"),
-        Locale::De => format!("Denkt nach · {secs}s"),
-        Locale::Es => format!("Pensando · {secs}s"),
-        Locale::Fr => format!("Réflexion · {secs}s"),
-        Locale::PtBr => format!("Pensando · {secs}s"),
+        Locale::En => format!("Thinking · {timer}"),
+        Locale::ZhCn => format!("思考中 · {timer}"),
+        Locale::ZhTw => format!("思考中 · {timer}"),
+        Locale::Ja => format!("思考中 · {timer}"),
+        Locale::Ko => format!("생각 중 · {timer}"),
+        Locale::De => format!("Denkt nach · {timer}"),
+        Locale::Es => format!("Pensando · {timer}"),
+        Locale::Fr => format!("Réflexion · {timer}"),
+        Locale::PtBr => format!("Pensando · {timer}"),
     }
 }
 

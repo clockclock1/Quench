@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use quench_core::acp::{
-    AcpConfig, AcpKernel, AcpStore, CompressionState, CompressionTier, CoreContentType,
-    CoreMessage, CoreRole, MessageContentStore, RenderStrategy, StatusScope, build_status_report,
-    default_count_tokens, execute_decompress, parse_compress_args, prune, search_blocks,
-    strip_echoed_acp_tags,
+    AcpConfig, AcpKernel, AcpStore, AcpTagStreamFilter, CompressionState, CompressionTier,
+    CoreContentType, CoreMessage, CoreRole, MessageContentStore, RenderStrategy, StatusScope,
+    build_status_report, default_count_tokens, execute_decompress, parse_compress_args, prune,
+    search_blocks, strip_echoed_acp_tags,
 };
 use quench_core::{
     AgentConfig, AgentEvent, AgentRuntime, Conversation, FileSessionStore, LlmError, LlmProvider,
@@ -76,6 +76,37 @@ fn strip_echoed_acp_tags_removes_only_valid_acp_metadata() {
     let raw =
         "<acp dir=\"req\" tokens=\"1.2K\" type=\"text\">m00012</acp>\nHello world <div>keep</div>";
     assert_eq!(strip_echoed_acp_tags(raw), "Hello world <div>keep</div>");
+
+    // Also strip short tags without attributes, 4-digit refs, block IDs, ranges, and CRLF.
+    let variants = "<acp>m0001</acp>\r\n<acp dir=\"req\" tokens=\"10\" type=\"text\">b1</acp>\n<acp dir=\"req\" tokens=\"50\" type=\"text\">m00001–m00005</acp>\nClean reply <acp-retrieved ref=\"m00003\">kept</acp-retrieved> <acp>not-a-ref</acp>";
+    assert_eq!(
+        strip_echoed_acp_tags(variants),
+        "Clean reply <acp-retrieved ref=\"m00003\">kept</acp-retrieved> <acp>not-a-ref</acp>"
+    );
+}
+
+#[test]
+fn acp_tag_stream_filter_strips_chunked_tags_and_preserves_normal_lt_text() {
+    let full = "<acp dir=\"req\" tokens=\"42\" type=\"text\">m00001</acp>\nHello <a href=\"x\">world</a> where a < b and <acp>b2</acp>\r\ndone.";
+    // Feed 1 char at a time to stress every partial prefix boundary.
+    let mut filter = AcpTagStreamFilter::new();
+    let mut streamed = String::new();
+    for ch in full.chars() {
+        let mut buf = [0u8; 4];
+        streamed.push_str(&filter.push(ch.encode_utf8(&mut buf)));
+    }
+    streamed.push_str(&filter.finish());
+    assert_eq!(
+        streamed,
+        "Hello <a href=\"x\">world</a> where a < b and done."
+    );
+
+    // Non-ACP `<acp>prose</acp>` and trailing lone `<` are flushed verbatim.
+    let mut filter2 = AcpTagStreamFilter::new();
+    let mut out2 = String::new();
+    out2.push_str(&filter2.push("Keep <acp>prose</acp> and trailing <"));
+    out2.push_str(&filter2.finish());
+    assert_eq!(out2, "Keep <acp>prose</acp> and trailing <");
 }
 
 #[test]
@@ -114,7 +145,8 @@ fn three_tier_compression_decompress_bm25_search_and_refold_roundtrip() {
     let mut state = CompressionState::new();
     let mut store = MessageContentStore::new();
 
-    // Turn 1: assign refs and verify byte-stable <acp> tags.
+    // Turn 1: assign refs and verify byte-stable <acp> tags on user messages, while assistant
+    // turns stay untagged so models are not biased to echo `<acp ...>mNNNNN</acp>`.
     let p1 = AcpKernel::process_turn(
         &messages,
         &mut state,
@@ -125,6 +157,16 @@ fn three_tier_compression_decompress_bm25_search_and_refold_roundtrip() {
     );
     assert!(p1.messages[0].text.starts_with("<acp dir=\"req\""));
     assert!(p1.messages[0].text.contains(">m00001</acp>\n"));
+    assert!(
+        !p1.messages[1].text.contains("<acp"),
+        "assistant messages must stay untagged on the wire: {}",
+        p1.messages[1].text
+    );
+    assert_eq!(
+        state.message_refs.by_raw.get("a1").map(String::as_str),
+        Some("m00002"),
+        "untagged assistant messages still keep their monotonic ref in message_refs"
+    );
 
     // Fold m00001–m00002 -> b1 (T1) and m00003–m00006 -> b2 (T1).
     let parsed = parse_compress_args(
@@ -587,4 +629,123 @@ async fn agent_runtime_natively_executes_acp_compress_search_decompress_and_pers
     assert_eq!(persisted.state.blocks.len(), 1);
     assert_eq!(persisted.state.blocks[0].block_id, "b1");
     assert!(persisted.state.blocks[0].active);
+}
+
+#[tokio::test]
+async fn agent_runtime_strips_echoed_acp_tags_in_stream_and_keeps_assistant_history_untagged() {
+    let dir = TempDir::new().expect("tempdir");
+    let store_dir = TempDir::new().expect("store dir");
+    let session_store = Arc::new(FileSessionStore::open(store_dir.path()).expect("session store"));
+    let session_id = SessionId::new("acp-strip-echo-test").expect("id");
+    let meta = SessionMeta::new(session_id.clone(), "ACP Strip", dir.path(), "mock-model");
+    session_store.save_meta(&meta).expect("save meta");
+
+    let provider = Arc::new(RecordingProvider::new(vec![
+        // Turn 1: model erroneously echoes an `<acp ...>m00001</acp>` tag across multiple chunks.
+        vec![
+            LlmStreamEvent::TextDelta("<ac".into()),
+            LlmStreamEvent::TextDelta("p dir=\"req\" tokens=\"12\" type=\"text\">m00001".into()),
+            LlmStreamEvent::TextDelta("</acp>".into()),
+            LlmStreamEvent::TextDelta("\nI am Quench.".into()),
+            LlmStreamEvent::Done,
+        ],
+        // Turn 2: clean follow-up reply.
+        vec![
+            LlmStreamEvent::TextDelta("Ready to help.".into()),
+            LlmStreamEvent::Done,
+        ],
+    ]));
+
+    let mut acp_cfg = AcpConfig::default_for_window(64_000);
+    acp_cfg.enabled = true;
+    let config = AgentConfig::new(dir.path()).with_acp(acp_cfg);
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let persistence = SessionPersistence::new(session_id.clone(), session_store.clone());
+    let runtime = AgentRuntime::new_with_session(
+        config,
+        ToolRegistry::new(),
+        provider.clone(),
+        cmd_rx,
+        ev_tx,
+        Conversation::new("system prompt"),
+        Some(persistence),
+    );
+    let task = tokio::spawn(runtime.run());
+
+    // Turn 1
+    cmd_tx
+        .send(UserCommand::SendMessage {
+            content: "Who are you?".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    let mut streamed = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let completed_text = loop {
+        let ev = tokio::time::timeout_at(deadline, ev_rx.recv())
+            .await
+            .expect("event timeout")
+            .expect("channel open");
+        match ev {
+            AgentEvent::TextDelta { delta, .. } => {
+                assert!(
+                    !delta.contains("<acp") && !delta.contains("m00001"),
+                    "streamed delta leaked ACP tag: {delta:?}"
+                );
+                streamed.push_str(&delta);
+            }
+            AgentEvent::TurnCompleted { final_text, .. } => break final_text,
+            _ => {}
+        }
+    };
+    assert_eq!(streamed, "I am Quench.");
+    assert_eq!(completed_text, "I am Quench.");
+
+    // Turn 2
+    cmd_tx
+        .send(UserCommand::SendMessage {
+            content: "Continue".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, ev_rx.recv())
+            .await
+            .expect("event timeout")
+            .expect("channel open");
+        if matches!(ev, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    let _ = cmd_tx.send(UserCommand::Shutdown);
+    let _ = task.await;
+
+    // Request 2 must carry the clean, untagged assistant reply in history.
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].messages[0]
+            .content
+            .contains("STRICT VISIBILITY RULES")
+    );
+    let assistant_in_req2 = requests[1]
+        .messages
+        .iter()
+        .find(|m| m.role == quench_core::Role::Assistant)
+        .expect("assistant message in turn 2 request");
+    assert_eq!(assistant_in_req2.content, "I am Quench.");
+
+    // Persisted session record must also contain zero `<acp>` tags.
+    let records = session_store.load_records(&session_id).expect("records");
+    let saved_assistant: Vec<&str> = records
+        .iter()
+        .filter_map(|r| match r {
+            quench_core::SessionRecord::AssistantMessage { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved_assistant, vec!["I am Quench.", "Ready to help."]);
 }

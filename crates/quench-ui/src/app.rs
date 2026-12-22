@@ -50,7 +50,7 @@ use crate::state::{
 };
 use crate::theme::{
     AppearanceTypography, FontScale, PILL_RADIUS, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens,
-    WELCOME_MAX_WIDTH, apply_native_type_scale, apply_to_gpui,
+    apply_native_type_scale, apply_to_gpui,
 };
 use crate::views::composer::{ComposerActions, ComposerIntent, ComposerProps};
 use crate::views::context_popover::ContextPopoverActions;
@@ -596,6 +596,10 @@ pub struct QuenchApp {
     browser_synced_url: Option<String>,
     /// Text last filled by the host or explicitly submitted, not an unsent draft.
     browser_address_baseline: String,
+    /// Horizontal scroll handle for the embedded browser multi-tab strip.
+    browser_tabs_scroll: gpui_kit::ScrollHandle,
+    /// Pending URL requested by a page (`target="_blank"` / `window.open`) to open in a new tab.
+    pending_browser_new_tab_url: Option<String>,
     /// Kept alive so the composer autocomplete panel owns arrow/Tab/Enter/Esc keys.
     _key_interceptor: Subscription,
     /// Index of the idle composer placeholder hint currently shown.
@@ -1162,6 +1166,8 @@ impl QuenchApp {
             browser_host_theme: None,
             browser_synced_url: None,
             browser_address_baseline: String::new(),
+            browser_tabs_scroll: gpui_kit::ScrollHandle::new(),
+            pending_browser_new_tab_url: None,
             pending_settings_sync: false,
             pending_provider_setup_saved_focus: false,
             pending_placeholder_sync: false,
@@ -1461,7 +1467,12 @@ impl QuenchApp {
                 cx.notify();
                 return;
             }
-            BridgeEvent::BrowserFailed { ref message }
+            BridgeEvent::BrowserNewTabRequested { ref url } => {
+                self.pending_browser_new_tab_url = Some(url.clone());
+                cx.notify();
+                return;
+            }
+            BridgeEvent::BrowserFailed { ref message, .. }
                 if self.workbench.browser_panel_visible() =>
             {
                 self.notify_error_text(message.clone(), cx);
@@ -1980,12 +1991,8 @@ impl QuenchApp {
         if loaded {
             self.open_initial_session(cx);
         }
-        if deleted_active {
-            if let Some(id) = self.workbench.active_session_id.clone() {
-                self.select_session(id, cx);
-            } else {
-                self.create_session(self.workbench.active_base_workspace_path(), false, cx);
-            }
+        if deleted_active && let Some(id) = self.workbench.active_session_id.clone() {
+            self.select_session(id, cx);
         }
         if let Some(opened_id) = opened.as_ref()
             && Some(opened_id) == self.workbench.active_session_id.as_ref()
@@ -2068,24 +2075,78 @@ impl QuenchApp {
         }
     }
 
-    /// Turns the first `SessionsLoaded` into an open session: the newest one, or a fresh one.
+    /// Turns the first `SessionsLoaded` into an open session when prior sessions exist.
+    ///
+    /// On a fresh install with no saved sessions or projects, leave the workbench completely empty
+    /// instead of auto-creating a placeholder project in the application launch directory.
     fn open_initial_session(&mut self, cx: &mut Context<Self>) {
         if self.initial_sessions_loaded {
             return;
         }
         self.initial_sessions_loaded = true;
-        match self
+        if let Some(id) = self
             .workbench
             .sessions
             .iter()
             .find(|m| !m.archived)
             .map(|meta| meta.id.clone())
         {
-            Some(id) => self.select_session(id, cx),
-            None => {
-                let workspace = self.workbench.active_base_workspace_path();
-                self.create_session(workspace, false, cx);
+            self.select_session(id, cx);
+        }
+    }
+
+    /// Prompts the user to pick a local project folder, registers it in the sidebar, and opens a
+    /// fresh session in that workspace.
+    fn prompt_add_project_and_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = match self.workbench.locale {
+            Locale::ZhCn => "选择要添加的本地项目文件夹",
+            Locale::ZhTw => "選擇要新增的本地專案資料夾",
+            _ => "Add a local project folder",
+        };
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.workbench.scheduled_page_open = false;
+                    app.workbench.settings_open = false;
+                    app.dispatch(
+                        BridgeCommand::RegisterProjectFolder {
+                            path: path.clone(),
+                            request_id: None,
+                        },
+                        cx,
+                    );
+                    app.create_session(path, false, cx);
+                    app.textarea.update(cx, |state, cx| state.focus(window, cx));
+                });
             }
+        })
+        .detach();
+    }
+
+    /// Starts a new session in the active (or first registered) project, or prompts to add a
+    /// project folder first when the workbench is completely empty.
+    fn start_new_task_or_pick_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.scheduled_page_open = false;
+        self.workbench.settings_open = false;
+        if self.workbench.active_meta().is_some() {
+            let workspace = self.workbench.active_base_workspace_path();
+            self.create_session(workspace, false, cx);
+            self.textarea
+                .update(cx, |state, cx| state.focus(window, cx));
+        } else if let Some(first) = self.workbench.projects.first().map(|p| p.path.clone()) {
+            self.create_session(first, false, cx);
+            self.textarea
+                .update(cx, |state, cx| state.focus(window, cx));
+        } else {
+            self.prompt_add_project_and_start(window, cx);
         }
     }
 
@@ -5682,6 +5743,20 @@ impl QuenchApp {
             self.open_settings_at(SettingsTab::Providers, window, cx);
             return;
         }
+        if self.workbench.active_state().is_none() {
+            if let Some(first) = self.workbench.projects.first().map(|p| p.path.clone()) {
+                self.create_session(first, false, cx);
+            } else {
+                let hint = match self.workbench.locale {
+                    Locale::ZhCn => "请先添加一个本地项目文件夹",
+                    Locale::ZhTw => "請先新增一個本地專案資料夾",
+                    _ => "Add a local project folder first",
+                };
+                self.show_toast(hint, cx);
+                self.prompt_add_project_and_start(window, cx);
+            }
+            return;
+        }
         let text = self.textarea.read(cx).value().to_string();
         self.textarea.update(cx, |state, cx| {
             state.set_value("", window, cx);
@@ -6537,17 +6612,28 @@ impl QuenchApp {
         self.workbench.close_preview();
         cx.notify();
     }
-    /// Loads an address in the embedded browser panel, opening the drawer on its tab.
+    /// Synchronizes the omnibox text to match the currently active browser tab.
+    fn sync_browser_address_for_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.workbench.browser_current.clone().unwrap_or_default();
+        self.browser_address_baseline.clone_from(&next);
+        self.browser_synced_url = self.workbench.browser_current.clone();
+        self.browser_address_input
+            .update(cx, |input, cx| input.set_value(next, window, cx));
+    }
+
+    /// Loads an address in the active embedded browser tab, opening the drawer on its tab.
     fn navigate_browser(&mut self, address: &str, parent: Option<isize>, cx: &mut Context<Self>) {
         self.workbench.open_drawer(WorkDrawerTab::Browser);
         self.workbench
             .record_active_session_drawer_layout(self.layout.width);
         self.persist_layout(cx);
+        let tab_id = self.workbench.active_browser_tab_id;
         match self.workbench.submit_browser_address(address) {
             Some(url) => {
                 self.browser_address_baseline = address.to_owned();
                 self.dispatch(
                     BridgeCommand::BrowserNavigate {
+                        tab_id: Some(tab_id),
                         address: url,
                         parent,
                     },
@@ -6561,6 +6647,156 @@ impl QuenchApp {
                     .clone()
                     .unwrap_or_else(|| "unsupported browser address".to_string());
                 self.notify_error_text(message, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens a fresh blank browser tab, switches to it, and focuses the address bar.
+    fn open_new_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench.open_drawer(WorkDrawerTab::Browser);
+        if let Some(tab_id) = self.workbench.open_browser_tab(true) {
+            let parent = window_parent_hwnd(window);
+            self.sync_browser_address_for_active_tab(window, cx);
+            self.browser_address_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            if self.workbench.browser_host_hwnd != 0 {
+                self.dispatch(
+                    BridgeCommand::BrowserOpenTab {
+                        tab_id,
+                        address: None,
+                        activate: true,
+                        parent,
+                    },
+                    cx,
+                );
+            }
+            cx.notify();
+        }
+    }
+
+    /// Opens `url` in a new browser tab (or reuses an existing matching/blank tab when `reuse_existing`).
+    fn open_url_in_browser_tab(
+        &mut self,
+        url: &str,
+        reuse_existing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench.open_drawer(WorkDrawerTab::Browser);
+        self.workbench
+            .record_active_session_drawer_layout(self.layout.width);
+        self.persist_layout(cx);
+        let Some(normalized) = self.workbench.submit_browser_address(url) else {
+            let message = self
+                .workbench
+                .browser_error
+                .clone()
+                .unwrap_or_else(|| "unsupported browser address".to_string());
+            self.notify_error_text(message, cx);
+            cx.notify();
+            return;
+        };
+        let parent = window_parent_hwnd(window);
+        let (tab_id, created_new) = if reuse_existing {
+            self.workbench.resolve_tab_for_url(&normalized)
+        } else if let Some(new_id) = self.workbench.open_browser_tab(true) {
+            (new_id, true)
+        } else {
+            (self.workbench.active_browser_tab_id, false)
+        };
+        self.browser_address_baseline.clone_from(&normalized);
+        self.browser_synced_url = Some(normalized.clone());
+        self.browser_address_input.update(cx, |input, cx| {
+            input.set_value(normalized.clone(), window, cx)
+        });
+        if created_new {
+            self.dispatch(
+                BridgeCommand::BrowserOpenTab {
+                    tab_id,
+                    address: Some(normalized),
+                    activate: true,
+                    parent,
+                },
+                cx,
+            );
+        } else {
+            if self.workbench.browser_host_hwnd != 0 {
+                self.dispatch(BridgeCommand::BrowserSelectTab { tab_id, parent }, cx);
+            }
+            self.dispatch(
+                BridgeCommand::BrowserNavigate {
+                    tab_id: Some(tab_id),
+                    address: normalized,
+                    parent,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Switches to an existing browser tab and updates the omnibox.
+    fn select_browser_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.workbench.select_browser_tab(tab_id) {
+            return;
+        }
+        self.sync_browser_address_for_active_tab(window, cx);
+        if self.workbench.browser_host_hwnd != 0 {
+            let parent = window_parent_hwnd(window);
+            self.dispatch(BridgeCommand::BrowserSelectTab { tab_id, parent }, cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes a browser tab (replacing the last remaining tab with a fresh blank tab).
+    fn close_browser_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(outcome) = self.workbench.close_browser_tab(tab_id) else {
+            return;
+        };
+        let parent = window_parent_hwnd(window);
+        match outcome {
+            crate::state::BrowserTabCloseOutcome::Closed {
+                closed_id,
+                next_active_id,
+                switched,
+            } => {
+                if switched {
+                    self.sync_browser_address_for_active_tab(window, cx);
+                }
+                if self.workbench.browser_host_hwnd != 0 {
+                    self.dispatch(
+                        BridgeCommand::BrowserCloseTab {
+                            tab_id: closed_id,
+                            fallback_active: switched.then_some(next_active_id),
+                        },
+                        cx,
+                    );
+                }
+            }
+            crate::state::BrowserTabCloseOutcome::ReplacedWithBlank {
+                closed_id,
+                new_tab_id,
+            } => {
+                self.sync_browser_address_for_active_tab(window, cx);
+                if self.workbench.browser_host_hwnd != 0 {
+                    self.dispatch(
+                        BridgeCommand::BrowserOpenTab {
+                            tab_id: new_tab_id,
+                            address: None,
+                            activate: true,
+                            parent,
+                        },
+                        cx,
+                    );
+                    self.dispatch(
+                        BridgeCommand::BrowserCloseTab {
+                            tab_id: closed_id,
+                            fallback_active: Some(new_tab_id),
+                        },
+                        cx,
+                    );
+                }
             }
         }
         cx.notify();
@@ -6612,7 +6848,7 @@ impl QuenchApp {
             None => 1.0,
         }
         .clamp(0.5, 2.0);
-        self.workbench.browser_zoom = next;
+        self.workbench.set_active_browser_zoom(next);
         self.dispatch(BridgeCommand::BrowserSetZoom { factor: next }, cx);
         cx.notify();
     }
@@ -7614,29 +7850,19 @@ impl QuenchApp {
                     });
                 }
             }),
-            projects: plain(weak.clone(), |_app, window, cx| {
-                let receiver = cx.prompt_for_paths(PathPromptOptions {
-                    files: false,
-                    directories: true,
-                    multiple: false,
-                    prompt: Some("Add a local project folder".into()),
-                });
-                cx.spawn_in(window, async move |this, cx| {
-                    if let Ok(Ok(Some(paths))) = receiver.await
-                        && let Some(path) = paths.into_iter().next()
-                    {
-                        let _ = this.update_in(cx, |app, _, cx| {
-                            app.dispatch(
-                                BridgeCommand::RegisterProjectFolder {
-                                    path,
-                                    request_id: None,
-                                },
-                                cx,
-                            );
-                        });
-                    }
-                })
-                .detach();
+            new_task: plain(weak.clone(), |app, window, cx| {
+                app.start_new_task_or_pick_project(window, cx);
+            }),
+            open_scheduled_tasks: plain(weak.clone(), |app, _window, cx| {
+                app.workbench.settings_open = false;
+                app.workbench.scheduled_page_open = true;
+                app.workbench.close_session_menu();
+                app.workbench.sidebar_project_menu = None;
+                app.dispatch(BridgeCommand::LoadScheduledTasks, cx);
+                cx.notify();
+            }),
+            projects: plain(weak.clone(), |app, window, cx| {
+                app.prompt_add_project_and_start(window, cx);
             }),
             project_name_input: self.project_name_input.clone(),
             rename_project: Rc::new({
@@ -7874,9 +8100,6 @@ impl QuenchApp {
                 app.workbench.close_session_menu();
                 app.fork_session(id, cx);
             }),
-            import_session: plain(weak.clone(), |app, window, cx| {
-                app.import_transcript(window, cx);
-            }),
             adopt_orphan: orphan(weak.clone(), |app, short_id, _window, cx| {
                 app.adopt_orphan_worktree(short_id, cx);
             }),
@@ -7939,7 +8162,6 @@ impl QuenchApp {
                     self.workbench.sidebar_project_menu = None;
                 }
             }
-            Preference::SidebarImport => settings.sidebar_import = Some(value),
             Preference::Microphone => {
                 settings.voice.microphone_enabled = value;
                 if !value {
@@ -9912,6 +10134,21 @@ impl QuenchApp {
             browser_open_external: Some(callback(weak.clone(), |app, _window, cx| {
                 app.browser_open_external(cx);
             })),
+            browser_new_tab: Some(callback(weak.clone(), |app, window, cx| {
+                app.open_new_browser_tab(window, cx);
+            })),
+            browser_select_tab: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |tab_id: u64, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.select_browser_tab(tab_id, window, cx));
+                }
+            })),
+            browser_close_tab: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |tab_id: u64, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.close_browser_tab(tab_id, window, cx));
+                }
+            })),
         }
     }
 
@@ -10355,6 +10592,9 @@ impl QuenchApp {
                     browser_loading: self.workbench.browser_loading,
                     browser_title: self.workbench.browser_title.as_deref(),
                     browser_zoom: self.workbench.browser_zoom,
+                    browser_tabs: &self.workbench.browser_tabs,
+                    active_browser_tab_id: self.workbench.active_browser_tab_id,
+                    browser_tabs_scroll: &self.browser_tabs_scroll,
                 },
                 self.worktree_actions(weak),
                 tokens,
@@ -10685,11 +10925,10 @@ impl Render for QuenchApp {
             self.load_settings_fields(window, cx);
         }
         if let Some(url) = self.pending_preview_url.take() {
-            self.workbench.open_drawer(WorkDrawerTab::Browser);
-            self.browser_address_input
-                .update(cx, |input, cx| input.set_value(url.clone(), window, cx));
-            let parent = window_parent_hwnd(window);
-            self.navigate_browser(&url, parent, cx);
+            self.open_url_in_browser_tab(&url, true, window, cx);
+        }
+        if let Some(url) = self.pending_browser_new_tab_url.take() {
+            self.open_url_in_browser_tab(&url, false, window, cx);
         }
         if let Some((name, description, body)) = self.pending_skill_edit.take() {
             self.settings_inputs
@@ -10856,10 +11095,9 @@ impl Render for QuenchApp {
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = worktree_handle.update(cx, |app, cx| app.toggle_worktree_panel(cx));
                 },
-                move |_window: &mut Window, cx: &mut App| {
+                move |window: &mut Window, cx: &mut App| {
                     let _ = new_task_handle.update(cx, |app, cx| {
-                        let workspace = app.workbench.active_base_workspace_path();
-                        app.create_session(workspace, false, cx);
+                        app.start_new_task_or_pick_project(window, cx);
                     });
                 },
                 move |window: &mut Window, cx: &mut App| {
@@ -10878,34 +11116,38 @@ impl Render for QuenchApp {
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = plans_handle.update(cx, |app, cx| app.open_plans(cx));
                 },
-                crate::views::top_bar::WorkspaceQuickActions {
-                    open_folder: Some(std::rc::Rc::new({
-                        let weak = weak.clone();
-                        move |_window, cx| {
-                            let _ = weak.update(cx, |app, cx| {
-                                let ws = app.workbench.active_workspace_path();
-                                app.open_folder_in_explorer(ws, cx);
-                            });
-                        }
-                    })),
-                    open_editor: Some(std::rc::Rc::new({
-                        let weak = weak.clone();
-                        move |_window, cx| {
-                            let _ = weak.update(cx, |app, cx| {
-                                let ws = app.workbench.active_workspace_path();
-                                app.open_path_in_editor(ws, cx);
-                            });
-                        }
-                    })),
-                    open_terminal: Some(std::rc::Rc::new({
-                        let weak = weak.clone();
-                        move |_window, cx| {
-                            let _ = weak.update(cx, |app, cx| {
-                                let ws = app.workbench.active_workspace_path();
-                                app.open_in_terminal(ws, None, cx);
-                            });
-                        }
-                    })),
+                if self.workbench.active_meta().is_some() || !self.workbench.projects.is_empty() {
+                    crate::views::top_bar::WorkspaceQuickActions {
+                        open_folder: Some(std::rc::Rc::new({
+                            let weak = weak.clone();
+                            move |_window, cx| {
+                                let _ = weak.update(cx, |app, cx| {
+                                    let ws = app.workbench.active_workspace_path();
+                                    app.open_folder_in_explorer(ws, cx);
+                                });
+                            }
+                        })),
+                        open_editor: Some(std::rc::Rc::new({
+                            let weak = weak.clone();
+                            move |_window, cx| {
+                                let _ = weak.update(cx, |app, cx| {
+                                    let ws = app.workbench.active_workspace_path();
+                                    app.open_path_in_editor(ws, cx);
+                                });
+                            }
+                        })),
+                        open_terminal: Some(std::rc::Rc::new({
+                            let weak = weak.clone();
+                            move |_window, cx| {
+                                let _ = weak.update(cx, |app, cx| {
+                                    let ws = app.workbench.active_workspace_path();
+                                    app.open_in_terminal(ws, None, cx);
+                                });
+                            }
+                        })),
+                    }
+                } else {
+                    crate::views::top_bar::WorkspaceQuickActions::default()
                 },
                 &tokens,
             )
@@ -11170,6 +11412,7 @@ impl Render for QuenchApp {
         });
         // Keep the viewport and composer siblings: the content can change without
         // remounting or moving the bottom dock.
+        let mut welcome_starters_below: Option<gpui_kit::AnyElement> = None;
         let conversation = if scheduled.is_some() {
             div().into_any_element()
         } else if session_preview_pending {
@@ -11223,93 +11466,113 @@ impl Render for QuenchApp {
                 }))
                 .into_any_element()
         } else if is_empty_welcome {
-            let wide_starters = layout.column().min(tokens.reading_width) >= 656.;
-            let allow_starters = height >= if wide_starters { 480. } else { 570. };
-            let needs_model_setup = self.workbench.settings_onboarding;
-            let configure = weak.clone();
+            let wide_starters = layout.column().min(tokens.reading_width) >= 620.;
+            let allow_starters = height >= if wide_starters { 470. } else { 540. };
             let can_insert = draft_text.trim().is_empty();
             let content_padding = crate::theme::CONTENT_PX;
-            let mut starters = div()
-                .id("welcome-starters")
-                .w_full()
-                .flex()
-                .when(wide_starters, |el| el.flex_row())
-                .when(!wide_starters, |el| el.flex_col())
-                .gap(px(7.0));
-            for (idx, prompt) in welcome_suggestions_for_locale(locale)
-                .into_iter()
-                .enumerate()
-            {
-                let fill_h = weak.clone();
-                let mark = match idx {
-                    0 => Icons::folder(16., tokens.accent),
-                    1 => Icons::check(16., tokens.accent),
-                    _ => Icons::branch(16., tokens.accent),
-                };
-                let hover_border = tokens.border_focus.opacity(0.45);
-                starters = starters.child(
-                    div()
-                        .min_w(px(0.))
-                        .flex_1()
-                        .rounded(px(11.))
-                        .border_1()
-                        .border_color(tokens.border_subtle)
-                        .bg(tokens.surface.opacity(0.75))
-                        .hover(move |s| s.border_color(hover_border))
-                        .child(
-                            Button::new(("welcome-starter", idx))
-                                .ghost()
-                                .tab_stop(true)
-                                .accessibility_label(prompt)
-                                .tooltip(if can_insert {
-                                    t(locale, TextKey::WelcomeInsertDraft)
-                                } else {
-                                    t(locale, TextKey::WelcomeDraftInProgress)
-                                })
-                                .disabled(!can_insert)
-                                .w_full()
-                                .min_w(px(0.))
-                                .min_h(px(40.))
-                                .px(px(12.))
-                                .rounded(px(10.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .w_full()
-                                        .gap(px(9.))
-                                        .child(
+            let has_any_project =
+                self.workbench.active_meta().is_some() || !self.workbench.projects.is_empty();
+
+            if allow_starters {
+                let mut chips = div()
+                    .id("welcome-starters")
+                    .w_full()
+                    .max_w(px(tokens.reading_width))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0));
+                for (idx, prompt) in welcome_suggestions_for_locale(locale)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let fill_h = weak.clone();
+                    let mark = match idx {
+                        0 => Icons::folder(13., tokens.text_muted),
+                        1 => Icons::check(13., tokens.text_muted),
+                        _ => Icons::branch(13., tokens.text_muted),
+                    };
+                    let hover_border = tokens.border_focus.opacity(0.45);
+                    let hover_bg = tokens.surface;
+                    chips = chips.child(
+                        div()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(tokens.border_subtle.opacity(0.85))
+                            .bg(tokens.surface.opacity(0.55))
+                            .hover(move |s| s.border_color(hover_border).bg(hover_bg))
+                            .child(
+                                Button::new(("welcome-starter", idx))
+                                    .ghost()
+                                    .tab_stop(true)
+                                    .accessibility_label(prompt)
+                                    .tooltip(if can_insert {
+                                        t(locale, TextKey::WelcomeInsertDraft)
+                                    } else {
+                                        t(locale, TextKey::WelcomeDraftInProgress)
+                                    })
+                                    .disabled(!can_insert)
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .rounded_full()
+                                    .child(
+                                        div().flex().items_center().gap(px(6.)).child(mark).child(
                                             div()
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .size(px(26.))
-                                                .rounded(px(7.))
-                                                .bg(tokens.accent_tint)
-                                                .child(mark),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(0.))
                                                 .whitespace_nowrap()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
                                                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                                .text_color(tokens.text_primary)
+                                                .text_color(tokens.text_secondary)
                                                 .child(prompt),
-                                        )
-                                        .child(Icons::chevron_right(11., tokens.text_muted)),
-                                )
-                                .on_click(move |_, window, cx| {
-                                    let _ = fill_h.update(cx, |app, cx| {
-                                        app.fill_suggestion(prompt, window, cx);
-                                    });
-                                }),
-                        ),
+                                        ),
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        let _ = fill_h.update(cx, |app, cx| {
+                                            app.fill_suggestion(prompt, window, cx);
+                                        });
+                                    }),
+                            ),
+                    );
+                }
+                welcome_starters_below = Some(
+                    div()
+                        .w_full()
+                        .px(px(content_padding))
+                        .pt(px(12.0))
+                        .flex()
+                        .justify_center()
+                        .child(chips)
+                        .into_any_element(),
                 );
             }
+
+            let workspace_chip = has_any_project.then(|| {
+                div()
+                    .id("welcome-workspace-pill")
+                    .min_w(px(0.))
+                    .max_w(px(320.))
+                    .h(px(26.))
+                    .px(px(11.))
+                    .rounded_full()
+                    .bg(tokens.surface.opacity(0.65))
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(Icons::folder(12., tokens.text_muted))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tokens.text_secondary)
+                            .child(workspace_name.clone()),
+                    )
+                    .into_any_element()
+            });
 
             div()
                 .flex_1()
@@ -11328,12 +11591,12 @@ impl Render for QuenchApp {
                         .items_center()
                         .justify_end()
                         .px(px(content_padding))
-                        .pb(px(if height >= 570. { 20. } else { 12. }))
+                        .pb(px(if height >= 570. { 26. } else { 16. }))
                         .child(
                             div()
                                 .id("welcome-workspace")
                                 .w_full()
-                                .max_w(px(WELCOME_MAX_WIDTH.min(tokens.reading_width)))
+                                .max_w(px(tokens.reading_width))
                                 .flex()
                                 .flex_col()
                                 .items_center()
@@ -11341,51 +11604,16 @@ impl Render for QuenchApp {
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_none()
                                         .items_center()
                                         .justify_center()
-                                        .gap(px(10.))
-                                        .min_w(px(0.))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_none()
-                                                .items_center()
-                                                .justify_center()
-                                                .size(px(34.))
-                                                .rounded(px(10.))
-                                                .bg(tokens.accent_tint)
-                                                .border_1()
-                                                .border_color(tokens.accent.opacity(0.28))
-                                                .shadow(tokens.shadow_card())
-                                                .text_size(tokens.ui_text(19.))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(tokens.accent)
-                                                .child("Q"),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w(px(0.))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .px(px(9.))
-                                                .py(px(3.))
-                                                .rounded(px(8.))
-                                                .bg(tokens.tile)
-                                                .border_1()
-                                                .border_color(tokens.border_subtle)
-                                                .child(Icons::folder(12., tokens.text_muted))
-                                                .child(
-                                                    div()
-                                                        .min_w(px(0.))
-                                                        .overflow_hidden()
-                                                        .whitespace_nowrap()
-                                                        .text_ellipsis()
-                                                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                                        .text_color(tokens.text_secondary)
-                                                        .child(workspace_name.clone()),
-                                                ),
-                                        ),
+                                        .size(px(40.))
+                                        .rounded(px(12.))
+                                        .bg(tokens.accent_tint)
+                                        .border_1()
+                                        .border_color(tokens.accent.opacity(0.24))
+                                        .shadow(tokens.shadow_card())
+                                        .child(Icons::sparkles(20., tokens.accent)),
                                 )
                                 .child(
                                     Label::new(t(locale, TextKey::WelcomeTitle))
@@ -11393,77 +11621,13 @@ impl Render for QuenchApp {
                                         .text_center()
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_size(tokens.ui_text(if wide_starters {
-                                            TEXT_WELCOME_PX + 7.
+                                            TEXT_WELCOME_PX + 4.
                                         } else {
                                             TEXT_WELCOME_PX
                                         }))
                                         .text_color(tokens.text_primary),
                                 )
-                                .when(needs_model_setup, |hero| {
-                                    hero.child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(10.))
-                                            .p(px(10.))
-                                            .rounded(px(12.))
-                                            .bg(tokens.surface)
-                                            .border_1()
-                                            .border_color(tokens.accent.opacity(0.32))
-                                            .shadow(tokens.shadow_card())
-                                            .child(
-                                                Button::new("welcome-configure-model")
-                                                    .small()
-                                                    .primary()
-                                                    .tab_stop(true)
-                                                    .label(t(
-                                                        locale,
-                                                        TextKey::WelcomeConfigureModel,
-                                                    ))
-                                                    .on_click(move |_, window, cx| {
-                                                        let _ = configure.update(cx, |app, cx| {
-                                                            app.open_settings_at(
-                                                                SettingsTab::Providers,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            )
-                                            .when(height >= 500., |row| {
-                                                row.child(
-                                                    div()
-                                                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                                        .text_color(tokens.text_secondary)
-                                                        .child(t(
-                                                            locale,
-                                                            TextKey::WelcomeConfigureHelp,
-                                                        )),
-                                                )
-                                            }),
-                                    )
-                                })
-                                .when(allow_starters, |hero| {
-                                    hero.child(
-                                        div()
-                                            .mt(px(4.))
-                                            .w_full()
-                                            .flex()
-                                            .flex_col()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .text_center()
-                                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                                    .text_color(tokens.text_muted)
-                                                    .child(t(locale, TextKey::WelcomeStartDraft)),
-                                            )
-                                            .child(starters),
-                                    )
-                                }),
+                                .children(workspace_chip),
                         ),
                 )
                 .with_animation(
@@ -11810,7 +11974,11 @@ impl Render for QuenchApp {
                                             app.choose_agent_mode(AgentMode::Agent, cx);
                                         });
                                     }),
-                            ),
+                            )
+                            .with_animation("goal-banner-in", crate::motion::pop_in(), |el, p| {
+                                el.opacity(crate::motion::fade(p))
+                                    .mt(px(crate::motion::slide_up(p, 5.0)))
+                            }),
                     )
             });
 
@@ -11956,6 +12124,8 @@ impl Render for QuenchApp {
                                 })
                         })),
                 );
+                let ask_anim_id =
+                    gpui_kit::ElementId::Name(format!("ask-card-in-{call_id}").into());
                 div()
                     .flex_none()
                     .flex()
@@ -11964,7 +12134,14 @@ impl Render for QuenchApp {
                     .w_full()
                     .px(px(crate::theme::CONTENT_PX))
                     .pb(px(6.0))
-                    .child(card)
+                    .child(card.with_animation(
+                        ask_anim_id,
+                        crate::motion::surface_in(),
+                        |el, p| {
+                            el.opacity(crate::motion::fade(p))
+                                .mt(px(crate::motion::slide_up(p, 8.0)))
+                        },
+                    ))
             });
 
             let plan_ready = if pending.is_none() && ask_card.is_none() {
@@ -12049,6 +12226,14 @@ impl Render for QuenchApp {
                                                 });
                                             }),
                                     ),
+                            )
+                            .with_animation(
+                                "plan-approval-bar-in",
+                                crate::motion::surface_in(),
+                                |el, p| {
+                                    el.opacity(crate::motion::fade(p))
+                                        .mt(px(crate::motion::slide_up(p, 6.0)))
+                                },
                             ),
                     )
             });
@@ -12101,12 +12286,20 @@ impl Render for QuenchApp {
                 .children(self.render_task_dock(weak.clone(), &tokens, window, cx))
                 .child(composer)
                 .when(composer_bottom_spacer > 0.5, |shell| {
+                    let target_spacer =
+                        crate::motion::welcome_composer_bottom_spacer(height).max(1.0);
+                    let chips_opacity = (composer_bottom_spacer / target_spacer).clamp(0.0, 1.0);
                     shell.child(
                         div()
                             .id("composer-welcome-bottom-spacer")
                             .flex_none()
                             .w_full()
-                            .h(px(composer_bottom_spacer)),
+                            .h(px(composer_bottom_spacer))
+                            .overflow_hidden()
+                            .children(
+                                welcome_starters_below
+                                    .map(|el| div().w_full().opacity(chips_opacity).child(el)),
+                            ),
                     )
                 })
                 .into_any_element()
@@ -12125,16 +12318,18 @@ impl Render for QuenchApp {
                     .scrim
                     .opacity(self.left_dock.fraction().max(self.right_dock.fraction())))
                 .when(target_layout.overlay, |scrim| {
-                    scrim.on_mouse_down(MouseButton::Left, move |_, _window, cx| {
-                        let _ = dismiss.update(cx, |app, cx| {
-                            if app.workbench.drawer_open {
-                                app.workbench.close_drawer();
-                            } else if !app.workbench.sidebar_collapsed {
-                                app.workbench.toggle_sidebar();
-                            }
-                            cx.notify();
-                        });
-                    })
+                    scrim
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                            let _ = dismiss.update(cx, |app, cx| {
+                                if app.workbench.drawer_open {
+                                    app.workbench.close_drawer();
+                                } else if !app.workbench.sidebar_collapsed {
+                                    app.workbench.toggle_sidebar();
+                                }
+                                cx.notify();
+                            });
+                        })
                 })
         });
         let mut sidebar = sidebar.map(|rail| {
@@ -12568,6 +12763,9 @@ impl Render for QuenchApp {
                 ));
             }
 
+            let menu_anim_id = gpui_kit::ElementId::Name(
+                format!("file-link-menu-in-{rel_path}-{}-{}", x as i32, y as i32).into(),
+            );
             gpui_kit::deferred(
                 div()
                     .id("file-link-context-menu-backdrop")
@@ -12588,7 +12786,12 @@ impl Render for QuenchApp {
                             cx.notify();
                         });
                     })
-                    .child(card),
+                    .child(
+                        card.with_animation(menu_anim_id, crate::motion::pop_in(), |el, p| {
+                            el.opacity(crate::motion::fade(p))
+                                .mt(px(crate::motion::slide_up(p, 4.0)))
+                        }),
+                    ),
             )
             .with_priority(3)
         });
@@ -12772,6 +12975,7 @@ impl Render for QuenchApp {
                     .strip_prefix("data:")
                     .and_then(|rest| rest.split(';').next())
                     .unwrap_or("image");
+                let lightbox_scrim = tokens.scrim;
                 div()
                     .id("image-lightbox-overlay")
                     .absolute()
@@ -12781,7 +12985,6 @@ impl Render for QuenchApp {
                     .items_center()
                     .justify_center()
                     .p(px(32.0))
-                    .bg(tokens.scrim)
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         let _ = close_scrim.update(cx, |app, cx| {
                             app.workbench.lightbox_image = None;
@@ -12881,6 +13084,11 @@ impl Render for QuenchApp {
                                         .text_color(tokens.text_secondary),
                                     )
                             }),
+                    )
+                    .with_animation(
+                        "image-lightbox-scrim-in",
+                        crate::motion::pop_in(),
+                        move |el, p| el.bg(lightbox_scrim.opacity(crate::motion::fade(p))),
                     )
             }))
     }

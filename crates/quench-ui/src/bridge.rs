@@ -881,12 +881,39 @@ pub enum BridgeCommand {
     },
     /// Stop every session and leave the background thread.
     Shutdown,
-    /// Start the embedded browser host, or navigate it when it is already running.
+    /// Start the embedded browser host, or navigate a tab when it is already running.
     BrowserNavigate {
-        /// Absolute `http(s)` address to load.
+        /// Target browser tab (`None` uses the currently active tab).
+        tab_id: Option<u64>,
+        /// Absolute `http(s)` or local `file:///` address to load.
         address: String,
         /// Parent window the host becomes a child of, when the panel already knows it.
         parent: Option<isize>,
+    },
+    /// Open (or reuse) a browser tab with `tab_id` and optionally navigate it immediately.
+    BrowserOpenTab {
+        /// Monotonic tab identifier allocated by the UI.
+        tab_id: u64,
+        /// Optional initial address to load inside the tab.
+        address: Option<String>,
+        /// Whether to switch focus/visibility to the newly opened tab.
+        activate: bool,
+        /// Parent window handle if known.
+        parent: Option<isize>,
+    },
+    /// Switch the visible embedded WebView to `tab_id`.
+    BrowserSelectTab {
+        /// Tab identifier to activate.
+        tab_id: u64,
+        /// Parent window handle if known.
+        parent: Option<isize>,
+    },
+    /// Destroy `tab_id`'s WebView and optionally switch to `fallback_active`.
+    BrowserCloseTab {
+        /// Tab identifier to close.
+        tab_id: u64,
+        /// Tab identifier to activate after closing, if any.
+        fallback_active: Option<u64>,
     },
     /// Reload whatever the embedded browser currently shows.
     BrowserReload,
@@ -1480,8 +1507,10 @@ pub enum BridgeEvent {
         /// Native handle of the host window, as `isize` for platform neutrality.
         hwnd: isize,
     },
-    /// The embedded browser reported its current main-frame URL and native history.
+    /// The embedded browser reported a tab's current main-frame URL and native history.
     BrowserState {
+        /// Tab identifier that produced this state update.
+        tab_id: u64,
         /// Actual main-frame URL (including redirects), when available.
         address: Option<String>,
         /// Whether WebView2 can navigate back.
@@ -1489,20 +1518,31 @@ pub enum BridgeEvent {
         /// Whether WebView2 can navigate forward.
         can_go_forward: bool,
     },
-    /// The embedded browser started or finished loading a document.
+    /// The embedded browser started or finished loading a document in `tab_id`.
     BrowserLoading {
+        /// Tab identifier.
+        tab_id: u64,
         /// `true` while navigation/document load is in progress.
         loading: bool,
     },
-    /// The embedded browser reported a new document title.
+    /// The embedded browser reported a new document title for `tab_id`.
     BrowserTitle {
+        /// Tab identifier.
+        tab_id: u64,
         /// Page `<title>` text.
         title: String,
+    },
+    /// A web page requested opening `url` in a new tab (`target="_blank"` / `window.open`).
+    BrowserNewTabRequested {
+        /// Validated URL to open in a fresh tab.
+        url: String,
     },
     /// An approved Agent navigation is using the app-owned browser.
     BrowserReveal,
     /// The embedded browser could not start or rejected the address.
     BrowserFailed {
+        /// Tab identifier if the error belongs to a specific tab.
+        tab_id: Option<u64>,
         /// Human-readable reason.
         message: String,
     },
@@ -2189,32 +2229,45 @@ impl Worker {
         }
     }
 
-    /// Starts the one browser shown by the main window, used by the UI and Agent.
-    fn ensure_browser(&mut self) -> Result<(), String> {
+    /// Starts the multi-tab browser shown by the main window, used by the UI and Agent.
+    fn ensure_browser(&mut self, initial_tab_id: u64) -> Result<(), String> {
         if self.browser.is_some() {
             return Ok(());
         }
         let events = self.events.clone();
-        let host = crate::browser_host::BrowserHost::spawn("about:blank", move |event| {
-            use crate::browser_host::BrowserHostEvent;
-            let event = match event {
-                BrowserHostEvent::State {
-                    address,
-                    can_go_back,
-                    can_go_forward,
-                } => BridgeEvent::BrowserState {
-                    address,
-                    can_go_back,
-                    can_go_forward,
-                },
-                BrowserHostEvent::Loading(loading) => BridgeEvent::BrowserLoading { loading },
-                BrowserHostEvent::Title(title) => BridgeEvent::BrowserTitle { title },
-                BrowserHostEvent::NavigationFailed { message } => {
-                    BridgeEvent::BrowserFailed { message }
-                }
-            };
-            let _ = events.send(event);
-        })?;
+        let host =
+            crate::browser_host::BrowserHost::spawn(initial_tab_id, "about:blank", move |event| {
+                use crate::browser_host::BrowserHostEvent;
+                let event = match event {
+                    BrowserHostEvent::State {
+                        tab_id,
+                        address,
+                        can_go_back,
+                        can_go_forward,
+                    } => BridgeEvent::BrowserState {
+                        tab_id,
+                        address,
+                        can_go_back,
+                        can_go_forward,
+                    },
+                    BrowserHostEvent::Loading { tab_id, loading } => {
+                        BridgeEvent::BrowserLoading { tab_id, loading }
+                    }
+                    BrowserHostEvent::Title { tab_id, title } => {
+                        BridgeEvent::BrowserTitle { tab_id, title }
+                    }
+                    BrowserHostEvent::NewTabRequested { url } => {
+                        BridgeEvent::BrowserNewTabRequested { url }
+                    }
+                    BrowserHostEvent::NavigationFailed { tab_id, message } => {
+                        BridgeEvent::BrowserFailed {
+                            tab_id: Some(tab_id),
+                            message,
+                        }
+                    }
+                };
+                let _ = events.send(event);
+            })?;
         let hwnd = host.hwnd();
         if self.browser_parent != 0 {
             host.reparent(self.browser_parent);
@@ -2225,18 +2278,64 @@ impl Worker {
     }
 
     /// Loads the address entered in the Browser pane; host events report what actually loaded.
-    fn browser_navigate(&mut self, address: String) {
+    fn browser_navigate(&mut self, tab_id: Option<u64>, address: String) {
+        let initial_tab = tab_id.unwrap_or(1);
         let result = quench_core::browser::normalize_browser_address(&address)
             .map_err(|error| error.to_string())
             .and_then(|url| {
-                self.ensure_browser()?;
+                self.ensure_browser(initial_tab)?;
                 if let Some(host) = &self.browser {
-                    host.navigate(url);
+                    host.navigate(tab_id, url);
                 }
                 Ok(())
             });
         if let Err(message) = result {
-            self.emit(BridgeEvent::BrowserFailed { message });
+            self.emit(BridgeEvent::BrowserFailed { tab_id, message });
+        }
+    }
+
+    /// Opens (or activates) a tab in the embedded browser, spawning the host if needed when a URL is supplied.
+    fn browser_open_tab(&mut self, tab_id: u64, address: Option<String>, activate: bool) {
+        let normalized = match address {
+            Some(raw) if !raw.trim().is_empty() => {
+                match quench_core::browser::normalize_browser_address(&raw) {
+                    Ok(url) => Some(url),
+                    Err(error) => {
+                        self.emit(BridgeEvent::BrowserFailed {
+                            tab_id: Some(tab_id),
+                            message: error.to_string(),
+                        });
+                        return;
+                    }
+                }
+            }
+            _ => None,
+        };
+        if self.browser.is_none() && normalized.is_some() {
+            if let Err(message) = self.ensure_browser(tab_id) {
+                self.emit(BridgeEvent::BrowserFailed {
+                    tab_id: Some(tab_id),
+                    message,
+                });
+                return;
+            }
+        }
+        if let Some(host) = &self.browser {
+            host.open_tab(tab_id, normalized, activate);
+        }
+    }
+
+    /// Switches the visible embedded browser tab.
+    fn browser_select_tab(&mut self, tab_id: u64) {
+        if let Some(host) = &self.browser {
+            host.select_tab(tab_id);
+        }
+    }
+
+    /// Closes a tab in the embedded browser and optionally activates `fallback_active`.
+    fn browser_close_tab(&mut self, tab_id: u64, fallback_active: Option<u64>) {
+        if let Some(host) = &self.browser {
+            host.close_tab(tab_id, fallback_active);
         }
     }
 
@@ -2255,8 +2354,9 @@ impl Worker {
                     let _ = reply.send(Err("Browser navigation did not include an address".into()));
                     return;
                 };
-                if let Err(message) = self.ensure_browser() {
+                if let Err(message) = self.ensure_browser(1) {
                     self.emit(BridgeEvent::BrowserFailed {
+                        tab_id: None,
                         message: message.clone(),
                     });
                     let _ = reply.send(Err(message));
@@ -2288,14 +2388,14 @@ impl Worker {
     /// Reloads the page currently shown by the embedded browser.
     fn browser_reload(&mut self) {
         if let Some(host) = self.browser.as_ref() {
-            host.reload();
+            host.reload(None);
         }
     }
 
     /// Moves the native embedded browser history.
     fn browser_go(&mut self, delta: i32) {
         if let Some(host) = self.browser.as_ref() {
-            host.go(delta);
+            host.go(None, delta);
         }
     }
 
@@ -2338,14 +2438,14 @@ impl Worker {
     /// Opens the WebView2 DevTools inspector window.
     fn browser_open_devtools(&mut self) {
         if let Some(host) = self.browser.as_ref() {
-            host.open_devtools();
+            host.open_devtools(None);
         }
     }
 
     /// Updates page zoom level on the embedded browser.
     fn browser_set_zoom(&mut self, factor: f64) {
         if let Some(host) = self.browser.as_ref() {
-            host.set_zoom(factor);
+            host.set_zoom(None, factor);
         }
     }
 
@@ -2778,12 +2878,37 @@ impl Worker {
                 });
             }
             BridgeCommand::OpenInEditor { path, line } => self.open_in_editor(path, line).await,
-            BridgeCommand::BrowserNavigate { address, parent } => {
+            BridgeCommand::BrowserNavigate {
+                tab_id,
+                address,
+                parent,
+            } => {
                 if let Some(parent) = parent {
                     self.browser_reparent(parent);
                 }
-                self.browser_navigate(address);
+                self.browser_navigate(tab_id, address);
             }
+            BridgeCommand::BrowserOpenTab {
+                tab_id,
+                address,
+                activate,
+                parent,
+            } => {
+                if let Some(parent) = parent {
+                    self.browser_reparent(parent);
+                }
+                self.browser_open_tab(tab_id, address, activate);
+            }
+            BridgeCommand::BrowserSelectTab { tab_id, parent } => {
+                if let Some(parent) = parent {
+                    self.browser_reparent(parent);
+                }
+                self.browser_select_tab(tab_id);
+            }
+            BridgeCommand::BrowserCloseTab {
+                tab_id,
+                fallback_active,
+            } => self.browser_close_tab(tab_id, fallback_active),
             BridgeCommand::BrowserReload => self.browser_reload(),
             BridgeCommand::BrowserGo { delta } => self.browser_go(delta),
             BridgeCommand::BrowserSetVisible { visible } => self.browser_set_visible(visible),
@@ -3917,42 +4042,17 @@ impl Worker {
                 workspace,
                 rel_path,
             } => {
-                const MAX_PREVIEW_HTML_BYTES: usize = 8 * 1024 * 1024;
                 let dir = workspace.clone();
                 let rel = rel_path.clone();
-                let loaded = tokio::task::spawn_blocking(move || {
-                    workspace_fs::read_workspace_text_file(&dir, &rel, MAX_PREVIEW_HTML_BYTES)
+                let resolved = tokio::task::spawn_blocking(move || {
+                    workspace_fs::resolve_workspace_file_url(&dir, &rel)
                 })
                 .await;
-                match loaded {
-                    Ok(Ok(raw)) => {
-                        if self.webui.is_none() && self.preview_server.is_none() {
-                            if let Ok(srv) = WebUiServer::start(
-                                "127.0.0.1:0",
-                                self.store.clone(),
-                                self.webui_chat_tx.clone(),
-                            )
-                            .await
-                            {
-                                self.preview_server = Some(srv);
-                            }
-                        }
-                        self.preview_seq = self.preview_seq.wrapping_add(1);
-                        let id = format!("f{}", self.preview_seq);
-                        let lower = rel_path.to_ascii_lowercase();
-                        let html = if lower.ends_with(".svg") {
-                            build_generative_preview_html("svg", &raw)
-                        } else {
-                            raw
-                        };
-                        let url = self
-                            .webui
-                            .as_ref()
-                            .or(self.preview_server.as_ref())
-                            .map(|srv| srv.register_preview_html(&id, html));
-                        if let Some(url) = url {
-                            self.emit(BridgeEvent::GenerativePreviewReady { url });
-                        }
+                match resolved {
+                    Ok(Ok(url)) => {
+                        // Open workspace HTML/SVG files directly via `file:///` without spinning
+                        // up a local HTTP server, preserving relative CSS/JS/image paths on disk.
+                        self.emit(BridgeEvent::GenerativePreviewReady { url });
                     }
                     Ok(Err(err)) => {
                         self.emit(BridgeEvent::WorkspaceFileMutated {

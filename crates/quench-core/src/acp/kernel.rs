@@ -20,7 +20,7 @@ use super::nudge::{STALL_HARVEST_RATIO, decide_nudge};
 use super::parse::parse_compress_args;
 use super::prune::{is_rendered_summary_message, prune};
 use super::recommend::{build_recommendation, compute_protected_refs};
-use super::refs::{assign_refs, render_visible_refs_with_snapshot};
+use super::refs::{assign_refs, render_visible_refs_with_snapshot, strip_echoed_acp_tags};
 use super::report::{StatusScope, build_status_report};
 use super::rules::{
     ACP_RETRIEVE_TOOL_NAME, ACP_STATUS_TOOL_NAME, COMPRESS_TOOL_NAME, DECOMPRESS_TOOL_NAME,
@@ -602,12 +602,13 @@ pub fn quench_messages_to_core(messages: &[Message]) -> Vec<CoreMessage> {
                     .as_deref()
                     .filter(|r| !r.is_empty())
                     .map(default_count_tokens);
+                let clean_assistant_text = strip_echoed_acp_tags(&msg.content);
                 if msg.tool_calls.is_empty() {
                     out.push(CoreMessage {
                         id: format!("q_a_{idx}"),
                         role: CoreRole::Assistant,
                         content_type: CoreContentType::Text,
-                        text: msg.content.clone(),
+                        text: clean_assistant_text,
                         tool_name: None,
                         tool_call_id: None,
                         thinking_tokens,
@@ -615,12 +616,12 @@ pub fn quench_messages_to_core(messages: &[Message]) -> Vec<CoreMessage> {
                     });
                 } else {
                     let mut attached_thinking = false;
-                    if !msg.content.trim().is_empty() {
+                    if !clean_assistant_text.trim().is_empty() {
                         out.push(CoreMessage {
                             id: format!("q_a_{idx}"),
                             role: CoreRole::Assistant,
                             content_type: CoreContentType::Text,
-                            text: msg.content.clone(),
+                            text: clean_assistant_text,
                             tool_name: None,
                             tool_call_id: None,
                             thinking_tokens,

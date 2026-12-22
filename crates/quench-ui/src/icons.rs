@@ -65,6 +65,11 @@ impl Icons {
         Self::build(IconName::Folder, size, color)
     }
 
+    /// Add project folder icon (`folder-plus`).
+    pub fn folder_plus(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::FolderPlus, size, color)
+    }
+
     /// Inline rename pencil icon.
     pub fn pencil(size: f32, color: Hsla) -> Icon {
         Self::build(IconName::Pencil, size, color)

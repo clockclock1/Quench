@@ -210,6 +210,10 @@ type SessionMenuCallback = Rc<dyn Fn(SessionId, String, &mut Window, &mut App)>;
 pub struct SidebarActions {
     pub(crate) load_more: LoadMoreCallback,
     pub(crate) toggle_archived: ArchiveVisibilityCallback,
+    /// Top nav: start a new task/session in the active workspace.
+    pub(crate) new_task: SidebarCallback,
+    /// Top nav: open the standalone Scheduled Tasks page.
+    pub(crate) open_scheduled_tasks: SidebarCallback,
     pub(crate) projects: SidebarCallback,
     pub(crate) manage_projects: SidebarCallback,
     pub(crate) project_menu: ProjectMenuCallback,
@@ -255,8 +259,6 @@ pub struct SidebarActions {
     pub fork: SessionCallback,
     /// Bottom fixed `Settings` footer button.
     pub open_settings: SidebarCallback,
-    /// Bottom `Import session` row: pick a transcript file and import it as a new session.
-    pub import_session: SidebarCallback,
     /// Reuse an orphaned worktree (`short_id`) as a new session.
     pub adopt_orphan: OrphanCallback,
     /// Remove an orphaned worktree; the flag forces removal of a dirty checkout.
@@ -967,47 +969,67 @@ pub fn render(
     let searching = !workbench.sidebar_filter.trim().is_empty();
     {
         let projects = actions.projects.clone();
+        let toggle = actions.toggle_archived.clone();
+        let archive_label = if show_archived {
+            rail_label(locale, "Hide archived", "隐藏已归档", "隱藏已封存")
+        } else {
+            rail_label(locale, "Show archived", "显示已归档", "顯示已封存")
+        };
+        let add_project_label = rail_label(locale, "Add project", "添加项目", "新增專案");
         list = list.child(
             div()
+                .w_full()
                 .flex()
+                .flex_row()
                 .items_center()
                 .justify_between()
-                .child(section_header(
-                    rail_label(locale, "Projects", "项目", "專案"),
-                    tokens,
-                ))
-                .child({
-                    let toggle = actions.toggle_archived.clone();
-                    Button::new("show-archived")
-                        .small()
-                        .ghost()
-                        .tab_stop(true)
-                        .icon(
-                            Icon::new(IconName::Archive)
-                                .size(px(13.0))
-                                .text_color(tokens.text_muted),
-                        )
-                        .accessibility_label(if show_archived {
-                            rail_label(locale, "Hide archived", "隐藏已归档", "隱藏已封存")
-                        } else {
-                            rail_label(locale, "Show archived", "显示已归档", "顯示已封存")
-                        })
-                        .selected(show_archived)
-                        .on_click(move |_, _, cx| toggle(cx))
-                })
+                .px(px(10.0))
+                .pt(px(10.0))
+                .pb(px(4.0))
                 .child(
-                    Button::new("sidebar-project-add")
-                        .small()
-                        .ghost()
-                        .tab_stop(true)
-                        .icon(Icons::plus(14., tokens.text_muted))
-                        .accessibility_label(rail_label(
-                            locale,
-                            "Add project",
-                            "添加项目",
-                            "新增專案",
-                        ))
-                        .on_click(move |_, window, cx| projects(window, cx)),
+                    Label::new(rail_label(locale, "Projects", "项目", "專案"))
+                        .id("sidebar-sec-projects")
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            Button::new("show-archived")
+                                .xsmall()
+                                .ghost()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .tab_stop(true)
+                                .icon(Icon::new(IconName::Archive).size(px(13.0)).text_color(
+                                    if show_archived {
+                                        tokens.accent
+                                    } else {
+                                        tokens.text_muted
+                                    },
+                                ))
+                                .tooltip(archive_label)
+                                .accessibility_label(archive_label)
+                                .selected(show_archived)
+                                .on_click(move |_, _, cx| toggle(cx)),
+                        )
+                        .child(
+                            Button::new("sidebar-project-add")
+                                .xsmall()
+                                .ghost()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .tab_stop(true)
+                                .icon(Icons::folder_plus(14.0, tokens.text_secondary))
+                                .tooltip(add_project_label)
+                                .accessibility_label(add_project_label)
+                                .on_click(move |_, window, cx| projects(window, cx)),
+                        ),
                 ),
         );
         for group in &groups {
@@ -1095,23 +1117,206 @@ pub fn render(
             list = list.children(group_motion.body(section, 0.0, None, 0.0));
         }
         if groups.is_empty() {
-            list = list.child(
-                div().px(px(12.0)).py(px(14.0)).child(
-                    Label::new(if searching {
-                        t(locale, TextKey::NoMatchingProjects)
-                    } else {
-                        t(locale, TextKey::NoProjectsInSidebar)
-                    })
-                    .id("sidebar-no-projects")
-                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                    .text_color(tokens.text_muted),
-                ),
-            );
+            if searching {
+                list = list.child(
+                    div().px(px(12.0)).py(px(14.0)).child(
+                        Label::new(t(locale, TextKey::NoMatchingProjects))
+                            .id("sidebar-no-projects")
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tokens.text_muted),
+                    ),
+                );
+            } else {
+                let add_project = actions.projects.clone();
+                let add_cta =
+                    rail_label(locale, "Add local project", "添加本地项目", "新增本地專案");
+                let hover_border = tokens.border_focus.opacity(0.42);
+                list = list.child(
+                    div()
+                        .mx(px(8.0))
+                        .mt(px(4.0))
+                        .px(px(12.0))
+                        .py(px(14.0))
+                        .rounded(px(10.0))
+                        .bg(tokens.surface.opacity(0.42))
+                        .border_1()
+                        .border_color(tokens.border_subtle.opacity(0.75))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .size(px(28.0))
+                                .rounded(px(8.0))
+                                .bg(tokens.tile)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icons::folder(14.0, tokens.text_muted)),
+                        )
+                        .child(
+                            Label::new(t(locale, TextKey::NoProjectsInSidebar))
+                                .id("sidebar-no-projects")
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.text_muted),
+                        )
+                        .child(
+                            div()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .bg(tokens.surface)
+                                .hover(move |s| s.border_color(hover_border))
+                                .child(
+                                    Button::new("sidebar-empty-add-project")
+                                        .ghost()
+                                        .xsmall()
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .rounded_full()
+                                        .icon(Icons::folder_plus(12.5, tokens.accent))
+                                        .label(add_cta)
+                                        .on_click(move |_, window, cx| add_project(window, cx)),
+                                ),
+                        ),
+                );
+            }
         }
     }
 
     let open_settings = actions.open_settings.clone();
-    let import_session = actions.import_session.clone();
+    let new_task_action = actions.new_task.clone();
+    let open_scheduled_action = actions.open_scheduled_tasks.clone();
+    let scheduled_active = workbench.scheduled_page_open;
+    let enabled_scheduled = workbench
+        .scheduled_tasks
+        .iter()
+        .filter(|task| task.enabled)
+        .count();
+    let scheduled_label = rail_label(locale, "Scheduled tasks", "定时任务", "定時任務");
+    let nav_hover = tokens.tile_hover;
+    let scheduled_bg = if scheduled_active {
+        tokens.accent_tint
+    } else {
+        tokens.sidebar
+    };
+    let scheduled_hover = if scheduled_active {
+        tokens.accent_tint
+    } else {
+        tokens.tile_hover
+    };
+    let top_nav = div()
+        .flex_none()
+        .w_full()
+        .px(px(8.0))
+        .pt(px(6.0))
+        .pb(px(2.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .id("sidebar-nav-new-task")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(9.0))
+                .w_full()
+                .h(px(SIDEBAR_ROW_HEIGHT))
+                .px(px(10.0))
+                .rounded(px(SIDEBAR_ROW_RADIUS))
+                .cursor_pointer()
+                .tab_stop(true)
+                .hover(move |s| s.bg(nav_hover))
+                .active(|s| s.opacity(0.80))
+                .on_click(move |_, window, cx| new_task_action(window, cx))
+                .child(Icons::new_task(14.5, tokens.text_secondary))
+                .child(
+                    div()
+                        .text_size(tokens.ui_text(TEXT_UI_PX))
+                        .text_color(tokens.text_primary)
+                        .child(new_task_label(locale)),
+                ),
+        )
+        .child(
+            div()
+                .id("sidebar-nav-scheduled")
+                .relative()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .h(px(SIDEBAR_ROW_HEIGHT))
+                .px(px(10.0))
+                .rounded(px(SIDEBAR_ROW_RADIUS))
+                .bg(scheduled_bg)
+                .border_1()
+                .border_color(if scheduled_active {
+                    tokens.accent.opacity(0.18)
+                } else {
+                    tokens.sidebar.opacity(0.0)
+                })
+                .cursor_pointer()
+                .tab_stop(true)
+                .hover(move |s| s.bg(scheduled_hover))
+                .active(|s| s.opacity(0.80))
+                .on_click(move |_, window, cx| open_scheduled_action(window, cx))
+                .when(scheduled_active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(7.0))
+                            .w(px(3.0))
+                            .h(px(16.0))
+                            .rounded_r(px(2.0))
+                            .bg(tokens.accent),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.0))
+                        .child(Icons::clock(
+                            14.5,
+                            if scheduled_active {
+                                tokens.accent
+                            } else {
+                                tokens.text_secondary
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(tokens.ui_text(TEXT_UI_PX))
+                                .text_color(tokens.text_primary)
+                                .child(scheduled_label),
+                        ),
+                )
+                .when(enabled_scheduled > 0, |row| {
+                    row.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(10.0))
+                            .bg(if scheduled_active {
+                                tokens.accent.opacity(0.20)
+                            } else {
+                                tokens.tile
+                            })
+                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                            .text_color(if scheduled_active {
+                                tokens.accent
+                            } else {
+                                tokens.text_muted
+                            })
+                            .child(enabled_scheduled.to_string()),
+                    )
+                }),
+        );
     let filter_focused = filter_input.read(cx).focus_handle(cx).is_focused(window);
     let filter_focus_t = gpui_kit::base::motion::transition(
         ("sidebar-filter", "focus"),
@@ -1137,12 +1342,13 @@ pub fn render(
         .bg(tokens.workbench_rail())
         .border_r_1()
         .border_color(tokens.border_subtle)
+        .child(top_nav)
         .child(
             div()
                 .flex_none()
                 .w_full()
                 .px(px(10.0))
-                .pt(px(8.))
+                .pt(px(6.))
                 .pb(px(6.0))
                 .child(
                     div()
@@ -1253,23 +1459,6 @@ pub fn render(
                         .flex_row()
                         .items_center()
                         .gap(px(2.0))
-                        .when(
-                            workbench.settings.sidebar_import.unwrap_or(true),
-                            |toolbar| {
-                                toolbar.child(
-                                    Button::new("sidebar-import-session")
-                                        .small()
-                                        .ghost()
-                                        .w(px(26.0))
-                                        .h(px(26.0))
-                                        .rounded(px(SIDEBAR_ROW_RADIUS))
-                                        .icon(Icons::download(14.0, tokens.text_muted))
-                                        .tooltip(t(locale, TextKey::ImportSession))
-                                        .accessibility_label(t(locale, TextKey::ImportSession))
-                                        .on_click(move |_, window, cx| import_session(window, cx)),
-                                )
-                            },
-                        )
                         .when(visible(SidebarModule::Version), |bar| {
                             bar.child({
                                 let updates = actions.updates.clone();

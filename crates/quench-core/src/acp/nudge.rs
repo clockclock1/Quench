@@ -390,7 +390,7 @@ pub fn render_nudge_text(decision: &NudgeDecision) -> String {
             TIER3_CONDENSE_RULES
         };
         return format!(
-            "[ACP Context Nudge]\n{breakdown}\n\n{trigger}\nUse block IDs as boundaries (e.g. `compress({{ content: \"{start_id}–{end_id} topic\\nsummary...\" }})`).\nTarget blocks ({}):\n{}\n\n{tier_rules}",
+            "[ACP Context Nudge]\n{breakdown}\n\n{trigger}\nUse block IDs as boundaries (e.g. `compress({{ content: \"{start_id}–{end_id} topic\\nsummary...\" }})`). Never mention internal block/message IDs (`bN`, `mNNNNN`) in replies to the user.\nTarget blocks ({}):\n{}\n\n{tier_rules}",
             decision.tier_target_blocks.len(),
             block_lines.join("\n")
         );
@@ -411,6 +411,6 @@ pub fn render_nudge_text(decision: &NudgeDecision) -> String {
         format!("\n{block_map}")
     };
     format!(
-        "[ACP Context Nudge]\n{header}\n\n{breakdown}{map_line}\n\n{ranges}\n\n{ONE_CALL_HINT}\n\n{HOW_TO_COMPRESS_RULES}"
+        "[ACP Context Nudge]\n{header}\n\n{breakdown}{map_line}\n\n{ranges}\n\n{ONE_CALL_HINT}\nNever mention internal message refs (`mNNNNN`), block IDs (`bN`), or `<acp>` tags in replies to the user.\n\n{HOW_TO_COMPRESS_RULES}"
     )
 }

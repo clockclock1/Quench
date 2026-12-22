@@ -32,8 +32,8 @@ use quench_core::{
 use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
 use crate::state::{
-    FileTouchKind, PreviewState, TimelineItem, TimelineItems, TouchedFile, WorkDrawerTab,
-    WorktreeMergeFeedback, build_folder_tree,
+    BrowserTabState, FileTouchKind, MAX_BROWSER_TABS, PreviewState, TimelineItem, TimelineItems,
+    TouchedFile, WorkDrawerTab, WorktreeMergeFeedback, build_folder_tree,
 };
 use crate::theme::{
     CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_MONO_PX, TEXT_SMALL_PX, TEXT_UI_PX,
@@ -42,22 +42,19 @@ use crate::theme::{
 
 const DRAWER_PADDING: f32 = 10.0;
 const FILES_PADDING: f32 = 8.;
-const DRAWER_STACK_GAP: f32 = 8.0;
-const DRAWER_TAB_STRIP_HEIGHT: f32 = 30.0;
-const DRAWER_TAB_HEADER_PADDING: f32 = 6.0;
-const DRAWER_TAB_HEADER_HEIGHT: f32 = DRAWER_TAB_STRIP_HEIGHT + DRAWER_TAB_HEADER_PADDING + 1.0;
-const BROWSER_ADDRESS_HEIGHT: f32 = 34.0;
-const BROWSER_STACK_GAP: f32 = 8.0;
-/// Insets of the reserved WebView2 content box within the right dock.
-pub(crate) const BROWSER_PANEL_TOP: f32 = TOP_BAR_HEIGHT
-    + DRAWER_PADDING
-    + DRAWER_TAB_HEADER_HEIGHT
-    + DRAWER_STACK_GAP
-    + BROWSER_ADDRESS_HEIGHT
-    + BROWSER_STACK_GAP
-    + 1.0;
-pub(crate) const BROWSER_PANEL_BOTTOM: f32 = DRAWER_PADDING + 1.0;
-pub(crate) const BROWSER_PANEL_SIDE: f32 = DRAWER_PADDING + 1.0;
+const DRAWER_TAB_HEADER_HEIGHT: f32 = 36.0;
+const BROWSER_TAB_STRIP_HEIGHT: f32 = 30.0;
+const BROWSER_TOOLBAR_HEIGHT: f32 = 38.0;
+/// Insets of the full-bleed `wry` WebView2 content box within the right dock.
+///
+/// The drawer uses flush edge-to-edge chrome (`0px` outer padding), so the WebView starts
+/// immediately below the titlebar (`TOP_BAR_HEIGHT`), IDE underline tab strip
+/// (`DRAWER_TAB_HEADER_HEIGHT`), browser page tab strip (`BROWSER_TAB_STRIP_HEIGHT`),
+/// and unified browser address bar (`BROWSER_TOOLBAR_HEIGHT`).
+pub(crate) const BROWSER_PANEL_TOP: f32 =
+    TOP_BAR_HEIGHT + DRAWER_TAB_HEADER_HEIGHT + BROWSER_TAB_STRIP_HEIGHT + BROWSER_TOOLBAR_HEIGHT;
+pub(crate) const BROWSER_PANEL_BOTTOM: f32 = 0.0;
+pub(crate) const BROWSER_PANEL_SIDE: f32 = 1.0;
 
 /// Largest preview body the drawer renders before clamping the text run.
 const PREVIEW_MAX_CHARS: usize = 24_000;
@@ -194,6 +191,7 @@ type TabHandler = Rc<dyn Fn(WorkDrawerTab, &mut Window, &mut App)>;
 type OpenHandler = Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
 type PreviewHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type BrowserHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type BrowserTabHandler = Rc<dyn Fn(u64, &mut Window, &mut App)>;
 type TurnFilterHandler = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
 type WorkerHandler = Rc<dyn Fn(SessionId, &mut Window, &mut App)>;
 type BoolHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
@@ -235,6 +233,12 @@ pub struct DrawerExtras<'a> {
     pub browser_title: Option<&'a str>,
     /// Current zoom scale (`0.5..=2.0`) applied to the embedded WRY browser.
     pub browser_zoom: f64,
+    /// Open page tabs inside the embedded WRY browser.
+    pub browser_tabs: &'a [BrowserTabState],
+    /// Currently active browser tab identifier.
+    pub active_browser_tab_id: u64,
+    /// Horizontal scroll handle for the browser multi-tab strip.
+    pub browser_tabs_scroll: &'a gpui_kit::ScrollHandle,
 }
 
 /// Actions emitted by the right Worktree & Files inspector drawer.
@@ -317,6 +321,12 @@ pub struct WorktreePanelActions {
     pub browser_zoom_reset: Option<Handler>,
     /// Open the current address in the OS default browser.
     pub browser_open_external: Option<Handler>,
+    /// Open a brand-new blank browser tab and focus the address bar.
+    pub browser_new_tab: Option<Handler>,
+    /// Switch to an existing browser tab by ID.
+    pub browser_select_tab: Option<BrowserTabHandler>,
+    /// Close a browser tab by ID.
+    pub browser_close_tab: Option<BrowserTabHandler>,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -358,23 +368,19 @@ pub fn render(
     let actions = Rc::new(actions);
     let home = active_tab == WorkDrawerTab::Home;
     let panel_surface = tokens.sidebar;
+    let _ = tab_in_titlebar;
     let header = (!home).then(|| {
         let close_drawer = actions.clone();
-        // Keep all 6 dock tabs identically sized regardless of which tab is selected,
+        // Keep all 6 IDE tabs identically sized regardless of which tab is selected,
         // so switching tabs never shifts tab positions or widths.
         let show_labels = drawer_width >= 350.0;
         let tab_bar = div()
             .flex()
             .flex_row()
-            .items_center()
-            .gap(px(2.0))
+            .items_stretch()
             .flex_1()
             .min_w(px(0.0))
-            .p(px(2.0))
-            .rounded(px(8.0))
-            .bg(tokens.surface_deep)
-            .border_1()
-            .border_color(tokens.border_subtle)
+            .h_full()
             .overflow_hidden()
             .children(
                 [
@@ -454,31 +460,39 @@ pub fn render(
                 }),
             );
         div()
+            .id("drawer-ide-tab-strip")
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
             .flex_none()
             .h(px(DRAWER_TAB_HEADER_HEIGHT))
-            .gap(px(4.0))
-            .pb(px(DRAWER_TAB_HEADER_PADDING))
+            .w_full()
+            .bg(panel_surface)
             .border_b_1()
             .border_color(tokens.border_subtle)
             .child(tab_bar)
-            .when(!tab_in_titlebar, |row| {
-                row.child(
-                    Button::new("drawer-close")
-                        .icon(Icons::panel_right(14.0, tokens.text_secondary))
-                        .small()
-                        .ghost()
-                        .w(px(26.0))
-                        .h(px(26.0))
-                        .tab_stop(true)
-                        .tooltip(i18n::t(locale, TextKey::CloseDrawer))
-                        .accessibility_label(i18n::t(locale, TextKey::CloseDrawer))
-                        .on_click(move |_, window, cx| call(&close_drawer.close, window, cx)),
-                )
-            })
+            .child(
+                div()
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .px(px(4.0))
+                    .border_l_1()
+                    .border_color(tokens.border_subtle.opacity(0.6))
+                    .child(
+                        Button::new("drawer-close")
+                            .icon(Icons::close(12.0, tokens.text_muted))
+                            .xsmall()
+                            .ghost()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .tab_stop(false)
+                            .tooltip(i18n::t(locale, TextKey::CloseDrawer))
+                            .accessibility_label(i18n::t(locale, TextKey::CloseDrawer))
+                            .on_click(move |_, window, cx| call(&close_drawer.close, window, cx)),
+                    ),
+            )
     });
 
     let body = match active_tab {
@@ -532,6 +546,9 @@ pub fn render(
             locale,
             drawer_width,
             browser_address,
+            extras.browser_tabs,
+            extras.active_browser_tab_id,
+            extras.browser_tabs_scroll,
             extras.browser_loading,
             extras.browser_title,
             extras.browser_zoom,
@@ -542,19 +559,21 @@ pub fn render(
     };
 
     let _ = tab_close_focus;
+    let body_padding = match active_tab {
+        WorkDrawerTab::Browser => 0.0,
+        WorkDrawerTab::Files | WorkDrawerTab::Terminal => FILES_PADDING,
+        WorkDrawerTab::Home
+        | WorkDrawerTab::Review
+        | WorkDrawerTab::Worktree
+        | WorkDrawerTab::Subagents => DRAWER_PADDING,
+    };
     div()
         .id("worktree-drawer")
         .flex_none()
         .flex()
         .flex_col()
-        .gap(px(DRAWER_STACK_GAP))
         .w(px(drawer_width))
         .h_full()
-        .p(px(if active_tab == WorkDrawerTab::Files {
-            FILES_PADDING
-        } else {
-            DRAWER_PADDING
-        }))
         .bg(panel_surface)
         .border_l_1()
         .border_color(tokens.border_subtle)
@@ -566,6 +585,7 @@ pub fn render(
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
+                .when(body_padding > 0.0, |el| el.p(px(body_padding)))
                 .child(body);
             if active_tab == WorkDrawerTab::Browser {
                 // The native HWND isn't painted by GPUI. Do not fade or mount a
@@ -584,68 +604,6 @@ pub fn render(
                     .into_any_element()
             }
         })
-}
-
-/// One actual pane, with a close that returns to the launcher, not a drawer toggle.
-pub(super) fn active_tab_chip(
-    locale: Locale,
-    tab: WorkDrawerTab,
-    close_focus: &gpui_kit::FocusHandle,
-    tokens: &ThemeTokens,
-    close: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let fg = tokens.text_secondary;
-    let (text, icon) = match tab {
-        WorkDrawerTab::Home => (TextKey::SettingsGroupWorkspace, Icons::panel_right(14., fg)),
-        WorkDrawerTab::Review => (TextKey::DrawerHomeReview, Icons::file(14., fg)),
-        WorkDrawerTab::Files => (TextKey::DrawerHomeFiles, Icons::folder(14., fg)),
-        WorkDrawerTab::Terminal => (TextKey::TerminalTab, Icons::square_terminal(14., fg)),
-        WorkDrawerTab::Worktree => (TextKey::WorktreeTab, Icons::branch(14., fg)),
-        WorkDrawerTab::Subagents => (TextKey::SubagentsTab, Icons::bot(14., fg)),
-        WorkDrawerTab::Browser => (TextKey::BrowserTab, Icons::globe(14., fg)),
-    };
-    let label = i18n::t(locale, text);
-    let close_label = SharedString::from(format!(
-        "{}: {label}",
-        i18n::t(locale, TextKey::DrawerCloseTab)
-    ));
-    div()
-        .flex()
-        .min_w(px(0.))
-        .max_w_full()
-        .items_center()
-        .gap(px(5.))
-        .h(px(28.))
-        .pl(px(9.))
-        .pr(px(3.))
-        .rounded(px(10.))
-        .bg(tokens.tile_hover)
-        .child(div().flex_none().child(icon))
-        .child(
-            Label::new(label)
-                .id("workspace-active-tab-label")
-                .min_w(px(0.))
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .overflow_hidden()
-                .text_size(tokens.ui_text(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
-        )
-        .child(
-            div().flex_none().child(
-                Button::new("workspace-close-tab")
-                    .small()
-                    .ghost()
-                    .w(px(20.))
-                    .h(px(20.))
-                    .track_focus(close_focus)
-                    .tab_stop(true)
-                    .icon(Icons::close(10., tokens.text_secondary))
-                    .tooltip(close_label.clone())
-                    .accessibility_label(close_label)
-                    .on_click(move |_, window, cx| close(window, cx)),
-            ),
-        )
 }
 
 fn drawer_home(
@@ -839,66 +797,76 @@ fn drawer_dock_tab(
         tokens.text_muted
     };
     let icon = match tab {
-        WorkDrawerTab::Home => Icons::panel_right(12.5, icon_fg),
-        WorkDrawerTab::Review => Icons::check(12.5, icon_fg),
-        WorkDrawerTab::Worktree => Icons::branch(12.5, icon_fg),
-        WorkDrawerTab::Files => Icons::files(12.5, icon_fg),
-        WorkDrawerTab::Terminal => Icons::square_terminal(12.5, icon_fg),
-        WorkDrawerTab::Subagents => Icons::bot(12.5, icon_fg),
-        WorkDrawerTab::Browser => Icons::globe(12.5, icon_fg),
+        WorkDrawerTab::Home => Icons::panel_right(13.0, icon_fg),
+        WorkDrawerTab::Review => Icons::check(13.0, icon_fg),
+        WorkDrawerTab::Worktree => Icons::branch(13.0, icon_fg),
+        WorkDrawerTab::Files => Icons::files(13.0, icon_fg),
+        WorkDrawerTab::Terminal => Icons::square_terminal(13.0, icon_fg),
+        WorkDrawerTab::Subagents => Icons::bot(13.0, icon_fg),
+        WorkDrawerTab::Browser => Icons::globe(13.0, icon_fg),
     };
-    div().flex_1().min_w(px(0.)).child(
-        Button::new(id)
-            .ghost()
-            .xsmall()
-            .tab_stop(true)
-            .selected(selected)
-            .w_full()
-            .min_w(px(0.))
-            .h(px(26.))
-            .px(px(4.))
-            .rounded(px(6.))
-            .bg(if selected {
-                tokens.surface
-            } else {
-                tokens.sidebar.opacity(0.0)
-            })
-            .border_1()
-            .border_color(if selected {
-                tokens.border_subtle
-            } else {
-                tokens.sidebar.opacity(0.0)
-            })
-            .accessibility_label(full_label)
-            .tooltip(full_label)
-            .on_click(move |_, window, cx| {
-                if !selected && let Some(cb) = &actions_ref.select_tab {
-                    cb(tab, window, cx);
-                }
-            })
-            .child(
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .relative()
+        .child(
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .tab_stop(true)
+                .w_full()
+                .min_w(px(0.0))
+                .h_full()
+                .px(px(4.0))
+                .rounded(px(0.0))
+                .bg(if selected {
+                    tokens.canvas.opacity(0.32)
+                } else {
+                    tokens.sidebar.opacity(0.0)
+                })
+                .accessibility_label(full_label)
+                .tooltip(full_label)
+                .on_click(move |_, window, cx| {
+                    if !selected && let Some(cb) = &actions_ref.select_tab {
+                        cb(tab, window, cx);
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .min_w(px(0.0))
+                        .gap(px(5.0))
+                        .text_color(fg)
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(div().flex_none().child(icon))
+                        .when(show_label, |el| {
+                            el.child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(short_label),
+                            )
+                        }),
+                ),
+        )
+        .when(selected, |el| {
+            el.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .min_w(px(0.))
-                    .gap(px(4.))
-                    .text_color(fg)
-                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(div().flex_none().child(icon))
-                    .when(show_label, |el| {
-                        el.child(
-                            div()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(short_label),
-                        )
-                    }),
-            ),
-    )
+                    .absolute()
+                    .bottom_0()
+                    .left(px(8.0))
+                    .right(px(8.0))
+                    .h(px(2.0))
+                    .rounded_t(px(2.0))
+                    .bg(tokens.accent),
+            )
+        })
 }
 
 fn drawer_tab_button(
@@ -977,15 +945,18 @@ fn pending_row(id: &'static str, label: &'static str, tokens: &ThemeTokens) -> i
         )
 }
 
-/// Draws the browser tab body.
+/// Draws the full-bleed browser tab body.
 ///
-/// The page itself is a native `wry` (`WebView2`) child window the app positions over the bordered
-/// viewport box below the unified top navigation bar.
+/// Uses a single sleek, borderless Chrome/Arc-style toolbar directly above the edge-to-edge
+/// native `wry` (`WebView2`) viewport with zero redundant nested frames or padding gutters.
 #[allow(clippy::too_many_arguments)]
 fn render_browser_tab(
     locale: Locale,
     drawer_width: f32,
     address: Entity<InputState>,
+    browser_tabs: &[BrowserTabState],
+    active_browser_tab_id: u64,
+    browser_tabs_scroll: &gpui_kit::ScrollHandle,
     browser_loading: bool,
     browser_title: Option<&str>,
     browser_zoom: f64,
@@ -1001,8 +972,193 @@ fn render_browser_tab(
     let zoom_reset = actions.clone();
     let zoom_in = actions.clone();
     let open_external = actions.clone();
+    let new_tab_actions = actions.clone();
     let address_go = address.clone();
     let address_copy = address.clone();
+
+    let new_tab_tip = match locale {
+        Locale::ZhCn => "新建标签页",
+        Locale::ZhTw => "新增分頁",
+        _ => "New tab",
+    };
+    let close_tab_tip = match locale {
+        Locale::ZhCn => "关闭标签页",
+        Locale::ZhTw => "關閉分頁",
+        _ => "Close tab",
+    };
+    let can_add_tab = browser_tabs.len() < MAX_BROWSER_TABS && actions.browser_new_tab.is_some();
+
+    let tab_strip = div()
+        .id("drawer-browser-tab-bar")
+        .flex_none()
+        .h(px(BROWSER_TAB_STRIP_HEIGHT))
+        .w_full()
+        .pl(px(4.0))
+        .pr(px(4.0))
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap(px(2.0))
+        .bg(tokens.surface_deep)
+        .border_b_1()
+        .border_color(tokens.border_subtle)
+        .child(
+            div()
+                .id("drawer-browser-tabs-strip")
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .overflow_x_scroll()
+                .track_scroll(browser_tabs_scroll)
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(px(2.0))
+                .children(browser_tabs.iter().map(|tab| {
+                    let tab_id = tab.id;
+                    let active = tab_id == active_browser_tab_id;
+                    let loading = tab.loading;
+                    let label = tab.display_label(locale);
+                    let select_actions = actions.clone();
+                    let close_actions = actions.clone();
+                    let middle_close_actions = actions.clone();
+
+                    let icon = if loading {
+                        div()
+                            .flex_none()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(tokens.accent)
+                            .with_animation(
+                                ElementId::Name(format!("browser-tab-load-{tab_id}").into()),
+                                crate::motion::pulse(),
+                                |el, p| el.opacity(p),
+                            )
+                            .into_any_element()
+                    } else {
+                        Icons::globe(
+                            11.0,
+                            if active {
+                                tokens.accent
+                            } else {
+                                tokens.text_muted
+                            },
+                        )
+                        .into_any_element()
+                    };
+
+                    div()
+                        .id(ElementId::Name(
+                            format!("drawer-browser-tab-{tab_id}").into(),
+                        ))
+                        .flex_none()
+                        .h(px(26.0))
+                        .min_w(px(74.0))
+                        .max_w(px(164.0))
+                        .px(px(7.0))
+                        .rounded_t(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .cursor_pointer()
+                        .bg(if active {
+                            tokens.sidebar
+                        } else {
+                            tokens.surface_deep
+                        })
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(if active {
+                            tokens.border_subtle
+                        } else {
+                            gpui_kit::gpui::transparent_black()
+                        })
+                        .when(!active, |el| el.hover(|s| s.bg(tokens.hover.opacity(0.55))))
+                        .on_mouse_down(gpui_kit::gpui::MouseButton::Middle, move |_, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(close) = middle_close_actions.browser_close_tab.as_ref() {
+                                close(tab_id, window, cx);
+                            }
+                        })
+                        .on_click(move |_, window, cx| {
+                            if let Some(select) = select_actions.browser_select_tab.as_ref() {
+                                select(tab_id, window, cx);
+                            }
+                        })
+                        .child(icon)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(if active {
+                                    tokens.text_primary
+                                } else {
+                                    tokens.text_secondary
+                                })
+                                .child(label),
+                        )
+                        .child(
+                            Button::new(ElementId::Name(
+                                format!("drawer-browser-tab-close-{tab_id}").into(),
+                            ))
+                            .icon(Icons::close(
+                                10.0,
+                                if active {
+                                    tokens.text_secondary
+                                } else {
+                                    tokens.text_muted
+                                },
+                            ))
+                            .xsmall()
+                            .ghost()
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .tooltip(close_tab_tip)
+                            .accessibility_label(close_tab_tip)
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(close) = close_actions.browser_close_tab.as_ref() {
+                                    close(tab_id, window, cx);
+                                }
+                            }),
+                        )
+                        .with_animation(
+                            ElementId::Name(format!("drawer-browser-tab-in-{tab_id}").into()),
+                            crate::motion::pop_in(),
+                            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                        )
+                })),
+        )
+        .child(
+            div().flex_none().h_full().flex().items_center().child(
+                Button::new("drawer-browser-new-tab")
+                    .icon(Icons::plus(
+                        12.0,
+                        if can_add_tab {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text_muted.opacity(0.38)
+                        },
+                    ))
+                    .disabled(!can_add_tab)
+                    .xsmall()
+                    .ghost()
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .tooltip(new_tab_tip)
+                    .accessibility_label(new_tab_tip)
+                    .on_click(move |_, window, cx| {
+                        call(&new_tab_actions.browser_new_tab, window, cx)
+                    }),
+            ),
+        );
 
     let copy_url_tip = match locale {
         Locale::ZhCn => "复制网址",
@@ -1035,10 +1191,10 @@ fn render_browser_tab(
         _ => "Reset zoom to 100%",
     };
     let zoom_pct = (browser_zoom * 100.0).round() as i32;
-    let show_zoom_controls = drawer_width >= 520.0 && actions.browser_zoom_in.is_some();
+    let show_zoom_steppers = drawer_width >= 540.0 && actions.browser_zoom_in.is_some();
     let show_zoom_badge = zoom_pct != 100 && actions.browser_zoom_reset.is_some();
-    let show_status_icon = drawer_width >= 380.0 || browser_loading;
-    let show_copy_button = drawer_width >= 400.0;
+    let show_status_icon = drawer_width >= 340.0 || browser_loading;
+    let show_copy_button = drawer_width >= 380.0;
     let status_tip = if browser_loading {
         match locale {
             Locale::ZhCn => "正在加载页面…".to_string(),
@@ -1057,19 +1213,14 @@ fn render_browser_tab(
         .flex_row()
         .items_center()
         .gap(px(1.0))
-        .p(px(2.0))
-        .rounded(px(ITEM_RADIUS))
-        .bg(tokens.surface_deep)
-        .border_1()
-        .border_color(tokens.border_subtle)
         .child(
             Button::new("drawer-browser-back")
                 .icon(Icons::chevron_left(
-                    13.0,
+                    13.5,
                     if back.browser_back.is_some() {
                         tokens.text_secondary
                     } else {
-                        tokens.text_muted.opacity(0.45)
+                        tokens.text_muted.opacity(0.38)
                     },
                 ))
                 .disabled(back.browser_back.is_none())
@@ -1085,11 +1236,11 @@ fn render_browser_tab(
         .child(
             Button::new("drawer-browser-forward")
                 .icon(Icons::chevron_right(
-                    13.0,
+                    13.5,
                     if forward.browser_forward.is_some() {
                         tokens.text_secondary
                     } else {
-                        tokens.text_muted.opacity(0.45)
+                        tokens.text_muted.opacity(0.38)
                     },
                 ))
                 .disabled(forward.browser_forward.is_none())
@@ -1105,13 +1256,13 @@ fn render_browser_tab(
         .child(
             Button::new("drawer-browser-reload")
                 .icon(Icons::refresh(
-                    12.0,
+                    12.5,
                     if browser_loading {
                         tokens.accent
                     } else if reload.browser_reload.is_some() {
                         tokens.text_secondary
                     } else {
-                        tokens.text_muted.opacity(0.45)
+                        tokens.text_muted.opacity(0.38)
                     },
                 ))
                 .disabled(reload.browser_reload.is_none())
@@ -1128,14 +1279,14 @@ fn render_browser_tab(
     let omnibox = div()
         .flex_1()
         .min_w(px(0.0))
-        .h(px(BROWSER_ADDRESS_HEIGHT - 2.0))
+        .h(px(26.0))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .pl(px(if show_status_icon { 6.0 } else { 8.0 }))
+        .pl(px(if show_status_icon { 5.0 } else { 8.0 }))
         .pr(px(3.0))
-        .rounded(px(9.0))
+        .rounded(px(7.0))
         .bg(tokens.surface_deep)
         .border_1()
         .border_color(if browser_loading {
@@ -1170,11 +1321,11 @@ fn render_browser_tab(
         .when(show_copy_button, |el| {
             el.child(
                 Button::new("drawer-browser-copy-url")
-                    .icon(Icons::copy(12.0, tokens.text_muted))
+                    .icon(Icons::copy(11.5, tokens.text_muted))
                     .xsmall()
                     .ghost()
-                    .w(px(24.0))
-                    .h(px(24.0))
+                    .w(px(22.0))
+                    .h(px(22.0))
                     .tooltip(copy_url_tip)
                     .accessibility_label(copy_url_tip)
                     .on_click(move |_, _, cx| {
@@ -1184,7 +1335,26 @@ fn render_browser_tab(
                         }
                     }),
             )
-        });
+        })
+        .child(
+            Button::new("drawer-browser-go")
+                .icon(Icons::chevron_right(12.5, tokens.text_secondary))
+                .xsmall()
+                .ghost()
+                .w(px(22.0))
+                .h(px(22.0))
+                .tab_stop(true)
+                .tooltip(i18n::t(locale, TextKey::BrowserOpen))
+                .accessibility_label(i18n::t(locale, TextKey::BrowserOpen))
+                .on_click(move |_, window, cx| {
+                    let url = address_go.read(cx).value();
+                    if !url.trim().is_empty()
+                        && let Some(navigate) = go.browser_navigate.as_ref()
+                    {
+                        navigate(url.trim().to_owned(), window, cx);
+                    }
+                }),
+        );
 
     let tools_cluster = div()
         .id("drawer-browser-tools")
@@ -1193,15 +1363,10 @@ fn render_browser_tab(
         .flex_row()
         .items_center()
         .gap(px(1.0))
-        .p(px(2.0))
-        .rounded(px(ITEM_RADIUS))
-        .bg(tokens.surface_deep)
-        .border_1()
-        .border_color(tokens.border_subtle)
-        .when(show_zoom_controls, |el| {
+        .when(show_zoom_steppers, |el| {
             el.child(
                 Button::new("drawer-browser-zoom-out")
-                    .label("-")
+                    .label("−")
                     .xsmall()
                     .ghost()
                     .w(px(20.0))
@@ -1209,18 +1374,25 @@ fn render_browser_tab(
                     .tooltip(zoom_out_tip)
                     .on_click(move |_, window, cx| call(&zoom_out.browser_zoom_out, window, cx)),
             )
-            .child(
-                Button::new("drawer-browser-zoom-reset-inline")
+        })
+        .when(show_zoom_badge, |el| {
+            el.child(
+                Button::new("drawer-browser-zoom-reset")
                     .label(format!("{zoom_pct}%"))
                     .xsmall()
                     .ghost()
-                    .h(px(24.0))
+                    .h(px(22.0))
+                    .px(px(5.0))
+                    .rounded(px(5.0))
+                    .bg(tokens.hover.opacity(0.65))
                     .tooltip(zoom_reset_tip)
                     .on_click(move |_, window, cx| {
                         call(&zoom_reset.browser_zoom_reset, window, cx)
                     }),
             )
-            .child(
+        })
+        .when(show_zoom_steppers, |el| {
+            el.child(
                 Button::new("drawer-browser-zoom-in")
                     .label("+")
                     .xsmall()
@@ -1231,28 +1403,14 @@ fn render_browser_tab(
                     .on_click(move |_, window, cx| call(&zoom_in.browser_zoom_in, window, cx)),
             )
         })
-        .when(!show_zoom_controls && show_zoom_badge, |el| {
-            let zoom_reset_compact = actions.clone();
-            el.child(
-                Button::new("drawer-browser-zoom-reset-compact")
-                    .label(format!("{zoom_pct}%"))
-                    .xsmall()
-                    .ghost()
-                    .h(px(24.0))
-                    .tooltip(zoom_reset_tip)
-                    .on_click(move |_, window, cx| {
-                        call(&zoom_reset_compact.browser_zoom_reset, window, cx)
-                    }),
-            )
-        })
         .child(
             Button::new("drawer-browser-devtools")
                 .icon(Icons::code(
-                    12.0,
+                    12.5,
                     if devtools.browser_open_devtools.is_some() {
                         tokens.text_secondary
                     } else {
-                        tokens.text_muted.opacity(0.45)
+                        tokens.text_muted.opacity(0.38)
                     },
                 ))
                 .disabled(devtools.browser_open_devtools.is_none())
@@ -1266,7 +1424,7 @@ fn render_browser_tab(
         )
         .child(
             Button::new("drawer-browser-external")
-                .icon(Icons::external_link(12.0, tokens.text_secondary))
+                .icon(Icons::external_link(12.5, tokens.text_secondary))
                 .xsmall()
                 .ghost()
                 .w(px(24.0))
@@ -1282,38 +1440,26 @@ fn render_browser_tab(
         .id("drawer-browser-body")
         .flex()
         .flex_col()
-        .gap(px(BROWSER_STACK_GAP))
         .w_full()
         .h_full()
+        .child(tab_strip)
         .child(
             div()
                 .id("drawer-browser-address")
                 .flex_none()
-                .h(px(BROWSER_ADDRESS_HEIGHT))
+                .h(px(BROWSER_TOOLBAR_HEIGHT))
+                .w_full()
+                .px(px(8.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .w_full()
+                .bg(tokens.sidebar)
+                .border_b_1()
+                .border_color(tokens.border_subtle)
                 .child(nav_cluster)
                 .child(omnibox)
-                .child(tools_cluster)
-                .child(
-                    Button::new("drawer-browser-go")
-                        .label(i18n::t(locale, TextKey::BrowserOpen))
-                        .tab_stop(true)
-                        .primary()
-                        .small()
-                        .h(px(BROWSER_ADDRESS_HEIGHT - 4.0))
-                        .on_click(move |_, window, cx| {
-                            let url = address_go.read(cx).value();
-                            if !url.trim().is_empty()
-                                && let Some(navigate) = go.browser_navigate.as_ref()
-                            {
-                                navigate(url.trim().to_owned(), window, cx);
-                            }
-                        }),
-                ),
+                .child(tools_cluster),
         )
         .child(
             div()
@@ -1321,10 +1467,7 @@ fn render_browser_tab(
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .rounded(px(10.0))
-                .bg(tokens.canvas)
-                .border_1()
-                .border_color(tokens.border_subtle),
+                .bg(tokens.canvas),
         )
 }
 
@@ -4003,7 +4146,10 @@ fn render_preview_pane(
         .with_animation(
             SharedString::from(format!("preview-pane-in-{path}")),
             crate::motion::pop_in(),
-            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+            |el, p| {
+                el.opacity(crate::motion::settle_opacity(p))
+                    .pt(px(crate::motion::slide_up(p, 4.0)))
+            },
         )
 }
 

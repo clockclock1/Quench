@@ -422,6 +422,16 @@ impl TurnRunner {
                 let mut reasoning = String::new();
                 let mut continuation = None;
                 let mut tool_calls: Vec<ToolCall> = Vec::new();
+                let mut acp_text_filter = self
+                    .config
+                    .acp
+                    .enabled
+                    .then(crate::acp::AcpTagStreamFilter::new);
+                let mut acp_reasoning_filter = self
+                    .config
+                    .acp
+                    .enabled
+                    .then(crate::acp::AcpTagStreamFilter::new);
 
                 let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
                 let provider = self.llm.clone();
@@ -442,18 +452,30 @@ impl TurnRunner {
                         event = llm_rx.recv() => match event {
                             None => break,
                             Some(LlmStreamEvent::TextDelta(delta)) => {
-                                text.push_str(&delta);
-                                emit(&self.events, AgentEvent::TextDelta { turn_id: self.turn_id, delta });
+                                let clean = match acp_text_filter.as_mut() {
+                                    Some(filter) => filter.push(&delta),
+                                    None => delta,
+                                };
+                                if !clean.is_empty() {
+                                    text.push_str(&clean);
+                                    emit(&self.events, AgentEvent::TextDelta { turn_id: self.turn_id, delta: clean });
+                                }
                             }
                             Some(LlmStreamEvent::ReasoningDelta(delta)) => {
-                                reasoning.push_str(&delta);
-                                emit(
-                                    &self.events,
-                                    AgentEvent::ReasoningDelta {
-                                        turn_id: self.turn_id,
-                                        delta,
-                                    },
-                                );
+                                let clean = match acp_reasoning_filter.as_mut() {
+                                    Some(filter) => filter.push(&delta),
+                                    None => delta,
+                                };
+                                if !clean.is_empty() {
+                                    reasoning.push_str(&clean);
+                                    emit(
+                                        &self.events,
+                                        AgentEvent::ReasoningDelta {
+                                            turn_id: self.turn_id,
+                                            delta: clean,
+                                        },
+                                    );
+                                }
                             }
                             Some(LlmStreamEvent::ToolCall(call)) => tool_calls.push(call),
                             Some(LlmStreamEvent::Usage { prompt_tokens, completion_tokens }) => {
@@ -489,6 +511,33 @@ impl TurnRunner {
                     }
                 }
 
+                if let Some(filter) = acp_text_filter.as_mut() {
+                    let tail = filter.finish();
+                    if !tail.is_empty() {
+                        text.push_str(&tail);
+                        emit(
+                            &self.events,
+                            AgentEvent::TextDelta {
+                                turn_id: self.turn_id,
+                                delta: tail,
+                            },
+                        );
+                    }
+                }
+                if let Some(filter) = acp_reasoning_filter.as_mut() {
+                    let tail = filter.finish();
+                    if !tail.is_empty() {
+                        reasoning.push_str(&tail);
+                        emit(
+                            &self.events,
+                            AgentEvent::ReasoningDelta {
+                                turn_id: self.turn_id,
+                                delta: tail,
+                            },
+                        );
+                    }
+                }
+
                 let llm_result = match llm_task.await {
                     Ok(result) => result,
                     Err(error) => Err(crate::error::LlmError::Stream(format!(
@@ -496,7 +545,13 @@ impl TurnRunner {
                     ))),
                 };
                 match llm_result {
-                    Ok(()) => break (text, reasoning, continuation, tool_calls),
+                    Ok(()) => {
+                        if self.config.acp.enabled {
+                            text = crate::acp::strip_echoed_acp_tags(&text);
+                            reasoning = crate::acp::strip_echoed_acp_tags(&reasoning);
+                        }
+                        break (text, reasoning, continuation, tool_calls);
+                    }
                     Err(error) if error.is_cancelled() => return TurnOutcome::Cancelled,
                     Err(crate::error::LlmError::Stream(reason))
                         if text.is_empty()

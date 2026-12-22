@@ -355,11 +355,16 @@ pub const DISCLOSURE_MS: u64 = 220;
 /// Duration of the welcome-center to bottom-dock composer glide on first send.
 pub const COMPOSER_DOCK_MS: u64 = 380;
 
-/// Computes the bottom spacer height that optically centers the welcome hero + composer
-/// block inside a viewport of `viewport_height` logical pixels.
+/// Computes the bottom spacer height that vertically centers the composer box itself inside
+/// the main conversation area (`viewport_height - TOP_BAR_HEIGHT`), letting the welcome hero
+/// ride directly above it while guaranteeing enough top headroom on compact windows.
 pub fn welcome_composer_bottom_spacer(viewport_height: f32) -> f32 {
-    let available = (viewport_height - crate::theme::TOP_BAR_HEIGHT - 330.0).max(0.0);
-    (available * 0.46).clamp(0.0, 280.0)
+    const COMPOSER_ESTIMATED_HEIGHT: f32 = 132.0;
+    const MIN_HERO_HEADROOM: f32 = 220.0;
+    let column_height = (viewport_height - crate::theme::TOP_BAR_HEIGHT).max(0.0);
+    let exact_center = ((column_height - COMPOSER_ESTIMATED_HEIGHT) * 0.5).max(0.0);
+    let max_without_clip = (column_height - COMPOSER_ESTIMATED_HEIGHT - MIN_HERO_HEADROOM).max(0.0);
+    exact_center.min(max_without_clip)
 }
 
 /// Smooth, VSync-locked vertical glide controller for the composer when transitioning
@@ -675,6 +680,7 @@ impl DisclosureMotion {
             };
             return Some(
                 div()
+                    .flex_none()
                     .w_full()
                     .min_h(px(0.0))
                     .flex()
@@ -709,7 +715,7 @@ impl DisclosureMotion {
             );
         }
         (self.moving && f32::from(height) > 0.5).then(|| {
-            let mut spacer = div().h(height).w_full();
+            let mut spacer = div().flex_none().h(height).w_full();
             if let Some(color) = guide_color {
                 spacer = spacer
                     .ml(px(guide_ml))
@@ -939,7 +945,12 @@ mod tests {
         use std::time::{Duration, Instant};
         let now = Instant::now();
         let target = super::welcome_composer_bottom_spacer(780.0);
-        assert!(target > 150.0 && target <= 280.0);
+        let expected = (780.0 - crate::theme::TOP_BAR_HEIGHT - 132.0) * 0.5;
+        assert!(
+            (target - expected).abs() < 0.5,
+            "unexpected target: {target}"
+        );
+        assert!(super::welcome_composer_bottom_spacer(1000.0) > target);
 
         let mut motion = super::ComposerDockMotion::default();
         // Initial paint snaps straight to centered position.
