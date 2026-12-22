@@ -73,7 +73,9 @@ impl Tool for TodoTool {
             name: "todo".to_string(),
             description: "Record or update the task list for the current request. Always send the \
                           complete list, not a delta; at most one task may be `in_progress`. Use \
-                          it before starting multi-step work so the user can follow progress."
+                          it before starting multi-step work. Update it as tasks finish, and send the final \
+                          accurate checklist before your answer. Keep blocked, deferred, or \
+                          unverified work open; do not mark it complete just to end the turn."
                 .to_string(),
             parameters_schema: json!({
                 "type": "object",

@@ -33,9 +33,9 @@ use quench_core::{
     check_latest_release, clone_git_repository, delete_workspace_mode, delete_workspace_skill,
     discover_external_sessions, export_session_markdown, import_external_tool_configs,
     launch_downloaded_update, load_modes, mask_api_key, now_epoch_ms, probe_remote_host,
-    read_project_memory, read_skill_document, rebuild_conversation, relocate_data_directory,
-    s3_sync_pull, s3_sync_push, save_project_memory, save_workspace_mode, save_workspace_skill,
-    sync_pull_file, sync_push_file, workspace_fs, worktree,
+    read_project_memory, rebuild_conversation, relocate_data_directory, s3_sync_pull, s3_sync_push,
+    save_project_memory, save_workspace_mode, save_workspace_skill, sync_pull_file, sync_push_file,
+    workspace_fs, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch};
@@ -290,6 +290,11 @@ pub enum BridgeCommand {
         session_id: SessionId,
         /// Desired pinned flag.
         pinned: bool,
+    },
+    /// Persist a completion or read transition without changing the transcript.
+    SetCompletionReceipt {
+        session_id: SessionId,
+        receipt: quench_core::CompletionReceipt,
     },
     /// Copy a session's transcript into a new session and open it.
     ForkSession {
@@ -2706,6 +2711,18 @@ impl Worker {
                 session_id,
                 archived,
             } => self.set_session_archived(session_id, archived).await,
+            BridgeCommand::SetCompletionReceipt {
+                session_id,
+                receipt,
+            } => {
+                if let Err(error) = store_call(self.store.clone(), move |store| {
+                    store.set_completion_receipt(&session_id, receipt)
+                })
+                .await
+                {
+                    self.report(None, format!("Could not save session read status: {error}"));
+                }
+            }
             BridgeCommand::SetSessionPinned { session_id, pinned } => {
                 self.set_session_pinned(session_id, pinned).await;
             }
@@ -3044,11 +3061,7 @@ impl Worker {
                 let id = skill_id.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
                     let root = WorkspaceRoot::new(&dir)?;
-                    let skill = quench_core::load_workspace_skill(&root, &id)?;
-                    let resolved = root.resolve_existing(&skill.path)?;
-                    let body = read_skill_document(&resolved, Some(&root)).ok_or_else(|| {
-                        CoreError::Config("Could not load the editable skill document.".to_owned())
-                    })?;
+                    let (skill, body) = quench_core::load_workspace_skill_for_edit(&root, &id)?;
                     Ok::<_, CoreError>((skill.name, skill.description, body))
                 })
                 .await;
@@ -5677,6 +5690,7 @@ impl Worker {
         if settings.active_profile().is_some() {
             self.base = settings.to_agent_config(self.base.workspace.clone());
         }
+        self.base.model_idle_timeout_secs = settings.effective_model_idle_timeout_secs();
         self.base.computer_use = settings.computer_use;
         self.base.agent_mode = settings.agent_mode;
         self.base.permission_mode = settings.permission_mode;
@@ -6951,12 +6965,13 @@ mod tests {
         assert!(
             matches!(e,BridgeEvent::ProjectContextLoaded{modes,..} if !modes.iter().any(|m|m.id=="retired-mode"))
         );
+        let description = "本".repeat(quench_core::MAX_SKILL_DESCRIPTION_CHARS + 5);
         bridge
             .send(BridgeCommand::SaveWorkspaceSkill {
                 workspace: ws.clone(),
                 existing_id: None,
                 name: "My local skill".into(),
-                description: "Test".into(),
+                description: description.clone(),
                 body: "Local only.".into(),
             })
             .unwrap();
@@ -6993,7 +7008,8 @@ mod tests {
             matches!(e, BridgeEvent::WorkspaceSkillEditLoaded { .. })
         });
         assert!(
-            matches!(e,BridgeEvent::WorkspaceSkillEditLoaded{result:Ok((_,_,body)),..} if body.contains("Local only."))
+            matches!(e, BridgeEvent::WorkspaceSkillEditLoaded { result: Ok((name, desc, body)), .. }
+                if name == "My local skill" && desc == description && body == "Local only.")
         );
         // A manifest cannot reserve a direct MCP name. Explicit import still persists disabled.
         let preview = quench_core::preview_external_mcp_json(

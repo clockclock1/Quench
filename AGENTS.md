@@ -1,6 +1,6 @@
 # AGENTS.md — Quench 开发与架构红线
 
-Quench 是一个用原生 Rust 构建的桌面编程 Agent（`v0.1.0`，已实现 Milestone 1–4：安全核心与沙箱工具集、GPUI 桌面端、JSONL 会话持久化与 Git Worktree 多任务并行、应用内多 Provider 配置、Worktree 安全合并、LLM 弹性重试与上下文自动/手动压缩）。
+Quench 是一个用原生 Rust 构建的桌面编程 Agent。当前版本以根目录 `Cargo.toml` 的 `[workspace.package].version` 为准。Milestone 1–4 于 `v0.1.0` 完成：安全核心与沙箱工具集、GPUI 桌面端、JSONL 会话持久化与 Git Worktree 多任务并行、应用内多 Provider 配置、Worktree 安全合并、LLM 弹性重试与上下文自动/手动压缩。
 本文件是仓库内所有人类与 AI 贡献者必须遵守的契约。任何改动若与本文件冲突，以本文件为准；
 需要变更红线时，必须在新里程碑的 SPEC 中显式修订。
 

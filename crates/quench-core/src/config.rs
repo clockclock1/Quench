@@ -335,6 +335,9 @@ impl NetworkProxyConfig {
     }
 }
 
+/// Default seconds to wait for model response headers or the next stream chunk.
+pub const DEFAULT_MODEL_IDLE_TIMEOUT_SECS: u32 = 300;
+
 /// Configuration of one [`crate::runtime::AgentRuntime`].
 ///
 /// `Debug` redacts the API key so configurations can be logged safely.
@@ -350,6 +353,8 @@ pub struct AgentConfig {
     pub model: String,
     /// Maximum number of LLM round-trips (tool loops) inside one turn.
     pub max_steps: usize,
+    /// Maximum seconds of silence during a model request; zero disables the idle watchdog.
+    pub model_idle_timeout_secs: u32,
     /// When `true`, turns run without a per-turn step cap unless a custom mode sets one.
     pub unlimited_steps: bool,
     /// Assumed context window of the model, in tokens.
@@ -462,6 +467,7 @@ impl AgentConfig {
             api_key: String::new(),
             model: DEFAULT_MODEL.to_string(),
             max_steps: DEFAULT_MAX_STEPS,
+            model_idle_timeout_secs: DEFAULT_MODEL_IDLE_TIMEOUT_SECS,
             unlimited_steps: true,
             context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
             model_request_policy: crate::settings::ModelRequestPolicy::default(),

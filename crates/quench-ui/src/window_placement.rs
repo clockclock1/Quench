@@ -16,6 +16,56 @@ use std::{
 const FILE: &str = "window-placement.json";
 const SETTLE: Duration = Duration::from_millis(400);
 
+#[cfg(windows)]
+fn native_caption_style(style: u32) -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    };
+    let required = (WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX).0;
+    (style & required == required
+        && style & (WS_CHILD | WS_POPUP).0 == 0
+        && style & WS_CAPTION.0 != WS_CAPTION.0)
+        .then_some(style | WS_CAPTION.0)
+}
+
+/// Keep GPUI's custom title bar, but give the normal workbench HWND the
+/// caption style Windows uses for its own maximize/restore transitions.
+/// GPUI already handles WM_NCCALCSIZE and HTMAXBUTTON; no second click
+/// handler, animated bounds, DWM override or system setting is necessary.
+#[cfg(windows)]
+pub(crate) fn enable_native_window_transitions(raw: isize) {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos,
+        },
+    };
+    let hwnd = HWND(raw as _);
+    // SAFETY: the workbench owns this live top-level HWND on its UI thread.
+    // Preserve all other style bits; never show, activate, resize or move it.
+    unsafe {
+        let old = GetWindowLongW(hwnd, GWL_STYLE);
+        let Some(style) = native_caption_style(old as u32) else {
+            return;
+        };
+        if SetWindowLongW(hwnd, GWL_STYLE, style as i32) == 0 {
+            return;
+        }
+        let flags = SWP_FRAMECHANGED
+            | SWP_NOACTIVATE
+            | SWP_NOMOVE
+            | SWP_NOSIZE
+            | SWP_NOZORDER
+            | SWP_NOOWNERZORDER;
+        if let Err(err) = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags) {
+            SetWindowLongW(hwnd, GWL_STYLE, old);
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+            tracing::debug!(%err, "native caption transition unavailable");
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Rect {
     x: f32,
@@ -317,6 +367,102 @@ impl Drop for Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn native_caption_transition_only_changes_a_normal_resizable_frame_once() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+            WS_THICKFRAME, WS_VISIBLE,
+        };
+        let normal = (WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_VISIBLE).0;
+        let result = native_caption_style(normal).unwrap();
+        assert_eq!(result, normal | WS_CAPTION.0);
+        assert_eq!(native_caption_style(result), None);
+        for style in [
+            normal | WS_CHILD.0,
+            normal | WS_POPUP.0,
+            normal & !WS_THICKFRAME.0,
+            0,
+        ] {
+            assert_eq!(native_caption_style(style), None);
+        }
+    }
+
+    #[cfg(all(windows, feature = "ui-test-support"))]
+    #[test]
+    #[ignore = "requires a hidden native Windows GPUI window"]
+    fn hidden_native_caption_keeps_client_and_restore_geometry() {
+        use gpui_kit::{
+            AppContext as _, Context, IntoElement, Render, WindowOptions, component::TitleBar,
+        };
+        use windows::Win32::{
+            Foundation::{HWND, RECT},
+            UI::WindowsAndMessaging::{
+                GWL_STYLE, GetClientRect, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+                IsWindowVisible, WINDOWPLACEMENT, WS_CAPTION,
+            },
+        };
+        struct Blank;
+        impl Render for Blank {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui_kit::div()
+            }
+        }
+        fn geometry(hwnd: HWND) -> ([RECT; 3], u32, bool) {
+            let (mut outer, mut client) = (RECT::default(), RECT::default());
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: only the hidden test window on its owning thread is queried.
+            unsafe {
+                GetWindowRect(hwnd, &mut outer).unwrap();
+                GetClientRect(hwnd, &mut client).unwrap();
+                GetWindowPlacement(hwnd, &mut placement).unwrap();
+                (
+                    [outer, client, placement.rcNormalPosition],
+                    GetWindowLongW(hwnd, GWL_STYLE) as u32,
+                    IsWindowVisible(hwnd).as_bool(),
+                )
+            }
+        }
+        let data = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let result = data.clone();
+        gpui_kit::application().run(move |cx| {
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        titlebar: Some(TitleBar::title_bar_options()),
+                        show: false,
+                        focus: false,
+                        ..TitleBar::window_options()
+                    },
+                    |_, cx| cx.new(|_| Blank),
+                )
+                .unwrap();
+            let readings = cx
+                .update_window(handle.into(), |_, window, _| {
+                    let raw = crate::app::window_parent_hwnd(window).unwrap();
+                    let hwnd = HWND(raw as _);
+                    let before = geometry(hwnd);
+                    enable_native_window_transitions(raw);
+                    let after = geometry(hwnd);
+                    enable_native_window_transitions(raw);
+                    (before, after, geometry(hwnd))
+                })
+                .unwrap();
+            *result.lock().unwrap() = Some(readings);
+            cx.quit();
+        });
+        let (before, after, repeated) = data.lock().unwrap().take().unwrap();
+        assert_eq!(after.1, before.1 | WS_CAPTION.0);
+        assert!(!before.2 && !after.2, "the fixture must remain hidden");
+        assert_eq!(
+            before.0, after.0,
+            "no extra title bar, outer resize or restore-rectangle change"
+        );
+        assert_eq!(after, repeated);
+    }
     fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
         Rect {
             x,

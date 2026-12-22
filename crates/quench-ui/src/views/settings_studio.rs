@@ -659,6 +659,68 @@ fn behavior_section_labels(locale: Locale) -> (&'static str, &'static str, &'sta
     }
 }
 
+/// Labels for the model-stream inactivity preference in every shipped language.
+pub(crate) fn model_timeout_labels(
+    locale: Locale,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    match locale {
+        Locale::En => (
+            "Model inactivity timeout (seconds)",
+            "Default: 300 s. Each response chunk resets the timer.",
+            "No timeout",
+            "Enter a whole number of seconds (0 means no timeout).",
+        ),
+        Locale::ZhCn => (
+            "模型无响应超时（秒）",
+            "默认 300 秒。每次收到响应数据都会重新计时。",
+            "不限时",
+            "请输入整秒数（0 表示不限时）。",
+        ),
+        Locale::ZhTw => (
+            "模型無回應逾時（秒）",
+            "預設 300 秒。每次收到回應資料都會重新計時。",
+            "不限時",
+            "請輸入整秒數（0 表示不限時）。",
+        ),
+        Locale::Ja => (
+            "モデル無応答タイムアウト（秒）",
+            "初期値は300秒です。応答データの受信で計時を再開します。",
+            "無期限",
+            "秒数を整数で入力してください（0 は無期限）。",
+        ),
+        Locale::Ko => (
+            "모델 응답 대기 시간(초)",
+            "기본값은 300초입니다. 응답 데이터를 받을 때마다 시간이 초기화됩니다.",
+            "제한 없음",
+            "초 단위 정수를 입력하세요(0은 제한 없음).",
+        ),
+        Locale::De => (
+            "Modell-Inaktivitätslimit (Sekunden)",
+            "Standard: 300 s. Empfangene Daten setzen den Timer zurück.",
+            "Kein Zeitlimit",
+            "Ganze Sekunden eingeben (0 = kein Zeitlimit).",
+        ),
+        Locale::Es => (
+            "Espera sin datos del modelo (segundos)",
+            "Por defecto: 300 s. Cada fragmento de respuesta reinicia el contador.",
+            "Sin límite",
+            "Escribe un número entero de segundos (0 = sin límite).",
+        ),
+        Locale::Fr => (
+            "Délai d’inactivité du modèle (secondes)",
+            "Par défaut : 300 s. Chaque fragment reçu relance le délai.",
+            "Sans limite",
+            "Indiquez un nombre entier de secondes (0 = sans limite).",
+        ),
+        Locale::PtBr => (
+            "Tempo de inatividade do modelo (segundos)",
+            "Padrão: 300 s. Cada trecho recebido reinicia o contador.",
+            "Sem limite",
+            "Informe um número inteiro de segundos (0 = sem limite).",
+        ),
+    }
+}
+
 /// Renders the Behavior destination without changing agent execution semantics.
 pub fn render_ai_tab(
     locale: Locale,
@@ -751,6 +813,48 @@ pub fn render_ai_tab(
         })
         .collect();
 
+    let (timeout_label, timeout_help, unlimited, _) = model_timeout_labels(locale);
+    let draft = inputs.model_idle_timeout.clone();
+    let save = actions.set_model_idle_timeout.clone();
+    let disable = save.clone();
+    let timeout_row = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(field("model-idle-timeout", timeout_label, &draft, tokens))
+        .child(
+            Label::new(timeout_help)
+                .text_color(tokens.text_secondary)
+                .text_size(px(TEXT_SMALL_PX)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(
+                    Button::new("model-idle-timeout-save")
+                        .small()
+                        .outline()
+                        .label(t(locale, TextKey::SaveAndApply))
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &save {
+                                cb(draft.read(cx).value().to_string(), window, cx);
+                            }
+                        }),
+                )
+                .child(
+                    Button::new("model-idle-timeout-unlimited")
+                        .small()
+                        .outline()
+                        .label(unlimited)
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &disable {
+                                cb("0".to_string(), window, cx);
+                            }
+                        }),
+                ),
+        );
     let defaults_card = div()
         .flex()
         .flex_col()
@@ -816,7 +920,7 @@ pub fn render_ai_tab(
             ),
             &[TextKey::MaxStepsLabel],
             tokens,
-        ));
+        )).child(timeout_row);
 
     let sessions_card = div()
         .flex()

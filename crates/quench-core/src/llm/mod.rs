@@ -30,6 +30,19 @@ pub fn build_http_client(
         .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))
 }
 
+/// Race one model I/O operation against the inactivity limit, not a whole generation.
+pub(crate) async fn model_io<F: std::future::Future>(
+    seconds: u32,
+    io: F,
+) -> Result<F::Output, LlmError> {
+    if seconds == 0 {
+        return Ok(io.await);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(seconds.into()), io)
+        .await
+        .map_err(|_| LlmError::Stream(format!("the provider sent nothing for {seconds}s")))
+}
+
 pub(crate) fn build_http_client_builder(
     proxy: Option<&crate::config::NetworkProxyConfig>,
     timeout: Option<std::time::Duration>,
@@ -269,5 +282,22 @@ mod network_tests {
                 matches!(result, Err(LlmError::Config(message)) if message.contains("network/proxy"))
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod idle_timer_tests {
+    use super::model_io;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn unlimited_watchdog_allows_reads_beyond_the_default_timeout() {
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(model_io(0, wait));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert!(!task.is_finished());
+        release.send(()).unwrap();
+        assert!(task.await.unwrap().unwrap().is_ok());
     }
 }

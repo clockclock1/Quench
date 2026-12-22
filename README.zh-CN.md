@@ -18,7 +18,7 @@
 
 ---
 
-Quench 是一个采用原生 Rust 打造的桌面编程 Agent，在架构上严格隔离内核状态机、沙箱工具集与前端界面。**Milestone 1–4（`v0.1.0`）** 已完整交付异步非阻塞内核与 JSONL 会话持久化、应用内多 Provider 设置与 Key 脱敏、SSE 请求弹性重试与上下文自动/手动压缩、五类安全加固工具与 Git Worktree 并发隔离/安全合并、交互式终端测试壳（`quench-cli`）、基于 **GPUI + `gpui-component`** 的多会话并发原生桌面工作台（`quench-ui`）、10 题自动评测套件（`quench-eval`）以及标签触发的双平台发布流水线。
+Quench 是用原生 Rust 构建的桌面编程助手，提供 GPUI 工作台（`quench-ui`）、终端界面（`quench`）、独立的 Git 工作树和工具操作审批。**v0.12.0** 可以恢复每轮任务的清单，区分已完成的工作与仍在等待模型的会话，并允许调整或关闭模型无响应超时。新版变化见[更新日志](CHANGELOG.md)；会话模型和独立 Markdown 技能的用法见[操作指南](docs/AGENT_OPERATIONS.md)。
 
 ---
 
@@ -34,8 +34,8 @@ Quench 是一个采用原生 Rust 打造的桌面编程 Agent，在架构上严�
 - **Windows 原生适配与思考模型兼容**：`edit_file` 匹配自动兼容 LF/CRLF 并保留原文件换行风格；`run_command` 在 Windows 显式走 UTF-8 PowerShell 并使用 `from_utf8_lossy` 解码；SSE 客户端兼容增量 `tool_calls`、`delta.reasoning_content` 与空响应自动重试。
 - **可选计算机使用与只读文件预览**：`quench-tools` 新增 `computer.rs`（`screenshot` / `click` / `type_text` / `press_key` / `scroll` / `ui_tree`，后端为 [trycua/cua](https://github.com/trycua/cua) 的 `cua-driver`，`computer_use` 默认关闭）与 `WorkspacePreview`（`read_workspace_preview` 走 `resolve_existing` 防逃逸，文本上限 192 KiB、图片 8 MiB）；桌面端右侧抽屉的 **Files** 页点击文件即就地预览（文本 / 图片 / 二进制），尾随图标仍交系统编辑器，迟到的预览响应按路径丢弃。
 - **worker 会话嵌套与 `F1` 快捷键速查表**：`task` fan-out 派生的子会话不再隐藏，而是缩进挂在父会话下并带 `task` 徽标；搜索面板命中同时标注 `archived` / `task`。`shortcuts.rs` 用 `include_str!("app.rs")` 对快捷键表与真实绑定做双向校验，`F1` 打开速查表浮层。
-- **便携模式与发布校验和**：在可执行文件旁放置 `portable.txt` 即让 `settings` 与 `sessions` 共用同一可搬迁数据根（单测钉死两者同源）；`release.yml` 在 `release` job 统一生成 `SHA256SUMS.txt`。
-- **内置无头实战评测与自动发布 CI**：`quench-eval` 提供 10 道纯 `std` Rust 实战评测题与评分报告；推送 `v*` 标签自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml) 构建并发布 Windows / Linux 二进制产物。
+- **便携模式与发布校验和**：在可执行文件旁放置 `portable.txt` 即可使用便携数据目录。发布包的 SHA-256 校验值列在同一版本的 `SHA256SUMS.txt` 中。
+- **内置无头评测（`quench-eval`）**：运行 10 道隔离的纯 `std` Rust 实战题，导出 JSON 或 Markdown 评分报告。
 
 ---
 
@@ -83,11 +83,11 @@ flowchart LR
 - **Git**（可选；仅 Git Worktree 隔离功能需要，非 Git 目录自动优雅禁用 Worktree 选项）
 - **Linux 构建桌面端额外系统库**：`pkg-config`、`libxkbcommon-dev`、`libxkbcommon-x11-dev`、`libxcb1-dev`、`libxcb-shape0-dev`、`libxcb-xfixes0-dev`、`libxcb-render0-dev`、`libfontconfig1-dev`、`libwayland-dev`、`libvulkan-dev`、`libasound2-dev`、`libssl-dev`、`libclang-dev`
 
-### 方式一：下载 `v0.1.0` 预编译二进制
+### 方式一：下载预编译程序
 
-前往 [GitHub Releases](https://github.com/clockclock1/Quench/releases) 直接下载对应平台压缩包（同时包含 `quench` 终端壳与 `quench-ui` 桌面端）：
+前往 [GitHub Releases](https://github.com/clockclock1/Quench/releases)，按系统和处理器选择下载项：Windows 和 Linux 支持 x86_64 或 ARM64，macOS 构建面向 Apple Silicon。缺少的目标平台会在发布说明中列出，macOS 安装包可能稍后补上。
 
-- 解压 `quench-v0.1.0-windows-x86_64.zip` 或 `quench-v0.1.0-linux-x86_64.tar.gz`；
+- 如需同时使用命令行和桌面端，解压 `.zip`（Windows）或 `.tar.gz`（Linux/macOS）。可对照同一版本的 `SHA256SUMS.txt` 校验下载文件。
 - 直接启动 `quench-ui`：若未预先设置 `QUENCH_API_*` 环境变量，桌面端会自动弹出 **Settings** 首次引导面板，选择内置模板（OpenAI、DeepSeek、OpenRouter、Ollama）、填入 API Key 并点击 **Test Connection** 验证后即可使用。
 
 ### 方式二：源码克隆与离线验证
@@ -197,7 +197,7 @@ cargo test --workspace
 cargo build -p quench-ui
 ```
 
-推送版本标签（如 `git tag v0.1.0 && git push origin v0.1.0`）会自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)，在 `windows-latest` 与 `ubuntu-latest` 上构建 `--release` 产物并打包发布至 GitHub Release。
+推送 `v*` 标签会触发[发布工作流](.github/workflows/release.yml)。工作流先发布构建完整的 Windows 和 Linux 软件包；独立的 macOS ARM64 构建成功后，会追加相应软件包并更新校验和清单。手动运行工作流只构建产物，不对外发布。
 
 更多架构边界、依赖规范与提交约定请参阅 [AGENTS.md](AGENTS.md)。
 
@@ -210,7 +210,7 @@ cargo build -p quench-ui
 - [x] **Milestone 3（已完成）** — 纯 Rust JSONL `FileSessionStore` 会话持久化与重启恢复、`git worktree` 任务隔离、多会话并发 `TokioAgentBridge`、可折叠会话侧边栏、外部编辑器联动、智能吸底滚动、IME 防误发保护与标签触发自动发布流水线。
 - [x] **Milestone 4（已完成 — `v0.1.0`）** — 应用内多 Provider 配置 `FileSettingsStore`（脱敏、热切换、预设模板、连接测试）、Worktree 安全合并回主分支（Squash/Merge Commit 与冲突自动 `git merge --abort`）、LLM 弹性重试（`Retry-After` + 可取消退避）、上下文预算与自动/手动压缩检查点，以及 `CHANGELOG.md`。
 
-完整版本变更说明请参阅 [CHANGELOG.md](CHANGELOG.md)。
+Milestone 1–4 对应最初的 v0.1.0 版本。后续各版变更请参阅[更新日志](CHANGELOG.md)。
 
 ---
 

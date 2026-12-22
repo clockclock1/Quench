@@ -546,6 +546,8 @@ pub struct SettingsInputs {
     pub web_search_arg: Entity<InputState>,
     /// Max directly activated tools when tool budget is enabled.
     pub tool_budget_max: Entity<InputState>,
+    /// Draft model idle timeout, measured in seconds (zero disables the watchdog).
+    pub model_idle_timeout: Entity<InputState>,
     /// Dedicated image generation model name.
     pub image_gen_model: Entity<InputState>,
     /// Dedicated image generation output size.
@@ -848,6 +850,7 @@ impl SettingsInputs {
             web_search_arg: cx
                 .new(|cx| InputState::new(window, cx).placeholder("https://... or API key")),
             tool_budget_max: cx.new(|cx| InputState::new(window, cx).placeholder("18")),
+            model_idle_timeout: cx.new(|cx| InputState::new(window, cx).placeholder("300")),
             image_gen_model: cx.new(|cx| InputState::new(window, cx).placeholder("gpt-image-1")),
             image_gen_size: cx.new(|cx| InputState::new(window, cx).placeholder("1024x1024")),
             image_gen_quality: cx
@@ -919,6 +922,12 @@ impl SettingsInputs {
 
     /// Populates the app-wide search, image-generation and voice inputs.
     pub fn load_studio(&self, settings: &AppSettings, window: &mut Window, cx: &mut App) {
+        set(
+            &self.model_idle_timeout,
+            &settings.effective_model_idle_timeout_secs().to_string(),
+            window,
+            cx,
+        );
         let ws_arg = match &settings.web_search_backend {
             WebSearchBackend::DuckDuckGo => String::new(),
             WebSearchBackend::Searxng { base_url } => base_url.clone(),
@@ -1396,6 +1405,8 @@ pub struct SettingsActions {
     pub set_default_thinking_level: Option<ThinkingLevelHandler>,
     /// Sets the global Behavior limit on per-turn tool steps.
     pub set_max_steps: Option<DepthHandler>,
+    /// Applies a custom model inactivity limit or zero for unlimited.
+    pub set_model_idle_timeout: Option<ProfileHandler>,
     /// Switches the active WebSearchBackend variant (`duckduckgo` / `searxng` / `tavily` / `brave`).
     pub select_web_search_backend: Option<ProfileHandler>,
     /// Toggles dynamic tool budget policy.

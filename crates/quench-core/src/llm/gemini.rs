@@ -119,6 +119,7 @@ pub struct GeminiProvider {
     api_key: String,
     headers: Vec<(String, String)>,
     model_policy: ModelRequestPolicy,
+    idle_secs: u32,
     retry: RetryPolicy,
 }
 
@@ -134,16 +135,16 @@ impl From<&AgentConfig> for GeminiProvider {
     fn from(config: &AgentConfig) -> Self {
         Self {
             base: endpoint(&config.api_base),
-            client: build_http_client_builder(Some(&config.proxy), Some(Duration::from_secs(300)))
-                .and_then(|builder| {
-                    builder
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .map_err(|_| LlmError::Config("failed to build Gemini HTTP client".into()))
-                }),
+            client: build_http_client_builder(Some(&config.proxy), None).and_then(|builder| {
+                builder
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|_| LlmError::Config("failed to build Gemini HTTP client".into()))
+            }),
             api_key: config.api_key.clone(),
             headers: config.headers.clone(),
             model_policy: config.model_request_policy.clone(),
+            idle_secs: config.model_idle_timeout_secs,
             retry: RetryPolicy::default(),
         }
     }
@@ -574,7 +575,7 @@ impl LlmProvider for GeminiProvider {
             let outcome = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                result = req.send() => result,
+                result = super::model_io(self.idle_secs, req.send()) => result?,
             };
             let (delay, reason) = match outcome {
                 Ok(response) => {
@@ -625,7 +626,7 @@ impl LlmProvider for GeminiProvider {
             let chunk = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                result = res.chunk() => result.map_err(|_| LlmError::Stream("error reading Gemini response".into()))?,
+                result = super::model_io(self.idle_secs, res.chunk()) => result?.map_err(|_| LlmError::Stream("error reading Gemini response".into()))?,
             };
             let Some(chunk) = chunk else { break };
             parser.push(&chunk, &sink)?;

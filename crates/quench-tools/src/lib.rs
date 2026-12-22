@@ -59,7 +59,8 @@ pub use mcp::{
 pub use skills::{
     LocalSkill, MAX_SKILL_BYTES, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS,
     SKILL_TOOL_NAME, SKILLS_HEADER, SkillSet, SkillSource, SkillTool, delete_workspace_skill,
-    edit_workspace_skill, load_workspace_skill, read_skill_document, save_workspace_skill,
+    edit_workspace_skill, load_workspace_skill, load_workspace_skill_for_edit, read_skill_document,
+    save_workspace_skill,
 };
 
 pub use registry::ToolRegistry;

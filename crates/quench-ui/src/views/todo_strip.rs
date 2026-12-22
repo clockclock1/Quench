@@ -123,6 +123,8 @@ pub(crate) struct TodoStrip<'a> {
     pub locale: Locale,
     pub todos: &'a [TodoItem],
     pub expanded: bool,
+    pub summary_only: bool,
+    pub turn_id: Option<quench_core::TurnId>,
     pub scope: u64,
     pub height: f32,
 }
@@ -155,6 +157,8 @@ pub(crate) fn render(
         locale,
         todos,
         expanded,
+        summary_only,
+        turn_id,
         scope,
         height,
     } = props;
@@ -168,7 +172,7 @@ pub(crate) fn render(
         .count();
     let max = if expanded {
         total
-    } else if done == total {
+    } else if summary_only || done == total {
         0
     } else if height < 520. {
         1
@@ -359,14 +363,20 @@ pub(crate) fn render(
         );
     if expanded {
         let scroll = window
-            .use_keyed_state(("todo-scroll", scope), cx, |_, _| {
-                gpui_kit::ScrollHandle::new()
-            })
+            .use_keyed_state(
+                SharedString::from(format!("todo-scroll-{scope}-{turn_id:?}")),
+                cx,
+                |_, _| gpui_kit::ScrollHandle::new(),
+            )
             .read(cx)
             .clone();
         let keyboard = scroll.clone();
         let focus = window
-            .use_keyed_state(("todo-list-focus", scope), cx, |_, cx| cx.focus_handle())
+            .use_keyed_state(
+                SharedString::from(format!("todo-list-focus-{scope}-{turn_id:?}")),
+                cx,
+                |_, cx| cx.focus_handle(),
+            )
             .read(cx)
             .clone();
         card = card.child(

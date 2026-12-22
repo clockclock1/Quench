@@ -20,9 +20,7 @@ use tokio_util::sync::CancellationToken;
 use super::{ProviderUsage, token};
 use crate::conversation::{Message, Role, ToolCall};
 use crate::error::LlmError;
-use crate::llm::openai::{
-    RetryPolicy, STREAM_IDLE_TIMEOUT, is_local_endpoint, is_retryable_status,
-};
+use crate::llm::openai::{RetryPolicy, is_local_endpoint, is_retryable_status};
 use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent};
 
 /// Value of the mandatory `anthropic-version` header.
@@ -357,6 +355,7 @@ pub struct AnthropicProvider {
     catalog_max_tokens: bool,
     model_policy: crate::settings::ModelRequestPolicy,
     headers: Vec<(String, String)>,
+    idle_secs: u32,
     retry: RetryPolicy,
 }
 
@@ -392,6 +391,7 @@ impl AnthropicProvider {
             api_key: api_key.into(),
             max_tokens: crate::models::DEFAULT_CAPABILITIES.max_output_tokens,
             catalog_max_tokens: false,
+            idle_secs: crate::config::DEFAULT_MODEL_IDLE_TIMEOUT_SECS,
             model_policy: crate::settings::ModelRequestPolicy::default(),
             headers: Vec::new(),
             config_error: None,
@@ -469,7 +469,7 @@ impl AnthropicProvider {
             let exposure = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                result = send => result,
+                result = super::model_io(self.idle_secs, send) => result?,
             };
 
             let (delay, reason) = match exposure {
@@ -479,7 +479,12 @@ impl AnthropicProvider {
                         return Ok(response);
                     }
                     if !is_retryable_status(status) || attempt >= self.retry.max_retries {
-                        let text = response.text().await.unwrap_or_default();
+                        let text = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                            result = super::model_io(self.idle_secs, response.text()) =>
+                                result.ok().and_then(Result::ok).unwrap_or_default(),
+                        };
                         let snippet: String = text.chars().take(400).collect();
                         return Err(LlmError::Api(format!(
                             "HTTP {} from {}: {}",
@@ -532,6 +537,7 @@ impl From<&crate::config::AgentConfig> for AnthropicProvider {
             Ok(provider) => {
                 let mut provider = provider.with_headers(config.headers.clone());
                 provider.catalog_max_tokens = true;
+                provider.idle_secs = config.model_idle_timeout_secs;
                 provider.model_policy = config.model_request_policy.clone();
                 provider
             }
@@ -541,6 +547,7 @@ impl From<&crate::config::AgentConfig> for AnthropicProvider {
                 api_key: config.api_key.clone(),
                 max_tokens: crate::models::DEFAULT_CAPABILITIES.max_output_tokens,
                 catalog_max_tokens: true,
+                idle_secs: config.model_idle_timeout_secs,
                 model_policy: config.model_request_policy.clone(),
                 headers: config.headers.clone(),
                 config_error: Some(
@@ -835,7 +842,6 @@ impl LlmProvider for AnthropicProvider {
 
         let mut stream = response.bytes_stream();
         let mut parser = AnthropicStreamParser::new();
-        let mut idle = Box::pin(tokio::time::sleep(STREAM_IDLE_TIMEOUT));
         loop {
             if cancel.is_cancelled() {
                 return Err(LlmError::Cancelled);
@@ -843,16 +849,8 @@ impl LlmProvider for AnthropicProvider {
             let next = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                _ = &mut idle => {
-                    return Err(LlmError::Stream(format!(
-                        "the provider sent nothing for {}s",
-                        STREAM_IDLE_TIMEOUT.as_secs()
-                    )));
-                }
-                chunk = stream.next() => chunk,
+                chunk = super::model_io(self.idle_secs, stream.next()) => chunk?,
             };
-            idle.as_mut()
-                .reset(tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT);
             match next {
                 None => break,
                 Some(Err(error)) => return Err(LlmError::Stream(error.to_string())),

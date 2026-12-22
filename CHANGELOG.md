@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-22
+
+- Task progress now restores each turn’s saved checklist and folds when its turn succeeds or all items are complete. Reopen the header to inspect the actual counts. If a final answer leaves a stale list, Quench can make one additional, tool-free model request (up to eight seconds, billed as model usage) to confirm completions against successful tool results. Unverified tasks stay open.
+- Set the model inactivity timeout in Settings → Behavior. The default is five minutes; choose any whole number of seconds or no timeout. A silent turn retries up to twice before any model output, but never automatically replays a partial answer or tool call.
+- The session sidebar shows Running, Completed, or Idle on each row. A background completion stays marked across restarts until that session is opened; an already-visible completion returns to Idle. Approval and error icons keep their diagnostic detail.
+- The jump-to-latest arrow no longer clicks the message underneath it. Scrolling away from the bottom pauses following new output; scrolling back to the bottom resumes it. Turn details stay open through intermediate responses and tool steps, and only auto-collapse when the turn ends.
+- Activity groups show their own progress and outcomes. A finished group stays finished while the turn waits for the next model response; only the waiting turn pulses, unless reduced motion is enabled.
+- Scroll through an expanded reasoning panel without moving the chat. Streaming keeps your reading position until you return to the bottom.
+- The workspace skill editor reads the name, full description, and body together from the same document. Only the catalog shortens the description for display.
+- Add regression coverage for resolving legacy model names, keeping explicit provider choices, and applying model changes to one session without changing global settings.
+- Let the custom-framed Windows desktop window participate in the system’s maximize and restore transitions without adding a second title bar.
+- Update the English and Chinese quick starts with the supported release targets, portable downloads, and checksum manifest.
+
 ## [0.11.0] - 2026-12-22
 
 - **Breaking change**: Remove the plugin runtime, permissions, manifest loader, and marketplaces. Old directories remain untouched and inactive. To keep an old app-created skill, review and copy its Markdown to `.quench/skills/<name>/SKILL.md`, then refresh Skills. MCP import and explicit server settings remain independent of skills.

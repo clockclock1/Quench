@@ -24,7 +24,6 @@ use super::{
 };
 
 const PROTOCOL: &str = "openai-responses";
-const IDLE: Duration = Duration::from_secs(75);
 const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Join an API root with /responses, accepting an already complete endpoint.
@@ -60,6 +59,7 @@ pub struct OpenAiResponsesProvider {
     key: String,
     headers: Vec<(String, String)>,
     policy: ModelRequestPolicy,
+    idle_secs: u32,
     retry: RetryPolicy,
 }
 
@@ -88,6 +88,7 @@ impl From<&AgentConfig> for OpenAiResponsesProvider {
             key: config.api_key.clone(),
             headers: config.headers.clone(),
             policy: config.model_request_policy.clone(),
+            idle_secs: config.model_idle_timeout_secs,
             retry: RetryPolicy::default(),
         }
     }
@@ -360,10 +361,10 @@ impl LlmProvider for OpenAiResponsesProvider {
             let outcome = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                result = tokio::time::timeout(IDLE, http.json(&body).send()) => result,
+                result = super::model_io(self.idle_secs, http.json(&body).send()) => result?,
             };
             let (delay, reason) = match outcome {
-                Ok(Ok(response)) => {
+                Ok(response) => {
                     let status = response.status();
                     if status.is_success() {
                         break response;
@@ -378,7 +379,7 @@ impl LlmProvider for OpenAiResponsesProvider {
                         .unwrap_or_else(|| backoff_delay(&self.retry, attempt));
                     (delay, format!("HTTP {}", status.as_u16()))
                 }
-                Ok(Err(error)) => {
+                Err(error) => {
                     if !is_retryable_error(&error) || attempt >= self.retry.max_retries {
                         return Err(LlmError::Http(
                             "Responses request could not reach the configured API".into(),
@@ -387,15 +388,6 @@ impl LlmProvider for OpenAiResponsesProvider {
                     (
                         backoff_delay(&self.retry, attempt),
                         "transport error".to_string(),
-                    )
-                }
-                Err(_) => {
-                    if attempt >= self.retry.max_retries {
-                        return Err(LlmError::Http("Responses request timed out".into()));
-                    }
-                    (
-                        backoff_delay(&self.retry, attempt),
-                        "request timeout".to_string(),
                     )
                 }
             };
@@ -439,9 +431,8 @@ impl LlmProvider for OpenAiResponsesProvider {
             let chunk = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                result = tokio::time::timeout(IDLE, stream.next()) => result,
-            }
-            .map_err(|_| LlmError::Stream("Responses stream became idle".into()))?;
+                result = super::model_io(self.idle_secs, stream.next()) => result?,
+            };
             let Some(chunk) = chunk else {
                 return Err(LlmError::Stream(
                     "Responses stream ended without response.completed".into(),

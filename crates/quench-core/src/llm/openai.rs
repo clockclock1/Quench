@@ -299,7 +299,8 @@ impl Default for RetryPolicy {
 /// Some gateways keep the connection open without forwarding keepalive comments,
 /// so a silent stretch is treated as a dead stream and retried rather than
 /// hanging the turn until the user cancels.
-pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const STREAM_IDLE_TIMEOUT: Duration =
+    Duration::from_secs(crate::config::DEFAULT_MODEL_IDLE_TIMEOUT_SECS as u64);
 
 /// Chat-completions client for any OpenAI-compatible endpoint.
 ///
@@ -310,6 +311,7 @@ pub struct OpenAiCompatibleProvider {
     config_error: Option<String>,
     chat_url: String,
     api_key: String,
+    idle_secs: u32,
     retry: RetryPolicy,
     headers: Vec<(String, String)>,
     model_policy: crate::settings::ModelRequestPolicy,
@@ -346,6 +348,7 @@ impl OpenAiCompatibleProvider {
             api_key: api_key.into(),
             retry: RetryPolicy::default(),
             headers: Vec::new(),
+            idle_secs: crate::config::DEFAULT_MODEL_IDLE_TIMEOUT_SECS,
             config_error: None,
             model_policy: crate::settings::ModelRequestPolicy::default(),
         })
@@ -405,7 +408,7 @@ impl OpenAiCompatibleProvider {
             let exposure = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                result = send => result,
+                result = super::model_io(self.idle_secs, send) => result?,
             };
 
             let (delay, reason) = match exposure {
@@ -416,7 +419,12 @@ impl OpenAiCompatibleProvider {
                     }
                     let retryable = is_retryable_status(status);
                     if !retryable || attempt >= self.retry.max_retries {
-                        let text = response.text().await.unwrap_or_default();
+                        let text = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                            result = super::model_io(self.idle_secs, response.text()) =>
+                                result.ok().and_then(Result::ok).unwrap_or_default(),
+                        };
                         let snippet: String = text.chars().take(400).collect();
                         return Err(LlmError::Api(format!(
                             "HTTP {} from {}: {}",
@@ -467,12 +475,14 @@ impl From<&crate::config::AgentConfig> for OpenAiCompatibleProvider {
             .and_then(|provider| provider.with_proxy(&config.proxy))
             .map(|provider| {
                 let mut provider = provider.with_headers(config.headers.clone());
+                provider.idle_secs = config.model_idle_timeout_secs;
                 provider.model_policy = config.model_request_policy.clone();
                 provider
             })
             .unwrap_or_else(|_| Self {
                 client: reqwest::Client::new(),
                 chat_url: chat_completions_url(&config.api_base),
+                idle_secs: config.model_idle_timeout_secs,
                 api_key: config.api_key.clone(),
                 retry: RetryPolicy::default(),
                 headers: config.headers.clone(),
@@ -678,21 +688,12 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
         let mut stream = response.bytes_stream();
         let mut parser = OpenAiStreamParser::new();
-        let mut idle = Box::pin(tokio::time::sleep(STREAM_IDLE_TIMEOUT));
         loop {
             let next = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                _ = &mut idle => {
-                    return Err(LlmError::Stream(format!(
-                        "the provider sent nothing for {}s",
-                        STREAM_IDLE_TIMEOUT.as_secs()
-                    )));
-                }
-                chunk = stream.next() => chunk,
+                chunk = super::model_io(self.idle_secs, stream.next()) => chunk?,
             };
-            idle.as_mut()
-                .reset(tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT);
             match next {
                 None => break,
                 Some(Err(error)) => return Err(LlmError::Stream(error.to_string())),

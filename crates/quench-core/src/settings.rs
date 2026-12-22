@@ -538,6 +538,9 @@ pub struct AppSettings {
     /// Workbench-wide execution step limit. Zero means unlimited; independent of all provider settings.
     #[serde(default)]
     pub behavior_max_steps: usize,
+    /// Model response idle timeout in seconds: missing uses five minutes, zero is unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_idle_timeout_secs: Option<u32>,
     /// Default tool permission policy (`ask`, `accept-edits`, `auto`).
     #[serde(default)]
     pub permission_mode: PermissionMode,
@@ -902,6 +905,12 @@ impl AppSettings {
             .map_or(10, usize::from)
     }
 
+    /// Resolves the persisted idle limit without confusing a legacy missing field with unlimited.
+    pub fn effective_model_idle_timeout_secs(&self) -> u32 {
+        self.model_idle_timeout_secs
+            .unwrap_or(crate::config::DEFAULT_MODEL_IDLE_TIMEOUT_SECS)
+    }
+
     /// Builds the runtime configuration for `workspace`: the active provider profile with the
     /// app-wide policy (subagent nesting depth, per-tool permissions) layered on top.
     ///
@@ -920,6 +929,7 @@ impl AppSettings {
             }
             None => AgentConfig::new(workspace),
         };
+        config.model_idle_timeout_secs = self.effective_model_idle_timeout_secs();
         config = if self.behavior_max_steps == UNLIMITED_MAX_STEPS {
             config.with_unlimited_steps(true)
         } else {
@@ -1218,13 +1228,14 @@ impl FileSettingsStore {
         Ok(Self::open(crate::paths::data_root()?))
     }
 
-    /// Load only the web-tool routing, selected backend and web permission settings for
+    /// Load the model idle timeout, web-tool routing, backend and permission settings for
     /// the terminal. Does not hydrate credentials for unrelated model profiles, read
     /// transcripts, change the caller's model transport, or write the settings file.
     pub fn apply_cli_web_preferences(&self, config: &mut AgentConfig) -> Result<(), CoreError> {
         #[derive(Default, serde::Deserialize)]
         #[serde(default)]
         struct WebPrefs {
+            model_idle_timeout_secs: Option<u32>,
             web_search_backend: quench_tools::WebSearchBackend,
             proxy: crate::config::NetworkProxyConfig,
             tool_permissions: std::collections::BTreeMap<String, ToolPermission>,
@@ -1240,6 +1251,9 @@ impl FileSettingsStore {
         };
         let prefs: WebPrefs = serde_json::from_reader(std::io::BufReader::new(file))
             .map_err(|_| CoreError::Config("Could not parse saved web tool permissions".into()))?;
+        if let Some(seconds) = prefs.model_idle_timeout_secs {
+            config.model_idle_timeout_secs = seconds;
+        }
         config.web_search_backend = prefs.web_search_backend;
         config.web_tool_proxy = Some(prefs.proxy);
         for name in ["web_search", "web_fetch"] {
@@ -1794,6 +1808,36 @@ fn parse_model_metadata(item: &serde_json::Value) -> ProviderModelMetadata {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_idle_timeout_resolves_legacy_custom_and_unlimited_preferences() {
+        for (extra, expected) in [(None, 300), (Some(17), 17), (Some(0), 0)] {
+            let mut json = serde_json::to_value(AppSettings::default()).unwrap();
+            assert!(json.get("model_idle_timeout_secs").is_none());
+            if let Some(seconds) = extra {
+                json["model_idle_timeout_secs"] = serde_json::json!(seconds);
+            }
+            let settings: AppSettings = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                settings.to_agent_config(".").model_idle_timeout_secs,
+                expected
+            );
+            let temp = tempfile::tempdir().unwrap();
+            let store = FileSettingsStore::open(temp.path());
+            store.save_settings(&settings).unwrap();
+            assert_eq!(
+                store
+                    .load_settings()
+                    .unwrap()
+                    .unwrap()
+                    .model_idle_timeout_secs,
+                extra
+            );
+            let mut cli = AgentConfig::new(".");
+            store.apply_cli_web_preferences(&mut cli).unwrap();
+            assert_eq!(cli.model_idle_timeout_secs, expected);
+        }
+    }
+
     #[test]
     fn numeric_appearance_typography_is_bounded_and_leaves_legacy_values_intact() {
         assert_eq!(TYPE_SCALE_PRESETS, [0.85, 1., 1.15, 1.25]);

@@ -166,10 +166,21 @@ impl MessageScrollerState {
     /// Jumps back to the live tail and re-engages auto-follow.
     pub(crate) fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
         self.wheel.borrow_mut().cancel();
-        self.list.set_follow_mode(FollowMode::Tail);
-        self.list.scroll_to_end();
+        follow_tail(&self.list);
         cx.notify();
     }
+}
+
+fn follow_tail(list: &ListState) {
+    list.set_follow_mode(FollowMode::Tail);
+    list.scroll_to_end();
+}
+
+// Test the actual requested position, not the layout of a newly collapsed
+// row. Content reflow must never silently reattach a reader's scroll anchor.
+fn reader_reached_tail(list: &ListState, previous: Pixels, requested: Pixels) -> bool {
+    let max = list.max_offset_for_scrollbar().y;
+    max > px(0.) && requested <= previous && requested <= -max
 }
 
 /// Distribute coarse wheel notches over native frames without changing how
@@ -246,8 +257,13 @@ impl ScrollbarHandle for TranscriptWheel {
     }
     fn set_offset(&self, offset: Point<Pixels>) {
         let mut motion = self.motion.borrow_mut();
+        let before = self.list.offset();
+        if reader_reached_tail(&self.list, before.y, offset.y) {
+            motion.cancel();
+            follow_tail(&self.list);
+            return;
+        }
         if motion.armed {
-            let before = self.list.offset();
             let delta = (offset.y - motion.projected.unwrap_or(before).y).as_f32();
             let limit = self
                 .list
@@ -343,6 +359,12 @@ impl TranscriptWheel {
         let before = self.list.offset();
         let max = self.list.max_offset_for_scrollbar().y;
         let y = (before.y + px(delta)).clamp(-max, px(0.));
+        if reader_reached_tail(&self.list, before.y, y) {
+            self.motion.borrow_mut().cancel();
+            follow_tail(&self.list);
+            window.refresh();
+            return;
+        }
         if y == before.y {
             self.motion.borrow_mut().cancel();
             return;
@@ -350,6 +372,45 @@ impl TranscriptWheel {
         self.list.set_offset(Point::new(before.x, y));
         window.refresh();
         self.request_frame(window, cx);
+    }
+}
+
+/// Preserve native variable-height list dragging/measurement. Only a real
+/// thumb release (or track click) at its lower end resumes following.
+#[derive(Clone)]
+struct TranscriptScrollbar {
+    list: ListState,
+    motion: Rc<RefCell<WheelProgress>>,
+}
+
+impl ScrollbarHandle for TranscriptScrollbar {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.list.viewport_bounds()
+    }
+    fn content_size(&self) -> Size<Pixels> {
+        self.list.content_size()
+    }
+    fn offset(&self) -> Point<Pixels> {
+        self.list.offset()
+    }
+    fn set_offset(&self, offset: Point<Pixels>) {
+        let at_end = reader_reached_tail(&self.list, self.list.offset().y, offset.y);
+        ScrollbarHandle::set_offset(&self.list, offset);
+        if at_end && !self.list.is_scrollbar_dragging() {
+            follow_tail(&self.list);
+        }
+    }
+    fn start_drag(&self) {
+        self.motion.borrow_mut().cancel();
+        ScrollbarHandle::start_drag(&self.list);
+    }
+    fn end_drag(&self) {
+        let y = self.list.offset().y;
+        let at_end = reader_reached_tail(&self.list, y, y);
+        ScrollbarHandle::end_drag(&self.list);
+        if at_end {
+            follow_tail(&self.list);
+        }
     }
 }
 
@@ -461,7 +522,10 @@ pub(crate) fn render(
             ),
         );
     }
-    let viewport = viewport.vertical_scrollbar(&list_state);
+    let viewport = viewport.vertical_scrollbar(&TranscriptScrollbar {
+        list: list_state,
+        motion: state.read(cx).wheel.clone(),
+    });
     let tokens = cx.theme().semantic_tokens();
     let radius = cx.theme().radius_full();
     div()
@@ -482,21 +546,33 @@ pub(crate) fn render(
                     .justify_center()
                     .opacity(jump)
                     .child(
-                        Button::new(("timeline-jump-to-latest", scope))
-                            .secondary()
-                            .icon(IconName::ArrowDown)
-                            .xsmall()
-                            .label(label)
-                            .tooltip(label)
-                            .rounded(radius)
-                            .border_1()
-                            .border_color(tokens.colors.border)
-                            .bg(tokens.colors.background)
-                            .text_color(tokens.colors.foreground)
-                            .disabled(!scrolled_up)
-                            .on_click(move |_, _, cx| {
-                                state.update(cx, |state, cx| state.scroll_to_end(cx))
-                            }),
+                        div()
+                            .occlude()
+                            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_mouse_up(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(
+                                Button::new(("timeline-jump-to-latest", scope))
+                                    .debug_selector(|| "timeline-jump-to-latest".into())
+                                    .secondary()
+                                    .icon(IconName::ArrowDown)
+                                    .xsmall()
+                                    .accessibility_label(label)
+                                    .tooltip(label)
+                                    .rounded(radius)
+                                    .border_1()
+                                    .border_color(tokens.colors.border)
+                                    .bg(tokens.colors.background)
+                                    .text_color(tokens.colors.foreground)
+                                    .disabled(!scrolled_up)
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        state.update(cx, |state, cx| state.scroll_to_end(cx))
+                                    }),
+                            ),
                     ),
             )
         })
@@ -535,6 +611,153 @@ mod tests {
 mod anchor_window_tests {
     use super::*;
     use gpui_kit::{AppContext as _, IntoElement, Render, TestAppContext};
+
+    #[gpui_kit::test]
+    fn timeline_jump_owns_the_click_and_manual_bottom_resumes_stream_follow(
+        cx: &mut TestAppContext,
+    ) {
+        struct ClickableRows {
+            scroller: Entity<MessageScrollerState>,
+            hits: Rc<Cell<(usize, usize, usize)>>,
+        }
+        impl Render for ClickableRows {
+            fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let hits = self.hits.clone();
+                div().w(px(480.)).h(px(380.)).child(super::render(
+                    self.scroller.clone(),
+                    17,
+                    "Back to bottom",
+                    move |i, _, _| {
+                        let (down, up, click) = (hits.clone(), hits.clone(), hits.clone());
+                        div()
+                            .id(("jump-clickable-row", i))
+                            .debug_selector(move || format!("jump-clickable-row-{i}"))
+                            .w_full()
+                            .h(px(360.))
+                            .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, _| {
+                                let (a, b, c) = down.get();
+                                down.set((a + 1, b, c));
+                            })
+                            .on_mouse_up(gpui_kit::MouseButton::Left, move |_, _, _| {
+                                let (a, b, c) = up.get();
+                                up.set((a, b + 1, c));
+                            })
+                            .on_click(move |_, _, _| {
+                                let (a, b, c) = click.get();
+                                click.set((a, b, c + 1));
+                            })
+                            .into_any_element()
+                    },
+                    w,
+                    cx,
+                ))
+            }
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let list = cx.update(|cx| cx.new(|cx| MessageScrollerState::new(40, cx)));
+        let shared = list.clone();
+        let hits = Rc::new(Cell::new((0, 0, 0)));
+        let counter = hits.clone();
+        let (_, v) = cx.add_window_view(move |w, cx| {
+            let view = cx.new(|cx| {
+                cx.observe(&shared, |_, _, cx| cx.notify()).detach();
+                ClickableRows {
+                    scroller: shared,
+                    hits: counter,
+                }
+            });
+            gpui_kit::base::Root::new(view, w, cx)
+        });
+        macro_rules! paint {
+            () => {
+                for _ in 0..3 {
+                    v.run_until_parked();
+                    v.update(|w, cx| w.draw(cx).clear(cx));
+                }
+            };
+        }
+        macro_rules! detach {
+            () => {{
+                list.update(v, |s, cx| {
+                    s.scroll_to_item(20, cx);
+                });
+                paint!();
+                list.update(v, |s, cx| s.remeasure_anchored_range(20..21, cx));
+                paint!();
+                assert!(!list.read_with(v, |s, _| s.is_following_tail()));
+            }};
+        }
+        paint!();
+        detach!();
+        let button = v
+            .debug_bounds("timeline-jump-to-latest")
+            .expect("visible jump button");
+        let row = [
+            "jump-clickable-row-19",
+            "jump-clickable-row-20",
+            "jump-clickable-row-21",
+        ]
+        .into_iter()
+        .filter_map(|selector| v.debug_bounds(selector))
+        .find(|r| r.contains(&button.center()))
+        .expect("clickable content underneath the arrow");
+        let control = gpui_kit::point(row.left() + px(8.), button.center().y);
+        v.simulate_click(control, Default::default());
+        assert_eq!(
+            hits.get(),
+            (1, 1, 1),
+            "underlying row really handles press/release/click"
+        );
+        v.simulate_click(button.center(), Default::default());
+        paint!();
+        assert!(list.read_with(v, |s, _| s.is_following_tail()));
+        assert_eq!(
+            hits.get(),
+            (1, 1, 1),
+            "the arrow must intercept all mouse phases"
+        );
+        assert!(v.debug_bounds("timeline-jump-to-latest").is_none());
+        // Normal mode is used after a disclosure; actually wheel back to the
+        // end and append a new virtual row without pressing the jump button.
+        detach!();
+        let max = list.read_with(v, |s, _| s.list.max_offset_for_scrollbar().y);
+        v.simulate_event(ScrollEvent {
+            position: control,
+            delta: ScrollDelta::Pixels(gpui_kit::point(px(0.), -max - px(100.))),
+            source: ScrollSource::Pointer,
+            ..Default::default()
+        });
+        paint!();
+        assert!(
+            list.read_with(v, |s, _| s.is_following_tail()),
+            "wheel to end resumes following"
+        );
+        list.update(v, |s, cx| s.update_tail(41, cx));
+        paint!();
+        assert!(v.debug_bounds("jump-clickable-row-40").is_some());
+        assert!(v.debug_bounds("timeline-jump-to-latest").is_none());
+        detach!();
+        list.update(v, |s, _| {
+            let h = TranscriptScrollbar {
+                list: s.list.clone(),
+                motion: s.wheel.clone(),
+            };
+            h.start_drag();
+            h.set_offset(gpui_kit::point(
+                px(0.),
+                -s.list.max_offset_for_scrollbar().y,
+            ));
+            h.end_drag();
+        });
+        paint!();
+        assert!(
+            list.read_with(v, |s, _| s.is_following_tail()),
+            "thumb release at bottom resumes following"
+        );
+    }
 
     struct Harness {
         scroller: Entity<MessageScrollerState>,

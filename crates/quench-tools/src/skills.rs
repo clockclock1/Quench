@@ -373,12 +373,46 @@ pub fn edit_workspace_skill(
     description: &str,
     body: &str,
 ) -> Result<LocalSkill, ToolError> {
-    let skill = load_workspace_skill(workspace, id)?;
+    let skill = find_managed_skill(workspace, id)?;
     write_workspace_skill(workspace, Some(&skill), name, description, body)
 }
 
-/// Resolve only the selected workspace's native standalone packages. Other roots are read-only.
+/// Loads full editable metadata for one native package in the selected workspace.
 pub fn load_workspace_skill(workspace: &WorkspaceRoot, id: &str) -> Result<LocalSkill, ToolError> {
+    load_workspace_skill_for_edit(workspace, id).map(|(skill, _)| skill)
+}
+
+/// Loads a managed skill's editable metadata and body together from one bounded document read.
+pub fn load_workspace_skill_for_edit(
+    workspace: &WorkspaceRoot,
+    id: &str,
+) -> Result<(LocalSkill, String), ToolError> {
+    let mut skill = find_managed_skill(workspace, id)?;
+    // Catalog descriptions are display previews, not editable field values. Re-read only
+    // the explicitly selected document with the normal per-skill byte and path bounds.
+    let path = workspace.resolve_existing(&skill.path)?;
+    if path != skill.path {
+        return Err(ToolError::InvalidInput("Redirected skill path".into()));
+    }
+    let raw = standalone::read_raw(&path).ok_or_else(|| {
+        ToolError::InvalidInput("Cannot read editable workspace skill document".into())
+    })?;
+    let (body, mut fields) = split_skill_header(&raw);
+    // Fall back to the directory, never a display name scanned from an older revision.
+    let slug = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| ToolError::InvalidInput("Invalid skill package directory".into()))?;
+    skill.name = fields
+        .remove("name")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| slug.to_owned());
+    skill.description = fields.remove("description").unwrap_or_default();
+    Ok((skill, body.trim().to_owned()))
+}
+
+fn find_managed_skill(workspace: &WorkspaceRoot, id: &str) -> Result<LocalSkill, ToolError> {
     let native = workspace.root().join(".quench/skills");
     standalone::load(&[(SkillSource::Workspace, native)], Some(workspace))
         .into_iter()
@@ -519,7 +553,7 @@ pub fn delete_workspace_skill(
     workspace: &WorkspaceRoot,
     skill_id: &str,
 ) -> Result<bool, ToolError> {
-    let skill = load_workspace_skill(workspace, skill_id)?;
+    let skill = find_managed_skill(workspace, skill_id)?;
     let resolved = workspace.resolve_existing(&skill.path)?;
     if resolved != skill.path {
         return Err(ToolError::InvalidInput("Redirected skill path".into()));
@@ -598,6 +632,35 @@ mod tests {
             Some(body.as_str())
         );
         assert!(load_workspace_skill(&root, "../other").is_err());
+    }
+
+    #[test]
+    fn editing_a_workspace_skill_preserves_full_description_not_catalog_preview() {
+        let (_dir, root) = workspace_with(&[]);
+        let description = format!(
+            "{} Final detail",
+            "多".repeat(MAX_SKILL_DESCRIPTION_CHARS + 30)
+        );
+        let saved = save_workspace_skill(&root, "Review", &description, "Original").unwrap();
+
+        let catalog = standalone::load(
+            &[(SkillSource::Workspace, root.root().join(".quench/skills"))],
+            Some(&root),
+        );
+        assert_eq!(
+            catalog[0].1.description.chars().count(),
+            MAX_SKILL_DESCRIPTION_CHARS
+        );
+        assert!(!catalog[0].1.description.contains("Final detail"));
+
+        let (form, body) = load_workspace_skill_for_edit(&root, &saved.id).unwrap();
+        assert_eq!(form.description, description);
+        assert_eq!(body, "Original");
+        edit_workspace_skill(&root, &form.id, &form.name, &form.description, "Updated").unwrap();
+
+        let (reopened, body) = load_workspace_skill_for_edit(&root, &saved.id).unwrap();
+        assert_eq!(reopened.description, description);
+        assert_eq!(body, "Updated");
     }
 
     #[tokio::test]

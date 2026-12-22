@@ -797,6 +797,10 @@ pub struct AppState {
     pub todos: Vec<quench_core::TodoItem>,
     /// Local disclosure state; switching chats must not open an unrelated task list.
     pub todos_expanded: bool,
+    /// Identity and one-shot completion fold for this session's displayed checklist.
+    pub(crate) todo_turn_id: Option<TurnId>,
+    todo_min_turn: Option<TurnId>,
+    todos_auto_folded: bool,
     /// Latest per-turn snapshot summary `(turn_id, files_changed, insertions, deletions)`.
     pub latest_snapshot_summary: Option<(TurnId, usize, usize, usize)>,
     /// Start instant of the currently active turn, used to populate per-turn elapsed time.
@@ -845,6 +849,9 @@ impl AppState {
             session_approvals: 0,
             todos: Vec::new(),
             todos_expanded: false,
+            todo_turn_id: None,
+            todo_min_turn: None,
+            todos_auto_folded: false,
             latest_snapshot_summary: None,
             turn_started_at: None,
             turn_latest_usage: None,
@@ -1005,6 +1012,65 @@ impl AppState {
         None
     }
 
+    /// When true the compact strip shows just its summary, not a preview of
+    /// pending rows. Opening the details explicitly still shows the full list.
+    pub fn todos_auto_folded(&self) -> bool {
+        self.todos_auto_folded
+    }
+
+    fn start_todo_turn(&mut self, minimum: Option<TurnId>) {
+        self.todo_min_turn = self.todo_min_turn.max(minimum);
+        self.todo_turn_id = None;
+        self.todos.clear();
+        self.todos_expanded = false;
+        self.todos_auto_folded = false;
+    }
+
+    fn fold_todos_once(&mut self, turn_id: TurnId) {
+        if self.todo_turn_id == Some(turn_id) && !self.todos.is_empty() && !self.todos_auto_folded {
+            self.todos_expanded = false;
+            self.todos_auto_folded = true;
+        }
+    }
+
+    fn apply_todo_snapshot(
+        &mut self,
+        turn_id: TurnId,
+        items: Vec<quench_core::TodoItem>,
+        owner_completed: bool,
+    ) -> ReduceEffect {
+        // Turn IDs increase within a session, including after restart. A late
+        // update from a previous owner must not replace the new turn's plan.
+        if self
+            .todo_min_turn
+            .max(self.todo_turn_id)
+            .is_some_and(|min| turn_id < min)
+        {
+            return ReduceEffect::NONE;
+        }
+        if self.todo_turn_id == Some(turn_id) && self.todos == items {
+            return ReduceEffect::NONE;
+        }
+        if self.todo_turn_id != Some(turn_id) || items.is_empty() {
+            self.todos_expanded = false;
+            self.todos_auto_folded = false;
+        }
+        self.todo_turn_id = Some(turn_id);
+        self.todos = items;
+        if owner_completed
+            || self
+                .todos
+                .iter()
+                .all(|item| item.status == quench_core::TodoStatus::Completed)
+        {
+            self.fold_todos_once(turn_id);
+        } else {
+            // An explicit update can reopen work before the turn finishes.
+            self.todos_auto_folded = false;
+        }
+        ReduceEffect::REPAINT
+    }
+
     /// Rebuilds a session from its persisted metadata and transcript.
     ///
     /// The reducer state is replayed from the append-only record log, so a reopened session shows
@@ -1029,6 +1095,8 @@ impl AppState {
         let mut call_times = HashMap::new();
         let mut call_cards = HashMap::new();
         let mut turn_cards: HashMap<TurnId, Vec<usize>> = HashMap::new();
+        let mut legacy_todos = HashMap::new();
+        let mut typed_todo_turn = None;
 
         for (record_index, record) in records.iter().enumerate() {
             if !keep_going() {
@@ -1064,8 +1132,13 @@ impl AppState {
             }
             match record {
                 SessionRecord::UserMessage {
-                    content, images, ..
+                    turn_id,
+                    content,
+                    images,
+                    ..
                 } => {
+                    state.start_todo_turn(Some(*turn_id));
+                    legacy_todos.clear();
                     let id = state.alloc_id();
                     state.items.push(TimelineItem::UserMessage {
                         id,
@@ -1117,6 +1190,9 @@ impl AppState {
                     arguments,
                     ..
                 } => {
+                    if tool_name == "todo" && typed_todo_turn != Some(*turn_id) {
+                        legacy_todos.insert((*turn_id, call_id.as_str()), arguments);
+                    }
                     if timestamp != 0 {
                         call_times.insert(call_id.as_str(), timestamp);
                     }
@@ -1146,8 +1222,14 @@ impl AppState {
                     });
                 }
                 SessionRecord::ApprovalResolved {
-                    call_id, decision, ..
+                    call_id,
+                    decision,
+                    turn_id,
+                    ..
                 } => {
+                    if matches!(decision, ApprovalDecision::Reject { .. }) {
+                        legacy_todos.remove(&(*turn_id, call_id.as_str()));
+                    }
                     let status = match decision {
                         ApprovalDecision::Approve | ApprovalDecision::ApproveForSession => {
                             ToolCardStatus::Running
@@ -1169,10 +1251,20 @@ impl AppState {
                 }
                 SessionRecord::ToolCallFinished {
                     call_id,
+                    turn_id,
+                    tool_name,
                     output,
                     is_error,
                     ..
                 } => {
+                    if let Some(args) = legacy_todos.remove(&(*turn_id, call_id.as_str()))
+                        && tool_name == "todo"
+                        && !is_error
+                        && typed_todo_turn != Some(*turn_id)
+                        && let Ok(items) = quench_core::parse_todo_items(args)
+                    {
+                        state.apply_todo_snapshot(*turn_id, items, false);
+                    }
                     let status = if *is_error {
                         ToolCardStatus::Failed
                     } else {
@@ -1195,6 +1287,10 @@ impl AppState {
                         card_output.clone_from(output);
                         state.record_rows.insert(record_index, index);
                     }
+                }
+                SessionRecord::TodosUpdated { turn_id, items, .. } => {
+                    typed_todo_turn = typed_todo_turn.max(Some(*turn_id));
+                    state.apply_todo_snapshot(*turn_id, items.clone(), false);
                 }
                 SessionRecord::UsageUpdated {
                     prompt_tokens,
@@ -1262,6 +1358,16 @@ impl AppState {
             if state.items.len() > before {
                 state.record_rows.insert(record_index, before);
             }
+        }
+        // Replay can see narration, more tools, and only then the final answer
+        // or a failure. Resolve successful completion from the full history.
+        if let Some(turn_id) = state.todo_turn_id
+            && state
+                .turn_presentation
+                .get(&turn_id)
+                .is_some_and(|p| p.outcome == Some(TurnOutcome::Completed))
+        {
+            state.fold_todos_once(turn_id);
         }
         for (turn_id, (start, end)) in turn_times {
             if start != end {
@@ -1507,6 +1613,10 @@ impl AppState {
         if (trimmed.is_empty() && images.is_empty()) || self.is_busy() {
             return None;
         }
+        let previous = self
+            .todo_turn_id
+            .max(self.turn_presentation.keys().copied().max());
+        self.start_todo_turn(previous.map(|id| id.saturating_add(1)));
         let id = self.alloc_id();
         self.items.push(TimelineItem::UserMessage {
             id,
@@ -1799,6 +1909,7 @@ impl AppState {
                 turn_id,
                 final_text,
             } => {
+                self.fold_todos_once(turn_id);
                 self.retry_status = None;
                 let elapsed = self.turn_started_at.take().map(|s| s.elapsed().as_millis());
                 std::sync::Arc::make_mut(&mut self.turn_presentation).insert(
@@ -1978,16 +2089,12 @@ impl AppState {
                 let text = crate::i18n::fmt_plan_artifact(self.locale, &display, truncated);
                 self.push_notice(NoticeLevel::Info, text)
             }
-            AgentEvent::TodosUpdated { items, .. } => {
-                // The tool always submits the complete list, so replace rather than merge.
-                if self.todos == items {
-                    return ReduceEffect::NONE;
-                }
-                self.todos = items;
-                if self.todos.is_empty() {
-                    self.todos_expanded = false;
-                }
-                ReduceEffect::REPAINT
+            AgentEvent::TodosUpdated { turn_id, items } => {
+                let completed = self
+                    .turn_presentation
+                    .get(&turn_id)
+                    .is_some_and(|p| p.outcome == Some(TurnOutcome::Completed));
+                self.apply_todo_snapshot(turn_id, items, completed)
             }
             AgentEvent::TurnSnapshotUpdated {
                 turn_id,
@@ -2169,6 +2276,8 @@ impl AppState {
 pub enum SidebarStatus {
     /// Nothing is running and nothing is waiting.
     Idle,
+    /// A background turn completed and has not been viewed yet.
+    Completed,
     /// A turn is thinking, executing a tool or winding down.
     Running,
     /// The agent is blocked on a user approval.
@@ -4253,6 +4362,7 @@ pub enum BrowserTabCloseOutcome {
 pub struct WorkbenchState {
     /// Persisted metadata, newest first.
     pub sessions: Vec<SessionMeta>,
+    pending_completion_receipts: Vec<(SessionId, quench_core::CompletionReceipt)>,
     /// Session whose timeline is displayed.
     pub active_session_id: Option<SessionId>,
     /// Hydrated view model per session.
@@ -4624,6 +4734,7 @@ impl WorkbenchState {
             sessions: Vec::new(),
             active_session_id: None,
             states: HashMap::new(),
+            pending_completion_receipts: Vec::new(),
             browsed_transcripts: Vec::new(),
             primary_workspace: primary_workspace.into(),
             default_model: default_model.into(),
@@ -6128,7 +6239,25 @@ impl WorkbenchState {
                 }
     }
 
+    fn update_completion_receipt(&mut self, id: &SessionId, unread: bool) {
+        if let Some(meta) = self.sessions.iter_mut().find(|m| &m.id == id)
+            && meta.completion_receipt.set_unread(unread)
+        {
+            self.pending_completion_receipts
+                .push((id.clone(), meta.completion_receipt));
+        }
+    }
+
+    pub(crate) fn take_completion_receipts(
+        &mut self,
+    ) -> Vec<(SessionId, quench_core::CompletionReceipt)> {
+        std::mem::take(&mut self.pending_completion_receipts)
+    }
+
     fn activate(&mut self, id: Option<SessionId>) {
+        if let Some(id) = id.as_ref() {
+            self.update_completion_receipt(id, false);
+        }
         if self.active_session_id == id {
             return;
         }
@@ -7118,8 +7247,29 @@ impl WorkbenchState {
 
     /// Sidebar badge of one session.
     pub fn session_status(&self, id: &SessionId) -> SidebarStatus {
+        self.session_status_from_state(id, || {
+            self.session_meta(id)
+                .is_some_and(|m| m.completion_receipt.unread)
+        })
+    }
+    /// Rendering a known row must not scan the whole session index.
+    pub(crate) fn session_status_for_meta(&self, meta: &SessionMeta) -> SidebarStatus {
+        self.session_status_from_state(&meta.id, || meta.completion_receipt.unread)
+    }
+    fn session_status_from_state(
+        &self,
+        id: &SessionId,
+        unread: impl FnOnce() -> bool,
+    ) -> SidebarStatus {
+        let settled = || {
+            if unread() {
+                SidebarStatus::Completed
+            } else {
+                SidebarStatus::Idle
+            }
+        };
         let Some(state) = self.states.get(id) else {
-            return SidebarStatus::Idle;
+            return settled();
         };
         if state.agent_state == AgentState::AwaitingApproval || state.pending_approval.is_some() {
             SidebarStatus::AwaitingApproval
@@ -7131,7 +7281,7 @@ impl WorkbenchState {
         } else if state.has_error {
             SidebarStatus::Error
         } else {
-            SidebarStatus::Idle
+            settled()
         }
     }
 
@@ -7302,6 +7452,9 @@ impl WorkbenchState {
                     }
                 }
                 self.sessions = sessions;
+                if let Some(id) = self.active_session_id.clone() {
+                    self.update_completion_receipt(&id, false);
+                }
                 self.restore_session_execution_settings();
                 self.restore_composer_model();
                 if let Some(active) = self.active_session_id.clone()
@@ -7641,6 +7794,28 @@ impl WorkbenchState {
                 self.ensure_state(&session_id);
                 let active = self.active_session_id.as_ref() == Some(&session_id);
                 let prev_status = (!active).then(|| self.session_status(&session_id));
+                match &event {
+                    AgentEvent::TurnCompleted { turn_id, .. } => {
+                        let duplicate = self
+                            .states
+                            .get(&session_id)
+                            .and_then(|s| s.turn_presentation.get(turn_id))
+                            .is_some_and(|t| t.outcome == Some(TurnOutcome::Completed));
+                        if !duplicate {
+                            self.update_completion_receipt(&session_id, !active);
+                        }
+                    }
+                    AgentEvent::StateChanged {
+                        state: AgentState::Thinking,
+                    }
+                    | AgentEvent::TurnCancelled { .. }
+                    | AgentEvent::Error {
+                        turn_id: Some(_), ..
+                    } => {
+                        self.update_completion_receipt(&session_id, false);
+                    }
+                    _ => {}
+                }
                 let usage = matches!(&event, AgentEvent::UsageUpdated { .. });
                 let effect = match self.states.get_mut(&session_id) {
                     Some(state) => state.apply_event_with_folding(
@@ -8414,6 +8589,11 @@ impl WorkbenchState {
 
     /// Replaces a session's metadata, or inserts it as the newest entry.
     fn upsert_meta(&mut self, mut meta: SessionMeta) {
+        let viewed = self
+            .active_session_id
+            .as_ref()
+            .filter(|id| *id == &meta.id)
+            .cloned();
         match self
             .sessions
             .iter_mut()
@@ -8424,6 +8604,9 @@ impl WorkbenchState {
                 *existing = meta;
             }
             None => self.sessions.insert(0, meta),
+        }
+        if let Some(id) = viewed {
+            self.update_completion_receipt(&id, false);
         }
     }
 
@@ -9957,6 +10140,68 @@ mod workbench_tests {
             extract_file_target("read_file", &json!({"file_path": "   "})),
             None
         );
+    }
+
+    #[test]
+    fn sidebar_completion_is_unread_only_for_the_background_session_until_opened() {
+        let mut w = WorkbenchState::new("C:/fixture", "model");
+        let a = meta("sess-alpha", "A");
+        let b = meta("sess-beta", "B");
+        let c = meta("sess-gamma", "C");
+        w.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![a.clone(), b.clone(), c.clone()],
+        });
+        w.select_session(&a.id);
+        let send = |w: &mut WorkbenchState, id: &SessionId, event| {
+            w.apply_bridge_event(BridgeEvent::Agent {
+                session_id: id.clone(),
+                event,
+            })
+        };
+        let start = || AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        };
+        let idle = || AgentEvent::StateChanged {
+            state: AgentState::Idle,
+        };
+        let finish = |turn_id| AgentEvent::TurnCompleted {
+            turn_id,
+            final_text: "done".into(),
+        };
+        for m in [&a, &b, &c] {
+            send(&mut w, &m.id, start());
+            assert_eq!(w.session_status(&m.id), SidebarStatus::Running);
+            send(&mut w, &m.id, finish(1));
+            send(&mut w, &m.id, idle());
+        }
+        assert_eq!(w.session_status(&a.id), SidebarStatus::Idle); // already visible
+        assert_eq!(w.session_status(&b.id), SidebarStatus::Completed);
+        assert_eq!(w.session_status(&c.id), SidebarStatus::Completed);
+        let stale = w.sessions.clone();
+        let mut reopened = WorkbenchState::new("C:/fixture", "model");
+        reopened.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: stale.clone(),
+        });
+        assert!(reopened.states.is_empty());
+        assert_eq!(reopened.session_status(&b.id), SidebarStatus::Completed);
+        reopened.select_session(&b.id);
+        assert_eq!(reopened.session_status(&b.id), SidebarStatus::Idle);
+        assert_eq!(reopened.session_status(&c.id), SidebarStatus::Completed);
+        w.select_session(&b.id);
+        assert_eq!(w.session_status(&b.id), SidebarStatus::Idle);
+        assert_eq!(w.session_status(&c.id), SidebarStatus::Completed);
+        w.select_session(&a.id);
+        w.apply_bridge_event(BridgeEvent::SessionsLoaded { sessions: stale });
+        send(&mut w, &b.id, finish(1)); // duplicate terminal event is not a new completion
+        assert_eq!(w.session_status(&b.id), SidebarStatus::Idle);
+        // Running takes priority; selecting it does not complete the turn.
+        send(&mut w, &c.id, start());
+        w.select_session(&c.id);
+        assert_eq!(w.session_status(&c.id), SidebarStatus::Running);
+        send(&mut w, &c.id, finish(2));
+        send(&mut w, &c.id, idle());
+        assert_eq!(w.session_status(&c.id), SidebarStatus::Idle);
+        assert_eq!(w.take_completion_receipts().len(), 4);
     }
 
     #[test]

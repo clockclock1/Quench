@@ -975,6 +975,7 @@ impl ThemeTokens {
         match status {
             SidebarStatus::Idle => self.status_idle,
             SidebarStatus::Running => self.status_running,
+            SidebarStatus::Completed => self.status_ok,
             SidebarStatus::AwaitingApproval => self.status_approval,
             SidebarStatus::Error => self.status_error,
         }

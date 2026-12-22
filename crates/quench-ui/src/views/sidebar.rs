@@ -39,9 +39,27 @@ pub const MAX_BRANCH_CHARS: usize = 18;
 pub fn sidebar_status_label(locale: Locale, status: SidebarStatus) -> &'static str {
     match status {
         SidebarStatus::Idle => i18n::t(locale, TextKey::StatusIdle),
+        SidebarStatus::Completed => i18n::t(locale, TextKey::StatusCompleted),
         SidebarStatus::Running => i18n::t(locale, TextKey::StatusRunning),
         SidebarStatus::AwaitingApproval => i18n::t(locale, TextKey::StateAwaitingApproval),
         SidebarStatus::Error => i18n::t(locale, TextKey::StatusError),
+    }
+}
+
+/// Three primary lifecycle labels. Approval and failure remain distinct diagnostic icons/tooltips.
+fn primary_session_label(locale: Locale, status: SidebarStatus) -> &'static str {
+    match status {
+        SidebarStatus::Completed => sidebar_status_label(locale, status),
+        SidebarStatus::Running | SidebarStatus::AwaitingApproval => match locale {
+            Locale::ZhCn => "正在运行",
+            Locale::ZhTw => "正在執行",
+            _ => sidebar_status_label(locale, SidebarStatus::Running),
+        },
+        SidebarStatus::Idle | SidebarStatus::Error => match locale {
+            Locale::ZhCn => "未运行",
+            Locale::ZhTw => "未執行",
+            _ => sidebar_status_label(locale, SidebarStatus::Idle),
+        },
     }
 }
 
@@ -297,9 +315,35 @@ fn status_dot(session_id: &str, status: SidebarStatus, tokens: &ThemeTokens) -> 
             .into_any_element(),
         SidebarStatus::AwaitingApproval => Icons::alert(12., color).into_any_element(),
         SidebarStatus::Error => Icons::close(12., color).into_any_element(),
+        SidebarStatus::Completed => Icons::check(12., color).into_any_element(),
         SidebarStatus::Idle => dot.into_any_element(),
     }
 }
+/// The label stays visible even if the optional running animation is disabled.
+fn session_status_badge(
+    locale: Locale,
+    id: &SessionId,
+    status: SidebarStatus,
+    tokens: &ThemeTokens,
+) -> impl IntoElement + use<> {
+    let primary = primary_session_label(locale, status);
+    let detail = sidebar_status_label(locale, status);
+    let row_id = format!("sidebar-status-{}", id.as_str());
+    div()
+        .id(SharedString::from(row_id.clone()))
+        .debug_selector(move || format!("{row_id}-{primary}"))
+        .flex_none()
+        .whitespace_nowrap()
+        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+        .text_color(if status == SidebarStatus::Idle {
+            tokens.text_muted
+        } else {
+            sidebar_status_color(status, tokens)
+        })
+        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(detail).build(w, cx))
+        .child(primary)
+}
+
 fn section_header(label: impl Into<SharedString>, tokens: &ThemeTokens) -> impl IntoElement {
     let label = label.into();
     div()
@@ -942,7 +986,7 @@ pub fn render(
                     .settings
                     .sidebar_session_timestamps
                     .unwrap_or(false),
-                status: workbench.session_status(&meta.id),
+                status: workbench.session_status_for_meta(meta),
                 renaming: renaming.as_ref() == Some(&meta.id)
                     && workbench.sidebar_menu_place.as_deref() == Some(place),
                 menu_open: menu_session.as_ref() == Some(&meta.id)
@@ -1747,6 +1791,7 @@ fn session_row(
                 ),
         );
 
+        line = line.child(session_status_badge(locale, &meta.id, status, tokens));
         if pinned_now {
             line = line.child(Icons::pin(11.0, tokens.accent));
         }
@@ -2487,6 +2532,66 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn sidebar_primary_labels_have_three_states_without_hiding_diagnostics() {
+        for (status, expected) in [
+            (SidebarStatus::Idle, "未运行"),
+            (SidebarStatus::Error, "未运行"),
+            (SidebarStatus::Running, "正在运行"),
+            (SidebarStatus::AwaitingApproval, "正在运行"),
+            (SidebarStatus::Completed, "已完成"),
+        ] {
+            assert_eq!(primary_session_label(Locale::ZhCn, status), expected);
+        }
+        assert_ne!(
+            sidebar_status_label(Locale::ZhCn, SidebarStatus::Error),
+            "未运行"
+        );
+        assert_ne!(
+            sidebar_status_label(Locale::ZhCn, SidebarStatus::AwaitingApproval),
+            "正在运行"
+        );
+    }
+
+    #[cfg(feature = "ui-test-support")]
+    #[gpui_kit::test]
+    fn sidebar_badges_render_three_distinct_row_labels(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext as _, Context, Render};
+        struct Badges;
+        impl Render for Badges {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let tokens = ThemeTokens::for_mode(UiThemeMode::PureWhite);
+                let mut rows = div().flex().flex_col();
+                for (id, status) in [
+                    ("sess-a", SidebarStatus::Running),
+                    ("sess-b", SidebarStatus::Completed),
+                    ("sess-c", SidebarStatus::Idle),
+                ] {
+                    rows = rows.child(session_status_badge(
+                        Locale::ZhCn,
+                        &SessionId::new(id).unwrap(),
+                        status,
+                        &tokens,
+                    ));
+                }
+                rows
+            }
+        }
+        cx.update(gpui_kit::init);
+        let (_, vcx) = cx.add_window_view(|window, cx| {
+            let badges = cx.new(|_| Badges);
+            gpui_kit::base::Root::new(badges, window, cx)
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        for selector in [
+            "sidebar-status-sess-a-正在运行",
+            "sidebar-status-sess-b-已完成",
+            "sidebar-status-sess-c-未运行",
+        ] {
+            assert!(vcx.debug_bounds(selector).is_some(), "{selector}");
+        }
     }
 
     #[test]

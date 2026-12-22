@@ -1423,15 +1423,6 @@ fn turn_button(
     )
 }
 
-fn turn_process_is_active(
-    active: bool,
-    has_final_answer: bool,
-    has_pending_tools: bool,
-    thinking_now: bool,
-) -> bool {
-    active && (!has_final_answer || has_pending_tools || thinking_now)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_turn(
     indices: std::ops::Range<usize>,
@@ -1466,13 +1457,22 @@ fn render_assistant_turn(
         thinking_now,
     );
     let key = ProcessDisclosure::Turn(turn_id);
-    let process_active =
-        turn_process_is_active(active, final_index.is_some(), summary.pending, thinking_now);
-    let open = reveal_turn
-        || ctx.disclosure_open(
-            key,
-            (ctx.display.expand_running && process_active) || (active && summary.approval),
+    // A text delta may be narration before another tool call. Remember that
+    // this scoped turn was live; neither text nor a transient phase change is
+    // a terminal record. Do not open unrelated, never-observed stale history.
+    let auto_open = known.outcome.is_none() && ctx.display.expand_running && {
+        let observed = window.use_keyed_state(
+            SharedString::from(format!("turn-was-live-{}-{turn_id}", ctx.motion_scope)),
+            cx,
+            |_, _| Cell::new(false),
         );
+        let seen = observed.read(cx);
+        if active {
+            seen.set(true);
+        }
+        seen.get()
+    };
+    let open = reveal_turn || ctx.disclosure_open(key, auto_open || (active && summary.approval));
     let mut stack = div().w_full().flex().flex_col().gap(px(6.0));
     ctx.embedded_assistant = true;
     ctx.process_running = active;
@@ -1516,6 +1516,7 @@ fn render_assistant_turn(
             title,
             clock,
             label,
+            cx.reduce_motion(),
             open,
             motion.fraction,
             key,
@@ -1534,14 +1535,11 @@ fn render_assistant_turn(
                 if let [ProcessPart::Narration(i)] = part.as_slice() {
                     body = body.child(render_item(&ctx.snapshot[*i], *i, &ctx, window, cx));
                 } else {
-                    let owns_tail = process_active
-                        && part.last().is_some_and(|p| p.index() == tail)
-                        && final_index.is_none();
                     body = body.child(render_activity_group(
                         &part,
-                        label,
-                        owns_tail,
+                        phase,
                         thinking_now.then_some(tail),
+                        auto_open,
                         &ctx,
                         window,
                         cx,
@@ -1745,6 +1743,7 @@ fn process_header(
     title: String,
     clock: Option<Entity<TurnClock>>,
     status: ProcessStatus,
+    reduce_motion: bool,
     open: bool,
     fraction: f32,
     key: ProcessDisclosure,
@@ -1754,6 +1753,21 @@ fn process_header(
     let bg = color.opacity(if open { 0.09 } else { 0.06 });
     let border = color.opacity(if open { 0.36 } else { 0.26 });
     let hover_bg = color.opacity(0.13);
+    let dot = div().flex_none().size(px(6.0)).rounded_full().bg(color);
+    // Only the model request waits between operations. Keep its pulse out
+    // of settled activity groups and never move the transcript to animate it.
+    let dot = if !reduce_motion && status == ProcessStatus::WaitingModel {
+        let selector = format!("{id}-waiting-indicator");
+        dot.debug_selector(move || selector.clone())
+            .with_animation(
+                SharedString::from(format!("{id}-waiting-pulse")),
+                crate::motion::pulse(),
+                |el, opacity| el.opacity(opacity),
+            )
+            .into_any_element()
+    } else {
+        dot.into_any_element()
+    };
     div()
         .w_full()
         .flex()
@@ -1786,7 +1800,7 @@ fn process_header(
                             .rotate(gpui_kit::radians(std::f32::consts::FRAC_PI_2 * fraction)),
                     ),
                 )
-                .child(div().flex_none().size(px(6.0)).rounded(px(999.0)).bg(color))
+                .child(dot)
                 .child(
                     div()
                         .min_w(px(0.0))
@@ -2040,12 +2054,54 @@ fn fit_excerpt(text: &str, mut fits: impl FnMut(&str) -> bool) -> String {
     )
 }
 
+// The native handle supplies geometry. Only user controls change follow intent;
+// layout rounding or an asynchronously growing Markdown document must not detach it.
+#[derive(Clone)]
+struct ProgressScroll {
+    native: gpui_kit::ScrollHandle,
+    follow: Rc<Cell<bool>>,
+}
+
+impl ProgressScroll {
+    fn new() -> Self {
+        Self {
+            native: gpui_kit::ScrollHandle::new(),
+            follow: Rc::new(Cell::new(true)),
+        }
+    }
+
+    fn set_reader_offset(&self, offset: Point<Pixels>) {
+        let end = -self.native.max_offset().y;
+        let y = offset.y.clamp(end, px(0.));
+        self.follow.set(y == end);
+        self.native.set_offset(gpui_kit::point(offset.x, y));
+    }
+}
+
+impl gpui_kit::base::ScrollbarHandle for ProgressScroll {
+    fn viewport_bounds(&self) -> gpui_kit::Bounds<Pixels> {
+        self.native.bounds()
+    }
+
+    fn content_size(&self) -> gpui_kit::Size<Pixels> {
+        gpui_kit::base::ScrollbarHandle::content_size(&self.native)
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        self.native.offset()
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.set_reader_offset(offset);
+    }
+}
+
 /// Each expanded provider-progress row owns an incremental Markdown document,
 /// distinct from the final answer even when the two share a timeline item ID.
 struct ProgressDocument {
     row: std::sync::Weak<TimelineItem>,
     state: Entity<TextViewState>,
-    scroll: gpui_kit::ScrollHandle,
+    scroll: ProgressScroll,
 }
 
 fn live_progress_view(
@@ -2056,14 +2112,14 @@ fn live_progress_view(
     active: bool,
     window: &mut Window,
     cx: &mut App,
-) -> (Entity<TextViewState>, gpui_kit::ScrollHandle) {
+) -> (Entity<TextViewState>, ProgressScroll) {
     let doc = window.use_keyed_state(
         SharedString::from(format!("reported-progress-{scope}-{id}")),
         cx,
         |_, cx| ProgressDocument {
             row: Arc::downgrade(row),
             state: cx.new(|cx| TextViewState::markdown(text, cx)),
-            scroll: gpui_kit::ScrollHandle::new(),
+            scroll: ProgressScroll::new(),
         },
     );
     if doc.read(cx).row.as_ptr() != Arc::as_ptr(row) {
@@ -2073,11 +2129,10 @@ fn live_progress_view(
         });
     }
     let doc = doc.read(cx);
-    // Measure against the previous layout. GPUI applies scroll_to_bottom on
-    // the new layout, so an async parse growing the document keeps up too.
-    // Scrolling upward detaches; scrolling back to the end re-enables follow.
-    if active && f32::from(doc.scroll.max_offset().y + doc.scroll.offset().y) <= 2.0 {
-        doc.scroll.scroll_to_bottom();
+    // Apply follow on the next layout, even if the current geometry has not
+    // caught up with the async parse. Never move a detached or completed pane.
+    if active && doc.scroll.follow.get() {
+        doc.scroll.native.scroll_to_bottom();
     }
     (doc.state.clone(), doc.scroll.clone())
 }
@@ -2269,17 +2324,74 @@ fn render_thinking_row(
             window,
             cx,
         );
-        process_indented(tokens)
+        let owner = ctx.scroller.clone();
+        let keyboard = scroll.clone();
+        let focus = window
+            .use_keyed_state(
+                SharedString::from(format!("progress-focus-{}-{id}", ctx.motion_scope)),
+                cx,
+                |_, cx| cx.focus_handle(),
+            )
+            .read(cx)
+            .clone();
+        let pane = div()
             .id(SharedString::from(format!("thinking-body-{id}")))
+            .debug_selector(move || format!("timeline-thinking-viewport-{id}"))
+            .w_full()
+            .min_w(px(0.))
             .max_h(px(240.0))
             .overflow_y_scroll()
-            .track_scroll(&scroll)
+            .track_scroll(&scroll.native)
+            .track_focus(&focus)
+            .tab_index(0)
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let offset = keyboard.native.offset();
+                let max = keyboard.native.max_offset().y;
+                let page = keyboard.native.bounds().size.height;
+                let y = match event.keystroke.key.as_str() {
+                    "home" => px(0.),
+                    "end" => -max,
+                    "pageup" => offset.y + page,
+                    "pagedown" => offset.y - page,
+                    "up" => offset.y + px(24.),
+                    "down" => offset.y - px(24.),
+                    _ => return,
+                };
+                keyboard.set_reader_offset(gpui_kit::point(offset.x, y));
+                window.refresh();
+                cx.stop_propagation();
+            })
             .child(
-                TextView::new(&document)
-                    .style(ctx.rich_style.clone())
-                    .selectable(true)
-                    .text_size(px(TEXT_SMALL_PX))
-                    .text_color(tokens.text_secondary),
+                div()
+                    .debug_selector(move || format!("timeline-thinking-content-{id}"))
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex_none()
+                    .pr(px(12.))
+                    .child(
+                        TextView::new(&document)
+                            .style(ctx.rich_style.clone())
+                            .selectable(true)
+                            .text_size(px(TEXT_SMALL_PX))
+                            .text_color(tokens.text_secondary),
+                    ),
+            );
+        // Give this pane wheel ownership inside the virtualized transcript, as for
+        // tool output. Keep its scrollbar outside the moving Markdown content.
+        process_indented(tokens)
+            .relative()
+            .child(
+                gpui_kit::base::ScrollBounce::new(("thinking-wheel", id), &scroll, pane)
+                    .enabled(false)
+                    .on_scroll(move |_, cx| owner.read(cx).cancel_wheel()),
+            )
+            .child(
+                gpui_kit::base::Scrollbar::vertical(&scroll)
+                    .id(("thinking-scrollbar", id))
+                    .mode(gpui_kit::base::ScrollbarMode::Always),
             )
             .into_any_element()
     });
@@ -2292,11 +2404,38 @@ fn render_thinking_row(
         .into_any_element()
 }
 
+/// Local activity never waits on the *next* provider request. A pending step
+/// takes precedence over already finished steps. Once all have settled, show
+/// the outcome of the last displayed step, retaining earlier issue counts.
+fn activity_status(
+    steps: impl IntoIterator<Item = ProcessStatus>,
+    phase: Option<quench_core::AgentState>,
+) -> ProcessStatus {
+    use ProcessStatus::*;
+    let mut settled = Unsettled;
+    let mut pending = None;
+    for step in steps {
+        match step {
+            Approval => pending = Some(Approval),
+            Running if pending != Some(Approval) => pending = Some(Running),
+            Thinking if pending.is_none() => pending = Some(Thinking),
+            Running | Thinking => {}
+            _ => settled = step,
+        }
+    }
+    match (pending, phase) {
+        (None, _) => settled,
+        (Some(_), None | Some(quench_core::AgentState::Idle)) => Unsettled,
+        (Some(_), Some(quench_core::AgentState::Cancelling)) => Stopping,
+        (Some(status), _) => status,
+    }
+}
+
 fn render_activity_group(
     parts: &[ProcessPart],
-    status: ProcessStatus,
-    owns_tail: bool,
+    phase: Option<quench_core::AgentState>,
     active_thinking: Option<usize>,
+    auto_open: bool,
     ctx: &TimelineRenderCtx<'_>,
     window: &mut Window,
     cx: &mut App,
@@ -2315,23 +2454,24 @@ fn render_activity_group(
             }
         })
         .collect();
-    let any_running = ctx.process_running && indices.iter().any(|&i|
-        matches!(&snapshot[i], TimelineItem::ToolCallCard { status, .. } if status.is_pending()));
-    let approval_pending = ctx.process_running
-        && indices.iter().any(|&i| {
-            matches!(
-                &snapshot[i],
-                TimelineItem::ToolCallCard {
-                    status: ToolCardStatus::PendingApproval,
-                    ..
-                }
-            )
-        });
-    let any_thinking_now = active_thinking.is_some_and(|t| {
-        parts
-            .iter()
-            .any(|p| matches!(p, ProcessPart::Thinking(i) if *i == t))
-    });
+    let status = activity_status(
+        parts.iter().map(|part| match *part {
+            ProcessPart::Tool(i) => match &snapshot[i] {
+                TimelineItem::ToolCallCard { status, .. } => match status {
+                    ToolCardStatus::PendingApproval => ProcessStatus::Approval,
+                    ToolCardStatus::Running => ProcessStatus::Running,
+                    ToolCardStatus::Succeeded => ProcessStatus::Completed,
+                    ToolCardStatus::Failed => ProcessStatus::Failed,
+                    ToolCardStatus::Rejected => ProcessStatus::Denied,
+                    ToolCardStatus::Cancelled => ProcessStatus::Stopped,
+                },
+                _ => ProcessStatus::Unsettled,
+            },
+            ProcessPart::Thinking(i) if active_thinking == Some(i) => ProcessStatus::Thinking,
+            _ => ProcessStatus::Completed,
+        }),
+        phase,
+    );
     let mut stack = div().flex().flex_col().w_full();
     let key = ProcessDisclosure::Activity(first_id);
     let grouped = parts.len() > 1;
@@ -2339,11 +2479,7 @@ fn render_activity_group(
         || ctx
             .reveal
             .is_some_and(|row| parts.iter().any(|p| p.index() == row))
-        || ctx.disclosure_open(
-            key,
-            ctx.display.expand_running && (owns_tail || any_running || any_thinking_now)
-                || approval_pending,
-        );
+        || ctx.disclosure_open(key, auto_open || status == ProcessStatus::Approval);
     let header_id = format!("activity-group-{first_id}");
     let motion = grouped.then(|| ctx.sample_disclosure(&header_id, open, window, cx));
     if let Some(motion) = &motion {
@@ -2401,6 +2537,7 @@ fn render_activity_group(
             format!("{} · {title}", status.text(locale)),
             None,
             status,
+            cx.reduce_motion(),
             open,
             motion.fraction,
             key,
@@ -2559,7 +2696,9 @@ fn render_activity_group(
     }
 
     // TurnChangesCard: the files a completed tool group touched, one chip per path.
-    if ctx.display.changed_files && !any_running {
+    let has_live_tools = ctx.process_running && indices.iter().any(|&i|
+        matches!(&snapshot[i], TimelineItem::ToolCallCard { status, .. } if status.is_pending()));
+    if ctx.display.changed_files && !has_live_tools {
         let modified = turn_modified_files(snapshot, &indices);
         if !modified.is_empty() {
             let touched = modified.len();
@@ -3174,6 +3313,7 @@ fn render_item(
                     },
                 );
                 let actions = message_actions(index, "assistant-tools", tokens)
+                    .debug_selector(move || format!("assistant-footer-actions-{index}"))
                     .child({
                         let value = text.clone();
                         let msg_key = format!("assistant-msg-{id}");
@@ -3205,6 +3345,7 @@ fn render_item(
                     .children(turn_button(ctx, index, TurnAction::Branch));
                 body = body.child(
                     div()
+                        .debug_selector(move || format!("assistant-footer-{index}"))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -3212,9 +3353,11 @@ fn render_item(
                         .gap(px(8.0))
                         .w_full()
                         .pt(px(2.0))
-                        .child(actions)
                         .child(
                             div()
+                                .debug_selector(move || {
+                                    format!("assistant-footer-metadata-{index}")
+                                })
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -3238,7 +3381,8 @@ fn render_item(
                                                 .text_color(text_muted),
                                         )
                                 })),
-                        ),
+                        )
+                        .child(actions),
                 );
             }
 
@@ -4547,6 +4691,42 @@ mod tests {
     }
 
     #[test]
+    fn activity_status_follows_local_work_not_the_ambient_turn_phase() {
+        use ProcessStatus as S;
+        use quench_core::AgentState as A;
+        for (steps, phase, expected) in [
+            (
+                vec![S::Completed, S::Completed],
+                Some(A::Thinking),
+                S::Completed,
+            ),
+            (
+                vec![S::Failed, S::Completed],
+                Some(A::AwaitingApproval),
+                S::Completed,
+            ),
+            (vec![S::Completed, S::Failed], None, S::Failed),
+            (vec![S::Completed, S::Denied], Some(A::Thinking), S::Denied),
+            (
+                vec![S::Completed, S::Stopped],
+                Some(A::Thinking),
+                S::Stopped,
+            ),
+            (vec![S::Thinking], Some(A::Thinking), S::Thinking),
+            (vec![S::Failed, S::Running], Some(A::Thinking), S::Running),
+            (
+                vec![S::Approval, S::Running],
+                Some(A::ExecutingTool),
+                S::Approval,
+            ),
+            (vec![S::Running], Some(A::Cancelling), S::Stopping),
+            (vec![S::Running, S::Completed], None, S::Unsettled),
+        ] {
+            assert_eq!(activity_status(steps, phase), expected);
+        }
+    }
+
+    #[test]
     fn process_status_transitions_respect_terminal_results_even_before_idle() {
         use quench_core::AgentState::*;
         let status = |known, phase, approval, thinking, pending, answer| {
@@ -4810,19 +4990,6 @@ mod tests {
     }
 
     #[test]
-    fn turn_process_auto_collapses_once_tools_finish_or_turn_completes() {
-        // Stays open while actively thinking or running tools before final answer.
-        assert!(turn_process_is_active(true, false, true, false));
-        assert!(turn_process_is_active(true, false, false, true));
-        assert!(turn_process_is_active(true, false, false, false));
-        // Auto-collapses once tools are done and final answer begins streaming.
-        assert!(!turn_process_is_active(true, true, false, false));
-        // Stays collapsed once the turn is no longer active.
-        assert!(!turn_process_is_active(false, false, false, false));
-        assert!(!turn_process_is_active(false, true, false, false));
-    }
-
-    #[test]
     fn artifact_markdown_linkifies_workspace_files_and_skips_code_tokens() {
         let index = ArtifactLinkIndex::build(
             Path::new(r"D:\code\测试\测试22"),
@@ -4888,7 +5055,7 @@ mod process_window_test {
                 .flex_col()
                 .child(super::render(
                     Locale::ZhCn,
-                    "fixture".into(),
+                    self.state.model.clone(),
                     FontScale::Default,
                     AppearanceTypography {
                         interface: 1.,
@@ -5479,50 +5646,192 @@ mod process_window_test {
     }
 
     #[gpui_kit::test]
-    fn user_and_final_copy_targets_precede_the_other_actions(cx: &mut TestAppContext) {
+    fn assistant_footer_places_its_intact_actions_at_the_trailing_edge(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (_, cx) = cx.add_window_view(|window, cx| {
+        for (width, model) in [
+            (680., "fixture"),
+            (
+                300.,
+                "a-much-longer-model-name-than-the-narrow-footer-can-accommodate",
+            ),
+            (440., ""),
+        ] {
+            let (_, cx) = cx.add_window_view(move |window, cx| {
+                let view = cx.new(|cx| {
+                    let mut state = AppState::new("C:/fixture", model);
+                    state.submit_user_message("User prompt").unwrap();
+                    state.apply_event(AgentEvent::TextDelta {
+                        turn_id: 1,
+                        delta: "Final answer".into(),
+                    });
+                    state.apply_event(AgentEvent::TurnCompleted {
+                        turn_id: 1,
+                        final_text: "Final answer".into(),
+                    });
+                    let count = state.items.blocks().len();
+                    TimelineHarness {
+                        scene: Some((width, 500., UiThemeMode::PureWhite)),
+                        display: quench_core::settings::DialogueDisplay {
+                            turn_stats: false,
+                            ..Default::default()
+                        },
+                        state,
+                        scroller: cx.new(|cx| MessageScrollerState::new(count, cx)),
+                    }
+                });
+                gpui_kit::base::Root::new(view, window, cx)
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            for (copy, first, last) in [
+                ("copy-user-0", "turn-Edit-0", "turn-Branch-0"),
+                ("copy-assistant-1", "turn-Regenerate-1", "turn-Branch-1"),
+            ] {
+                let mut x = |id| cx.debug_bounds(id).expect(id).origin.x;
+                assert!(
+                    x(copy) < x(first) && x(first) < x(last),
+                    "copy should be first in the row"
+                );
+            }
+            let footer = cx.debug_bounds("assistant-footer-1").unwrap();
+            let metadata = cx.debug_bounds("assistant-footer-metadata-1").unwrap();
+            let group = cx.debug_bounds("assistant-footer-actions-1").unwrap();
+            let copy = cx.debug_bounds("copy-assistant-1").unwrap();
+            let retry = cx.debug_bounds("turn-Regenerate-1").unwrap();
+            let fork = cx.debug_bounds("turn-Branch-1").unwrap();
+            assert!(
+                (footer.right() - group.right()).abs() < px(1.),
+                "actions touch the footer's right edge at {width}px"
+            );
+            assert!(
+                (metadata.left() - footer.left()).abs() < px(1.)
+                    && metadata.right() <= group.left(),
+                "left metadata stays outside actions"
+            );
+            assert_eq!(copy.center().y, retry.center().y);
+            assert_eq!(retry.center().y, fork.center().y);
+            assert!(
+                (retry.left() - copy.right() - (fork.left() - retry.right())).abs() < px(1.),
+                "button gaps remain equal"
+            );
+        }
+    }
+
+    include!("reported_progress_window_tests.rs");
+    include!("waiting_indicator_window_tests.rs");
+
+    #[gpui_kit::test]
+    fn ongoing_turn_stays_open_through_narration_and_tools_until_terminal(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let capture = Rc::new(RefCell::new(None));
+        let slot = capture.clone();
+        let (_, v) = cx.add_window_view(move |w, cx| {
             let view = cx.new(|cx| {
                 let mut state = AppState::new("C:/fixture", "fixture");
-                state.submit_user_message("User prompt").unwrap();
-                state.apply_event(AgentEvent::TextDelta {
-                    turn_id: 1,
-                    delta: "Final answer".into(),
-                });
-                state.apply_event(AgentEvent::TurnCompleted {
-                    turn_id: 1,
-                    final_text: "Final answer".into(),
+                for call in ["opening", "reading"] {
+                    request_fixture_tool(&mut state, call);
+                    finish_fixture_tool(&mut state, call, false);
+                }
+                state.apply_event(AgentEvent::StateChanged {
+                    state: AgentState::Thinking,
                 });
                 let count = state.items.blocks().len();
                 TimelineHarness {
-                    scene: None,
-                    display: Default::default(),
+                    scene: Some((480., 700., UiThemeMode::PureWhite)),
+                    display: quench_core::settings::DialogueDisplay {
+                        expand_running: true,
+                        ..Default::default()
+                    },
                     state,
                     scroller: cx.new(|cx| MessageScrollerState::new(count, cx)),
                 }
             });
-            gpui_kit::base::Root::new(view, window, cx)
+            slot.replace(Some(view.clone()));
+            gpui_kit::base::Root::new(view, w, cx)
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        for (copy, first, last) in [
-            ("copy-user-0", "turn-Edit-0", "turn-Branch-0"),
-            ("copy-assistant-1", "turn-Regenerate-1", "turn-Branch-1"),
-        ] {
-            let mut x = |id| cx.debug_bounds(id).expect(id).origin.x;
-            assert!(
-                x(copy) < x(first) && x(first) < x(last),
-                "copy should be first in the row"
-            );
+        let view = capture.borrow().clone().unwrap();
+        macro_rules! paint {
+            () => {
+                v.run_until_parked();
+                v.update(|w, cx| w.draw(cx).clear(cx));
+            };
         }
+        macro_rules! event {
+            ($e:expr) => {{
+                view.update(v, |v, cx| {
+                    v.state.apply_event($e);
+                    cx.notify();
+                });
+                paint!();
+            }};
+        }
+        paint!();
+        assert!(v.debug_bounds("timeline-step-opening").is_some());
+        event!(AgentEvent::TextDelta {
+            turn_id: 7,
+            delta: "One more check.".into()
+        });
+        assert!(
+            v.debug_bounds("timeline-step-opening").is_some(),
+            "text isn't a turn result"
+        );
+        event!(AgentEvent::StateChanged {
+            state: AgentState::Idle
+        });
+        assert!(
+            v.debug_bounds("timeline-step-opening").is_some(),
+            "phase alone isn't a turn result"
+        );
+        event!(AgentEvent::StateChanged {
+            state: AgentState::ExecutingTool
+        });
+        view.update(v, |v, cx| {
+            request_fixture_tool(&mut v.state, "follow-up");
+            cx.notify();
+        });
+        paint!();
+        assert!(v.debug_bounds("timeline-step-opening").is_some());
+        let group = v.debug_bounds("activity-group-1-Completed").unwrap();
+        v.simulate_click(group.center(), Default::default());
+        paint!();
+        assert!(
+            v.debug_bounds("timeline-step-opening").is_none(),
+            "manual override wins while busy"
+        );
+        view.update(v, |v, cx| {
+            finish_fixture_tool(&mut v.state, "follow-up", false);
+            cx.notify();
+        });
+        paint!();
+        assert!(
+            v.debug_bounds("activity-group-1-Completed").is_some(),
+            "outer turn stays open"
+        );
+        assert!(
+            v.debug_bounds("timeline-step-opening").is_none(),
+            "next results do not undo a manual toggle"
+        );
+        event!(AgentEvent::TurnCompleted {
+            turn_id: 7,
+            final_text: "Done.".into()
+        });
+        assert!(v.debug_bounds("turn-process-7-Completed").is_some());
+        assert!(
+            v.debug_bounds("activity-group-1-Completed").is_none(),
+            "only the terminal record auto-collapses the turn"
+        );
     }
 
     #[gpui_kit::test]
     fn reported_progress_document_paints_beyond_console_limit_and_keeps_reader_anchor(
         cx: &mut TestAppContext,
     ) {
+        type ProgressView = (Entity<TextViewState>, ProgressScroll);
         struct Harness {
             row: Arc<TimelineItem>,
-            captured: Rc<RefCell<Option<(Entity<TextViewState>, gpui_kit::ScrollHandle)>>>,
+            captured: Rc<RefCell<Option<ProgressView>>>,
         }
         impl Render for Harness {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5543,7 +5852,7 @@ mod process_window_test {
                     .w(px(380.))
                     .max_h(px(220.))
                     .overflow_y_scroll()
-                    .track_scroll(&scroll)
+                    .track_scroll(&scroll.native)
                     .child(TextView::new(&doc).selectable(true))
             }
         }
@@ -5572,14 +5881,16 @@ mod process_window_test {
             doc.read_with(vcx, |d, _| d.rendered_text().source().len()) > MAX_RENDERED_OUTPUT_CHARS
         );
         assert!(
-            scroll.max_offset().y > px(220.),
+            scroll.native.max_offset().y > px(220.),
             "fixture needs a scrollable body"
         );
         assert!(
-            f32::from(scroll.max_offset().y + scroll.offset().y).abs() <= 2.,
-            "initial live tail"
+            f32::from(scroll.native.max_offset().y + scroll.native.offset().y).abs() <= 2.,
+            "initial live tail: max={:?}, offset={:?}",
+            scroll.native.max_offset().y,
+            scroll.native.offset().y
         );
-        scroll.set_offset(gpui_kit::point(px(0.), px(-40.)));
+        scroll.set_reader_offset(gpui_kit::point(px(0.), px(-40.)));
         view.update(vcx, |view, cx| {
             let TimelineItem::AssistantMessage { reasoning, .. } = Arc::make_mut(&mut view.row)
             else {
@@ -5602,7 +5913,7 @@ mod process_window_test {
                 .contains("Latest reported marker beyond the old cutoff.")
         }));
         assert_eq!(
-            scroll.offset().y,
+            scroll.native.offset().y,
             px(-40.),
             "reading earlier progress must not jump"
         );
@@ -5782,7 +6093,7 @@ mod process_window_test {
     }
 
     #[gpui_kit::test]
-    fn process_status_completed_with_tool_errors_colors_both_headers(cx: &mut TestAppContext) {
+    fn completed_turn_preserves_the_failed_activity_group_status(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| {
@@ -5820,7 +6131,7 @@ mod process_window_test {
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("turn-process-7-Completed").is_some());
-        assert!(cx.debug_bounds("activity-group-1-Completed").is_some());
+        assert!(cx.debug_bounds("activity-group-1-Failed").is_some());
         assert!(cx.debug_bounds("timeline-step-first").is_some());
     }
 

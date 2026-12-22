@@ -18,7 +18,7 @@ English · [简体中文](README.zh-CN.md)
 
 ---
 
-Quench is a native-Rust desktop coding agent engineered around strict separation between core runtime logic, sandboxed workspace tools, and the user interface. Ready for **`v0.1.0`** across **Milestones 1–4**, Quench delivers a non-blocking async kernel with JSONL session persistence, in-app multi-provider settings, resilient SSE retries, context compaction, five safety-hardened tools with Git Worktree isolation & safe base-branch merging, an interactive terminal shell (`quench-cli`), a native **GPUI + `gpui-component`** multi-session desktop workbench (`quench-ui`), a 10-task real-API evaluation harness (`quench-eval`), and automated tag-triggered GitHub Releases.
+Quench is a native Rust desktop coding agent with a GPUI workbench (`quench-ui`), a terminal interface (`quench`), isolated Git worktrees, and approval gates for tool actions. **v0.12.0** restores each turn’s checklist, distinguishes finished work from a model that is still responding, and lets you change or disable the model inactivity timeout. See the [changelog](CHANGELOG.md) for details and the [operations guide](docs/AGENT_OPERATIONS.md) for per-session models and standalone Markdown skills.
 
 ---
 
@@ -32,7 +32,7 @@ Quench is a native-Rust desktop coding agent engineered around strict separation
 - **Pure-Rust JSONL Session Persistence (`FileSessionStore`)** — Incremental per-session `<id>.jsonl` transcripts + atomic `index.json` metadata stored in the platform local data directory (`directories`), restoring session lists, cumulative token usage, UI timelines, and valid LLM `Conversation` history across restarts without C/SQLite dependencies.
 - **Two-Phase Human-in-the-Loop Safety & Cancellation** — Mutating tools (`edit_file`, `write_file`) implement `prepare` → `execute` with `base_sha256` TOCTOU protection; each turn holds an independent `CancellationToken` tearing down SSE streams, pending approvals, and entire child process trees (`taskkill /T /F` on Windows, `killpg` on Unix).
 - **Windows-Native & Thinking-Model Ready** — `edit_file` matches LF-normalized inputs against CRLF files while preserving original line endings on disk; `run_command` runs UTF-8 PowerShell with lossy byte decoding; `OpenAiCompatibleProvider` streams `delta.content`, incremental `delta.tool_calls`, `delta.reasoning_content`, token `usage`, and retries transient empty steps.
-- **Built-in Headless Benchmark (`quench-eval`) & Release CI** — 10 isolated pure-`std` Rust benchmark tasks with JSON/Markdown scorecards, plus tag-triggered (`v*`) GitHub Releases building `quench` and `quench-ui` for Windows and Linux.
+- **Headless benchmark (`quench-eval`)** — Run 10 isolated pure-`std` Rust tasks and export JSON or Markdown scorecards.
 
 ---
 
@@ -80,11 +80,11 @@ Dependency topology is strictly acyclic:
 - **Git** (optional; required only for Git Worktree isolation — non-Git folders gracefully disable worktree creation)
 - **Linux GPUI builds only**: `pkg-config`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libxcb1-dev`, `libxcb-shape0-dev`, `libxcb-xfixes0-dev`, `libxcb-render0-dev`, `libfontconfig1-dev`, `libwayland-dev`, `libvulkan-dev`, `libasound2-dev`, `libssl-dev`, `libclang-dev`
 
-### Option A: Download Prebuilt `v0.1.0` Binaries
+### Option A: Download a Prebuilt Binary
 
-Prebuilt archives containing `quench` (CLI) and `quench-ui` (Desktop GUI) for **Windows (`x86_64`)** and **Linux (`x86_64`)** are published on [GitHub Releases](https://github.com/clockclock1/Quench/releases):
+On [GitHub Releases](https://github.com/clockclock1/Quench/releases), choose an asset for your operating system and CPU: Windows or Linux on x86_64 or ARM64, or macOS on Apple Silicon. Check the release notes for unavailable targets; macOS assets may arrive later.
 
-- Download `quench-v0.1.0-windows-x86_64.zip` (or `quench-v0.1.0-linux-x86_64.tar.gz`) and extract it;
+- For the portable CLI and GUI, extract the `.zip` (Windows) or `.tar.gz` (Linux/macOS). You can verify the download against `SHA256SUMS.txt` on the same release.
 - Launch `quench-ui` directly — on first launch without `QUENCH_API_*` environment variables, Quench automatically opens the **Settings** onboarding overlay so you can pick a preset (OpenAI, DeepSeek, OpenRouter, Ollama), enter your API key, and click **Test Connection**.
 
 ### Option B: Build from Source & Verify Offline
@@ -192,7 +192,7 @@ cargo test --workspace
 cargo build -p quench-ui
 ```
 
-Pushing a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), building release archives of `quench` and `quench-ui` for Windows (`x86_64`) and Linux (`x86_64`) and publishing them to GitHub Releases.
+Pushing a `v*` tag starts the [release workflow](.github/workflows/release.yml). It publishes complete Windows and Linux bundles first, then adds the macOS ARM64 bundle and updates the shared checksum manifest if the separate macOS build succeeds. Manual workflow runs build artifacts without publishing.
 
 Architectural rules, dependency boundaries, and commit conventions are documented in [AGENTS.md](AGENTS.md).
 
@@ -205,7 +205,7 @@ Architectural rules, dependency boundaries, and commit conventions are documente
 - [x] **Milestone 3 (Complete)** — Pure-Rust JSONL `FileSessionStore` persistence & restart recovery, `git worktree` task isolation, concurrent multi-session `TokioAgentBridge`, collapsible session sidebar, `Open in Editor`, smart tail-follow scrolling, IME composition guard, and tag-triggered release CI.
 - [x] **Milestone 4 (Complete — `v0.1.0`)** — In-app multi-provider `FileSettingsStore` with key masking & hot switching, safe Worktree merge back to base branch (`Squash` / `MergeCommit` + conflict abort), cancellable LLM HTTP retry with `Retry-After`, auto & manual context compaction checkpoints, and `CHANGELOG.md`.
 
-See [CHANGELOG.md](CHANGELOG.md) for the full `v0.1.0` release notes.
+Milestones 1–4 describe the original v0.1.0 release. For subsequent releases, see the [changelog](CHANGELOG.md).
 
 ---
 

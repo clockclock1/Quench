@@ -4,6 +4,9 @@
 //! [`CancellationToken`] and approval channel, so `UserCommand`s (including cancellation) are
 //! consumed continuously while the LLM streams, an approval is pending, or a tool is running.
 
+#[path = "runtime_checklist.rs"]
+mod checklist;
+
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -259,6 +262,24 @@ impl TurnRunner {
         self.checkpoint_metrics();
     }
 
+    fn publish_todos(&self, items: &[crate::TodoItem]) {
+        persist(
+            &self.persistence,
+            SessionRecord::TodosUpdated {
+                timestamp_ms: timestamp_ms(),
+                turn_id: self.turn_id,
+                items: items.to_vec(),
+            },
+        );
+        emit(
+            &self.events,
+            AgentEvent::TodosUpdated {
+                turn_id: self.turn_id,
+                items: items.to_vec(),
+            },
+        );
+    }
+
     async fn run(mut self) {
         self.checkpoint_metrics();
         let outcome = self.drive().await;
@@ -425,6 +446,7 @@ impl TurnRunner {
         if self.cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
+        let mut checklist = checklist::Checklist::default();
         let mut empty_retries: usize = 0;
         let step_limit = self.config.effective_step_limit();
         let mut step: usize = 0;
@@ -440,7 +462,7 @@ impl TurnRunner {
             );
 
             let raw_messages = { self.conversation.lock().await.snapshot() };
-            let messages = if self.config.acp.enabled {
+            let mut messages = if self.config.acp.enabled {
                 let mut acp_cfg = self.config.acp.clone();
                 acp_cfg.model_context_limit =
                     self.config.effective_context_window_tokens() as usize;
@@ -484,6 +506,14 @@ impl TurnRunner {
                 }
                 messages
             };
+            if checklist
+                .items()
+                .iter()
+                .any(|i| i.status != crate::TodoStatus::Completed)
+                && let Some(system) = messages.first_mut().filter(|m| m.role == Role::System)
+            {
+                system.content.push_str("\n\nKeep this turn's checklist accurate as you work. Before answering, use the todo tool if any item statuses have changed. Keep blocked or deferred items open; do not resubmit an unchanged list just to end the turn.");
+            }
             let active_specs = lazy_tools.active_specs(&all_tool_specs);
             let mut request = LlmRequest::new(self.config.model.clone(), messages, active_specs)
                 .with_thinking_level(self.config.effective_thinking_level())
@@ -499,6 +529,7 @@ impl TurnRunner {
                 let mut reasoning = String::new();
                 let mut continuation = None;
                 let mut tool_calls: Vec<ToolCall> = Vec::new();
+                let mut saw_output = false;
                 let mut acp_text_filter = self
                     .config
                     .acp
@@ -543,6 +574,15 @@ impl TurnRunner {
                             return TurnOutcome::Cancelled;
                         }
                         event = llm_rx.recv() => match event.inspect(|event| {
+                            // Some providers buffer tool arguments until the call is complete.
+                            // Once actual output has begun, never replay the request on timeout.
+                            saw_output |= match event {
+                                LlmStreamEvent::TextDelta(s) | LlmStreamEvent::BufferedText(s)
+                                | LlmStreamEvent::ReasoningDelta(s) => !s.is_empty(),
+                                LlmStreamEvent::OutputStarted | LlmStreamEvent::ToolCall(_)
+                                | LlmStreamEvent::ProviderContinuation(_) => true,
+                                _ => false,
+                            };
                             match event {
                                 LlmStreamEvent::TextDelta(delta) | LlmStreamEvent::ReasoningDelta(delta) =>
                                     measurement.output(delta, elapsed_us(start)),
@@ -646,7 +686,8 @@ impl TurnRunner {
                     }
                     Err(error) if error.is_cancelled() => return TurnOutcome::Cancelled,
                     Err(crate::error::LlmError::Stream(reason))
-                        if text.is_empty()
+                        if !saw_output
+                            && text.is_empty()
                             && reasoning.is_empty()
                             && tool_calls.is_empty()
                             && stream_retries < MAX_PRE_OUTPUT_STREAM_RETRIES =>
@@ -720,6 +761,9 @@ impl TurnRunner {
             );
 
             if tool_calls.is_empty() {
+                if checklist.reconcile(self, &text).await {
+                    self.publish_todos(checklist.items());
+                }
                 return TurnOutcome::Completed(text);
             }
 
@@ -834,23 +878,6 @@ impl TurnRunner {
                                 is_error: output.is_error,
                             },
                         );
-                        // A `todo` call publishes the whole checklist, so the desktop can
-                        // render progress without re-reading tool cards.
-                        if let Some(items) = output
-                            .metadata
-                            .as_ref()
-                            .and_then(|metadata| metadata.get("todos"))
-                            .and_then(|todos| serde_json::from_value(todos.clone()).ok())
-                            && !output.is_error
-                        {
-                            emit(
-                                &self.events,
-                                AgentEvent::TodosUpdated {
-                                    turn_id: self.turn_id,
-                                    items,
-                                },
-                            );
-                        }
                         persist(
                             &self.persistence,
                             SessionRecord::ToolCallFinished {
@@ -862,6 +889,20 @@ impl TurnRunner {
                                 is_error: output.is_error,
                             },
                         );
+                        if call.name == "todo" {
+                            if !output.is_error
+                                && let Some(items) = output
+                                    .metadata
+                                    .as_ref()
+                                    .and_then(|m| m.get("todos"))
+                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                            {
+                                checklist.replace(items);
+                                self.publish_todos(checklist.items());
+                            }
+                        } else {
+                            checklist.observe(&call, &output);
+                        }
                         self.conversation
                             .lock()
                             .await

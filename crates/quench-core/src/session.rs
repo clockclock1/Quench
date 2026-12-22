@@ -260,6 +260,9 @@ fn read_execution<'de, D: serde::Deserializer<'de>>(
 pub struct SessionMeta {
     /// Stable identifier.
     pub id: SessionId,
+    /// Last desktop completion/read transition; existing sessions start with no notice.
+    #[serde(default, skip_serializing_if = "CompletionReceipt::is_new")]
+    pub completion_receipt: CompletionReceipt,
     /// Human readable title.
     pub title: String,
     /// Workspace the agent currently operates on (the worktree when one is active).
@@ -316,6 +319,29 @@ pub struct SessionMeta {
     pub parent_session_id: Option<SessionId>,
 }
 
+/// Versioned so old metadata cannot restore a completion after it was read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionReceipt {
+    /// Incremented when a completion is marked unread or when that notice is cleared.
+    pub revision: u64,
+    /// True only for a completed turn the user has not viewed.
+    pub unread: bool,
+}
+impl CompletionReceipt {
+    fn is_new(&self) -> bool {
+        *self == Self::default()
+    }
+    /// Record a transition, not every row selection or duplicate event.
+    pub fn set_unread(&mut self, unread: bool) -> bool {
+        if self.unread == unread {
+            return false;
+        }
+        self.unread = unread;
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+}
+
 impl SessionMeta {
     /// Builds fresh metadata with zeroed token counters.
     pub fn new(
@@ -337,6 +363,7 @@ impl SessionMeta {
             model: model.into(),
             model_selection: None,
             model_selection_revision: 0,
+            completion_receipt: CompletionReceipt::default(),
             execution: None,
             execution_revision: 0,
             created_at_ms: timestamp,
@@ -377,10 +404,13 @@ impl SessionMeta {
         self.execution = None;
         self.execution_revision = self.execution_revision.saturating_add(1);
     }
-    /// Keep a newer picker choice when asynchronous metadata snapshots arrive out of order.
+    /// Keep newer model, execution and read-state revisions when metadata arrives out of order.
     pub fn preserve_newer_model(&mut self, current: &Self) {
         if self.id != current.id {
             return;
+        }
+        if self.completion_receipt.revision < current.completion_receipt.revision {
+            self.completion_receipt = current.completion_receipt;
         }
         if self.workspace != current.workspace {
             self.execution = None;
@@ -471,7 +501,8 @@ pub fn record_search_text(record: &SessionRecord) -> Option<&str> {
         SessionRecord::ToolCallFinished { output, .. } => Some(output),
         SessionRecord::Compacted { summary, .. } => Some(summary),
         SessionRecord::Error { message, .. } => Some(message),
-        SessionRecord::ToolCallRequested { .. }
+        SessionRecord::TodosUpdated { .. }
+        | SessionRecord::ToolCallRequested { .. }
         | SessionRecord::ApprovalResolved { .. }
         | SessionRecord::TurnMetrics { .. }
         | SessionRecord::UsageUpdated { .. }
@@ -588,6 +619,12 @@ pub enum SessionRecord {
         /// What the user decided.
         decision: ApprovalDecision,
     },
+    /// Complete, authoritative progress snapshot for one turn. UI metadata only.
+    TodosUpdated {
+        timestamp_ms: u64,
+        turn_id: TurnId,
+        items: Vec<crate::TodoItem>,
+    },
     /// A tool result that was fed back to the model.
     ToolCallFinished {
         /// Wall clock time of the record.
@@ -661,6 +698,7 @@ impl SessionRecord {
             | Self::AssistantMessage { turn_id, .. }
             | Self::ToolCallRequested { turn_id, .. }
             | Self::ApprovalResolved { turn_id, .. }
+            | Self::TodosUpdated { turn_id, .. }
             | Self::ToolCallFinished { turn_id, .. }
             | Self::TurnMetrics { turn_id, .. }
             | Self::UsageUpdated { turn_id, .. }
@@ -676,6 +714,7 @@ impl SessionRecord {
             | Self::AssistantMessage { timestamp_ms, .. }
             | Self::ToolCallRequested { timestamp_ms, .. }
             | Self::ApprovalResolved { timestamp_ms, .. }
+            | Self::TodosUpdated { timestamp_ms, .. }
             | Self::ToolCallFinished { timestamp_ms, .. }
             | Self::TurnMetrics { timestamp_ms, .. }
             | Self::UsageUpdated { timestamp_ms, .. }
@@ -788,7 +827,8 @@ pub fn rebuild_conversation(
                     conversation.push(message.clone());
                 }
             }
-            SessionRecord::ToolCallRequested { .. }
+            SessionRecord::TodosUpdated { .. }
+            | SessionRecord::ToolCallRequested { .. }
             | SessionRecord::ApprovalResolved { .. }
             | SessionRecord::TurnMetrics { .. }
             | SessionRecord::UsageUpdated { .. }
@@ -869,6 +909,21 @@ pub trait SessionStore: Send + Sync {
 
     /// Inserts or replaces one session's metadata.
     fn save_meta(&self, meta: &SessionMeta) -> Result<(), CoreError>;
+
+    /// Persist a single session's newest read marker, without changing its sort order.
+    fn set_completion_receipt(
+        &self,
+        id: &SessionId,
+        receipt: CompletionReceipt,
+    ) -> Result<(), CoreError> {
+        if let Some(mut meta) = self.load_meta(id)?
+            && receipt.revision > meta.completion_receipt.revision
+        {
+            meta.completion_receipt = receipt;
+            self.save_meta(&meta)?;
+        }
+        Ok(())
+    }
 
     /// Atomic compare-and-swap of one session's execution settings. Never transfer authority
     /// across concurrent workspace changes, forks or children.
@@ -1339,6 +1394,23 @@ impl FileSessionStore {
 }
 
 impl SessionStore for FileSessionStore {
+    fn set_completion_receipt(
+        &self,
+        id: &SessionId,
+        receipt: CompletionReceipt,
+    ) -> Result<(), CoreError> {
+        validate_session_id(id.as_str())?;
+        let _guard = self.guard()?;
+        let mut index = self.read_index()?;
+        if let Some(meta) = index.iter_mut().find(|m| &m.id == id)
+            && receipt.revision > meta.completion_receipt.revision
+        {
+            meta.completion_receipt = receipt;
+            self.write_index(&index)?;
+        }
+        Ok(())
+    }
+
     fn list_sessions(&self) -> Result<Vec<SessionMeta>, CoreError> {
         let _guard = self.guard()?;
         let mut sessions = self.read_index()?;
@@ -1725,6 +1797,54 @@ impl SessionStore for FileSessionStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn completion_receipt_is_session_local_and_rejects_stale_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = FileSessionStore::open(dir.path()).unwrap();
+        let a = SessionMeta::new(SessionId::generate(), "A", dir.path(), "model");
+        let b = SessionMeta::new(SessionId::generate(), "B", dir.path(), "model");
+        db.save_meta(&a).unwrap();
+        db.save_meta(&b).unwrap();
+        let mut notice = CompletionReceipt::default();
+        assert!(notice.set_unread(true));
+        db.set_completion_receipt(&a.id, notice).unwrap();
+        assert!(
+            db.load_meta(&a.id)
+                .unwrap()
+                .unwrap()
+                .completion_receipt
+                .unread
+        );
+        assert_eq!(
+            db.load_meta(&b.id).unwrap().unwrap().completion_receipt,
+            CompletionReceipt::default()
+        );
+        let inherited = db.fork_session(&a.id, "fork").unwrap();
+        assert!(!inherited.completion_receipt.unread);
+        let mut read = notice;
+        assert!(read.set_unread(false));
+        assert!(!read.set_unread(false));
+        db.set_completion_receipt(&a.id, read).unwrap();
+        db.set_completion_receipt(&a.id, notice).unwrap();
+        db.save_meta(&a).unwrap();
+        drop(db);
+        let stored = FileSessionStore::open(dir.path())
+            .unwrap()
+            .load_meta(&a.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.completion_receipt, read);
+        assert_eq!(stored.updated_at_ms, a.updated_at_ms);
+        let old = serde_json::to_value(&a).unwrap();
+        assert!(old.get("completion_receipt").is_none());
+        assert_eq!(
+            serde_json::from_value::<SessionMeta>(old)
+                .unwrap()
+                .completion_receipt,
+            CompletionReceipt::default()
+        );
+    }
+
     #[test]
     fn session_execution_scope_is_local_durable_and_safe_on_stale_or_invalid_metadata() {
         use crate::{AgentMode, PermissionMode};

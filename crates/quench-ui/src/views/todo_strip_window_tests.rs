@@ -123,6 +123,8 @@ impl Render for Fixture {
                 locale: Locale::ZhCn,
                 todos: &self.state.todos,
                 expanded: self.state.todos_expanded,
+                summary_only: self.state.todos_auto_folded(),
+                turn_id: self.state.todo_turn_id,
                 scope: 119,
                 height: f.height,
             },
@@ -349,6 +351,145 @@ fn checklist_shares_composer_edges_across_resizes_and_live_updates(cx: &mut Test
     });
     v.update(|w, cx| w.draw(cx).clear(cx));
     assert!(v.debug_bounds("todo-card").is_none());
+}
+
+#[gpui_kit::test]
+fn todo_strip_folds_once_for_its_owner_and_keeps_authoritative_counts(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let keep = Rc::new(RefCell::new(None));
+    let retained = keep.clone();
+    let (_, v) = cx.add_window_view(|w, cx| {
+        let fixture = cx.new(|cx| Fixture::new(PANE, w, cx));
+        retained.replace(Some(fixture.clone()));
+        gpui_kit::base::Root::new(fixture, w, cx)
+    });
+    let fixture = keep.borrow_mut().take().unwrap();
+    let partial: Vec<_> = ["First", "Second", "Third"]
+        .into_iter()
+        .map(|name| TodoItem {
+            content: name.into(),
+            status: TodoStatus::Pending,
+        })
+        .collect();
+    macro_rules! paint {
+        () => {
+            v.update(|w, cx| w.draw(cx).clear(cx));
+        };
+    }
+    macro_rules! event {
+        ($e:expr) => {{
+            fixture.update(v, |f, cx| {
+                f.state.apply_event($e);
+                cx.notify();
+            });
+            paint!();
+        }};
+    }
+    macro_rules! toggle {
+        () => {{
+            let header = v.debug_bounds("todo-disclosure").unwrap();
+            v.simulate_click(header.center(), Default::default());
+            paint!();
+        }};
+    }
+    event!(AgentEvent::TodosUpdated {
+        turn_id: 7,
+        items: partial.clone()
+    });
+    toggle!();
+    event!(AgentEvent::Retrying {
+        turn_id: 7,
+        attempt: 1,
+        max_attempts: 3,
+        delay_ms: 100,
+        reason: "fixture".into()
+    });
+    event!(AgentEvent::TextDelta {
+        turn_id: 7,
+        delta: "Narration before the next step.".into()
+    });
+    event!(AgentEvent::TurnCompleted {
+        turn_id: 6,
+        final_text: "A different turn.".into()
+    });
+    assert!(
+        v.debug_bounds("todo-row-2").is_some(),
+        "retry, narration and other turns do not fold the plan"
+    );
+    event!(AgentEvent::TurnCompleted {
+        turn_id: 7,
+        final_text: "Response finished.".into()
+    });
+    assert!(
+        v.debug_bounds("todo-list").is_none(),
+        "no preview leaks from the folded strip"
+    );
+    assert!(
+        v.debug_bounds("todo-count-0-3").is_some(),
+        "turn completion does not manufacture checklist progress"
+    );
+    toggle!();
+    event!(AgentEvent::TodosUpdated {
+        turn_id: 7,
+        items: partial.clone()
+    });
+    event!(AgentEvent::TurnCompleted {
+        turn_id: 7,
+        final_text: "Duplicate.".into()
+    });
+    assert!(
+        v.debug_bounds("todo-row-2").is_some(),
+        "manual reopen survives duplicate terminal events"
+    );
+    for (id, terminal) in [
+        (8, AgentEvent::TurnCancelled { turn_id: 8 }),
+        (
+            9,
+            AgentEvent::Error {
+                turn_id: Some(9),
+                message: "Fixture failure".into(),
+            },
+        ),
+    ] {
+        event!(AgentEvent::TodosUpdated {
+            turn_id: id,
+            items: partial.clone()
+        });
+        event!(terminal);
+        assert!(v.debug_bounds("todo-list").is_some());
+        assert!(v.debug_bounds("todo-count-0-3").is_some());
+        assert!(!fixture.read_with(v, |f, _| f.state.todos_auto_folded()));
+    }
+    let completed = partial
+        .iter()
+        .cloned()
+        .map(|mut item| {
+            item.status = TodoStatus::Completed;
+            item
+        })
+        .collect();
+    event!(AgentEvent::TodosUpdated {
+        turn_id: 9,
+        items: completed
+    });
+    assert!(v.debug_bounds("todo-count-3-3").is_some());
+    assert!(
+        v.debug_bounds("todo-list").is_none(),
+        "an explicit all-complete snapshot folds the plan"
+    );
+    fixture.update(v, |f, cx| {
+        assert!(f.state.submit_user_message("A fresh request").is_some());
+        cx.notify();
+    });
+    paint!();
+    event!(AgentEvent::TodosUpdated {
+        turn_id: 9,
+        items: partial
+    });
+    assert!(
+        v.debug_bounds("todo-card").is_none(),
+        "the previous plan cannot reappear after new input"
+    );
 }
 
 #[cfg(target_os = "windows")]

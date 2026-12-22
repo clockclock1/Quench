@@ -143,8 +143,8 @@ pub use quench_tools::{
     TerminalSessionInfo, TodoItem, TodoStatus, ToolRegistry, WebSearchBackend, WorkspacePreview,
     WorkspaceRoot, build_mcp_oauth_authorize_url, builtin_registry, builtin_tool_names,
     computer_tools, delete_workspace_skill, derive_pkce_s256, discover_mcp_oauth_metadata,
-    edit_workspace_skill, load_workspace_skill, parse_ask_questions, read_skill_document,
-    render_todo_list, save_workspace_skill,
+    edit_workspace_skill, load_workspace_skill, load_workspace_skill_for_edit, parse_ask_questions,
+    parse_todo_items, read_skill_document, render_todo_list, save_workspace_skill,
 };
 pub use remote::{
     REMOTE_CMD_TIMEOUT, REMOTE_READ_MAX_BYTES, RemoteCommandOutput, RemoteDirEntry, RemoteHost,
@@ -157,8 +157,8 @@ pub use scheduler::{
     CronSchedule, ScheduledRunRecord, ScheduledStore, ScheduledTask, now_epoch_ms,
 };
 pub use session::{
-    FileSessionStore, RewindResult, SessionId, SessionMeta, SessionRecord, SessionSearchHit,
-    SessionStore, StorageStats, rebuild_conversation,
+    CompletionReceipt, FileSessionStore, RewindResult, SessionId, SessionMeta, SessionRecord,
+    SessionSearchHit, SessionStore, StorageStats, rebuild_conversation,
 };
 pub use settings::{
     AppSettings, ConnectionTestResult, CustomSubagent, FileSettingsStore, MAX_FETCHED_MODELS,

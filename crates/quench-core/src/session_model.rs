@@ -95,3 +95,82 @@ impl SessionModel {
         view
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> AppSettings {
+        fn provider(id: &str, models: &[&str]) -> ProviderProfile {
+            ProviderProfile {
+                id: id.into(),
+                name: id.into(),
+                kind: Default::default(),
+                api_base: "http://localhost/v1".into(),
+                api_key: String::new(),
+                model: format!("{id}-default"),
+                available_models: models.iter().map(|m| (*m).to_owned()).collect(),
+            }
+        }
+        AppSettings {
+            // Put the active provider last: list order is not a tie breaker.
+            profiles: vec![
+                provider("other", &["shared", "unique", "ambiguous"]),
+                provider("third", &["ambiguous"]),
+                provider("active", &["shared"]),
+            ],
+            active_profile_id: Some("active".into()),
+            ..AppSettings::default()
+        }
+    }
+
+    #[test]
+    fn legacy_model_names_prefer_active_then_unique_and_never_guess_between_providers() {
+        let mut settings = settings();
+        for (legacy, profile, model) in [
+            ("shared", "active", "shared"),
+            ("unique", "other", "unique"),
+            ("ambiguous", "active", "active-default"),
+        ] {
+            let resolved = SessionModel::resolve(&settings, None, legacy).unwrap();
+            assert_eq!(
+                (resolved.profile_id.as_str(), resolved.model.as_str()),
+                (profile, model)
+            );
+        }
+        settings.active_profile_id = None;
+        assert!(SessionModel::resolve(&settings, None, "ambiguous").is_none());
+    }
+
+    #[test]
+    fn explicit_choice_stays_on_its_provider_and_projects_only_into_the_session() {
+        let settings = settings();
+        let saved = SessionModel::pick(&settings, "other", "shared", None).unwrap();
+        assert!(saved.available(&settings));
+        assert_eq!(
+            SessionModel::resolve(&settings, Some(&saved), "active-default"),
+            Some(saved.clone())
+        );
+        assert!(SessionModel::pick(&settings, "active", "unique", None).is_none());
+
+        let original_profiles = settings.profiles.clone();
+        let view = saved.project(&settings);
+        let selected = view.active_profile().unwrap();
+        assert_eq!(
+            (selected.id.as_str(), selected.model.as_str()),
+            ("other", "shared")
+        );
+        assert!(
+            selected
+                .available_models
+                .iter()
+                .any(|model| model == "other-default")
+        );
+        assert_eq!(settings.active_profile_id.as_deref(), Some("active"));
+        assert_eq!(settings.profiles, original_profiles);
+
+        let mut removed = settings;
+        removed.profiles.retain(|p| p.id != "other");
+        assert!(!saved.available(&removed)); // same model name exists on a different provider
+    }
+}

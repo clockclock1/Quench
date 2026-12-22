@@ -897,6 +897,10 @@ impl QuenchApp {
             let _ = initial.update(cx, |app, cx| app.record_placement(window, cx));
         });
         let native_hwnd = window_parent_hwnd(window);
+        #[cfg(windows)]
+        if let Some(hwnd) = native_hwnd {
+            crate::window_placement::enable_native_window_transitions(hwnd);
+        }
         let tray_icon = native_hwnd.map(|hwnd| {
             let icon = crate::tray::PersistentTrayIcon::attach(hwnd, "Quench — Coding Agent");
             icon.set_locale(locale);
@@ -2118,6 +2122,7 @@ impl QuenchApp {
             _ => None,
         };
         let effect = self.workbench.apply_bridge_event(event);
+        self.persist_completion_receipts(cx);
         if let Some(ok) = execution_result {
             let target = self.execute_plan_after_save.take();
             if ok && target == self.workbench.active_session_id {
@@ -6201,6 +6206,18 @@ impl QuenchApp {
         cx.notify();
     }
 
+    fn persist_completion_receipts(&mut self, cx: &mut Context<Self>) {
+        for (session_id, receipt) in self.workbench.take_completion_receipts() {
+            self.dispatch(
+                BridgeCommand::SetCompletionReceipt {
+                    session_id,
+                    receipt,
+                },
+                cx,
+            );
+        }
+    }
+
     fn persist_layout(&mut self, cx: &mut Context<Self>) {
         let settings = &self.workbench.settings;
         self.dispatch(
@@ -6403,6 +6420,7 @@ impl QuenchApp {
             self.execute_plan_after_save = None;
         }
         let _ = self.workbench.select_session(&session_id);
+        self.persist_completion_receipts(cx);
         self.sync_draft_owner();
         let retired = self.workbench.prune_browsed_transcripts();
         self.release_transcripts(retired, cx);
@@ -9518,6 +9536,30 @@ impl QuenchApp {
                     });
                 }
             })),
+            set_model_idle_timeout: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |value: String, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let Ok(seconds) = value.trim().parse::<u32>() else {
+                            let (_, _, _, hint) =
+                                crate::views::settings_studio::model_timeout_labels(
+                                    app.workbench.locale,
+                                );
+                            app.show_toast(hint.to_string(), cx);
+                            return;
+                        };
+                        app.settings_inputs
+                            .model_idle_timeout
+                            .update(cx, |input, cx| {
+                                input.set_value(seconds.to_string(), window, cx);
+                            });
+                        app.workbench.settings.model_idle_timeout_secs = Some(seconds);
+                        let settings = app.workbench.settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        cx.notify();
+                    });
+                }
+            })),
             set_max_steps: Some(std::rc::Rc::new({
                 let weak = weak.clone();
                 move |steps: usize, _window: &mut Window, cx: &mut App| {
@@ -11477,15 +11519,16 @@ impl Render for QuenchApp {
         let todo_strip = {
             use crate::views::todo_strip::{TodoStrip, render};
             let owner = self.workbench.active_session_id.clone();
+            let plan = self.workbench.active_state();
+            let turn_id = plan.and_then(|s| s.todo_turn_id);
             let view = weak.clone();
             render(
                 TodoStrip {
                     locale,
                     todos: self.workbench.active_todos(),
-                    expanded: self
-                        .workbench
-                        .active_state()
-                        .is_some_and(|s| s.todos_expanded),
+                    expanded: plan.is_some_and(|s| s.todos_expanded),
+                    summary_only: plan.is_some_and(|s| s.todos_auto_folded()),
+                    turn_id,
                     scope: self.session_epoch,
                     height,
                 },
@@ -11494,6 +11537,7 @@ impl Render for QuenchApp {
                     let _ = view.update(cx, |app, cx| {
                         if owner == app.workbench.active_session_id
                             && let Some(state) = app.workbench.active_state_mut()
+                            && state.todo_turn_id == turn_id
                         {
                             state.todos_expanded = !state.todos_expanded;
                             cx.notify();
