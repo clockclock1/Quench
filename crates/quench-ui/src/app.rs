@@ -605,6 +605,8 @@ pub struct QuenchApp {
     /// Index of the idle composer placeholder hint currently shown.
     /// Background event pump.
     pump: Option<Task<()>>,
+    /// Cancels the idle update timer when this workbench or its bridge goes away.
+    automatic_update_task: Option<Task<()>>,
     /// Number of timeline items the scroller currently knows about.
     rendered_items: usize,
     /// Which session the virtual list currently describes, even between
@@ -650,7 +652,7 @@ impl QuenchApp {
     /// Builds the workbench, starting the agent bridge for `config` and loading the sessions.
     pub fn new(
         config: AgentConfig,
-        allow_placeholder_cleanup: bool,
+        owns_data_directory: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -664,7 +666,7 @@ impl QuenchApp {
                 if let Err(error) = bridge.send(BridgeCommand::LoadProjects) {
                     tracing::warn!(%error, "failed to request projects");
                 }
-                let load_sessions = if allow_placeholder_cleanup {
+                let load_sessions = if owns_data_directory {
                     BridgeCommand::LoadDesktopSessions
                 } else {
                     BridgeCommand::LoadSessions
@@ -1156,6 +1158,7 @@ impl QuenchApp {
             project_query: String::new(),
             relocate_destination: None,
             pump: None,
+            automatic_update_task: None,
             rendered_items: 0,
             scroller_session: None,
             startup_error,
@@ -1202,8 +1205,38 @@ impl QuenchApp {
         }
         if let Some(events) = events {
             app.spawn_pump(events, cx);
+            // Windows supports multiple open windows sharing one data directory. Only the
+            // owner schedules network checks; manual checks remain available everywhere.
+            // SingleInstanceGuard is currently Windows-only.
+            if !cfg!(windows) || owns_data_directory {
+                app.start_automatic_update_checks(cx);
+            }
         }
         app
+    }
+
+    /// Start after the first window can paint; network and disk I/O stay in the bridge.
+    fn start_automatic_update_checks(&mut self, cx: &mut Context<Self>) {
+        self.automatic_update_task = Some(cx.spawn(async move |this, cx| {
+            let mut delay = Duration::from_secs(5);
+            loop {
+                cx.background_executor().timer(delay).await;
+                let Ok(next) = this.update(cx, |app, cx| {
+                    let now = std::time::Instant::now();
+                    if let Some(cmd) = app.workbench.begin_update_check(true, now) {
+                        app.dispatch_update_operation(cmd, cx);
+                    }
+                    app.workbench
+                        .next_update_check_in(std::time::Instant::now())
+                }) else {
+                    break;
+                };
+                // A manual completion may bring a long deadline forward (e.g. an offline
+                // retry after 30 min instead of 6 h). Re-read state before that can be due.
+                // This only wakes the timer: the monotonic gate prevents extra network calls.
+                delay = next.min(Duration::from_secs(5 * 60));
+            }
+        }));
     }
 
     /// Wait for real bridge work instead of polling at an unrelated 16 ms cadence.
@@ -1253,7 +1286,23 @@ impl QuenchApp {
     /// Records that the kernel runtime went away.
     fn on_runtime_closed(&mut self, cx: &mut Context<Self>) {
         self.pump = None;
+        self.automatic_update_task = None;
         let locale = self.workbench.locale;
+        let disconnected = || i18n::t(locale, TextKey::RuntimeDisconnected).to_owned();
+        if self.workbench.checking_updates {
+            self.workbench
+                .apply_bridge_event(BridgeEvent::UpdateCheckFinished {
+                    release: None,
+                    error: Some(disconnected()),
+                });
+        }
+        if self.workbench.downloading_update {
+            self.workbench
+                .apply_bridge_event(BridgeEvent::UpdateDownloadFinished {
+                    ok: false,
+                    message: disconnected(),
+                });
+        }
         if self.startup_error.is_none()
             && let Some(state) = self.workbench.active_state_mut()
         {
@@ -2212,6 +2261,28 @@ impl QuenchApp {
         if let Err(error) = sent {
             self.project_add_request = None;
             self.workbench.project_feedback = Some((false, error));
+        }
+        cx.notify();
+    }
+
+    /// If a send fails there will be no completion event: release the corresponding UI slot.
+    fn dispatch_update_operation(&mut self, command: BridgeCommand, cx: &mut Context<Self>) {
+        let download = matches!(&command, BridgeCommand::DownloadAndInstallUpdate { .. });
+        let result = self
+            .bridge
+            .as_ref()
+            .ok_or_else(|| i18n::t(self.workbench.locale, TextKey::RuntimeNotRunning).to_owned())
+            .and_then(|bridge| bridge.send(command));
+        if let Err(message) = result {
+            let event = if download {
+                BridgeEvent::UpdateDownloadFinished { ok: false, message }
+            } else {
+                BridgeEvent::UpdateCheckFinished {
+                    release: None,
+                    error: Some(message),
+                }
+            };
+            self.workbench.apply_bridge_event(event);
         }
         cx.notify();
     }
@@ -8848,10 +8919,12 @@ impl QuenchApp {
                 );
             })),
             check_updates: Some(callback(weak.clone(), |app, _window, cx| {
-                app.workbench.checking_updates = true;
-                app.workbench.update_check_error = None;
-                app.dispatch(BridgeCommand::CheckForUpdates, cx);
-                cx.notify();
+                if let Some(cmd) = app
+                    .workbench
+                    .begin_update_check(false, std::time::Instant::now())
+                {
+                    app.dispatch_update_operation(cmd, cx);
+                }
             })),
             open_release_url: Some(std::rc::Rc::new(|url: String, _window, cx: &mut App| {
                 // These are Quench's public project links, not arbitrary URLs returned by a provider.
@@ -9705,10 +9778,9 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |asset: quench_core::ReleaseAsset, _window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
-                        app.workbench.update_download_feedback =
-                            Some((true, format!("Downloading {}...", asset.name)));
-                        app.dispatch(BridgeCommand::DownloadAndInstallUpdate { asset }, cx);
-                        cx.notify();
+                        if let Some(cmd) = app.workbench.begin_update_download(asset) {
+                            app.dispatch_update_operation(cmd, cx);
+                        }
                     });
                 }
             })),
@@ -10330,6 +10402,8 @@ impl QuenchApp {
                     latest_release: self.workbench.latest_release.as_ref(),
                     update_check_error: self.workbench.update_check_error.as_deref(),
                     checking_updates: self.workbench.checking_updates,
+                    downloading_update: self.workbench.downloading_update,
+                    update_download_bytes: self.workbench.update_download_bytes,
                     settings_search: &self.workbench.settings_search,
                     provider_editor_open: self.workbench.provider_editor_open,
                     marketplace_catalog: &self.workbench.marketplace_catalog,

@@ -10,7 +10,6 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, InteractiveElement as _, IntoElement, ParentElement, SharedString, Styled, Window, div,
     img, px,
@@ -1418,60 +1417,242 @@ pub fn render_webui_qr_and_devices(
         .child(devices)
 }
 
-/// Renders an in-app Download, SHA-256 Verify & Install button when a platform asset is available.
-pub fn render_update_installer(
+fn download_failure_text(message: &str) -> TextKey {
+    let msg = message.to_ascii_lowercase();
+    if [
+        "checksum",
+        "sha-256",
+        "digest",
+        "untrusted",
+        "verification",
+        "differs from",
+        "changed after",
+    ]
+    .iter()
+    .any(|part| msg.contains(part))
+    {
+        TextKey::UpdateUnsafe
+    } else if [
+        "permission",
+        "access is denied",
+        "disk",
+        "cache",
+        "failed writing",
+        "failed to stage",
+        "failed to open",
+        "failed to start",
+        "os error",
+    ]
+    .iter()
+    .any(|part| msg.contains(part))
+    {
+        TextKey::UpdateFileFailed
+    } else if [
+        "network",
+        "body",
+        "http",
+        "download",
+        "timed out",
+        "connect",
+        "proxy",
+        "mirror",
+    ]
+    .iter()
+    .any(|part| msg.contains(part))
+    {
+        TextKey::UpdateDownloadFailed
+    } else {
+        TextKey::UpdateTryAgain
+    }
+}
+
+fn transfer_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024. * 1024.))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn progress_fraction(done: u64, total: u64) -> Option<f32> {
+    (total != 0).then(|| (done.min(total) as f64 / total as f64) as f32)
+}
+
+/// Offers an explicit install action only for packages with trusted metadata and a checksum.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_update_installer(
     locale: Locale,
     release: Option<&ReleaseInfo>,
     feedback: Option<&(bool, String)>,
+    checking: bool,
+    downloading: bool,
+    bytes: Option<(u64, u64)>,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let zh = is_zh(locale);
-    let asset = release
-        .filter(|rel| rel.has_update)
+    let verified_update = release.filter(|rel| rel.has_update && rel.verified_metadata);
+    let asset = verified_update
         .and_then(|rel| pick_platform_asset(&rel.assets, std::env::consts::OS))
-        .cloned();
-    let missing_checksum = asset
-        .as_ref()
-        .is_some_and(|item| !item.has_checksum_source());
-    let a_dl = actions.clone();
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .children(
-            asset
-                .filter(|item| item.has_checksum_source())
-                .map(|target| {
-                    let name = target.name.clone();
-                    Button::new("settings-download-update")
-                        .icon(Icons::download(12.0, tokens.accent_fg))
-                        .label(SharedString::from(if zh {
-                            format!("下载校验并安装 ({name})")
-                        } else {
-                            format!("Download, Verify & Install ({name})")
-                        }))
-                        .xsmall()
-                        .primary()
-                        .on_click(move |_, window, cx| {
-                            if let Some(cb) = &a_dl.download_install_update {
-                                cb(target.clone(), window, cx);
-                            }
-                        })
-                }),
-        )
-        .when(missing_checksum, |this| {
-            this.child(
-                Label::new(if zh {
-                    "此更新未提供可用的 SHA-256 校验信息，请查看 GitHub 发布页。"
-                } else {
-                    "This update has no usable SHA-256 checksum. See the GitHub release page."
-                })
-                .text_size(px(TEXT_MICRO_PX))
-                .text_color(tokens.text_muted),
+        .filter(|item| item.has_checksum_source());
+    let busy = checking || downloading;
+    let mut panel = div().flex().flex_col().gap(px(6.)).min_w(px(0.));
+    if let Some(target) = asset {
+        let install = actions.download_install_update.clone();
+        let asset_info = format!("{} · {}", target.name, transfer_size(target.size_bytes));
+        let target = target.clone();
+        let key = if downloading {
+            TextKey::UpdateDownloading
+        } else if feedback.is_some_and(|(ok, _)| !ok) {
+            TextKey::UpdateRetry
+        } else if cfg!(windows)
+            && (target.name.to_ascii_lowercase().ends_with(".exe")
+                || target.name.to_ascii_lowercase().ends_with(".msi"))
+        {
+            TextKey::UpdateInstall
+        } else {
+            TextKey::UpdateGetPackage
+        };
+        panel = panel
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("settings-download-update")
+                            .small()
+                            .primary()
+                            .tab_stop(true)
+                            .icon(Icons::download(14., tokens.accent_fg))
+                            .label(t(locale, key))
+                            .tooltip(SharedString::from(asset_info.clone()))
+                            .disabled(busy)
+                            .on_click(move |_, window, cx| {
+                                if !busy && let Some(cb) = &install {
+                                    cb(target.clone(), window, cx);
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tokens.text_muted)
+                            .child(t(locale, TextKey::UpdateVerifyHint)),
+                    ),
             )
-        })
-        .children(status_banner("settings-dl-update-fb", feedback, tokens))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted)
+                    .child(asset_info),
+            );
+    } else if verified_update.is_some() && !downloading {
+        panel = panel.child(
+            div()
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted)
+                .child(t(locale, TextKey::UpdateNoPackage)),
+        );
+    }
+    if downloading {
+        let fraction = bytes.and_then(|(done, total)| progress_fraction(done, total));
+        let status = if bytes.is_some_and(|(done, total)| total > 0 && done >= total) {
+            t(locale, TextKey::UpdateVerifying).to_owned()
+        } else if let Some((done, total)) = bytes {
+            if total != 0 {
+                format!(
+                    "{} · {}% · {} / {}",
+                    t(locale, TextKey::UpdateDownloading),
+                    u128::from(done.min(total)) * 100 / u128::from(total),
+                    transfer_size(done),
+                    transfer_size(total)
+                )
+            } else {
+                format!(
+                    "{} · {}",
+                    t(locale, TextKey::UpdateDownloading),
+                    transfer_size(done)
+                )
+            }
+        } else {
+            format!("{}…", t(locale, TextKey::UpdateDownloading))
+        };
+        panel = panel
+            .child(
+                Label::new(status)
+                    .id("settings-update-progress")
+                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                    .text_color(tokens.accent),
+            )
+            .children(fraction.map(|ratio| {
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded(px(2.))
+                    .bg(tokens.tile_deep)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui_kit::relative(ratio))
+                            .rounded(px(2.))
+                            .bg(tokens.accent),
+                    )
+            }));
+    } else if let Some((ok, msg)) = feedback {
+        let key = if *ok {
+            TextKey::UpdateOpened
+        } else {
+            download_failure_text(msg)
+        };
+        panel = panel.child(
+            Label::new(t(locale, key))
+                .id("settings-dl-update-fb")
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .text_color(if *ok {
+                    tokens.status_ok
+                } else {
+                    tokens.status_error
+                }),
+        );
+    }
+    panel
+}
+
+#[cfg(test)]
+mod update_installer_view_tests {
+    use super::*;
+    #[test]
+    fn classifies_the_failed_body_shown_in_settings_without_showing_internals() {
+        assert_eq!(
+            download_failure_text(
+                "configuration error: failed reading update body: error decoding response body"
+            ),
+            TextKey::UpdateDownloadFailed
+        );
+        assert_eq!(
+            download_failure_text("download SHA-256 mismatch"),
+            TextKey::UpdateUnsafe
+        );
+        assert_eq!(
+            download_failure_text("failed to start installer"),
+            TextKey::UpdateFileFailed
+        );
+    }
+    #[test]
+    fn transfer_display_never_invents_a_total_or_overflows() {
+        assert_eq!(progress_fraction(800, 0), None);
+        assert_eq!(progress_fraction(50, 100), Some(0.5));
+        assert_eq!(progress_fraction(u64::MAX, 1), Some(1.));
+        assert_eq!(transfer_size(1572864), "1.5 MiB");
+    }
 }
 
 #[allow(dead_code)]

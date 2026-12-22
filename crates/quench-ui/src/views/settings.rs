@@ -124,6 +124,8 @@ pub struct ExtendedSettingsView<'a> {
     pub relocate_feedback: Option<&'a (bool, String)>,
     pub relocate_destination: Option<&'a std::path::Path>,
     pub update_download_feedback: Option<&'a (bool, String)>,
+    pub downloading_update: bool,
+    pub update_download_bytes: Option<(u64, u64)>,
 }
 
 /// Tracks a native picker without extending its lifetime past its trigger.
@@ -2168,10 +2170,14 @@ pub fn render(
             .child(super::settings_system::about_hero(locale, tokens))
             .child(render_info(
                 locale,
-                extended.latest_release,
-                extended.update_check_error,
-                extended.checking_updates,
-                extended.update_download_feedback,
+                UpdateView {
+                    release: extended.latest_release,
+                    error: extended.update_check_error,
+                    checking: extended.checking_updates,
+                    downloading: extended.downloading_update,
+                    bytes: extended.update_download_bytes,
+                    feedback: extended.update_download_feedback,
+                },
                 &actions,
                 tokens,
             ))
@@ -9438,122 +9444,255 @@ fn render_notifications(
         )
 }
 
+/// Small, non-interactive excerpt. Release HTML, raw URLs and CI boilerplate do not
+/// belong in Settings; the adjacent release link preserves the full original.
+fn release_note_excerpt(body: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    for line in body.lines().take(80) {
+        let line = line
+            .trim()
+            .trim_start_matches(['#', ' ', '-', '*', '>'])
+            .trim();
+        let normalized = line.trim_matches('*').to_ascii_lowercase();
+        if line.is_empty()
+            || line.starts_with('<')
+            || line.starts_with("```")
+            || normalized.starts_with("build artifacts from ")
+            || normalized.starts_with("full changelog")
+            || normalized.starts_with("macos arm64 packages are built separately")
+        {
+            continue;
+        }
+        let mut plain = String::new();
+        let mut rest = line;
+        while let Some(start) = rest.find('[') {
+            let Some((caption, dest)) = rest[start + 1..].split_once("](") else {
+                break;
+            };
+            let Some((_, after)) = dest.split_once(')') else {
+                break;
+            };
+            plain.push_str(&rest[..start]);
+            plain.push_str(caption);
+            rest = after;
+        }
+        plain.push_str(rest);
+        let plain = plain
+            .split_whitespace()
+            .filter(|w| !w.contains("://"))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace("**", "")
+            .replace('`', "");
+        let plain = plain.trim().trim_end_matches(':').trim();
+        if plain.is_empty() {
+            continue;
+        }
+        let mut chars = plain.chars();
+        let mut short: String = chars.by_ref().take(120).collect();
+        if chars.next().is_some() {
+            short.push('…');
+        }
+        notes.push(short);
+        if notes.len() == 3 {
+            break;
+        }
+    }
+    notes
+}
+
+struct UpdateView<'a> {
+    release: Option<&'a ReleaseInfo>,
+    error: Option<&'a str>,
+    checking: bool,
+    downloading: bool,
+    bytes: Option<(u64, u64)>,
+    feedback: Option<&'a (bool, String)>,
+}
+
 fn render_info(
     locale: Locale,
-    latest_release: Option<&ReleaseInfo>,
-    update_check_error: Option<&str>,
-    checking_updates: bool,
-    update_download_feedback: Option<&(bool, String)>,
+    view: UpdateView<'_>,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let check_actions = actions.clone();
-    let open_actions = actions.clone();
-    let current_ver = env!("CARGO_PKG_VERSION");
+    let check = actions.clone();
+    let busy = view.checking || view.downloading;
+    let stack = tokens.column_width < 480.;
+    let mut header = div().flex().min_w(px(0.)).gap(px(10.));
+    header = if stack {
+        header.flex_col().items_start()
+    } else {
+        header.items_center().justify_between()
+    };
     let mut card = actions
         .focus
         .mark(settings_card(tokens), &[TextKey::UpdatesTitle], tokens)
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
+            header
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .min_w(px(0.))
+                        .gap(px(4.))
                         .child(
                             Label::new(t(locale, TextKey::UpdatesTitle))
                                 .id("settings-updates-title")
-                                .text_size(px(TEXT_SMALL_PX))
+                                .text_size(tokens.ui_text(TEXT_UI_PX))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(tokens.text_primary),
                         )
                         .child(
-                            Label::new(SharedString::from(format!("Quench v{current_ver}")))
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(tokens.text_muted),
+                            div()
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.text_muted)
+                                .child(t(locale, TextKey::UpdateAutoHint)),
                         ),
                 )
                 .child(
                     Button::new("settings-check-updates")
-                        .label(if checking_updates {
-                            "..."
-                        } else {
-                            t(locale, TextKey::CheckUpdatesBtn)
-                        })
+                        .icon(Icons::refresh(14., tokens.text_secondary))
+                        .label(t(
+                            locale,
+                            if view.checking {
+                                TextKey::UpdateChecking
+                            } else {
+                                TextKey::CheckUpdatesBtn
+                            },
+                        ))
                         .small()
                         .outline()
+                        .tab_stop(true)
+                        .disabled(busy)
                         .on_click(move |_, window, cx| {
-                            call(&check_actions.check_updates, window, cx)
+                            if !busy {
+                                call(&check.check_updates, window, cx);
+                            }
                         }),
                 ),
         );
-    if let Some(rel) = latest_release {
-        let badge = if rel.has_update {
-            format!(
-                "{} ({})",
-                t(locale, TextKey::UpdateAvailableBadge),
-                rel.tag_name
-            )
-        } else {
-            format!("{} ({})", t(locale, TextKey::UpToDateBadge), rel.tag_name)
-        };
-        let url = rel.html_url.clone();
-        card = card
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        Label::new(SharedString::from(badge))
-                            .id("settings-update-badge")
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(if rel.has_update {
-                                tokens.accent
-                            } else {
-                                tokens.status_ok
-                            }),
-                    )
-                    .children((!url.is_empty()).then(|| {
-                        Button::new("settings-open-release")
-                            .label(t(locale, TextKey::OpenReleasePageBtn))
-                            .xsmall()
-                            .ghost()
-                            .on_click(move |_, window, cx| {
-                                if let Some(cb) = &open_actions.open_release_url {
-                                    cb(url.clone(), window, cx);
-                                }
-                            })
-                    })),
-            )
-            .children((!rel.body.trim().is_empty()).then(|| {
-                Label::new(SharedString::from(
-                    rel.body.chars().take(280).collect::<String>(),
-                ))
-                .text_size(px(TEXT_MICRO_PX))
-                .text_color(tokens.text_secondary)
-            }))
-            .child(crate::views::settings_market::render_update_installer(
-                locale,
-                latest_release,
-                update_download_feedback,
-                actions,
-                tokens,
-            ));
-    }
-    if let Some(err) = update_check_error {
+    if view.error.is_some() && !view.checking {
         card = card.child(
-            Label::new(SharedString::from(err.to_string()))
-                .text_size(px(TEXT_MICRO_PX))
-                .text_color(tokens.status_error),
+            div()
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .text_color(tokens.status_error)
+                .child(t(locale, TextKey::UpdateCheckFailed)),
         );
     }
+    if let Some(release) = view.release {
+        let (key, tone) = if !release.verified_metadata {
+            (TextKey::UpdateMirrorOnly, tokens.status_approval)
+        } else if release.has_update {
+            (TextKey::UpdateAvailableBadge, tokens.accent)
+        } else {
+            (TextKey::UpToDateBadge, tokens.status_ok)
+        };
+        // After a failed refresh a previously cached release is not proof of freshness.
+        if view.error.is_none() || release.has_update || !release.verified_metadata {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(PILL_RADIUS))
+                            .bg(tokens.tile_deep)
+                            .text_color(tone)
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .child(release.tag_name.clone()),
+                    )
+                    .child(
+                        Label::new(t(locale, key))
+                            .id("settings-update-badge")
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tone),
+                    ),
+            );
+        }
+    }
+    card = card.child(crate::views::settings_market::render_update_installer(
+        locale,
+        view.release,
+        view.feedback,
+        view.checking,
+        view.downloading,
+        view.bytes,
+        actions,
+        tokens,
+    ));
+    if let Some(release) = view.release {
+        let url = release.html_url.clone();
+        let open = actions.open_release_url.clone();
+        let notes = if release.verified_metadata && release.has_update {
+            release_note_excerpt(&release.body)
+        } else {
+            Vec::new()
+        };
+        if !notes.is_empty() || !url.is_empty() {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.))
+                    .gap(px(5.))
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(tokens.border_subtle)
+                    .children(notes.into_iter().map(|line| {
+                        div()
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tokens.text_secondary)
+                            .child(line)
+                    }))
+                    .children((!url.is_empty()).then(|| {
+                        div().flex().child(
+                            Button::new("settings-open-release")
+                                .small()
+                                .ghost()
+                                .tab_stop(true)
+                                .icon(Icons::external_link(13., tokens.text_secondary))
+                                .label(t(locale, TextKey::OpenReleasePageBtn))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &open {
+                                        cb(url.clone(), window, cx);
+                                    }
+                                }),
+                        )
+                    })),
+            );
+        }
+    }
     card
+}
+
+#[cfg(test)]
+mod update_info_tests {
+    use super::*;
+    #[test]
+    fn release_preview_hides_workflow_plumbing_and_keeps_actual_notes() {
+        let body = "Build artifacts from https://github.com/x/actions/runs/1.\n\nmacOS ARM64 packages are built separately and added here when available.\n**Full Changelog**: https://github.com/x/compare/v1...v2";
+        assert!(release_note_excerpt(body).is_empty());
+        let body =
+            "# 修复\n- **改进** [下载](https://example.org/docs) 的重试\n- `Quench` 自恢复\n- 更多";
+        assert_eq!(
+            release_note_excerpt(body),
+            ["修复", "改进 下载 的重试", "Quench 自恢复"]
+        );
+    }
+    #[test]
+    fn excerpt_caps_lines_and_unicode_without_breaking_characters() {
+        let body = format!("{}\n两行\n三行\n四行", "新".repeat(130));
+        let rows = release_note_excerpt(&body);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].chars().count(), 121);
+        assert!(rows[0].ends_with('…'));
+    }
 }
 
 /// One pill-shaped choice in the Tools tab, mirroring the computer-use chips.

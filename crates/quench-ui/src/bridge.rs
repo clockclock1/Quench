@@ -17,6 +17,7 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 use quench_core::settings::{
     SettingsStore, fetch_provider_model_catalog, test_provider_connection,
 };
+use quench_core::updates::download_and_verify_release_with_progress;
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, BackgroundTaskInfo,
     BackgroundTaskManager, CoreError, DEFAULT_RELEASE_REPO, DiscoveredExternalSession,
@@ -31,12 +32,12 @@ use quench_core::{
     WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo,
     WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, build_generative_preview_html,
     check_latest_release, clone_git_repository, default_plugins_dir, delete_workspace_mode,
-    delete_workspace_skill, discover_external_sessions, download_and_verify_release,
-    export_session_markdown, import_external_tool_configs, install_market_plugin,
-    install_market_skill, launch_downloaded_update, load_modes, mask_api_key, now_epoch_ms,
-    probe_remote_host, read_project_memory, read_skill_document, rebuild_conversation,
-    relocate_data_directory, s3_sync_pull, s3_sync_push, save_project_memory, save_workspace_mode,
-    save_workspace_skill, sync_pull_file, sync_push_file, uninstall_plugin, workspace_fs, worktree,
+    delete_workspace_skill, discover_external_sessions, export_session_markdown,
+    import_external_tool_configs, install_market_plugin, install_market_skill,
+    launch_downloaded_update, load_modes, mask_api_key, now_epoch_ms, probe_remote_host,
+    read_project_memory, read_skill_document, rebuild_conversation, relocate_data_directory,
+    s3_sync_pull, s3_sync_push, save_project_memory, save_workspace_mode, save_workspace_skill,
+    sync_pull_file, sync_push_file, uninstall_plugin, workspace_fs, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch};
@@ -1379,6 +1380,13 @@ pub enum BridgeEvent {
         release: Option<ReleaseInfo>,
         /// Error message on failure.
         error: Option<String>,
+    },
+    /// Byte progress for the single active installer transfer (including resumed bytes).
+    UpdateDownloadProgress {
+        /// Bytes already held locally.
+        received: u64,
+        /// Expected size of the complete installer, in bytes.
+        total: u64,
     },
     /// Result of downloading, verifying, and launching a release installer.
     UpdateDownloadFinished {
@@ -3752,21 +3760,20 @@ impl Worker {
                 }
             }
             BridgeCommand::CheckForUpdates => {
-                let settings = settings_call(self.settings_store.clone(), |store| {
-                    Ok(store.load_settings()?.unwrap_or_default())
-                })
-                .await
-                .unwrap_or_default();
-                let proxy = settings.proxy.clone();
+                let store = self.settings_store.clone();
                 let events = self.events.clone();
                 tokio::spawn(async move {
-                    match check_latest_release(
-                        DEFAULT_RELEASE_REPO,
-                        env!("CARGO_PKG_VERSION"),
-                        Some(&proxy),
-                    )
-                    .await
-                    {
+                    let result = async {
+                        let proxy = load_update_proxy(store).await?;
+                        check_latest_release(
+                            DEFAULT_RELEASE_REPO,
+                            env!("CARGO_PKG_VERSION"),
+                            Some(&proxy),
+                        )
+                        .await
+                    }
+                    .await;
+                    match result {
                         Ok(release) => {
                             let _ = events.send(BridgeEvent::UpdateCheckFinished {
                                 release: Some(release),
@@ -4092,23 +4099,42 @@ impl Worker {
                 options,
             } => self.merge_worktree(session_id, options).await,
             BridgeCommand::DownloadAndInstallUpdate { asset } => {
-                let settings = settings_call(self.settings_store.clone(), |store| {
-                    Ok(store.load_settings()?.unwrap_or_default())
-                })
-                .await
-                .unwrap_or_default();
-                let proxy = settings.proxy.clone();
+                let store = self.settings_store.clone();
                 let events = self.events.clone();
                 tokio::spawn(async move {
                     let cancel = CancellationToken::new();
                     let outcome: Result<String, String> = async {
+                        let proxy = load_update_proxy(store).await.map_err(|e| e.to_string())?;
                         let cache_dir = quench_core::paths::data_root()
                             .map_err(|err| err.to_string())?
                             .join("updates");
-                        let downloaded =
-                            download_and_verify_release(&asset, &cache_dir, Some(&proxy), &cancel)
-                                .await
-                                .map_err(|err| err.to_string())?;
+                        let last_progress = Mutex::new(None::<std::time::Instant>);
+                        let downloaded = download_and_verify_release_with_progress(
+                            &asset,
+                            &cache_dir,
+                            Some(&proxy),
+                            &cancel,
+                            |received, total| {
+                                // Throttle per-chunk events before they reach the unbounded UI queue.
+                                let Ok(mut last) = last_progress.lock() else {
+                                    return;
+                                };
+                                let now = std::time::Instant::now();
+                                if (total != 0 && received == total)
+                                    || last.is_none_or(|t| {
+                                        now.duration_since(t) >= Duration::from_millis(200)
+                                    })
+                                {
+                                    *last = Some(now);
+                                    let _ = events.send(BridgeEvent::UpdateDownloadProgress {
+                                        received,
+                                        total,
+                                    });
+                                }
+                            },
+                        )
+                        .await
+                        .map_err(|err| err.to_string())?;
                         tokio::task::spawn_blocking(move || {
                             launch_downloaded_update(&downloaded).map_err(|err| err.to_string())?;
                             Ok(format!(
@@ -6252,6 +6278,16 @@ where
         Ok(result) => result,
         Err(error) => Err(CoreError::Config(format!("blocking task failed: {error}"))),
     }
+}
+
+/// Fail closed on unreadable settings rather than silently discarding a configured proxy.
+async fn load_update_proxy(
+    store: Arc<dyn SettingsStore>,
+) -> Result<quench_core::NetworkProxyConfig, CoreError> {
+    settings_call(store, |store| {
+        Ok(store.load_settings()?.unwrap_or_default().proxy)
+    })
+    .await
 }
 
 /// Removes any plaintext occurrence of `api_key` from a provider message.

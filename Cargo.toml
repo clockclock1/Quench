@@ -10,7 +10,7 @@ exclude = ["evals"]
 resolver = "3"
 
 [workspace.package]
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.85"
@@ -31,9 +31,9 @@ ignore = "0.4"
 raw-window-handle = "0.6"
 regex = "1"
 qrcode = { version = "0.14", default-features = false }
-quench-core = { path = "crates/quench-core", version = "0.8.0" }
-quench-tools = { path = "crates/quench-tools", version = "0.8.0" }
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "socks"] }
+quench-core = { path = "crates/quench-core", version = "0.8.1" }
+quench-tools = { path = "crates/quench-tools", version = "0.8.1" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "socks", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -54,6 +54,7 @@ tokio = { version = "1", features = [
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows-sys = "0.61.2"
 wry = { version = "0.57", default-features = false, features = ["devtools", "os-webview", "x11"] }
 
 [profile.dev]

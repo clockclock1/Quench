@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-22
+
+- Redesign Settings > About with clearer version information, download progress, and actionable update errors.
+- Check for updates automatically without downloading or installing them. Use the Windows system proxy, including automatic proxy configuration, while preserving explicit proxy settings.
+- Select among GitHub and two download mirrors, retry failed transfers, and resume partial downloads. Verify installers against GitHub's official SHA-256 checksums, including when the GitHub API is rate-limited.
+
 ## [0.7.0] - 2026-12-21
 
 - Migrate the embedded Windows browser host to Tauri `wry` (`0.57`) with Win32 mouse passthrough (`EnableWindow`) and coalesced bounds updates, eliminating the black screen and drag stalls while resizing the right drawer splitter; add theme/backdrop sync, in-panel popup interception, live loading/title indicators, zoom controls, DevTools button, and open-in-external-browser action.

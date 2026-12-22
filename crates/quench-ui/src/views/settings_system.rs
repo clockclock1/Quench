@@ -5,7 +5,9 @@ use std::rc::Rc;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
-use gpui_kit::{App, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use gpui_kit::{
+    App, InteractiveElement as _, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
+};
 use quench_core::{AppSettings, StorageStats};
 
 use super::settings::{SettingsActions, settings_row};
@@ -148,38 +150,71 @@ pub(super) fn storage_header(
 
 pub(super) fn about_hero(locale: Locale, tokens: &ThemeTokens) -> impl IntoElement {
     let zh = zh(locale);
+    let platform = match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        os => os,
+    };
     div()
         .flex()
-        .flex_col()
         .items_center()
-        .gap(px(4.))
-        .py(px(18.))
+        .min_w(px(0.))
+        .gap(px(12.))
+        .py(px(5.))
         .child(
-            Label::new("Quench")
-                .id("about-product-name")
-                .text_size(px(30.))
-                .text_color(tokens.text_primary),
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .size(px(42.))
+                .rounded(px(12.))
+                .bg(tokens.accent_tint)
+                .child(crate::icons::Icons::brand(24., tokens.accent)),
         )
         .child(
-            Label::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                .id("about-build-version")
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
-        )
-        .child(
-            Label::new(format!(
-                "{} · {} · {}",
-                if zh {
-                    "本地桌面编程助手"
-                } else {
-                    "Local desktop coding agent"
-                },
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-            ))
-            .id("about-platform")
-            .text_size(px(TEXT_SMALL_PX))
-            .text_color(tokens.text_muted),
+            div()
+                .flex()
+                .flex_col()
+                .min_w(px(0.))
+                .gap(px(3.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            Label::new("Quench")
+                                .id("about-product-name")
+                                .text_size(px(23.))
+                                .text_color(tokens.text_primary),
+                        )
+                        .child(
+                            Label::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .id("about-build-version")
+                                .text_size(tokens.ui_text(TEXT_UI_PX))
+                                .text_color(tokens.text_secondary),
+                        ),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .id("about-platform")
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_muted)
+                        .child(format!(
+                            "{} · {} · {}",
+                            if zh {
+                                "本地桌面编程助手"
+                            } else {
+                                "Local desktop coding agent"
+                            },
+                            platform,
+                            std::env::consts::ARCH
+                        )),
+                ),
         )
 }
 

@@ -84,7 +84,7 @@ fn run_workbench() -> anyhow::Result<()> {
     let single_instance = quench_core::data_root()
         .ok()
         .map(|root| quench_ui::tray::SingleInstanceGuard::acquire(&root));
-    let allow_placeholder_cleanup = single_instance
+    let owns_data_directory = single_instance
         .as_ref()
         .is_some_and(quench_ui::tray::SingleInstanceGuard::owns_data_directory);
     let crash_sentinel = quench_core::data_root()
@@ -113,9 +113,7 @@ fn run_workbench() -> anyhow::Result<()> {
             let window_config = config.clone();
             if let Err(error) =
                 gpui_kit::open_window(quench_ui::window_options(), app, move |window, cx| {
-                    cx.new(|cx| {
-                        QuenchApp::new(window_config, allow_placeholder_cleanup, window, cx)
-                    })
+                    cx.new(|cx| QuenchApp::new(window_config, owns_data_directory, window, cx))
                 })
             {
                 tracing::error!(%error, "failed to open quench-ui window");

@@ -673,6 +673,22 @@ pub enum TextKey {
     UpToDateBadge,
     UpdateAvailableBadge,
     OpenReleasePageBtn,
+    UpdateChecking,
+    UpdateAutoHint,
+    UpdateMirrorOnly,
+    UpdateCheckFailed,
+    UpdateNoPackage,
+    UpdateInstall,
+    UpdateGetPackage,
+    UpdateDownloading,
+    UpdateVerifyHint,
+    UpdateVerifying,
+    UpdateOpened,
+    UpdateRetry,
+    UpdateDownloadFailed,
+    UpdateUnsafe,
+    UpdateFileFailed,
+    UpdateTryAgain,
     // Phase 2A Settings Studio keys
     BackToApp,
     SettingsSearchPlaceholder,
@@ -1257,6 +1273,22 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::UpToDateBadge,
     TextKey::UpdateAvailableBadge,
     TextKey::OpenReleasePageBtn,
+    TextKey::UpdateChecking,
+    TextKey::UpdateAutoHint,
+    TextKey::UpdateMirrorOnly,
+    TextKey::UpdateCheckFailed,
+    TextKey::UpdateNoPackage,
+    TextKey::UpdateInstall,
+    TextKey::UpdateGetPackage,
+    TextKey::UpdateDownloading,
+    TextKey::UpdateVerifyHint,
+    TextKey::UpdateVerifying,
+    TextKey::UpdateOpened,
+    TextKey::UpdateRetry,
+    TextKey::UpdateDownloadFailed,
+    TextKey::UpdateUnsafe,
+    TextKey::UpdateFileFailed,
+    TextKey::UpdateTryAgain,
     TextKey::BackToApp,
     TextKey::SettingsSearchPlaceholder,
     TextKey::SettingsGroupPreferences,
@@ -6102,15 +6134,15 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Testar notificação",
         },
         TextKey::UpdatesTitle => match locale {
-            Locale::En => "About & Auto-Updater",
-            Locale::ZhCn => "关于与版本更新",
-            Locale::ZhTw => "關於與版本更新",
-            Locale::Ja => "バージョン情報とアップデート",
-            Locale::Ko => "정보 및 업데이트",
-            Locale::De => "Über & Updates",
-            Locale::Es => "Acerca de y actualizaciones",
-            Locale::Fr => "À propos et mises à jour",
-            Locale::PtBr => "Sobre e atualizações",
+            Locale::En => "Software updates",
+            Locale::ZhCn => "软件更新",
+            Locale::ZhTw => "軟體更新",
+            Locale::Ja => "ソフトウェア更新",
+            Locale::Ko => "소프트웨어 업데이트",
+            Locale::De => "Softwareupdates",
+            Locale::Es => "Actualizaciones",
+            Locale::Fr => "Mises à jour",
+            Locale::PtBr => "Atualizações",
         },
         TextKey::CheckUpdatesBtn => match locale {
             Locale::En => "Check for Updates",
@@ -6146,15 +6178,213 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Atualização disponível",
         },
         TextKey::OpenReleasePageBtn => match locale {
-            Locale::En => "Open Release Notes",
-            Locale::ZhCn => "查看更新日志与下载",
-            Locale::ZhTw => "檢視更新日誌與下載",
-            Locale::Ja => "リリースノートを開く",
-            Locale::Ko => "릴리스 노트 열기",
-            Locale::De => "Release Notes öffnen",
-            Locale::Es => "Abrir notas de versión",
-            Locale::Fr => "Ouvrir les notes de version",
-            Locale::PtBr => "Abrir notas de versão",
+            Locale::En => "Full release notes",
+            Locale::ZhCn => "完整发布说明",
+            Locale::ZhTw => "完整版本說明",
+            Locale::Ja => "リリースノート全文",
+            Locale::Ko => "전체 릴리스 노트",
+            Locale::De => "Vollständige Versionshinweise",
+            Locale::Es => "Notas completas",
+            Locale::Fr => "Notes de version complètes",
+            Locale::PtBr => "Notas de versão completas",
+        },
+        TextKey::UpdateChecking => match locale {
+            Locale::En => "Checking for updates…",
+            Locale::ZhCn => "正在检查更新…",
+            Locale::ZhTw => "正在檢查更新…",
+            Locale::Ja => "更新を確認中…",
+            Locale::Ko => "업데이트 확인 중…",
+            Locale::De => "Updates werden gesucht…",
+            Locale::Es => "Buscando actualizaciones…",
+            Locale::Fr => "Recherche de mises à jour…",
+            Locale::PtBr => "Buscando atualizações…",
+        },
+        TextKey::UpdateAutoHint => match locale {
+            Locale::En => "Quench checks automatically. You decide when to install.",
+            Locale::ZhCn => "Quench 会自动检查更新，是否安装由你决定。",
+            Locale::ZhTw => "Quench 會自動檢查更新，由你決定何時安裝。",
+            Locale::Ja => "更新は自動で確認します。インストールは任意です。",
+            Locale::Ko => "자동으로 업데이트를 확인합니다. 설치 시점은 직접 결정합니다.",
+            Locale::De => "Quench sucht automatisch. Du entscheidest, wann du installierst.",
+            Locale::Es => "Quench comprueba automáticamente. Tú decides cuándo instalar.",
+            Locale::Fr => "La recherche est automatique. Vous décidez quand installer.",
+            Locale::PtBr => "A verificação é automática. Você decide quando instalar.",
+        },
+        TextKey::UpdateMirrorOnly => match locale {
+            Locale::En => "Mirror report · not verified by GitHub",
+            Locale::ZhCn => "镜像提供的版本信息 · 尚未经 GitHub 验证",
+            Locale::ZhTw => "鏡像提供的版本資訊 · 尚未經 GitHub 驗證",
+            Locale::Ja => "ミラー情報 · GitHub 未確認",
+            Locale::Ko => "미러 정보 · GitHub 미확인",
+            Locale::De => "Spiegelserver · von GitHub nicht bestätigt",
+            Locale::Es => "Información de réplica · sin verificar por GitHub",
+            Locale::Fr => "Information du miroir · non vérifiée par GitHub",
+            Locale::PtBr => "Informação do espelho · não verificada pelo GitHub",
+        },
+        TextKey::UpdateCheckFailed => match locale {
+            Locale::En => {
+                "Couldn’t check for updates. Check your network or proxy, then try again."
+            }
+            Locale::ZhCn => "未能检查更新。请确认网络或系统代理可用，再点「检查更新」。",
+            Locale::ZhTw => "無法檢查更新。請確認網路或系統代理後再試。",
+            Locale::Ja => {
+                "更新を確認できません。ネットワークまたはプロキシを確認して再試行してください。"
+            }
+            Locale::Ko => {
+                "업데이트를 확인할 수 없습니다. 네트워크 또는 프록시를 확인하고 다시 시도하세요."
+            }
+            Locale::De => {
+                "Updatesuche fehlgeschlagen. Netzwerk oder Proxy prüfen und erneut versuchen."
+            }
+            Locale::Es => "No se pudo comprobar. Revisa la red o el proxy y vuelve a intentarlo.",
+            Locale::Fr => "Vérification impossible. Vérifiez le réseau ou le proxy et réessayez.",
+            Locale::PtBr => {
+                "Não foi possível verificar. Confira a rede ou o proxy e tente novamente."
+            }
+        },
+        TextKey::UpdateNoPackage => match locale {
+            Locale::En => "No verified package for this platform. See the release notes.",
+            Locale::ZhCn => "此平台暂时没有可验证的安装包，可查看完整发布说明。",
+            Locale::ZhTw => "此平台暫無可驗證的安裝程式，請查看完整版本說明。",
+            Locale::Ja => {
+                "この環境向けの検証可能なパッケージがありません。リリースノートをご覧ください。"
+            }
+            Locale::Ko => "이 플랫폼에 검증 가능한 패키지가 없습니다. 릴리스 노트를 확인하세요.",
+            Locale::De => "Kein prüfbares Paket für diese Plattform. Siehe Versionshinweise.",
+            Locale::Es => "No hay paquete verificable para esta plataforma. Consulta las notas.",
+            Locale::Fr => "Aucun paquet vérifiable pour cette plateforme. Consultez les notes.",
+            Locale::PtBr => "Nenhum pacote verificável para esta plataforma. Veja as notas.",
+        },
+        TextKey::UpdateGetPackage => match locale {
+            Locale::En => "Download package",
+            Locale::ZhCn => "下载更新包",
+            Locale::ZhTw => "下載更新套件",
+            Locale::Ja => "パッケージをダウンロード",
+            Locale::Ko => "패키지 다운로드",
+            Locale::De => "Paket herunterladen",
+            Locale::Es => "Descargar paquete",
+            Locale::Fr => "Télécharger le paquet",
+            Locale::PtBr => "Baixar pacote",
+        },
+        TextKey::UpdateInstall => match locale {
+            Locale::En => "Download and install",
+            Locale::ZhCn => "下载并安装",
+            Locale::ZhTw => "下載並安裝",
+            Locale::Ja => "ダウンロードしてインストール",
+            Locale::Ko => "다운로드 및 설치",
+            Locale::De => "Herunterladen und installieren",
+            Locale::Es => "Descargar e instalar",
+            Locale::Fr => "Télécharger et installer",
+            Locale::PtBr => "Baixar e instalar",
+        },
+        TextKey::UpdateDownloading => match locale {
+            Locale::En => "Downloading",
+            Locale::ZhCn => "正在下载",
+            Locale::ZhTw => "正在下載",
+            Locale::Ja => "ダウンロード中",
+            Locale::Ko => "다운로드 중",
+            Locale::De => "Download läuft",
+            Locale::Es => "Descargando",
+            Locale::Fr => "Téléchargement",
+            Locale::PtBr => "Baixando",
+        },
+        TextKey::UpdateVerifyHint => match locale {
+            Locale::En => "Verified with SHA-256 before opening.",
+            Locale::ZhCn => "安装前校验 SHA-256。",
+            Locale::ZhTw => "安裝前驗證 SHA-256。",
+            Locale::Ja => "開く前に SHA-256 を検証します。",
+            Locale::Ko => "열기 전에 SHA-256을 검증합니다.",
+            Locale::De => "Vor dem Öffnen mit SHA-256 geprüft.",
+            Locale::Es => "Se verifica con SHA-256 antes de abrir.",
+            Locale::Fr => "Vérifié par SHA-256 avant ouverture.",
+            Locale::PtBr => "Verificado com SHA-256 antes de abrir.",
+        },
+        TextKey::UpdateVerifying => match locale {
+            Locale::En => "Verifying package…",
+            Locale::ZhCn => "正在校验安装包…",
+            Locale::ZhTw => "正在驗證安裝程式…",
+            Locale::Ja => "パッケージを検証中…",
+            Locale::Ko => "패키지 검증 중…",
+            Locale::De => "Paket wird geprüft…",
+            Locale::Es => "Verificando paquete…",
+            Locale::Fr => "Vérification du paquet…",
+            Locale::PtBr => "Verificando pacote…",
+        },
+        TextKey::UpdateOpened => match locale {
+            Locale::En => "Verified package opened.",
+            Locale::ZhCn => "已通过校验并打开更新包。",
+            Locale::ZhTw => "已通過驗證並開啟更新套件。",
+            Locale::Ja => "検証済みのパッケージを開きました。",
+            Locale::Ko => "검증된 패키지를 열었습니다.",
+            Locale::De => "Geprüftes Paket geöffnet.",
+            Locale::Es => "Paquete verificado y abierto.",
+            Locale::Fr => "Paquet vérifié et ouvert.",
+            Locale::PtBr => "Pacote verificado e aberto.",
+        },
+        TextKey::UpdateRetry => match locale {
+            Locale::En => "Retry download",
+            Locale::ZhCn => "重试下载",
+            Locale::ZhTw => "重試下載",
+            Locale::Ja => "ダウンロードを再試行",
+            Locale::Ko => "다운로드 재시도",
+            Locale::De => "Download erneut versuchen",
+            Locale::Es => "Reintentar descarga",
+            Locale::Fr => "Réessayer le téléchargement",
+            Locale::PtBr => "Tentar baixar novamente",
+        },
+        TextKey::UpdateDownloadFailed => match locale {
+            Locale::En => "Download interrupted. Retry to resume when possible.",
+            Locale::ZhCn => "下载中断。请检查网络或代理后重试；可用时会从断点继续。",
+            Locale::ZhTw => "下載中斷。請檢查網路或代理後重試；可用時會從中斷處繼續。",
+            Locale::Ja => {
+                "ダウンロードが中断しました。再試行すると可能な場合は続きから取得します。"
+            }
+            Locale::Ko => "다운로드가 중단되었습니다. 재시도하면 가능할 때 이어받습니다.",
+            Locale::De => "Download unterbrochen. Erneut versuchen, um wenn möglich fortzusetzen.",
+            Locale::Es => "Descarga interrumpida. Reintenta para reanudar si es posible.",
+            Locale::Fr => "Téléchargement interrompu. Réessayez pour reprendre si possible.",
+            Locale::PtBr => "Download interrompido. Tente novamente para retomar se possível.",
+        },
+        TextKey::UpdateUnsafe => match locale {
+            Locale::En => "Package verification failed. Installation was blocked.",
+            Locale::ZhCn => "更新包未通过校验，已阻止安装。请重新检查更新。",
+            Locale::ZhTw => "更新套件未通過驗證，已阻止安裝。請重新檢查更新。",
+            Locale::Ja => "パッケージを検証できず、インストールを中止しました。",
+            Locale::Ko => "패키지 검증 실패로 설치를 차단했습니다.",
+            Locale::De => "Paketprüfung fehlgeschlagen. Installation blockiert.",
+            Locale::Es => "La verificación falló. Se bloqueó la instalación.",
+            Locale::Fr => "La vérification a échoué. Installation bloquée.",
+            Locale::PtBr => "A verificação falhou. Instalação bloqueada.",
+        },
+        TextKey::UpdateFileFailed => match locale {
+            Locale::En => "Couldn’t save or open the package. Check disk space and permissions.",
+            Locale::ZhCn => "无法保存或打开更新包。请检查磁盘空间和文件权限。",
+            Locale::ZhTw => "無法儲存或開啟更新套件。請檢查磁碟空間及檔案權限。",
+            Locale::Ja => "保存または起動できません。空き容量と権限を確認してください。",
+            Locale::Ko => "패키지를 저장하거나 열 수 없습니다. 디스크 공간과 권한을 확인하세요.",
+            Locale::De => "Paket nicht gespeichert oder geöffnet. Speicherplatz und Rechte prüfen.",
+            Locale::Es => "No se pudo guardar o abrir. Revisa el espacio y los permisos.",
+            Locale::Fr => {
+                "Enregistrement ou ouverture impossible. Vérifiez l’espace et les autorisations."
+            }
+            Locale::PtBr => "Não foi possível salvar ou abrir. Verifique o espaço e as permissões.",
+        },
+        TextKey::UpdateTryAgain => match locale {
+            Locale::En => "Update did not complete. Check the release notes or try again.",
+            Locale::ZhCn => "更新未完成。请查看发布说明，或稍后重试。",
+            Locale::ZhTw => "更新未完成。請查看版本說明，或稍後再試。",
+            Locale::Ja => {
+                "更新は完了しませんでした。リリースノートを確認するか再試行してください。"
+            }
+            Locale::Ko => {
+                "업데이트를 완료하지 못했습니다. 릴리스 노트를 확인하거나 다시 시도하세요."
+            }
+            Locale::De => {
+                "Update nicht abgeschlossen. Versionshinweise lesen oder erneut versuchen."
+            }
+            Locale::Es => "Actualización incompleta. Consulta las notas o inténtalo de nuevo.",
+            Locale::Fr => "Mise à jour inachevée. Consultez les notes ou réessayez.",
+            Locale::PtBr => "Atualização incompleta. Veja as notas ou tente novamente.",
         },
         TextKey::BackToApp => match locale {
             Locale::En => "Back to app",

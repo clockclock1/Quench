@@ -4466,6 +4466,12 @@ pub struct WorkbenchState {
     pub update_check_error: Option<String>,
     /// Whether an update check is currently in flight.
     pub checking_updates: bool,
+    /// Whether the current explicitly requested installer download is active.
+    pub downloading_update: bool,
+    /// Received and total bytes in the current download, including resumed bytes.
+    pub update_download_bytes: Option<(u64, u64)>,
+    /// Monotonic deadline for the next background check, based on the last result.
+    next_update_check: Option<Instant>,
     /// Built-in curated MCP, Skill, and Plugin marketplace catalog.
     pub marketplace_catalog: MarketplaceCatalog,
     /// Live search query inside the marketplace views.
@@ -4675,6 +4681,9 @@ impl WorkbenchState {
             latest_release: None,
             update_check_error: None,
             checking_updates: false,
+            downloading_update: false,
+            update_download_bytes: None,
+            next_update_check: None,
             marketplace_catalog: builtin_marketplace(),
             market_search: String::new(),
             market_feedback: None,
@@ -4688,6 +4697,54 @@ impl WorkbenchState {
             relocate_feedback: None,
             update_download_feedback: None,
         }
+    }
+
+    /// Time until a background check may start. Only wake briefly while the updater is busy.
+    pub(crate) fn next_update_check_in(&self, now: Instant) -> Duration {
+        if self.checking_updates || self.downloading_update {
+            return Duration::from_secs(60);
+        }
+        self.next_update_check
+            .map_or(Duration::ZERO, |due| due.saturating_duration_since(now))
+    }
+
+    /// Both timer and button must acquire the same in-flight slot before dispatching.
+    pub(crate) fn begin_update_check(
+        &mut self,
+        automatic: bool,
+        now: Instant,
+    ) -> Option<BridgeCommand> {
+        if self.checking_updates
+            || self.downloading_update
+            || (automatic && !self.next_update_check_in(now).is_zero())
+        {
+            return None;
+        }
+        self.checking_updates = true;
+        self.update_check_error = None;
+        Some(BridgeCommand::CheckForUpdates)
+    }
+
+    /// Only an explicitly clicked, current, verified platform asset can start an installation.
+    pub(crate) fn begin_update_download(
+        &mut self,
+        asset: quench_core::ReleaseAsset,
+    ) -> Option<BridgeCommand> {
+        if self.downloading_update || self.checking_updates || !asset.has_checksum_source() {
+            return None;
+        }
+        let release = self.latest_release.as_ref()?;
+        if !release.has_update
+            || !release.verified_metadata
+            || quench_core::pick_platform_asset(&release.assets, std::env::consts::OS)
+                != Some(&asset)
+        {
+            return None;
+        }
+        self.downloading_update = true;
+        self.update_download_bytes = None;
+        self.update_download_feedback = None;
+        Some(BridgeCommand::DownloadAndInstallUpdate { asset })
     }
 
     /// Selects a new reasoning effort level and emits [`BridgeCommand::SetThinkingLevel`].
@@ -7611,11 +7668,38 @@ impl WorkbenchState {
             | BridgeEvent::GenerativePreviewReady { .. } => WorkbenchEffect::REPAINT,
             BridgeEvent::UpdateCheckFinished { release, error } => {
                 self.checking_updates = false;
-                self.latest_release = release;
+                // Keep the last known release across transient failures. Mirrors can suggest
+                // a newer tag, but cannot displace a verified, available update or downgrade
+                // an authoritative version to a stale hint.
+                let verified = release.as_ref().is_some_and(|r| r.verified_metadata);
+                if let Some(new) = release
+                    && (new.verified_metadata
+                        || !self.latest_release.as_ref().is_some_and(|old| {
+                            old.verified_metadata
+                                && (old.has_update
+                                    || !quench_core::is_newer_version(&old.tag_name, &new.tag_name))
+                        }))
+                {
+                    self.latest_release = Some(new);
+                }
+                let interval = if error.is_none() && verified {
+                    Duration::from_secs(6 * 60 * 60)
+                } else {
+                    Duration::from_secs(30 * 60)
+                };
+                self.next_update_check = Some(Instant::now() + interval);
                 self.update_check_error = error;
                 WorkbenchEffect::REPAINT
             }
+            BridgeEvent::UpdateDownloadProgress { received, total } => {
+                if self.downloading_update {
+                    self.update_download_bytes = Some((received, total));
+                }
+                WorkbenchEffect::REPAINT
+            }
             BridgeEvent::UpdateDownloadFinished { ok, message } => {
+                self.downloading_update = false;
+                self.update_download_bytes = None;
                 self.update_download_feedback = Some((ok, message));
                 WorkbenchEffect::REPAINT
             }
@@ -8053,6 +8137,122 @@ mod tests {
     use super::*;
     use quench_core::{ApprovalKind, DiffPreview};
     use serde_json::json;
+
+    fn updater_release_fixture(verified: bool) -> ReleaseInfo {
+        let name = format!(
+            "quench-v99.0.0-{}-{}.zip",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        serde_json::from_value(json!({
+            "tag_name": "v99.0.0", "name": "test", "body": "", "published_at": "",
+            "html_url": "https://github.com/clockclock1/Quench/releases/tag/v99.0.0",
+            "verified_metadata": verified, "has_update": true, "assets": [{
+                "name": name,
+                "download_url": format!("https://github.com/clockclock1/Quench/releases/download/v99.0.0/{name}"),
+                "size_bytes": 100, "checksum": { "Github": format!("sha256:{}", "12".repeat(32)) }
+            }]
+        })).unwrap()
+    }
+
+    #[test]
+    fn updater_auto_check_and_manual_check_share_one_slot_and_retain_verified_release() {
+        let mut work = WorkbenchState::new("test", "test");
+        let now = Instant::now();
+        assert!(matches!(
+            work.begin_update_check(true, now),
+            Some(BridgeCommand::CheckForUpdates)
+        ));
+        assert!(work.begin_update_check(false, now).is_none());
+        work.apply_bridge_event(BridgeEvent::UpdateCheckFinished {
+            release: Some(updater_release_fixture(true)),
+            error: None,
+        });
+        assert!(
+            work.begin_update_check(true, now + Duration::from_secs(5 * 3600))
+                .is_none()
+        );
+        assert!(matches!(
+            work.begin_update_check(false, now),
+            Some(BridgeCommand::CheckForUpdates)
+        ));
+        work.apply_bridge_event(BridgeEvent::UpdateCheckFinished {
+            release: None,
+            error: Some("offline".into()),
+        });
+        assert!(work.latest_release.as_ref().unwrap().verified_metadata);
+        assert_eq!(work.update_check_error.as_deref(), Some("offline"));
+        assert!(
+            work.begin_update_check(true, now + Duration::from_secs(29 * 60))
+                .is_none()
+        );
+        assert!(matches!(
+            work.begin_update_check(true, now + Duration::from_secs(31 * 60)),
+            Some(BridgeCommand::CheckForUpdates)
+        ));
+        let mut hint = updater_release_fixture(false);
+        hint.assets.clear();
+        work.apply_bridge_event(BridgeEvent::UpdateCheckFinished {
+            release: Some(hint),
+            error: None,
+        });
+        let mut newer_hint = updater_release_fixture(false);
+        newer_hint.tag_name = "v100.0.0".into();
+        newer_hint.assets.clear();
+        work.apply_bridge_event(BridgeEvent::UpdateCheckFinished {
+            release: Some(newer_hint),
+            error: None,
+        });
+        let saved = work.latest_release.as_ref().unwrap();
+        assert_eq!(saved.tag_name, "v99.0.0");
+        assert!(saved.verified_metadata);
+        assert_eq!(saved.assets.len(), 1);
+        assert!(
+            !work.downloading_update,
+            "a successful check never starts a download"
+        );
+    }
+
+    #[test]
+    fn updater_download_requires_explicit_current_verified_asset_and_excludes_other_requests() {
+        let mut work = WorkbenchState::new("test", "test");
+        let release = updater_release_fixture(true);
+        let asset = release.assets[0].clone();
+        assert!(work.begin_update_download(asset.clone()).is_none());
+        work.latest_release = Some(updater_release_fixture(false));
+        assert!(
+            work.begin_update_download(asset.clone()).is_none(),
+            "mirrored hints cannot install"
+        );
+        work.latest_release = Some(release);
+        assert!(matches!(
+            work.begin_update_download(asset.clone()),
+            Some(BridgeCommand::DownloadAndInstallUpdate { .. })
+        ));
+        assert!(work.begin_update_download(asset.clone()).is_none());
+        assert!(work.begin_update_check(false, Instant::now()).is_none());
+        work.apply_bridge_event(BridgeEvent::UpdateDownloadProgress {
+            received: 40,
+            total: 100,
+        });
+        assert_eq!(work.update_download_bytes, Some((40, 100)));
+        work.apply_bridge_event(BridgeEvent::UpdateDownloadFinished {
+            ok: false,
+            message: "offline".into(),
+        });
+        assert!(!work.downloading_update);
+        assert_eq!(work.update_download_bytes, None);
+        work.apply_bridge_event(BridgeEvent::UpdateDownloadProgress {
+            received: 50,
+            total: 100,
+        });
+        assert_eq!(
+            work.update_download_bytes, None,
+            "late frames cannot resurrect completed transfers"
+        );
+        assert!(work.begin_update_check(false, Instant::now()).is_some());
+        assert!(work.begin_update_download(asset).is_none());
+    }
 
     #[test]
     fn browser_address_and_history_belong_to_native_events() {

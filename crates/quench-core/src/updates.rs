@@ -5,11 +5,20 @@
 //! Packages require either a GitHub-provided SHA-256 digest or a checksum manifest
 //! from that same published release.
 
+mod http;
+mod routes;
+#[cfg(windows)]
+mod windows_proxy;
+use http::{Client, update_http_client};
+mod transfer;
+#[cfg(test)]
+mod transport_tests;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use reqwest::{Client, Response};
+use reqwest::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -68,6 +77,9 @@ impl ReleaseAsset {
 /// Latest GitHub release metadata surfaced to Settings -> About & Updates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseInfo {
+    /// Only independently obtained official release metadata can authorize installer verification.
+    #[serde(default)]
+    pub verified_metadata: bool,
     /// Git tag (e.g. `v0.3.0`).
     pub tag_name: String,
     /// Release title.
@@ -135,38 +147,6 @@ fn parse_github_digest(digest: &str) -> Result<String, CoreError> {
             .strip_prefix("sha256:")
             .ok_or_else(|| update_error("release digest must use SHA-256"))?,
     )
-}
-
-fn update_http_client(
-    proxy: Option<&NetworkProxyConfig>,
-    timeout: Duration,
-) -> Result<Client, CoreError> {
-    build_http_client_builder(proxy, None, Some(timeout))
-        .map_err(|err| update_error(err.to_string()))?
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let url = attempt.url();
-            if attempt.previous().len() >= 5
-                || url.scheme() != "https"
-                || url.port().is_some()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || !matches!(
-                    url.host_str(),
-                    Some(
-                        "github.com"
-                            | "release-assets.githubusercontent.com"
-                            | "objects.githubusercontent.com"
-                    )
-                )
-            {
-                attempt.error("untrusted GitHub update redirect")
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()
-        .map_err(|err| update_error(err.to_string()))
 }
 
 fn parse_repository(repo: &str) -> Result<(&str, &str), CoreError> {
@@ -379,31 +359,17 @@ pub async fn check_latest_release(
     let (owner, repo_name) = parse_repository(repo.trim())?;
     let client = update_http_client(proxy, Duration::from_secs(15))?;
     let url = format!("https://api.github.com/repos/{owner}/{repo_name}/releases/latest");
-    let resp = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|err| update_error(format!("update check failed: {}", err.without_url())))?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(ReleaseInfo {
-            tag_name: format!("v{current_version}"),
-            name: format!("Quench v{current_version}"),
-            body: "No published GitHub releases yet.".to_string(),
-            html_url: format!("https://github.com/{}/releases", repo.trim()),
-            published_at: String::new(),
-            has_update: false,
-            assets: Vec::new(),
-        });
-    }
-    if !resp.status().is_success() {
-        return Err(CoreError::Config(format!(
-            "update check failed with HTTP {}",
-            resp.status()
-        )));
-    }
-    let bytes = bounded_body(resp, MAX_RELEASE_METADATA_BYTES).await?;
-    let payload: Value = serde_json::from_slice(&bytes)
+    routes::release(&client, &url, current_version, owner, repo_name).await
+}
+
+fn parse_release(
+    bytes: &[u8],
+    current_version: &str,
+    owner: &str,
+    repo_name: &str,
+    verified_metadata: bool,
+) -> Result<(ReleaseInfo, Vec<ReleaseAsset>), CoreError> {
+    let payload: Value = serde_json::from_slice(bytes)
         .map_err(|err| update_error(format!("invalid release JSON: {err}")))?;
     let tag_name = payload
         .get("tag_name")
@@ -411,42 +377,63 @@ pub async fn check_latest_release(
         .filter(|tag| safe_asset_name(tag) && parse_semver_triple(tag).is_some())
         .ok_or_else(|| update_error("invalid release tag in GitHub metadata"))?
         .to_string();
-    let name = payload
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&tag_name)
-        .to_string();
-    let body = payload
-        .get("body")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let html_url = payload
-        .get("html_url")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let published_at = payload
-        .get("published_at")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let name = if verified_metadata {
+        payload
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&tag_name)
+    } else {
+        &tag_name
+    }
+    .to_owned();
+    let body = if verified_metadata {
+        payload
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    } else {
+        ""
+    }
+    .to_owned();
+    let html_url = format!("https://github.com/{owner}/{repo_name}/releases/tag/{tag_name}");
+    let published_at = if verified_metadata {
+        payload
+            .get("published_at")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    } else {
+        ""
+    }
+    .to_owned();
     let has_update = is_stable_update(&payload, current_version, &tag_name);
-    let assets = if has_update {
+    let mut assets = if has_update {
         github_release_assets(&payload, owner, repo_name, &tag_name)
     } else {
         Vec::new()
     };
-    Ok(ReleaseInfo {
-        tag_name,
-        name,
-        body,
-        html_url,
-        published_at,
-        has_update,
-        assets,
-    })
+    // Mirror candidates supply only names/sizes; never use their checksums or manifests.
+    let mirror_assets = if verified_metadata {
+        Vec::new()
+    } else {
+        for asset in &mut assets {
+            asset.checksum = ChecksumSource::Unavailable;
+        }
+        std::mem::take(&mut assets)
+    };
+    Ok((
+        ReleaseInfo {
+            verified_metadata,
+            tag_name,
+            name,
+            body,
+            html_url,
+            published_at,
+            has_update,
+            assets,
+        },
+        mirror_assets,
+    ))
 }
 
 fn is_stable_update(payload: &Value, current_version: &str, tag: &str) -> bool {
@@ -546,15 +533,26 @@ pub async fn download_and_verify_release(
     proxy: Option<&NetworkProxyConfig>,
     cancel: &CancellationToken,
 ) -> Result<DownloadedUpdate, CoreError> {
-    let client = update_http_client(proxy, Duration::from_secs(180))?;
-    download_verified(&client, asset, cache_dir, cancel).await
+    download_and_verify_release_with_progress(asset, cache_dir, proxy, cancel, |_, _| {}).await
+}
+
+/// Downloads a checksummed installer, notifying the caller of persisted and completed bytes.
+/// After a corrupt part or a server ignoring Range the received count may restart at zero.
+pub async fn download_and_verify_release_with_progress(
+    asset: &ReleaseAsset,
+    cache_dir: &Path,
+    proxy: Option<&NetworkProxyConfig>,
+    cancel: &CancellationToken,
+    progress: impl Fn(u64, u64) + Send + Sync,
+) -> Result<DownloadedUpdate, CoreError> {
+    let client = update_http_client(proxy, Duration::from_secs(25 * 60))?;
+    download_with_progress(&client, asset, cache_dir, cancel, &progress).await
 }
 
 async fn checked_response(client: &Client, url: &str) -> Result<Response, CoreError> {
-    let response =
-        client.get(url).send().await.map_err(|err| {
-            update_error(format!("update download failed: {}", err.without_url()))
-        })?;
+    let response = client
+        .fetch(url, None, false, Duration::from_secs(10))
+        .await?;
     if !response.status().is_success() {
         return Err(update_error(format!(
             "update download returned HTTP {}",
@@ -576,15 +574,41 @@ async fn expected_sha256(client: &Client, asset: &ReleaseAsset) -> Result<String
                 .as_deref()
                 .map(parse_github_digest)
                 .transpose()?;
-            let bytes =
-                bounded_body(checked_response(client, url).await?, MAX_MANIFEST_BYTES).await?;
-            if bytes.len() as u64 != *size_bytes {
-                return Err(update_error("release checksum manifest size mismatch"));
+            let candidates = if expected.is_some() {
+                routes::sources(url)
+            } else {
+                vec![url.clone()]
+            };
+            let mut last = update_error("release checksum manifest unavailable");
+            for attempt in 0..candidates.len() * 2 {
+                if attempt >= candidates.len() {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                let candidate = &candidates[attempt % candidates.len()];
+                let result = async {
+                    let bytes = bounded_body(
+                        checked_response(client, candidate).await?,
+                        MAX_MANIFEST_BYTES,
+                    )
+                    .await?;
+                    if bytes.len() as u64 != *size_bytes {
+                        return Err(update_error("release checksum manifest size mismatch"));
+                    }
+                    if expected
+                        .as_ref()
+                        .is_some_and(|digest| hex::encode(Sha256::digest(&bytes)) != *digest)
+                    {
+                        return Err(update_error("release checksum manifest digest mismatch"));
+                    }
+                    manifest_checksum(&bytes, &asset.name)
+                }
+                .await;
+                match result {
+                    Ok(digest) => return Ok(digest),
+                    Err(e) => last = e,
+                }
             }
-            if expected.is_some_and(|digest| hex::encode(Sha256::digest(&bytes)) != digest) {
-                return Err(update_error("release checksum manifest digest mismatch"));
-            }
-            manifest_checksum(&bytes, &asset.name)
+            Err(last)
         }
         ChecksumSource::Unavailable => Err(update_error(
             "no trusted SHA-256 checksum published for this update; use the GitHub release page",
@@ -592,6 +616,7 @@ async fn expected_sha256(client: &Client, asset: &ReleaseAsset) -> Result<String
     }
 }
 
+#[cfg(test)]
 async fn download_verified(
     client: &Client,
     asset: &ReleaseAsset,
@@ -605,64 +630,37 @@ async fn download_verified(
         return Err(update_error("invalid release asset size"));
     }
 
-    let (staged, sha256, bytes) = tokio::select! {
+    download_with_progress(client, asset, cache_dir, cancel, &|_, _| {}).await
+}
+
+async fn download_with_progress(
+    client: &Client,
+    asset: &ReleaseAsset,
+    cache_dir: &Path,
+    cancel: &CancellationToken,
+    progress: &(impl Fn(u64, u64) + Send + Sync),
+) -> Result<DownloadedUpdate, CoreError> {
+    if !safe_asset_name(&asset.name)
+        || asset.size_bytes == 0
+        || asset.size_bytes > MAX_UPDATE_ASSET_BYTES
+    {
+        return Err(update_error("invalid release asset filename or size"));
+    }
+    let expected = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(update_error("update download cancelled")),
-        result = async {
-            let expected = expected_sha256(client, asset).await?;
-            let mut response = checked_response(client, &asset.download_url).await?;
-            if response.content_length().is_some_and(|size| size != asset.size_bytes) {
-                return Err(update_error("update download size differs from GitHub release metadata"));
-            }
-            tokio::fs::create_dir_all(cache_dir).await
-                .map_err(|err| update_error(format!("failed to create update cache: {err}")))?;
-            let staged = tempfile::NamedTempFile::new_in(cache_dir)
-                .map_err(|err| update_error(format!("failed to stage update: {err}")))?;
-            let mut file = tokio::fs::File::from_std(staged.reopen()
-                .map_err(|err| update_error(format!("failed to reopen staged update: {err}")))?);
-            let mut bytes = 0u64;
-            let mut hasher = Sha256::new();
-            while let Some(chunk) = response.chunk().await.map_err(|err| {
-                update_error(format!("failed reading update body: {}", err.without_url()))
-            })? {
-                let size = chunk.len() as u64;
-                if size > asset.size_bytes - bytes {
-                    return Err(update_error("update download exceeds declared asset size"));
-                }
-                hasher.update(&chunk);
-                file.write_all(&chunk).await
-                    .map_err(|err| update_error(format!("failed writing staged update: {err}")))?;
-                bytes += size;
-            }
-            if bytes != asset.size_bytes {
-                return Err(update_error("incomplete update download"));
-            }
-            let sha256 = hex::encode(hasher.finalize());
-            if sha256 != expected {
-                return Err(update_error(format!(
-                    "update checksum mismatch: expected {expected}, got {sha256}"
-                )));
-            }
-            file.sync_all().await
-                .map_err(|err| update_error(format!("failed flushing verified update: {err}")))?;
-            drop(file);
-            Ok::<_, CoreError>((staged, sha256, bytes))
-        } => result?,
+        result = expected_sha256(client,asset) => result?,
     };
-
-    if cancel.is_cancelled() {
-        return Err(update_error("update download cancelled"));
-    }
-    let dest = cache_dir.join(&asset.name);
-    staged.persist(&dest).map_err(|err| {
-        update_error(format!("failed to finalize verified update: {}", err.error))
-    })?;
-
-    Ok(DownloadedUpdate {
-        file_path: dest,
-        sha256,
-        bytes,
-    })
+    transfer::download(
+        client,
+        asset,
+        cache_dir,
+        cancel,
+        progress,
+        &expected,
+        routes::sources(&asset.download_url),
+    )
+    .await
 }
 
 fn verify_cached_update(update: &DownloadedUpdate) -> Result<(), CoreError> {
@@ -758,11 +756,13 @@ mod tests {
     const TEST_PACKAGE: &str = "quench-v0.6.0-windows-x86_64.zip";
 
     fn loopback_client() -> Client {
-        Client::builder()
+        reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap()
+            .into()
     }
 
     fn fixture_asset(url: String, size_bytes: u64, checksum: ChecksumSource) -> ReleaseAsset {
