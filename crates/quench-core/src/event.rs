@@ -135,6 +135,11 @@ pub enum AgentEvent {
         /// Whether the tool failed.
         is_error: bool,
     },
+    /// Cumulative session-statistics checkpoint for this turn.
+    TurnMetrics {
+        turn_id: TurnId,
+        metrics: crate::metrics::TurnMetrics,
+    },
     /// Token accounting for the current turn.
     UsageUpdated {
         /// Turn the usage belongs to.

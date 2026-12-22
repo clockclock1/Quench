@@ -46,6 +46,82 @@ pub const MAX_ROLLING_SUMMARY_CHARS: usize = 6_000;
 /// summary within `SUMMARY_PREFIX` plus [`MAX_ROLLING_SUMMARY_CHARS`] characters.
 const SUMMARY_BODY_BUDGET: usize = MAX_ROLLING_SUMMARY_CHARS - 1;
 
+/// Effective automatic context compression strategy, shared by the runtime and desktop gauge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ContextCompactionPolicy {
+    /// Classic whole-transcript compaction at one configured threshold.
+    Fixed {
+        /// Fraction at which conventional automatic compaction runs.
+        threshold: f32,
+    },
+    /// Model-driven tiered compression; classic compaction is only a fallback.
+    Adaptive {
+        /// Usage fraction at which ACP enters its high-pressure nudge band.
+        high_pressure: f32,
+        /// Usage fraction at which conventional fallback compaction becomes eligible.
+        fallback: f32,
+        /// Usage fraction at which ACP's emergency nudge overrides its normal cadence.
+        emergency: f32,
+    },
+}
+
+impl ContextCompactionPolicy {
+    /// Computes the effective strategy from the same ACP config the runtime uses.
+    pub fn from_acp(acp: &crate::acp::AcpConfig, configured_ratio: f32) -> Self {
+        if acp.enabled {
+            Self::Adaptive {
+                high_pressure: acp.nudge.max_context_limit_pct as f32,
+                fallback: configured_ratio.max(0.92),
+                emergency: acp.nudge.emergency_threshold_pct as f32,
+            }
+        } else {
+            Self::Fixed {
+                threshold: configured_ratio,
+            }
+        }
+    }
+
+    /// Fraction at which the runtime uses conventional whole-transcript compaction.
+    pub fn fallback_threshold(self) -> f32 {
+        match self {
+            Self::Fixed { threshold } => threshold,
+            Self::Adaptive { fallback, .. } => fallback,
+        }
+    }
+}
+
+#[cfg(test)]
+mod context_policy_tests {
+    use super::*;
+
+    #[test]
+    fn context_policy_uses_configured_pressure_bands_and_runtime_fallback_floor() {
+        let mut config = crate::AgentConfig::new("test").with_auto_compact_ratio(0.80);
+        let mut acp = crate::acp::AcpConfig::default_for_window(32_768);
+        acp.nudge.max_context_limit_pct = 0.72;
+        acp.nudge.emergency_threshold_pct = 0.94;
+        config = config.with_acp(acp);
+        assert_eq!(
+            config.context_compaction_policy(),
+            ContextCompactionPolicy::Adaptive {
+                high_pressure: 0.72,
+                fallback: 0.92,
+                emergency: 0.94,
+            }
+        );
+        config = config.with_auto_compact_ratio(0.98);
+        assert_eq!(
+            config.context_compaction_policy().fallback_threshold(),
+            0.98
+        );
+        config.acp.enabled = false;
+        assert_eq!(
+            config.context_compaction_policy(),
+            ContextCompactionPolicy::Fixed { threshold: 0.98 }
+        );
+    }
+}
+
 /// Estimated context usage of a transcript.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextBudget {
@@ -451,7 +527,7 @@ async fn summarize(
             }
             event = rx.recv() => match event {
                 None => break,
-                Some(LlmStreamEvent::TextDelta(delta)) => summary.push_str(&delta),
+                Some(LlmStreamEvent::TextDelta(delta) | LlmStreamEvent::BufferedText(delta)) => summary.push_str(&delta),
                 Some(LlmStreamEvent::Done) => break,
                 Some(_) => {}
             },
@@ -459,7 +535,7 @@ async fn summarize(
     }
     // Drain whatever the provider already pushed before the stream future resolved.
     while let Ok(event) = rx.try_recv() {
-        if let LlmStreamEvent::TextDelta(delta) = event {
+        if let LlmStreamEvent::TextDelta(delta) | LlmStreamEvent::BufferedText(delta) = event {
             summary.push_str(&delta);
         }
     }

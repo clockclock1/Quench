@@ -293,9 +293,38 @@ fn model_advanced_limit(value: &str, min: u32) -> Result<Option<u32>, ()> {
     if value.trim().is_empty() {
         return Ok(None);
     }
-    value
-        .trim()
-        .parse::<u32>()
+    let text = value.trim().to_ascii_lowercase();
+    let (digits, scale) = [
+        ("mi", 1_048_576_u64),
+        ("ki", 1024),
+        ("m", 1_000_000),
+        ("k", 1000),
+    ]
+    .into_iter()
+    .find_map(|(unit, scale)| text.strip_suffix(unit).map(|n| (n.trim(), scale)))
+    .unwrap_or((text.as_str(), 1));
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+        || fraction.len() > 6
+        || (digits.contains('.') && (fraction.is_empty() || scale == 1))
+    {
+        return Err(());
+    }
+    let whole: u32 = whole.parse().map_err(|_| ())?;
+    let denominator = 10_u64.pow(fraction.len() as u32);
+    let decimal = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u64>().map_err(|_| ())?
+    };
+    let numerator = decimal * scale;
+    if numerator % denominator != 0 {
+        return Err(());
+    }
+    let tokens = u64::from(whole) * scale + numerator / denominator;
+    u32::try_from(tokens)
         .ok()
         .filter(|n| (min..=16_000_000).contains(n))
         .map(Some)
@@ -1092,6 +1121,10 @@ impl SettingsInputs {
         set_textarea(&self.headers, &render_headers(&profile.headers), window, cx);
     }
 
+    pub(crate) fn context_window_is_valid(&self, cx: &App) -> bool {
+        model_advanced_limit(&read(&self.context_window, cx), 1024).is_ok()
+    }
+
     /// Reads the panel fields back into `profile` and `editor_command`.
     pub fn apply(
         &self,
@@ -1107,10 +1140,9 @@ impl SettingsInputs {
             .trim()
             .parse()
             .unwrap_or(UNLIMITED_MAX_STEPS);
-        profile.context_window_tokens = read(&self.context_window, cx)
-            .trim()
-            .parse()
-            .unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS);
+        if let Ok(value) = model_advanced_limit(&read(&self.context_window, cx), 1024) {
+            profile.context_window_tokens = value.unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS);
+        }
         profile.auto_compact_ratio = read(&self.compact_ratio, cx)
             .trim()
             .parse::<f32>()
@@ -1339,6 +1371,14 @@ pub struct SettingsActions {
     pub disconnect_mcp_oauth: Option<ProfileHandler>,
     /// Imports MCP server configs from Claude Code / Cursor / workspace `.mcp.json`.
     pub import_external_mcp: Option<Handler>,
+    /// Pick a JSON file for preview.
+    pub pick_mcp_file: Option<Handler>,
+    /// Start a new conversation with saved, enabled tools; no running session is interrupted.
+    pub new_mcp_session: Option<Handler>,
+    /// Confirm the pending preview; absent when no new entries are eligible.
+    pub confirm_mcp_import: Option<Handler>,
+    /// Discard the preview without saving anything.
+    pub dismiss_mcp_import: Option<Handler>,
     /// Toggles the raw JSON disclosure inside the MCP tab.
     pub toggle_mcp_raw_json: Option<Handler>,
     /// Toggles whether a skill id is enabled.
@@ -1867,7 +1907,6 @@ pub fn render(
     storage_cleanup_feedback: Option<&str>,
     extended: ExtendedSettingsView<'_>,
     context_window_tokens: u32,
-    auto_compact_ratio: f32,
     focused: Option<FocusHandle>,
     inputs: &SettingsInputs,
     actions: SettingsActions,
@@ -1959,7 +1998,6 @@ pub fn render(
             viewport_height,
             false,
             context_window_tokens,
-            auto_compact_ratio,
             inputs,
             &actions,
             tokens,
@@ -2655,7 +2693,6 @@ pub fn render(
                     viewport_height,
                     false,
                     context_window_tokens,
-                    auto_compact_ratio,
                     inputs,
                     &actions,
                     tokens,
@@ -2924,7 +2961,6 @@ pub fn render(
                                         viewport_height,
                                         true,
                                         context_window_tokens,
-                                        auto_compact_ratio,
                                         inputs,
                                         &actions,
                                         tokens,
@@ -3220,7 +3256,6 @@ fn render_providers_tab(
     viewport_height: f32,
     expanded: bool,
     context_window_tokens: u32,
-    auto_compact_ratio: f32,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
@@ -3277,7 +3312,9 @@ fn render_providers_tab(
             menu
         });
 
-    let compact_percent = (auto_compact_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let policy = settings.context_compaction_policy_for_window(context_window_tokens);
+    let acp_enabled = settings.is_acp_enabled();
+    let compact_percent = (policy.fallback_threshold() * 100.0).round() as u32;
     let show_editor = onboarding || provider_editor_open;
     let services = || {
         crate::views::settings_studio::render_providers_studio_header_and_cards(
@@ -3548,21 +3585,34 @@ fn render_providers_tab(
                                 ))
                                 .child(field(
                                     "compact_ratio",
-                                    t(locale, TextKey::AutoCompactPctLabel),
+                                    t(
+                                        locale,
+                                        if acp_enabled {
+                                            TextKey::ContextCompressionFallbackPct
+                                        } else {
+                                            TextKey::AutoCompactPctLabel
+                                        },
+                                    ),
                                     &inputs.compact_ratio,
                                     tokens,
                                 )),
                         )
                         .child(
-                            Label::new(SharedString::from(fmt_active_budget(
-                                locale,
-                                compact_percent,
-                                context_window_tokens,
-                            )))
+                            Label::new(SharedString::from(if acp_enabled {
+                                format!(
+                                    "{} · {context_window_tokens} tok",
+                                    t(locale, TextKey::ContextWindowTitle)
+                                )
+                            } else {
+                                fmt_active_budget(locale, compact_percent, context_window_tokens)
+                            }))
                             .id("settings-active-budget")
                             .text_size(px(TEXT_MICRO_PX))
                             .text_color(tokens.text_muted),
-                        ),
+                        )
+                        .children(acp_enabled.then(|| {
+                            super::context_popover::render_compaction_policy(locale, policy, tokens)
+                        })),
                 )
                 .child(
                     actions
@@ -5808,29 +5858,99 @@ fn render_mcp_tab(
     let raw_toggle_actions = actions.clone();
     let raw_save_actions = actions.clone();
     let import_actions = actions.clone();
+    let file_actions = actions.clone();
+    let confirm_actions = actions.clone();
+    let dismiss_actions = actions.clone();
     let import_bar = div()
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
+        .flex_col()
+        .gap(px(6.))
         .child(
-            Button::new("mcp-import-external")
-                .icon(Icons::download(12.0, tokens.accent))
-                .label(t(locale, TextKey::ImportExternalMcp))
-                .small()
-                .outline()
-                .on_click(move |_, window, cx| {
-                    call(&import_actions.import_external_mcp, window, cx)
-                }),
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    Button::new("mcp-pick-import")
+                        .small()
+                        .outline()
+                        .icon(Icons::download(12., tokens.accent))
+                        .label(model_copy(
+                            locale,
+                            "Import JSON file",
+                            "导入 JSON 文件",
+                            "匯入 JSON 檔案",
+                        ))
+                        .on_click(move |_, w, c| call(&file_actions.pick_mcp_file, w, c)),
+                )
+                .child(
+                    Button::new("mcp-import-external")
+                        .small()
+                        .outline()
+                        .label(model_copy(
+                            locale,
+                            "Find local MCP configs",
+                            "扫描本机配置",
+                            "掃描本機設定",
+                        ))
+                        .on_click(move |_, w, c| call(&import_actions.import_external_mcp, w, c)),
+                ),
         )
         .children(import_feedback.map(|msg| {
-            Label::new(SharedString::from(msg.to_string()))
+            div()
                 .id("mcp-import-feedback")
-                .text_size(px(TEXT_MICRO_PX))
-                .text_color(tokens.text_secondary)
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(msg.lines().map(|line| {
+                    Label::new(SharedString::from(line.to_owned()))
+                        .whitespace_normal()
+                        .text_size(px(TEXT_MICRO_PX))
+                        .text_color(tokens.text_secondary)
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.))
+                        .children(actions.confirm_mcp_import.is_some().then(|| {
+                            Button::new("mcp-import-confirm")
+                                .small()
+                                .primary()
+                                .label(model_copy(
+                                    locale,
+                                    "Import shown servers (disabled)",
+                                    "导入以上服务（停用）",
+                                    "匯入上述服務（停用）",
+                                ))
+                                .on_click(move |_, w, c| {
+                                    call(&confirm_actions.confirm_mcp_import, w, c)
+                                })
+                        }))
+                        .child(
+                            Button::new("mcp-import-dismiss")
+                                .small()
+                                .ghost()
+                                .label(model_copy(locale, "Dismiss", "关闭预览", "關閉預覽"))
+                                .on_click(move |_, w, c| {
+                                    call(&dismiss_actions.dismiss_mcp_import, w, c)
+                                }),
+                        ),
+                )
         }));
+    let new_session_actions = actions.clone();
+    let scope = div().flex().flex_row().flex_wrap().items_center().gap(px(8.))
+        .child(Label::new(model_copy(locale,
+            "Running sessions keep their current tools. New sessions use the latest enabled servers.",
+            "运行中的会话保留原有工具。新会话使用最新启用的服务。",
+            "執行中的會話保留原有工具。新會話使用最新啟用的服務。"
+        )).whitespace_normal().text_size(px(TEXT_MICRO_PX)).text_color(tokens.text_secondary))
+        .child(Button::new("mcp-new-session").small().outline()
+            .label(model_copy(locale,"Start new session","新建会话","新增會話"))
+            .on_click(move|_,w,c|call(&new_session_actions.new_mcp_session,w,c)));
     let mut raw_section = div()
+        .child(scope)
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -5855,6 +5975,11 @@ fn render_mcp_tab(
             actions
                 .focus
                 .mark(settings_card(tokens), &[TextKey::McpServersLabel], tokens)
+                .child(Label::new(model_copy(locale,
+                    "Paste an mcpServers/servers object to preview an import. A Quench array edits the entire list.",
+                    "粘贴 mcpServers / servers 对象可预览追加导入；Quench 数组会编辑整个列表。",
+                    "貼上 mcpServers / servers 物件可預覽追加匯入；Quench 陣列會編輯整個清單。"
+                )).whitespace_normal().text_size(px(TEXT_MICRO_PX)).text_color(tokens.text_secondary))
                 .child(textarea_field(
                     "mcp_servers_raw",
                     t(locale, TextKey::McpServersLabel),
@@ -6217,10 +6342,84 @@ fn render_subagents_tab(
             actions,
             tokens,
         ));
+    let mut native_card = settings_card(tokens)
+        .child(Label::new(model_copy(locale, "Built into Quench", "Quench 内置子智能体", "Quench 內建子智能體")).text_color(tokens.text_primary))
+        .child(Label::new(model_copy(locale,
+            "Use these roles in chat without adding a second model. They run through the current session's provider and model; they are not hosted agents from that provider.",
+            "无需重复添加模型。在对话中可直接让助手委派任务；以下角色沿用当前会话的服务商和模型，由 Quench 运行，并非服务商托管的智能体。",
+            "無需重複新增模型。在對話中可直接請助手委派任務；以下角色沿用目前對話的服務商與模型，由 Quench 執行，並非服務商代管的智能體。"))
+            .text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_secondary));
+    if let Some(profile) = settings.active_profile() {
+        native_card = native_card.child(
+            Label::new(SharedString::from(format!(
+                "{}: {} · {}",
+                model_copy(locale, "Configured default", "默认配置", "預設設定"),
+                profile.name,
+                profile.model
+            )))
+            .text_size(px(TEXT_SMALL_PX))
+            .text_color(tokens.text_secondary),
+        );
+    }
+    if ["task", "spawn_worker_session"].iter().all(|name| {
+        settings.tool_permissions.get(*name) == Some(&quench_core::ToolPermission::Deny)
+    }) {
+        native_card = native_card.child(
+            Label::new(model_copy(
+                locale,
+                "Delegation is disabled by your tool permissions.",
+                "当前工具权限已禁用任务委派。",
+                "目前工具權限已停用任務委派。",
+            ))
+            .text_size(px(TEXT_SMALL_PX))
+            .text_color(tokens.text_muted),
+        );
+    }
+    let mut native_matches = 0;
+    for role in quench_core::delegation::BUILTIN_ROLES {
+        let name = model_copy(locale, role.name, role.zh, role.tw);
+        if !catalog_match(&query, &[name, role.id, role.name, role.zh, role.tw]) {
+            continue;
+        }
+        native_matches += 1;
+        let scope = if role.inspect_only {
+            model_copy(locale, "Read only", "只读", "唯讀")
+        } else {
+            model_copy(
+                locale,
+                "Follows session permissions",
+                "沿用会话权限",
+                "沿用對話權限",
+            )
+        };
+        native_card = native_card.child(
+            div()
+                .id(SharedString::from(format!("subagent-{}", role.id)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .p(px(8.))
+                .rounded(px(ITEM_RADIUS))
+                .bg(tokens.surface_deep)
+                .child(
+                    Label::new(SharedString::from(format!("{name} · {}", role.id)))
+                        .text_color(tokens.text_primary),
+                )
+                .child(
+                    Label::new(scope)
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary),
+                ),
+        );
+    }
+    if native_matches == 0 {
+        native_card = native_card
+            .child(Label::new(t(locale, TextKey::NoMatchingResults)).text_color(tokens.text_muted));
+    }
     let mut list_card = settings_card(tokens).child(
         Label::new(SharedString::from(format!(
             "{} ({})",
-            t(locale, TextKey::SubagentsTab),
+            model_copy(locale, "Custom roles", "自定义角色", "自訂角色"),
             settings.custom_subagents.len()
         )))
         .id("subagents-list-heading")
@@ -6230,14 +6429,16 @@ fn render_subagents_tab(
     if matched_count == 0 {
         list_card = list_card.child(catalog_empty(
             Icons::bot(16., tokens.text_muted),
-            t(
-                locale,
-                if settings.custom_subagents.is_empty() {
-                    TextKey::SubagentEmptyState
-                } else {
-                    TextKey::NoMatchingResults
-                },
-            ),
+            if settings.custom_subagents.is_empty() {
+                model_copy(
+                    locale,
+                    "No custom roles. Built-in roles are already available.",
+                    "尚无自定义角色，内置角色已可用。",
+                    "尚無自訂角色，內建角色已可用。",
+                )
+            } else {
+                t(locale, TextKey::NoMatchingResults)
+            },
             (settings.custom_subagents.is_empty() && !editor_open).then(|| {
                 catalog_form_button(
                     "subagents-toggle-editor-empty",
@@ -6412,6 +6613,7 @@ fn render_subagents_tab(
         .gap(px(14.0))
         .w_full()
         .child(toolbar)
+        .child(native_card)
         .child(list_card)
         .children((editor_open).then_some(create_card))
 }
@@ -9869,6 +10071,22 @@ pub(super) fn field_interactive(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn context_budget_accepts_the_same_units_as_the_presets() {
+        for (text, value) in [
+            ("1050000", 1_050_000),
+            ("1.05M", 1_050_000),
+            (" 1Mi ", 1_048_576),
+            ("64 Ki", 65_536),
+        ] {
+            assert_eq!(super::model_advanced_limit(text, 1024), Ok(Some(value)));
+        }
+        assert_eq!(super::model_advanced_limit("", 1024), Ok(None));
+        for invalid in ["-1M", "NaN", "1e6", "1.05", "1.0000001m", "500M", "0.001ki"] {
+            assert!(super::model_advanced_limit(invalid, 1024).is_err());
+        }
+    }
 
     #[test]
     fn rail_reveal_leaves_room_for_the_outline_in_both_directions() {

@@ -168,11 +168,10 @@ impl ProviderProfile {
             .with_api_base(self.api_base.as_str())
             .with_api_key(self.api_key.as_str())
             .with_model(self.model.as_str())
-            .with_context_window_tokens(
-                // The catalog can only lower the user's ceiling: a model with a smaller real
-                // window than the configured default would otherwise be rejected by the API.
-                crate::models::context_window_or(&self.model, 0).min(self.context_window_tokens),
-            )
+            .with_context_window_tokens(profile_fallback_window(
+                &self.model,
+                self.context_window_tokens,
+            ))
             .with_auto_compact_ratio(self.auto_compact_ratio)
             .with_headers(self.header_pairs())
             .with_provider_kind(self.kind);
@@ -394,6 +393,17 @@ pub(crate) struct ModelRequestPolicy {
     pub overrides: BTreeMap<String, ProviderModelOverride>,
 }
 
+// A generic family/name match (or the unknown-model baseline) is not a maximum
+// advertised by this provider. Only use that guess when no budget was chosen.
+fn profile_fallback_window(model: &str, profile_window: u32) -> u32 {
+    if profile_window == crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS {
+        crate::models::context_window_or(model, 0).min(profile_window)
+    } else {
+        profile_window
+    }
+    .max(1024)
+}
+
 impl ModelRequestPolicy {
     pub(crate) fn context_window(&self, model: &str, fallback: u32) -> u32 {
         let Some(profile_ceiling) = self.context_ceiling else {
@@ -415,9 +425,7 @@ impl ModelRequestPolicy {
             }
             return window.min(profile_ceiling).max(1024);
         }
-        crate::models::context_window_or(model, 0)
-            .min(profile_ceiling)
-            .max(1024)
+        profile_fallback_window(model, profile_ceiling)
     }
 
     pub(crate) fn output_limit(&self, model: &str) -> Option<u32> {
@@ -1011,6 +1019,29 @@ impl AppSettings {
         self.acp_enabled.unwrap_or(true)
     }
 
+    fn acp_config_for_window(&self, window: usize) -> crate::acp::AcpConfig {
+        let mut acp = crate::acp::AcpConfig::default_for_window(window);
+        acp.enabled = self.is_acp_enabled();
+        acp.ccr.enabled = self.acp_ccr_enabled;
+        acp
+    }
+
+    /// Effective compaction thresholds for the selected profile, already-resolved window and ACP preference.
+    pub fn context_compaction_policy_for_window(
+        &self,
+        window: u32,
+    ) -> crate::compaction::ContextCompactionPolicy {
+        let configured_ratio = self
+            .active_profile()
+            .map_or(crate::DEFAULT_AUTO_COMPACT_RATIO, |profile| {
+                profile.auto_compact_ratio
+            });
+        crate::compaction::ContextCompactionPolicy::from_acp(
+            &self.acp_config_for_window(window as usize),
+            crate::config::normalize_auto_compact_ratio(configured_ratio),
+        )
+    }
+
     /// Limits each recent-session page to an accessible, validated size.
     pub fn recent_session_page_size(&self) -> usize {
         self.sidebar_recent_page_size
@@ -1048,10 +1079,8 @@ impl AppSettings {
         // This is the app-wide fallback. An explicit session selection goes through
         // AgentConfig::with_thinking_level and can intentionally select Off.
         config.thinking_level = self.thinking_level;
-        let effective_window = config.effective_context_window_tokens() as usize;
-        let mut acp = crate::acp::AcpConfig::default_for_window(effective_window);
-        acp.enabled = self.is_acp_enabled();
-        acp.ccr.enabled = self.acp_ccr_enabled;
+        config.custom_subagents = self.custom_subagents.clone();
+        let acp = self.acp_config_for_window(config.effective_context_window_tokens() as usize);
         config
             .with_max_subagent_depth(max_depth)
             .with_tool_permissions(self.tool_permissions.clone())
@@ -2873,6 +2902,67 @@ mod tests {
                 .provider_model_metadata
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn configured_large_window_survives_reload_discovery_and_model_switch() {
+        let mut profile = profile_with_key("");
+        profile.api_base = "https://fixture.invalid/v1".into();
+        profile.model = "private-large".into();
+        profile.context_window_tokens = 1_050_000;
+        let mut settings = AppSettings {
+            active_profile_id: Some(profile.id.clone()),
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        };
+        settings
+            .provider_model_metadata
+            .entry(profile.id.clone())
+            .or_default()
+            .insert(
+                "server-limited".into(),
+                ProviderModelMetadata {
+                    context_window_tokens: Some(65_536),
+                    ..Default::default()
+                },
+            );
+        settings
+            .provider_model_metadata
+            .entry(profile.id.clone())
+            .or_default()
+            .insert(
+                "manual".into(),
+                ProviderModelMetadata {
+                    context_window_tokens: Some(65_536),
+                    ..Default::default()
+                },
+            );
+        settings
+            .provider_model_overrides
+            .entry(profile.id.clone())
+            .or_default()
+            .insert(
+                "manual".into(),
+                ProviderModelOverride {
+                    context_window_tokens: Some(1_050_000),
+                    ..Default::default()
+                },
+            );
+        let restored: AppSettings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let mut runtime = restored.to_agent_config(".");
+        for (model, expected) in [
+            ("private-large", 1_050_000),
+            ("manual", 1_050_000),
+            ("server-limited", 65_536),
+        ] {
+            runtime.model = model.into();
+            assert_eq!(runtime.effective_context_window_tokens(), expected);
+            assert_eq!(
+                restored.resolved_model_context_window(&restored.profiles[0], model),
+                expected
+            );
+        }
     }
 
     #[test]

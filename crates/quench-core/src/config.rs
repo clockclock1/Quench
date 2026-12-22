@@ -384,6 +384,8 @@ pub struct AgentConfig {
     pub provider_kind: ProviderKind,
     /// Maximum nested `task` depth; the main agent is depth 0 and children add one each.
     pub max_subagent_depth: usize,
+    /// Saved optional personas in addition to Quench's built-in roles.
+    pub custom_subagents: Vec<crate::settings::CustomSubagent>,
     /// Per-tool approval overrides, keyed by tool name. `Ask` entries are inert.
     pub tool_permissions: std::collections::BTreeMap<String, ToolPermission>,
     pub custom_mode: Option<crate::modes::ModeDefinition>,
@@ -445,6 +447,14 @@ impl std::fmt::Debug for AgentConfig {
     }
 }
 
+pub(crate) fn normalize_auto_compact_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(0.1, 0.98)
+    } else {
+        DEFAULT_AUTO_COMPACT_RATIO
+    }
+}
+
 impl AgentConfig {
     /// Builds a configuration for `workspace` using default endpoints and no environment override.
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
@@ -470,6 +480,7 @@ impl AgentConfig {
             computer_use: false,
             provider_kind: ProviderKind::OpenAi,
             max_subagent_depth: DEFAULT_MAX_SUBAGENT_DEPTH,
+            custom_subagents: Vec::new(),
             tool_permissions: std::collections::BTreeMap::new(),
             headers: Vec::new(),
             disabled_skills: Vec::new(),
@@ -484,6 +495,11 @@ impl AgentConfig {
                 ..crate::acp::AcpConfig::default_for_window(DEFAULT_CONTEXT_WINDOW_TOKENS as usize)
             },
         }
+    }
+
+    /// Reports the thresholds used by the runtime's automatic compaction strategy.
+    pub fn context_compaction_policy(&self) -> crate::compaction::ContextCompactionPolicy {
+        crate::compaction::ContextCompactionPolicy::from_acp(&self.acp, self.auto_compact_ratio)
     }
 
     /// Builder helper: configures the embedded `billion-context` (`acp-kernel`) engine.
@@ -650,11 +666,7 @@ impl AgentConfig {
 
     /// Builder helper: overrides the auto-compaction threshold, clamped to `0.1..=0.98`.
     pub fn with_auto_compact_ratio(mut self, ratio: f32) -> Self {
-        self.auto_compact_ratio = if ratio.is_finite() {
-            ratio.clamp(0.1, 0.98)
-        } else {
-            DEFAULT_AUTO_COMPACT_RATIO
-        };
+        self.auto_compact_ratio = normalize_auto_compact_ratio(ratio);
         self
     }
 

@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::conversation::{Message, ToolCall};
 use crate::error::LlmError;
-use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent};
+use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent, ProviderUsage, token};
 
 /// Joins a base URL with the chat-completions path, tolerating a trailing slash or a full endpoint.
 pub fn chat_completions_url(api_base: &str) -> String {
@@ -46,19 +46,16 @@ pub fn is_local_endpoint(url: &str) -> bool {
 /// Outcome of feeding one SSE line (or byte chunk) into [`OpenAiStreamParser`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedEvent {
+    /// First streamed tool argument fragment, without revealing or executing it.
+    OutputStarted,
     /// Assistant text delta.
     Text(String),
     /// Hidden reasoning delta emitted by a thinking model (`delta.reasoning_content`).
     Reasoning(String),
     /// Fully assembled tool call.
     ToolCall(ToolCall),
-    /// Token accounting.
-    Usage {
-        /// Prompt tokens.
-        prompt_tokens: u32,
-        /// Completion tokens.
-        completion_tokens: u32,
-    },
+    /// Final cumulative token accounting for this request.
+    Usage(ProviderUsage),
     /// The server reported an error object.
     Error(String),
     /// The `[DONE]` sentinel, or the end of an unterminated stream.
@@ -80,6 +77,8 @@ struct ToolCallBuilder {
 pub struct OpenAiStreamParser {
     pending: Vec<u8>,
     tool_calls: BTreeMap<u64, ToolCallBuilder>,
+    usage: ProviderUsage,
+    output_started: bool,
     done: bool,
     failed: bool,
 }
@@ -136,9 +135,7 @@ impl OpenAiStreamParser {
             return events;
         }
         if data == "[DONE]" {
-            events.extend(self.flush_tool_calls());
-            self.done = true;
-            events.push(ParsedEvent::Done);
+            self.terminate(&mut events);
             return events;
         }
 
@@ -165,35 +162,42 @@ impl OpenAiStreamParser {
                 };
                 if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
                     if !reasoning.is_empty() {
+                        self.output_started = true;
                         events.push(ParsedEvent::Reasoning(reasoning.to_string()));
                     }
                 }
                 if let Some(text) = delta.get("content").and_then(Value::as_str) {
                     if !text.is_empty() {
+                        self.output_started = true;
                         events.push(ParsedEvent::Text(text.to_string()));
                     }
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
+                        if !self.output_started
+                            && call
+                                .pointer("/function/arguments")
+                                .and_then(Value::as_str)
+                                .is_some_and(|fragment| !fragment.is_empty())
+                        {
+                            self.output_started = true;
+                            events.push(ParsedEvent::OutputStarted);
+                        }
                         self.absorb_tool_call(call);
                     }
                 }
             }
         }
 
-        if let Some(usage) = chunk.get("usage").filter(|value| !value.is_null()) {
-            let prompt_tokens = usage
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
-            let completion_tokens = usage
-                .get("completion_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
-            events.push(ParsedEvent::Usage {
-                prompt_tokens,
-                completion_tokens,
-            });
+        if let Some(usage) = chunk.get("usage").filter(|value| value.is_object()) {
+            // Some compatible endpoints stream cumulative snapshots on multiple frames.
+            // Merge by field and emit once, so partial frames never zero prior counts.
+            self.usage.prompt_tokens = token(usage, "prompt_tokens").or(self.usage.prompt_tokens);
+            self.usage.completion_tokens =
+                token(usage, "completion_tokens").or(self.usage.completion_tokens);
+            self.usage.cache_read_tokens = token(&usage["prompt_tokens_details"], "cached_tokens")
+                .or_else(|| token(usage, "prompt_cache_hit_tokens")) // DeepSeek
+                .or(self.usage.cache_read_tokens);
         }
 
         events
@@ -209,10 +213,17 @@ impl OpenAiStreamParser {
         if self.done {
             return events;
         }
+        self.terminate(&mut events);
+        events
+    }
+
+    fn terminate(&mut self, events: &mut Vec<ParsedEvent>) {
         events.extend(self.flush_tool_calls());
+        if let Some(usage) = self.usage.reported() {
+            events.push(ParsedEvent::Usage(usage));
+        }
         self.done = true;
         events.push(ParsedEvent::Done);
-        events
     }
 
     fn absorb_tool_call(&mut self, call: &Value) {
@@ -562,6 +573,9 @@ fn forward(
     event: ParsedEvent,
 ) -> Result<(), LlmError> {
     match event {
+        ParsedEvent::OutputStarted => {
+            let _ = sink.send(LlmStreamEvent::OutputStarted);
+        }
         ParsedEvent::Text(text) => {
             let _ = sink.send(LlmStreamEvent::TextDelta(text));
         }
@@ -571,14 +585,8 @@ fn forward(
         ParsedEvent::ToolCall(call) => {
             let _ = sink.send(LlmStreamEvent::ToolCall(call));
         }
-        ParsedEvent::Usage {
-            prompt_tokens,
-            completion_tokens,
-        } => {
-            let _ = sink.send(LlmStreamEvent::Usage {
-                prompt_tokens,
-                completion_tokens,
-            });
+        ParsedEvent::Usage(usage) => {
+            let _ = sink.send(LlmStreamEvent::UsageSnapshot(usage));
         }
         ParsedEvent::Done => {
             let _ = sink.send(LlmStreamEvent::Done);
@@ -836,6 +844,66 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_usage_is_merged_once_and_omitted_fields_stay_unknown() {
+        let mut parser = OpenAiStreamParser::new();
+        for usage in [
+            json!(null),
+            json!({"prompt_tokens":12,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":8}}),
+            json!({"completion_tokens":4}),
+            json!({"completion_tokens":4}),
+        ] {
+            assert!(
+                parser
+                    .push_line(&format!("data: {}", json!({"usage":usage})))
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            parser.finish(),
+            vec![
+                ParsedEvent::Usage(ProviderUsage {
+                    prompt_tokens: Some(12),
+                    completion_tokens: Some(4),
+                    cache_read_tokens: Some(8)
+                }),
+                ParsedEvent::Done,
+            ]
+        );
+        for (raw, expected) in [
+            (
+                json!({"prompt_tokens":4, "prompt_cache_hit_tokens":0}),
+                Some(0),
+            ),
+            (
+                json!({"prompt_tokens":4, "prompt_cache_hit_tokens":3}),
+                Some(3),
+            ),
+            (
+                json!({"prompt_tokens":4, "prompt_tokens_details":{"cached_tokens":5}}),
+                None,
+            ),
+            (
+                json!({"prompt_tokens":4,"prompt_tokens_details":{"cached_tokens":-1}}),
+                None,
+            ),
+        ] {
+            let mut parser = OpenAiStreamParser::new();
+            parser.push_line(&format!("data: {}", json!({"usage":raw})));
+            assert_eq!(
+                parser.finish()[0],
+                ParsedEvent::Usage(ProviderUsage {
+                    prompt_tokens: Some(4),
+                    completion_tokens: None,
+                    cache_read_tokens: expected,
+                })
+            );
+        }
+        let mut parser = OpenAiStreamParser::new();
+        parser.push_line(r#"data: {"usage":{"total_tokens":"n/a","junk":0}}"#);
+        assert_eq!(parser.finish(), vec![ParsedEvent::Done]);
+    }
+
+    #[test]
     fn assembles_fragmented_tool_calls_and_usage() {
         let mut parser = OpenAiStreamParser::new();
         let first = concat!(
@@ -850,9 +918,10 @@ mod tests {
         let third = "event: ping\n";
 
         let mut events = parser.push_line(first);
-        assert!(
-            events.is_empty(),
-            "no tool call may be emitted before the stream ends"
+        assert_eq!(
+            events,
+            vec![ParsedEvent::OutputStarted],
+            "the fragment only reports first-output timing, not an executable call"
         );
         events = parser.push_line(second);
         assert!(events.is_empty());
@@ -861,17 +930,10 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],",
             "\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7}}\n"
         );
-        events = parser.push_line(usage);
-        assert_eq!(
-            events,
-            vec![ParsedEvent::Usage {
-                prompt_tokens: 12,
-                completion_tokens: 7,
-            }]
-        );
+        assert!(parser.push_line(usage).is_empty());
 
         let done = parser.push_line("data: [DONE]\n");
-        assert_eq!(done.len(), 2, "one tool call then the done sentinel");
+        assert_eq!(done.len(), 3, "one tool call then usage then the sentinel");
         match &done[0] {
             ParsedEvent::ToolCall(call) => {
                 assert_eq!(call.id, "call_1");
@@ -880,7 +942,15 @@ mod tests {
             }
             other => panic!("expected a tool call, got {other:?}"),
         }
-        assert_eq!(done[1], ParsedEvent::Done);
+        assert_eq!(
+            done[1],
+            ParsedEvent::Usage(ProviderUsage {
+                prompt_tokens: Some(12),
+                completion_tokens: Some(7),
+                cache_read_tokens: None,
+            })
+        );
+        assert_eq!(done[2], ParsedEvent::Done);
         assert!(parser.is_done());
         assert!(
             parser.push_line("data: [DONE]\n").is_empty(),
@@ -931,10 +1001,11 @@ mod tests {
         );
         events = parser.push_bytes(&bytes[split..]);
         assert!(events.contains(&ParsedEvent::Text(" 世界".to_string())));
-        assert!(events.contains(&ParsedEvent::Usage {
-            prompt_tokens: 1,
-            completion_tokens: 2,
-        }));
+        assert!(parser.finish().contains(&ParsedEvent::Usage(ProviderUsage {
+            prompt_tokens: Some(1),
+            completion_tokens: Some(2),
+            cache_read_tokens: None,
+        })));
     }
 
     #[test]

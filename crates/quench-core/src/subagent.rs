@@ -5,8 +5,7 @@
 //!
 //! * it delegates at most [`crate::config::DEFAULT_MAX_SUBAGENT_DEPTH`] levels deep by
 //!   default, so a runaway model cannot fork itself into an unbounded tree,
-//! * it runs a fixed, read-only-plus-write tool set without approvals, which makes it
-//!   safe to run without a human in the loop,
+//! * it restricts tools to the workspace and never grants its own approvals,
 //! * it is bounded by a step count and a wall-clock timeout,
 //! * and it streams its progress to the caller so a long task is not a black box.
 //!
@@ -28,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::AgentConfig;
 use crate::conversation::{Conversation, Message};
-use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent, OpenAiCompatibleProvider};
+use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent, provider_for};
 use crate::session::now_ms;
 
 /// Name the main agent calls the sub-agent with.
@@ -64,6 +63,8 @@ caller still needs to verify. Never claim a command succeeded unless you ran it.
 /// What one sub-agent run produced.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubagentReport {
+    /// Model actually used, including a configured fallback if selected.
+    pub model: String,
     /// Final assistant text, truncated to [`MAX_SUBAGENT_REPORT_CHARS`].
     pub summary: String,
     /// Tool calls the sub-agent actually executed.
@@ -160,6 +161,7 @@ async fn run_subagent_tool(
     call: &crate::conversation::ToolCall,
     context: &ToolContext,
     cancel: &CancellationToken,
+    config: Option<&AgentConfig>,
 ) -> ToolOutput {
     let arguments = call.arguments_value();
     let prepared = tokio::select! {
@@ -181,11 +183,22 @@ async fn run_subagent_tool(
             };
         }
     };
-    if let ToolPreparation::NeedsExecutionApproval { summary, .. } = &preparation {
+    let unattended = match &preparation {
+        ToolPreparation::Ready => true,
+        ToolPreparation::NeedsExecutionApproval { .. } => false,
+        ToolPreparation::NeedsDiffApproval { .. } => config.is_some_and(|c| {
+            !c.is_read_only()
+                && c.turn_permission_ceiling != crate::TurnPermissionCeiling::ReadOnly
+                && (matches!(
+                    c.permission_mode,
+                    crate::PermissionMode::AcceptEdits | crate::PermissionMode::Auto
+                ) || c.tool_permission(&call.name) == crate::ToolPermission::Allow)
+        }),
+    };
+    if !unattended {
         return ToolOutput {
             content: format!(
-                "`{}` needs user approval ({summary}) and a sub-agent has no user; \
-                 do that step yourself or work around it.",
+                "{} requires approval or is outside this job's permission ceiling; report the step to the parent.",
                 call.name
             ),
             is_error: true,
@@ -228,13 +241,34 @@ pub async fn run_subagent(
     cancel: CancellationToken,
     progress: Option<mpsc::UnboundedSender<SubagentProgress>>,
 ) -> Result<SubagentReport, String> {
+    run_job(
+        provider, model, tools, workspace, prompt, steps, timeout, cancel, progress, None, "", None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_job(
+    provider: &dyn LlmProvider,
+    model: &str,
+    tools: ToolRegistry,
+    workspace: quench_tools::WorkspaceRoot,
+    prompt: &str,
+    steps: usize,
+    timeout: Duration,
+    cancel: CancellationToken,
+    progress: Option<mpsc::UnboundedSender<SubagentProgress>>,
+    config: Option<&AgentConfig>,
+    instructions: &str,
+    fallback: Option<&str>,
+) -> Result<SubagentReport, String> {
     let context = ToolContext {
         call_id: "subagent".to_string(),
         workspace,
         cancel: cancel.clone(),
         output_tx: None,
     };
-    let mut conversation = Conversation::new(SUBAGENT_SYSTEM_PROMPT);
+    let mut conversation = Conversation::new(format!("{SUBAGENT_SYSTEM_PROMPT}\n\n{instructions}"));
     conversation.push(Message::user(prompt));
     let specs = tools.specs();
 
@@ -249,7 +283,9 @@ pub async fn run_subagent(
     let mut used_steps = 0usize;
     let mut truncated = false;
 
-    for step in 0..steps {
+    let mut current_model = model.to_string();
+    let mut step = 0;
+    while step < steps {
         if Instant::now() >= deadline {
             truncated = true;
             break;
@@ -259,7 +295,17 @@ pub async fn run_subagent(
         }
         used_steps = step + 1;
 
-        let request = LlmRequest::new(model, conversation.messages().to_vec(), specs.clone());
+        let mut request = LlmRequest::new(
+            &current_model,
+            conversation.messages().to_vec(),
+            specs.clone(),
+        );
+        if let Some(config) = config {
+            let cfg = config.clone().with_model(&current_model);
+            request = request
+                .with_thinking_level(cfg.effective_thinking_level())
+                .with_max_output_tokens(cfg.effective_max_output_tokens());
+        }
         let (sink, mut events) = mpsc::unbounded_channel();
         let stream_cancel = cancel.clone();
         let stream = provider.stream(request, stream_cancel, sink);
@@ -288,16 +334,32 @@ pub async fn run_subagent(
                 break;
             }
             result = &mut stream => {
-                result.map_err(|error| error.to_string())?;
+                if let Err(error) = result {
+                    // Never replay completed work, a partial response, or a cancelled call.
+                    if step == 0 && events.is_empty() && !cancel.is_cancelled()
+                        && let Some(next) = fallback.filter(|next| *next != current_model)
+                        && matches!(&error, crate::error::LlmError::Api(m) if {
+                            let m = m.to_lowercase();
+                            m.contains("model_not_found") || (m.contains("model") && m.contains("not found"))
+                        }) {
+                        current_model = next.to_owned();
+                        continue;
+                    }
+                    return Err(error.to_string());
+                }
             }
         }
         while let Some(event) = events.recv().await {
             match event {
-                LlmStreamEvent::TextDelta(delta) => text.push_str(&delta),
+                LlmStreamEvent::TextDelta(delta) | LlmStreamEvent::BufferedText(delta) => {
+                    text.push_str(&delta)
+                }
                 LlmStreamEvent::ReasoningDelta(delta) => reasoning.push_str(&delta),
                 LlmStreamEvent::ToolCall(call) => calls.push(call),
                 LlmStreamEvent::ProviderContinuation(value) => continuation = Some(value),
-                LlmStreamEvent::Usage { .. }
+                LlmStreamEvent::OutputStarted
+                | LlmStreamEvent::UsageSnapshot(_)
+                | LlmStreamEvent::Usage { .. }
                 | LlmStreamEvent::Retrying { .. }
                 | LlmStreamEvent::Done => {}
             }
@@ -315,6 +377,7 @@ pub async fn run_subagent(
                 text
             };
             let report = SubagentReport {
+                model: current_model,
                 summary: clamp_report(&summary),
                 tool_calls,
                 steps: used_steps,
@@ -336,7 +399,15 @@ pub async fn run_subagent(
                 });
             }
             let output = match tools.get(&call.name) {
-                Some(tool) => run_subagent_tool(tool.as_ref(), &call, &context, &cancel).await,
+                Some(tool) => match tokio::time::timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    run_subagent_tool(tool.as_ref(), &call, &context, &cancel, config),
+                )
+                .await
+                {
+                    Ok(output) => output,
+                    Err(_) => return Err("sub-agent tool deadline exceeded".into()),
+                },
                 None => ToolOutput {
                     content: format!("unknown tool `{}`", call.name),
                     is_error: true,
@@ -346,13 +417,15 @@ pub async fn run_subagent(
             conversation.push(Message::tool(&call, output.content));
         }
 
-        if step + 1 == steps {
+        step += 1;
+        if step == steps {
             truncated = true;
         }
     }
 
     let summary = collect_text(&conversation);
     let report = SubagentReport {
+        model: current_model,
         summary: clamp_report(&summary),
         tool_calls,
         steps: used_steps,
@@ -373,6 +446,7 @@ pub async fn run_subagent(
 /// `task` tool: runs a bounded nested agent loop with the given tool set.
 pub struct SubagentTool {
     provider: Arc<dyn LlmProvider>,
+    config: Option<Arc<AgentConfig>>,
     model: String,
     tools: ToolRegistry,
     /// Nesting level of this tool: the main agent's `task` tool is depth 0.
@@ -381,6 +455,21 @@ pub struct SubagentTool {
     max_depth: usize,
     system_prompt_cache: std::sync::Mutex<Option<String>>,
     workers: Option<WorkerSink>,
+}
+
+// The parent may drop the execution future on cancellation before the child loop
+// can return. Keep its worker transcript from looking permanently unfinished.
+struct WorkerJournal<'a> {
+    owner: &'a SubagentTool,
+    id: Option<crate::session::SessionId>,
+}
+impl Drop for WorkerJournal<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = &self.id {
+            self.owner
+                .close_worker(id, &Err("sub-agent cancelled before completion".into()));
+        }
+    }
 }
 
 /// Where a `task` call records its worker sessions.
@@ -409,6 +498,7 @@ impl SubagentTool {
     ) -> Self {
         Self {
             provider,
+            config: None,
             model: model.into(),
             tools,
             system_prompt_cache: std::sync::Mutex::new(None),
@@ -447,11 +537,32 @@ impl SubagentTool {
     /// When the depth budget allows another level the child gets its own `task` tool, so it
     /// can delegate in turn; otherwise it is the historical leaf agent. Nested workers do not
     /// mint their own worker sessions — the whole tree is reported under the top-level job.
-    fn child_tools(&self) -> ToolRegistry {
-        let mut tools = self.tools.clone();
-        if self.depth + 1 < self.max_depth {
+    fn job_tools(&self, inspect_only: bool, config: Option<&AgentConfig>) -> ToolRegistry {
+        let permitted = |name: &str| {
+            config.is_none_or(|c| {
+                c.tool_permission(name) != crate::ToolPermission::Deny
+                    && c.effective_tool_allowlist()
+                        .is_none_or(|list| list.iter().any(|n| n == name))
+            })
+        };
+        // No interactive MCP, computer-use or shell capability in detached one-shot jobs.
+        let mut tools = ToolRegistry::new();
+        for name in self.tools.names() {
+            if (crate::delegation::inspection_tool(&name)
+                || (!inspect_only && matches!(name.as_str(), "edit_file" | "write_file")))
+                && permitted(&name)
+                && let Some(tool) = self.tools.get(&name)
+            {
+                tools.register(tool);
+            }
+        }
+        if !inspect_only
+            && permitted(TASK_TOOL_NAME)
+            && self.depth + 1 < config.map_or(self.max_depth, |c| c.max_subagent_depth)
+        {
             tools.register(Arc::new(Self {
                 provider: self.provider.clone(),
+                config: self.config.clone(),
                 model: self.model.clone(),
                 tools: self.tools.clone(),
                 system_prompt_cache: std::sync::Mutex::new(None),
@@ -464,9 +575,11 @@ impl SubagentTool {
     }
 
     /// Persists `prompt` as the worker's opening record and returns its id.
-    fn open_worker(&self, job: &SubagentJob) -> Option<crate::session::SessionId> {
+    fn open_worker(&self, job: &SubagentJob, model: &str) -> Option<crate::session::SessionId> {
         let sink = self.workers.as_ref()?;
-        let worker = match sink.store.spawn_worker(&sink.parent, &job.description) {
+        let mut parent = sink.parent.clone();
+        parent.model = model.to_owned();
+        let worker = match sink.store.spawn_worker(&parent, &job.description) {
             Ok(worker) => worker,
             Err(error) => {
                 tracing::warn!(%error, "could not create a worker session");
@@ -518,8 +631,9 @@ impl SubagentTool {
     /// The provider is reconstructed from the config, so extra profile headers are
     /// reused unchanged.
     pub fn from_config(config: &AgentConfig, tools: ToolRegistry) -> Self {
-        let provider = OpenAiCompatibleProvider::from(config);
-        Self::new(Arc::new(provider), config.model.clone(), tools)
+        let mut tool = Self::new(provider_for(config), config.model.clone(), tools);
+        tool.config = Some(Arc::new(config.clone()));
+        tool
     }
 
     /// The provider in use, exposed for tests.
@@ -539,6 +653,13 @@ impl SubagentTool {
 #[async_trait]
 impl Tool for SubagentTool {
     fn spec(&self) -> ToolSpec {
+        let turn = crate::delegation::active_turn();
+        let cfg = turn
+            .as_ref()
+            .map(|(c, _)| c.as_ref())
+            .or(self.config.as_deref());
+        let roles = crate::delegation::role_ids(cfg);
+        let role_schema = json!({"type":"string", "enum":roles, "description":"Quench role ID; defaults to builtin:worker. Built-ins inherit this turn's model and provider."});
         ToolSpec {
             name: TASK_TOOL_NAME.to_string(),
             description: "Delegate self-contained jobs to sub-agents that work on their own \
@@ -549,6 +670,7 @@ impl Tool for SubagentTool {
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
+                    "role": role_schema,
                     "description": {
                         "type": "string",
                         "description": "Short job title for the progress display."
@@ -571,6 +693,7 @@ impl Tool for SubagentTool {
                         "items": {
                             "type": "object",
                             "properties": {
+                                "role": role_schema,
                                 "description": { "type": "string" },
                                 "prompt": { "type": "string" },
                                 "max_steps": { "type": "integer" },
@@ -606,21 +729,61 @@ impl Tool for SubagentTool {
         let jobs = parse_subagent_jobs(&input).map_err(ToolError::InvalidInput)?;
         let mut reports = Vec::with_capacity(jobs.len());
         let mut failures = 0usize;
+        let turn = crate::delegation::active_turn();
+        let provider = turn.as_ref().map_or(&self.provider, |(_, p)| p);
+        let config = turn
+            .as_ref()
+            .map(|(c, _)| c.as_ref())
+            .or(self.config.as_deref());
+        let custom = config.map_or(&[][..], |c| c.custom_subagents.as_slice());
+        for job in &jobs {
+            if crate::delegation::role(&job.role, custom).is_none() {
+                return Err(ToolError::InvalidInput(format!(
+                    "unknown Quench subagent role: {}",
+                    job.role
+                )));
+            }
+        }
         for job in jobs {
-            let worker = self.open_worker(&job);
-            let outcome = run_subagent(
-                self.provider.as_ref(),
-                &self.model,
-                self.child_tools(),
+            if ctx.cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            let role = crate::delegation::role(&job.role, custom)
+                .ok_or_else(|| ToolError::InvalidInput("unknown role".into()))?;
+            let model = role
+                .model
+                .unwrap_or_else(|| config.map_or(self.model.as_str(), |c| c.model.as_str()));
+            let mut journal = WorkerJournal {
+                owner: self,
+                id: self.open_worker(&job, model),
+            };
+            let outcome = run_job(
+                provider.as_ref(),
+                model,
+                self.job_tools(role.inspect_only, config),
                 ctx.workspace.clone(),
                 &job.prompt,
                 clamp_steps(job.max_steps),
                 clamp_timeout_seconds(job.timeout_seconds),
                 ctx.cancel.clone(),
                 None,
+                config,
+                role.instructions,
+                role.fallback,
             )
             .await;
+            let worker = journal.id.take();
             if let Some(worker) = &worker {
+                if let Ok(report) = &outcome
+                    && report.model != model
+                    && let Some(sink) = &self.workers
+                    && let Ok(Some(mut meta)) = sink.store.load_meta(worker)
+                {
+                    meta.model.clone_from(&report.model);
+                    if let Err(error) = sink.store.save_meta(&meta) {
+                        tracing::warn!(%error, "could not record worker fallback model");
+                    }
+                }
                 self.close_worker(worker, &outcome);
             }
             if outcome.is_err() || outcome.as_ref().is_ok_and(|report| report.truncated) {
@@ -644,6 +807,7 @@ impl Tool for SubagentTool {
                 .map(|job| match &job.outcome {
                     Ok(report) => json!({
                         "description": job.description,
+                        "model": report.model,
                         "steps": report.steps,
                         "tool_calls": report.tool_calls,
                         "truncated": report.truncated,
@@ -672,6 +836,8 @@ pub const MAX_PARALLEL_TASKS: usize = 8;
 /// One job in a parallel `task` call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubagentJob {
+    /// Quench catalog role; omitted roles default to the implementation worker.
+    pub role: String,
     /// Short label shown in progress events and in the report header.
     pub description: String,
     /// Complete instructions for the sub-agent.
@@ -740,7 +906,16 @@ fn parse_one_job(value: &Value) -> Result<SubagentJob, String> {
         .filter(|description| !description.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| subagent_job_title(&prompt));
+    let role = match value.get("role") {
+        None => "builtin:worker",
+        Some(v) => v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "role must be a non-empty role ID".to_string())?,
+    };
     Ok(SubagentJob {
+        role: role.to_owned(),
         description,
         prompt,
         max_steps: value.get("max_steps").and_then(Value::as_u64),
@@ -929,6 +1104,127 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn task_role_policy_respects_parent_modes_and_custom_denials() {
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            call_id: "fixture".into(),
+            workspace: quench_tools::WorkspaceRoot::new(ws.path()).unwrap(),
+            cancel: CancellationToken::new(),
+            output_tx: None,
+        };
+        let cases = [
+            (
+                crate::AgentMode::Agent,
+                crate::PermissionMode::Ask,
+                crate::ToolPermission::Ask,
+                "builtin:worker",
+                false,
+            ),
+            (
+                crate::AgentMode::Plan,
+                crate::PermissionMode::Auto,
+                crate::ToolPermission::Allow,
+                "builtin:worker",
+                false,
+            ),
+            (
+                crate::AgentMode::Agent,
+                crate::PermissionMode::Auto,
+                crate::ToolPermission::Deny,
+                "builtin:worker",
+                false,
+            ),
+            (
+                crate::AgentMode::Agent,
+                crate::PermissionMode::Auto,
+                crate::ToolPermission::Allow,
+                "builtin:reviewer",
+                false,
+            ),
+            (
+                crate::AgentMode::Agent,
+                crate::PermissionMode::AcceptEdits,
+                crate::ToolPermission::Ask,
+                "builtin:worker",
+                true,
+            ),
+        ];
+        for (i, (mode, perm, tool_perm, role, writable)) in cases.into_iter().enumerate() {
+            let file = format!("attempt{i}.txt");
+            let call = crate::ToolCall {
+                id: "w".into(),
+                name: "write_file".into(),
+                arguments: json!({"path":file,"content":"fixture"}).to_string(),
+            };
+            let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider {
+                script: std::sync::Mutex::new(
+                    vec![
+                        vec![LlmStreamEvent::ToolCall(call)],
+                        vec![LlmStreamEvent::TextDelta("done".into())],
+                    ]
+                    .into(),
+                ),
+                prompts: Default::default(),
+            });
+            let mut config = AgentConfig::new(ws.path())
+                .with_agent_mode(mode)
+                .with_permission_mode(perm);
+            config
+                .tool_permissions
+                .insert("write_file".into(), tool_perm);
+            let tool = SubagentTool::new(provider.clone(), "fixture", ToolRegistry::with_builtin());
+            let schema = tool.spec();
+            assert!(
+                schema.parameters_schema["properties"]["role"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == role)
+            );
+            let args = json!({"role":role,"prompt":"try write"});
+            let out = crate::delegation::PARENT_TURN
+                .scope(
+                    (Arc::new(config), provider),
+                    tool.execute(args, ToolPreparation::Ready, &ctx),
+                )
+                .await
+                .unwrap();
+            assert!(!out.is_error, "{}", out.content);
+            assert_eq!(ws.path().join(file).exists(), writable);
+        }
+    }
+
+    #[test]
+    fn fresh_settings_have_builtin_roles_and_preserve_saved_custom_choices() {
+        let mut settings = crate::AppSettings::default();
+        let config = settings.to_agent_config(".");
+        assert_eq!(crate::delegation::role_ids(Some(&config)).len(), 3);
+        assert!(config.custom_subagents.is_empty());
+        settings.custom_subagents.push(crate::CustomSubagent {
+            id: "user-review".into(),
+            name: "私有审查".into(),
+            description: "fixture".into(),
+            system_prompt: "custom instructions".into(),
+            model: Some("specific-model".into()),
+            fallback_model: Some("backup".into()),
+        });
+        let config = settings.to_agent_config(".");
+        assert_eq!(crate::delegation::role_ids(Some(&config)).len(), 4);
+        let custom = crate::delegation::role("user-review", &config.custom_subagents).unwrap();
+        assert_eq!(
+            (custom.model, custom.fallback),
+            (Some("specific-model"), Some("backup"))
+        );
+        assert_eq!(custom.instructions, "custom instructions");
+        assert!(
+            crate::delegation::role("builtin:reviewer", &config.custom_subagents)
+                .unwrap()
+                .model
+                .is_none()
+        );
+    }
+
     #[test]
     fn steps_are_clamped_into_the_supported_range() {
         assert_eq!(clamp_steps(None), DEFAULT_SUBAGENT_STEPS);
@@ -1065,6 +1361,7 @@ mod tests {
         let rendered = render_job_report(&SubagentJobReport {
             description: "lint".to_string(),
             outcome: Ok(SubagentReport {
+                model: "test-model".into(),
                 summary: "clippy is clean".to_string(),
                 tool_calls: 2,
                 steps: 3,

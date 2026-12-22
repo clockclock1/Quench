@@ -466,6 +466,35 @@ enum ResizePane {
     Drawer,
 }
 
+#[derive(Default)]
+struct ExitConfirmation {
+    pending: bool,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum ExitAction {
+    Close,
+    Prompt,
+    Wait,
+}
+
+impl ExitConfirmation {
+    fn request(&mut self, interrupts_tasks: bool) -> ExitAction {
+        if self.pending {
+            ExitAction::Wait
+        } else if interrupts_tasks {
+            self.pending = true;
+            ExitAction::Prompt
+        } else {
+            ExitAction::Close
+        }
+    }
+
+    fn answer(&mut self, answer: Option<usize>) -> bool {
+        std::mem::take(&mut self.pending) && answer == Some(1)
+    }
+}
+
 /// The root view of the workbench.
 pub struct QuenchApp {
     /// GPUI-free multi-session state.
@@ -487,6 +516,8 @@ pub struct QuenchApp {
     composer_model_highlight: Option<usize>,
     composer_model_scroll: gpui_kit::ScrollHandle,
     composer_model_save: Option<crate::views::composer::ComposerModelChoice>,
+    inspector_focus: FocusHandle,
+    inspector_scroll: gpui_kit::ScrollHandle,
     composer_model_focus: FocusHandle,
     composer_reasoning_focus: FocusHandle,
     composer_reasoning_slider: Entity<gpui_kit::base::slider::SliderState>,
@@ -515,6 +546,8 @@ pub struct QuenchApp {
     settings_focus: crate::views::settings::SettingsFocus,
     settings_error: Option<(SettingsTab, String)>,
     pending_file_prompt: Option<crate::bridge::FileChange>,
+    /// Coalesce repeated X, Alt+F4 and tray quit requests into one confirmation.
+    exit_confirmation: ExitConfirmation,
     unavailable_workspace: Option<(PathBuf, PathBuf)>,
     /// Sidebar session filter input.
     filter_input: Entity<InputState>,
@@ -656,7 +689,9 @@ impl QuenchApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let workbench = WorkbenchState::new(config.workspace.clone(), config.model.clone());
+        let mut workbench = WorkbenchState::new(config.workspace.clone(), config.model.clone());
+        workbench.active_context_window_tokens = config.effective_context_window_tokens();
+        workbench.active_auto_compact_ratio = config.auto_compact_ratio;
         apply_to_gpui(workbench.theme_mode, cx);
         let (bridge, events, startup_error) = match TokioAgentBridge::start(config.clone()) {
             Ok((bridge, events)) => {
@@ -761,6 +796,12 @@ impl QuenchApp {
         );
         // Composer autocomplete owns Up/Down/Enter/Tab/Esc while it is open. GPUI dispatches
         // keystroke interceptors before the keymap, so this wins over the input's own bindings.
+        let close_app = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            close_app
+                .update(cx, |app: &mut Self, cx| app.may_close(window, cx))
+                .unwrap_or(true)
+        });
         let weak_app = cx.weak_entity();
         let key_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
             let consumed = weak_app
@@ -1076,6 +1117,8 @@ impl QuenchApp {
             composer_model_highlight: None,
             composer_model_scroll: Default::default(),
             composer_model_save: None,
+            inspector_focus: cx.focus_handle(),
+            inspector_scroll: Default::default(),
             composer_model_focus,
             composer_reasoning_focus,
             composer_reasoning_slider,
@@ -1104,6 +1147,7 @@ impl QuenchApp {
             settings_focus: Default::default(),
             settings_error: None,
             pending_file_prompt: None,
+            exit_confirmation: ExitConfirmation::default(),
             unavailable_workspace: None,
             filter_input,
             settings_inputs,
@@ -2947,8 +2991,14 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| app.choose_thinking_level(level, cx));
                 }
             })),
-            toggle_context_inspector: Some(callback(weak.clone(), |app, _window, cx| {
+            toggle_context_inspector: Some(callback(weak.clone(), |app, window, cx| {
                 app.workbench.toggle_context_inspector();
+                if app.workbench.context_inspector_open {
+                    app.inspector_scroll.set_offset(Default::default());
+                    window.focus(&app.inspector_focus, cx);
+                } else {
+                    app.restore_composer_focus(window, cx);
+                }
                 cx.notify();
             })),
             toggle_model_menu: Some(callback(weak.clone(), |app, window, cx| {
@@ -5513,7 +5563,7 @@ impl QuenchApp {
         if settings
             .mcp_servers
             .iter()
-            .any(|item| item.name == name && edited != Some(item.name.as_str()))
+            .any(|item| item.name.eq_ignore_ascii_case(&name) && edited != Some(item.name.as_str()))
         {
             self.settings_error = Some((
                 SettingsTab::Mcp,
@@ -5529,21 +5579,23 @@ impl QuenchApp {
             .mcp_servers
             .iter()
             .find(|item| Some(item.name.as_str()) == edited);
-        let args = if !http && args_raw.trim_start().starts_with('[') {
-            let Ok(args) = serde_json::from_str::<Vec<String>>(&args_raw) else {
-                self.settings_error = Some((
-                    SettingsTab::Mcp,
-                    match self.workbench.locale {
-                        Locale::ZhCn | Locale::ZhTw => "启动参数应是 JSON 字符串数组。".into(),
-                        _ => "Arguments must be a JSON array of strings.".into(),
-                    },
-                ));
-                cx.notify();
-                return;
-            };
-            args
+        let args = if http {
+            Vec::new()
         } else {
-            args_raw.split_whitespace().map(str::to_owned).collect()
+            match quench_core::parse_mcp_editor_args(&args_raw) {
+                Ok(v) => v,
+                Err(_) => {
+                    let msg = match self.workbench.locale {
+                        Locale::ZhCn | Locale::ZhTw => {
+                            "请检查启动参数引号，或使用 JSON 字符串数组。"
+                        }
+                        _ => "Check argument quoting, or use a JSON string array.",
+                    };
+                    self.settings_error = Some((SettingsTab::Mcp, msg.into()));
+                    cx.notify();
+                    return;
+                }
+            }
         };
         let mut server = if http {
             let mut entry = McpServerConfig::http(
@@ -5724,6 +5776,46 @@ impl QuenchApp {
         if let Some(request) = self.workbench.file_request(path, revert) {
             self.dispatch(BridgeCommand::PrepareFileChange(request), cx);
         }
+    }
+
+    /// Called only for a real exit. The Windows tray subclass handles hide before this hook.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.exit_confirmation.request(
+            self.workbench.exit_interrupts_tasks()
+                || self
+                    .bridge
+                    .as_ref()
+                    .is_some_and(TokioAgentBridge::has_active_workers),
+        ) {
+            ExitAction::Wait => return false,
+            ExitAction::Close => return true,
+            ExitAction::Prompt => {}
+        }
+        if let Some(tray) = &self.tray_icon {
+            tray.show_for_exit_prompt();
+        }
+        let locale = self.workbench.locale;
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            t(locale, TextKey::ExitWhileRunning),
+            None,
+            &[
+                gpui_kit::PromptButton::cancel(t(locale, TextKey::PromptCancel)),
+                gpui_kit::PromptButton::new(t(locale, TextKey::TrayQuit)),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let response = answer.await.ok();
+            let _ = this.update_in(cx, |app, window, _| {
+                if app.exit_confirmation.answer(response) {
+                    // Normal teardown drops the bridge, stops tasks and flushes their records.
+                    window.remove_window();
+                }
+            });
+        })
+        .detach();
+        false
     }
 
     fn show_pending_prompts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7514,6 +7606,15 @@ impl QuenchApp {
         if self.provider_save_pending.is_some() {
             return;
         }
+        if !self.settings_inputs.context_window_is_valid(cx) {
+            self.provider_editor_error(
+                "Enter a context budget from 1,024 to 16,000,000 tokens (for example 1.05M), or leave it empty for automatic.",
+                "上下文预算须在 1,024 到 16,000,000 token 之间（例如 1.05M），留空则自动选择。",
+                "上下文預算須在 1,024 至 16,000,000 token 之間（例如 1.05M），留空則自動選擇。",
+                cx,
+            );
+            return;
+        }
         if profile.name.is_empty()
             || profile.model.is_empty()
             || profile.model.chars().any(char::is_whitespace)
@@ -7618,6 +7719,23 @@ impl QuenchApp {
         match self.workbench.settings_tab {
             SettingsTab::Editor => settings.editor_command = editor,
             SettingsTab::Mcp => {
+                // Native arrays edit the complete list. External object imports are additive and
+                // always have a review step, so pasted credentials never trigger a connection.
+                let text = self.settings_inputs.mcp_servers_text(cx);
+                if text
+                    .trim()
+                    .trim_start_matches('\u{feff}')
+                    .trim_start()
+                    .starts_with('{')
+                {
+                    self.dispatch(
+                        BridgeCommand::PreviewMcpText {
+                            text: crate::bridge::McpImportText(text),
+                        },
+                        cx,
+                    );
+                    return;
+                }
                 if let Err(message) = self.settings_inputs.apply_mcp_servers(&mut settings, cx) {
                     self.settings_error =
                         Some((self.workbench.settings_tab, format!("MCP JSON · {message}")));
@@ -8704,8 +8822,59 @@ impl QuenchApp {
                 }
             })),
             import_external_mcp: Some(callback(weak.clone(), |app, _window, cx| {
-                let workspace = app.workbench.active_workspace_path();
-                app.dispatch(BridgeCommand::ImportExternalConfigs { workspace }, cx);
+                let workspace = app.workbench.active_base_workspace_path();
+                app.dispatch(
+                    BridgeCommand::ImportExternalConfigs {
+                        workspace,
+                        file: None,
+                    },
+                    cx,
+                );
+            })),
+            new_mcp_session: Some(callback(weak.clone(), |app, window, cx| {
+                app.start_new_task_or_pick_project(window, cx);
+            })),
+            pick_mcp_file: Some(callback(weak.clone(), |app, window, cx| {
+                let label = if matches!(app.workbench.locale, Locale::ZhCn | Locale::ZhTw) {
+                    "选择 MCP JSON 配置文件"
+                } else {
+                    "Choose an MCP JSON configuration"
+                };
+                let pick = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(label.into()),
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = pick.await
+                        && let Some(path) = paths.into_iter().next()
+                    {
+                        let _ = this.update_in(cx, |app, _window, cx| {
+                            let workspace = app.workbench.active_base_workspace_path();
+                            app.dispatch(
+                                BridgeCommand::ImportExternalConfigs {
+                                    workspace,
+                                    file: Some(path),
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .detach();
+            })),
+            confirm_mcp_import: self.workbench.mcp_import_preview.is_some().then(|| {
+                callback(weak.clone(), |app, _window, cx| {
+                    if let Some(preview) = app.workbench.mcp_import_preview.clone() {
+                        app.dispatch(BridgeCommand::ApplyMcpImport { preview }, cx);
+                    }
+                })
+            }),
+            dismiss_mcp_import: Some(callback(weak.clone(), |app, _window, cx| {
+                app.workbench.mcp_import_preview = None;
+                app.workbench.external_import_feedback = None;
+                cx.notify();
             })),
             toggle_mcp_raw_json: Some(callback(weak.clone(), |app, _window, cx| {
                 app.workbench.mcp_raw_json_open = !app.workbench.mcp_raw_json_open;
@@ -10428,7 +10597,6 @@ impl QuenchApp {
                     update_download_feedback: self.workbench.update_download_feedback.as_ref(),
                 },
                 self.workbench.active_context_window_tokens,
-                self.workbench.active_auto_compact_ratio,
                 focused,
                 &self.settings_inputs,
                 self.settings_actions(weak),
@@ -11115,6 +11283,7 @@ impl Render for QuenchApp {
                 )
             });
         let context_ratio = self.workbench.active_context_usage_ratio();
+        let context_compaction_policy = self.workbench.active_context_compaction_policy();
         let context_tokens_used = active_state.map_or(0, |state| state.context_tokens_used());
         let worktree_diff_counts = active_state
             .and_then(|s| s.worktree_diff.as_ref())
@@ -11152,16 +11321,16 @@ impl Render for QuenchApp {
                 branch.as_deref(),
                 worktree_diff_counts,
                 move |window, cx| {
-                    let posted = close_handle
-                        .update(cx, |app, _| {
-                            app.tray_icon
-                                .as_ref()
-                                .is_some_and(|tray| tray.request_close())
-                        })
-                        .unwrap_or(false);
-                    if !posted {
-                        window.remove_window();
-                    }
+                    let _ = close_handle.update(cx, |app, cx| {
+                        if !app
+                            .tray_icon
+                            .as_ref()
+                            .is_some_and(|tray| tray.request_close())
+                            && app.may_close(window, cx)
+                        {
+                            window.remove_window();
+                        }
+                    });
                 },
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = toggle_handle.update(cx, |app, cx| app.toggle_sidebar(cx));
@@ -11312,6 +11481,7 @@ impl Render for QuenchApp {
                     slash_selected: self.workbench.slash_selected,
                     show_context_pill,
                     context_ratio,
+                    context_compaction_policy,
                     retrying: retry_text,
                     completion_dismissed: self.workbench.completion_dismissed()
                         || session_preview_pending,
@@ -11431,9 +11601,14 @@ impl Render for QuenchApp {
                 locale,
                 &model,
                 usage,
+                self.workbench
+                    .active_state()
+                    .map(|state| state.session_stats().clone()),
+                window.viewport_size(),
                 context_tokens_used,
-                self.workbench.active_context_window_tokens,
-                self.workbench.active_auto_compact_ratio,
+                self.workbench.displayed_context_window(),
+                self.workbench.larger_configured_context_budget(),
+                context_compaction_policy,
                 context_ratio,
                 self.workbench
                     .settings
@@ -11441,15 +11616,19 @@ impl Render for QuenchApp {
                     .unwrap_or(false),
                 busy,
                 ContextPopoverActions {
-                    close: Some(std::rc::Rc::new(move |_, cx| {
+                    focus: Some(self.inspector_focus.clone()),
+                    scroll: self.inspector_scroll.clone(),
+                    close: Some(std::rc::Rc::new(move |window, cx| {
                         let _ = close_h.update(cx, |app, cx| {
                             app.workbench.close_context_inspector();
+                            app.restore_composer_focus(window, cx);
                             cx.notify();
                         });
                     })),
-                    compact: Some(std::rc::Rc::new(move |_, cx| {
+                    compact: Some(std::rc::Rc::new(move |window, cx| {
                         let _ = compact_h.update(cx, |app, cx| {
                             app.workbench.close_context_inspector();
+                            app.restore_composer_focus(window, cx);
                             app.compact_active_session(cx);
                         });
                     })),
@@ -11729,7 +11908,7 @@ impl Render for QuenchApp {
             let context_ratio = self.workbench.active_context_usage_ratio();
             let timeline_session = self.workbench.active_session_id.clone();
             let failure_session = timeline_session.clone();
-            let (disclosures, process_search_reveal, turn_presentation, turn_elapsed_ms) = self
+            let (disclosures, process_search_reveal, turn_presentation, turn_started_at) = self
                 .workbench
                 .active_state()
                 .map(|s| {
@@ -11737,7 +11916,7 @@ impl Render for QuenchApp {
                         s.process_disclosures.clone(),
                         s.process_search_reveal,
                         s.turn_presentation.clone(),
-                        s.active_turn_elapsed_ms(),
+                        s.turn_started_at,
                     )
                 })
                 .unwrap_or_default();
@@ -11800,13 +11979,15 @@ impl Render for QuenchApp {
                     });
                 },
                 turn_presentation,
-                turn_elapsed_ms,
+                turn_started_at,
                 if layout.overlay {
                     width
                 } else {
                     width - left - right
                 },
-                busy,
+                self.workbench
+                    .active_state()
+                    .map_or(quench_core::AgentState::Idle, |state| state.agent_state),
                 self.continuable_failure(),
                 move |id, action, window, cx| {
                     let _ = failure_handle.update(cx, |app, cx| {
@@ -13170,6 +13351,21 @@ impl Render for QuenchApp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exit_guard_defaults_to_keep_running_and_coalesces_requests() {
+        use super::{ExitAction, ExitConfirmation};
+        let mut guard = ExitConfirmation::default();
+        assert_eq!(guard.request(false), ExitAction::Close);
+        for cancelled in [None, Some(0)] {
+            assert_eq!(guard.request(true), ExitAction::Prompt);
+            assert_eq!(guard.request(true), ExitAction::Wait);
+            assert!(!guard.answer(cancelled));
+        }
+        assert_eq!(guard.request(true), ExitAction::Prompt);
+        assert!(guard.answer(Some(1)));
+        assert!(!guard.answer(Some(1)));
+    }
+
     use super::{
         browser_can_mirror_address, tool_may_change_workspace_files,
         worktree_event_invalidates_diff,

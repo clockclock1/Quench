@@ -1,9 +1,10 @@
 //! Compact top-right Context Usage Inspector popover (inspired by PI-Desktop).
 //!
-//! Shows context window occupancy bar, prompt/completion/total tokens, configured auto-compact
-//! threshold, and a one-click `Compact context` action.
+//! Shows context occupancy, the selected model's compression policy and a manual compact action.
 
 use std::rc::Rc;
+
+use quench_core::{compaction::ContextCompactionPolicy, metrics::SessionStats};
 
 use gpui_kit::AnimationExt as _;
 use gpui_kit::component::Disableable as _;
@@ -27,28 +28,39 @@ type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Actions emitted by the Context Usage Inspector popover.
 #[derive(Clone, Default)]
 pub struct ContextPopoverActions {
+    pub focus: Option<gpui_kit::FocusHandle>,
+    pub scroll: gpui_kit::ScrollHandle,
     pub close: Option<Handler>,
     pub compact: Option<Handler>,
 }
 
-/// Renders the floating top-right 300px Context Usage Inspector card.
+/// Renders the context inspector anchored above the workbench. Only its body scrolls.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     locale: Locale,
     model_name: &str,
     usage: TokenUsage,
+    stats: Option<SessionStats>,
+    viewport: gpui_kit::Size<gpui_kit::Pixels>,
     context_tokens_used: u64,
     context_window_tokens: u32,
-    auto_compact_ratio: f32,
+    configured_budget: Option<u32>,
+    policy: ContextCompactionPolicy,
     context_ratio: f32,
     remaining: bool,
     busy: bool,
     actions: ContextPopoverActions,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let actions = Rc::new(actions);
-    let est_cost = quench_core::estimate_cost_usd(model_name, usage.prompt, usage.completion)
+    let est_cost = stats
+        .as_ref()
+        .and_then(|s| s.prompt_tokens.zip(s.completion_tokens))
+        .or_else(|| {
+            (usage.prompt > 0 || usage.completion > 0).then_some((usage.prompt, usage.completion))
+        })
+        .and_then(|(input, output)| quench_core::estimate_cost_usd(model_name, input, output))
         .map(quench_core::format_cost_usd);
+    let rows = InspectorRows::new(locale, stats.as_ref());
     let used_pct = (context_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
     let (pct, ratio, count, suffix) = if remaining {
         (
@@ -65,17 +77,180 @@ pub fn render(
             TextKey::ContextUsedSuffix,
         )
     };
-    let fill_color = if context_ratio >= auto_compact_ratio {
-        tokens.status_approval
-    } else {
-        tokens.accent
-    };
-    let bar_width = (268.0 * ratio).max(if pct > 0 { 6.0 } else { 0.0 });
-    let compact_pct = (auto_compact_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-
+    let fill_color = pressure_color(policy, context_ratio, tokens);
+    let width = (f32::from(viewport.width) - 24.).clamp(0., 350.);
+    let max_height = (f32::from(viewport.height) - TOP_BAR_HEIGHT - 18.).max(0.);
+    let bar_width = ((width - 26.).max(0.) * ratio).max(0.);
+    let scroll = actions.scroll;
+    let focus = actions.focus;
     let close_bg = actions.close.clone();
-    let close_btn = actions.close.clone();
-    let compact_btn = actions.compact.clone();
+    let close_btn = actions.close;
+    let compact_btn = actions.compact;
+
+    let session_tokens = metric_card(tokens)
+        .child(section_heading(
+            "ctx-token-total",
+            t(locale, TextKey::SessionTokenUsage),
+            rows.total,
+            tokens,
+        ))
+        .child(metric_row(
+            "cache-hit",
+            t(locale, TextKey::SessionCacheHit),
+            rows.hit,
+            tokens,
+        ))
+        .child(metric_row(
+            "uncached",
+            t(locale, TextKey::SessionUncachedInput),
+            rows.uncached,
+            tokens,
+        ))
+        .child(metric_row(
+            "cache-read",
+            t(locale, TextKey::SessionCacheRead),
+            rows.cached,
+            tokens,
+        ))
+        .child(metric_row(
+            "output",
+            t(locale, TextKey::SessionOutput),
+            rows.output,
+            tokens,
+        ))
+        .when_some(est_cost, |el, cost| {
+            el.child(metric_row(
+                "cost",
+                t(locale, TextKey::SessionEstimate),
+                cost,
+                tokens,
+            ))
+        });
+    let session_times = metric_card(tokens)
+        .child(section_heading(
+            "ctx-session-counts",
+            t(locale, TextKey::SessionStatistics),
+            rows.counts,
+            tokens,
+        ))
+        .child(metric_row(
+            "model-time",
+            t(locale, TextKey::SessionModelTime),
+            rows.model_time,
+            tokens,
+        ))
+        .child(metric_row(
+            "tool-time",
+            t(locale, TextKey::SessionToolTime),
+            rows.tool_time,
+            tokens,
+        ))
+        .child(metric_row(
+            "ttft",
+            t(locale, TextKey::SessionTtft),
+            rows.ttft,
+            tokens,
+        ))
+        .child(metric_row(
+            "tps",
+            t(locale, TextKey::SessionTps),
+            rows.tps,
+            tokens,
+        ));
+    let body = div()
+        .id("ctx-scroll-body")
+        .debug_selector(|| "ctx-scroll-body".to_owned())
+        .flex()
+        .flex_col()
+        .min_h(px(0.))
+        .gap(px(7.))
+        .overflow_y_scroll()
+        .track_scroll(&scroll)
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .child(
+                            Label::new(SharedString::from(format!("{pct}% {}", t(locale, suffix))))
+                                .id("ctx-used-pct")
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_primary),
+                        )
+                        .child(
+                            Label::new(SharedString::from(format!(
+                                "{} / {} tok",
+                                grouped(count),
+                                grouped(u64::from(context_window_tokens))
+                            )))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(5.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(tokens.surface_deep)
+                        .child(div().h_full().rounded_full().bg(fill_color).with_animation(
+                            "ctx-bar-grow",
+                            crate::motion::surface_in(),
+                            move |el, p| el.w(px(bar_width * p)),
+                        )),
+                ),
+        )
+        .when_some(configured_budget, |el, budget| {
+            el.child(metric_row(
+                "configured-context",
+                t(locale, TextKey::ConfiguredContextBudget),
+                format!("{} tok", grouped(u64::from(budget))),
+                tokens,
+            ))
+        })
+        .child(
+            metric_card(tokens)
+                .child(render_compaction_policy(locale, policy, tokens))
+                .child(
+                    Button::new("ctx-popover-compact")
+                        .label(if busy {
+                            t(locale, TextKey::ComposerPlaceholderBusy)
+                        } else {
+                            t(locale, TextKey::ContextCompactNow)
+                        })
+                        .small()
+                        .primary()
+                        .tab_stop(true)
+                        .w_full()
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &compact_btn {
+                                cb(window, cx);
+                            }
+                        }),
+                ),
+        )
+        .child(session_tokens)
+        .child(session_times)
+        .when(rows.partial, |el| {
+            el.child(
+                div()
+                    .id("ctx-partial-note")
+                    .flex_none()
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted)
+                    .child(t(locale, TextKey::SessionPartial)),
+            )
+        });
 
     div()
         .id("context-popover-backdrop")
@@ -90,11 +265,13 @@ pub fn render(
         .child(
             div()
                 .id("context-popover-card")
+                .debug_selector(|| "ctx-card".to_owned())
                 .absolute()
-                .top(px(TOP_BAR_HEIGHT + 6.0))
-                .right(px(16.0))
-                .w(px(300.0))
-                .p(px(14.0))
+                .top(px(TOP_BAR_HEIGHT + 6.))
+                .right(px(12.))
+                .w(px(width))
+                .max_h(px(max_height))
+                .p(px(12.))
                 .rounded(px(CARD_RADIUS))
                 .bg(tokens.surface)
                 .border_1()
@@ -102,11 +279,30 @@ pub fn render(
                 .shadow(tokens.shadow_popover())
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(6.))
+                .when_some(focus, |el, handle| el.track_focus(&handle))
+                .on_key_down(move |event, window, cx| {
+                    let offset = scroll.offset();
+                    let limit = scroll.max_offset().y;
+                    let page = scroll.bounds().size.height;
+                    let y = match event.keystroke.key.as_str() {
+                        "home" => px(0.),
+                        "end" => -limit,
+                        "pageup" => offset.y + page,
+                        "pagedown" => offset.y - page,
+                        "up" => offset.y + px(28.),
+                        "down" => offset.y - px(28.),
+                        _ => return,
+                    };
+                    scroll.set_offset(gpui_kit::point(offset.x, y.clamp(-limit, px(0.))));
+                    window.refresh();
+                    cx.stop_propagation();
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -119,9 +315,12 @@ pub fn render(
                         )
                         .child(
                             Button::new("ctx-popover-close")
-                                .icon(Icons::close(13.0, tokens.text_secondary))
+                                .icon(Icons::close(13., tokens.text_secondary))
                                 .small()
                                 .ghost()
+                                .tab_stop(true)
+                                .accessibility_label(t(locale, TextKey::ContextInspectorClose))
+                                .tooltip(t(locale, TextKey::ContextInspectorClose))
                                 .on_click(move |_, window, cx| {
                                     if let Some(cb) = &close_btn {
                                         cb(window, cx);
@@ -129,113 +328,249 @@ pub fn render(
                                 }),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    Label::new(SharedString::from(format!(
-                                        "{pct}% {}",
-                                        t(locale, suffix)
-                                    )))
-                                    .id("ctx-used-pct")
-                                    .text_size(px(TEXT_SMALL_PX))
-                                    .text_color(tokens.text_primary),
-                                )
-                                .child(
-                                    Label::new(SharedString::from(format!(
-                                        "{count} / {context_window_tokens} tok"
-                                    )))
-                                    .text_size(px(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(268.0))
-                                .h(px(6.0))
-                                .rounded_full()
-                                .overflow_hidden()
-                                .bg(tokens.surface_deep)
-                                .child(
-                                    div().h_full().rounded_full().bg(fill_color).with_animation(
-                                        "ctx-bar-grow",
-                                        crate::motion::surface_in(),
-                                        move |el, p| el.w(px(bar_width * p)),
-                                    ),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .p(px(10.0))
-                        .rounded(px(ITEM_RADIUS))
-                        .bg(tokens.surface_deep)
-                        .child(metric_row(
-                            "prompt",
-                            t(locale, TextKey::ContextPromptTokens),
-                            usage.prompt.to_string(),
-                            tokens,
-                        ))
-                        .child(metric_row(
-                            "completion",
-                            t(locale, TextKey::ContextCompletionTokens),
-                            usage.completion.to_string(),
-                            tokens,
-                        ))
-                        .child(metric_row(
-                            "total",
-                            t(locale, TextKey::ContextTotalTurnUsage),
-                            usage.total().to_string(),
-                            tokens,
-                        ))
-                        .child(metric_row(
-                            "trigger",
-                            t(locale, TextKey::ContextAutoCompactTrigger),
-                            format!("{compact_pct}%"),
-                            tokens,
-                        ))
-                        .when_some(est_cost, |el, cost| {
-                            el.child(metric_row(
-                                "cost",
-                                t(locale, TextKey::EstimatedCostLabel),
-                                cost,
-                                tokens,
-                            ))
-                        }),
-                )
-                .child(
-                    Button::new("ctx-popover-compact")
-                        .label(if busy {
-                            t(locale, TextKey::ComposerPlaceholderBusy)
-                        } else {
-                            t(locale, TextKey::ContextCompactNow)
-                        })
-                        .small()
-                        .primary()
-                        .w_full()
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            if let Some(cb) = &compact_btn {
-                                cb(window, cx);
-                            }
-                        }),
-                )
+                .child(body)
                 .with_animation("ctx-popover-in", crate::motion::pop_in(), |el, p| {
                     el.opacity(crate::motion::settle_opacity(p))
-                        .mt(px(crate::motion::slide_down(p, 6.0)))
+                        .mt(px(crate::motion::slide_down(p, 6.)))
                 }),
         )
+}
+
+fn metric_card(tokens: &ThemeTokens) -> gpui_kit::Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .p(px(8.))
+        .rounded(px(ITEM_RADIUS))
+        .bg(tokens.surface_deep)
+}
+
+fn section_heading(
+    id: &'static str,
+    title: &'static str,
+    value: String,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .debug_selector(move || id.to_owned())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .pb(px(3.))
+        .border_b_1()
+        .border_color(tokens.border)
+        .text_size(px(TEXT_SMALL_PX))
+        .text_color(tokens.text_primary)
+        .child(title)
+        .child(
+            Label::new(SharedString::from(value))
+                .id(id)
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_primary),
+        )
+}
+
+const UNKNOWN: &str = "—";
+
+/// Values are preformatted separately from the layout so unknown, zero and partial
+/// measurements have identical semantics in a live, reopened or switched session.
+struct InspectorRows {
+    total: String,
+    hit: String,
+    uncached: String,
+    cached: String,
+    output: String,
+    counts: String,
+    model_time: String,
+    tool_time: String,
+    ttft: String,
+    tps: String,
+    partial: bool,
+}
+
+impl InspectorRows {
+    fn new(locale: Locale, stats: Option<&SessionStats>) -> Self {
+        let tokens = |value: Option<u64>| {
+            value.map_or_else(|| UNKNOWN.into(), |v| format!("{} tok", grouped(v)))
+        };
+        let duration =
+            |value: Option<u64>| value.map_or_else(|| UNKNOWN.into(), |ms| format_ms(locale, ms));
+        let counts = stats.map_or_else(
+            || UNKNOWN.into(),
+            |s| {
+                let steps = if s.partial && s.turns != 0 && s.steps == 0 {
+                    UNKNOWN.into()
+                } else {
+                    grouped(s.steps)
+                };
+                t(locale, TextKey::SessionTurnsSteps)
+                    .replace("{t}", &grouped(s.turns))
+                    .replace("{s}", &steps)
+            },
+        );
+        Self {
+            total: tokens(stats.and_then(|s| s.total_tokens)),
+            hit: stats
+                .and_then(|s| s.cache_hit_percent)
+                .filter(|v| v.is_finite())
+                .map_or_else(|| UNKNOWN.into(), |v| format!("{v:.0}%")),
+            uncached: tokens(stats.and_then(|s| s.uncached_input_tokens)),
+            cached: tokens(stats.and_then(|s| s.cache_read_tokens)),
+            output: tokens(stats.and_then(|s| s.completion_tokens)),
+            counts,
+            model_time: duration(stats.and_then(|s| s.model_ms)),
+            tool_time: duration(stats.and_then(|s| s.tool_ms)),
+            ttft: duration(
+                stats
+                    .and_then(|s| s.mean_ttft_ms)
+                    .filter(|ms| ms.is_finite() && *ms >= 0.)
+                    .map(|ms| ms.round() as u64),
+            ),
+            tps: stats
+                .and_then(|s| s.output_tps)
+                .filter(|v| v.is_finite() && *v >= 0.)
+                .map_or_else(|| UNKNOWN.into(), |v| format!("{} tok/s", decimal(v))),
+            partial: stats.is_none_or(|s| s.partial),
+        }
+    }
+}
+
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut result = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.bytes().enumerate() {
+        if i != 0 && (digits.len() - i) % 3 == 0 {
+            result.push(',');
+        }
+        result.push(char::from(digit));
+    }
+    result
+}
+
+fn decimal(v: f64) -> String {
+    format!("{v:.1}").trim_end_matches(".0").to_owned()
+}
+
+fn format_ms(locale: Locale, ms: u64) -> String {
+    let (min, sec, millis) = match locale {
+        Locale::ZhCn | Locale::ZhTw => ("分", "秒", "毫秒"),
+        Locale::Ja => ("分", "秒", "ミリ秒"),
+        Locale::Ko => ("분", "초", "밀리초"),
+        _ => (" min", " s", " ms"),
+    };
+    match ms {
+        0 => format!("0{sec}"),
+        1..1000 => format!("{ms}{millis}"),
+        1000..60_000 => format!("{}{sec}", decimal(ms as f64 / 1000.)),
+        _ => format!("{}{min} {}{sec}", ms / 60_000, ms / 1000 % 60),
+    }
+}
+
+/// Occupancy band shared by the inspector and the composer gauge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextPressure {
+    Normal,
+    High,
+    Fallback,
+    Emergency,
+}
+
+fn context_pressure(policy: ContextCompactionPolicy, ratio: f32) -> ContextPressure {
+    match policy {
+        ContextCompactionPolicy::Fixed { threshold } if ratio >= threshold => ContextPressure::High,
+        ContextCompactionPolicy::Adaptive { emergency, .. } if ratio >= emergency => {
+            ContextPressure::Emergency
+        }
+        ContextCompactionPolicy::Adaptive { fallback, .. } if ratio >= fallback => {
+            ContextPressure::Fallback
+        }
+        ContextCompactionPolicy::Adaptive { high_pressure, .. } if ratio >= high_pressure => {
+            ContextPressure::High
+        }
+        _ => ContextPressure::Normal,
+    }
+}
+
+pub(super) fn pressure_color(
+    policy: ContextCompactionPolicy,
+    ratio: f32,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Hsla {
+    match context_pressure(policy, ratio) {
+        ContextPressure::Normal => tokens.accent,
+        ContextPressure::High => tokens.status_approval,
+        ContextPressure::Fallback => tokens.status_error.opacity(0.78),
+        ContextPressure::Emergency => tokens.status_error,
+    }
+}
+
+fn threshold_label(ratio: f32) -> String {
+    let pct = format!("{:.2}", f64::from(ratio) * 100.0);
+    format!("{}%", pct.trim_end_matches('0').trim_end_matches('.'))
+}
+
+pub(super) fn render_compaction_policy(
+    locale: Locale,
+    policy: ContextCompactionPolicy,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let adaptive = matches!(policy, ContextCompactionPolicy::Adaptive { .. });
+    let mut view = div()
+        .flex()
+        .flex_col()
+        .min_w(px(0.))
+        .gap(px(4.))
+        .child(metric_row(
+            "policy",
+            t(locale, TextKey::ContextCompressionPolicy),
+            t(
+                locale,
+                if adaptive {
+                    TextKey::ContextAdaptiveCompression
+                } else {
+                    TextKey::ContextFixedCompression
+                },
+            )
+            .to_owned(),
+            tokens,
+        ));
+    match policy {
+        ContextCompactionPolicy::Fixed { threshold } => view.child(metric_row(
+            "trigger",
+            t(locale, TextKey::ContextAutoCompactTrigger),
+            threshold_label(threshold),
+            tokens,
+        )),
+        ContextCompactionPolicy::Adaptive {
+            high_pressure,
+            fallback,
+            emergency,
+        } => {
+            let mut thresholds = [
+                ("high", TextKey::ContextHighPressure, high_pressure),
+                ("fallback", TextKey::ContextCompressionFallback, fallback),
+                ("emergency", TextKey::ContextEmergencyPressure, emergency),
+            ];
+            thresholds.sort_by(|a, b| a.2.total_cmp(&b.2));
+            for (id, key, threshold) in thresholds {
+                view = view.child(metric_row(
+                    id,
+                    t(locale, key),
+                    threshold_label(threshold),
+                    tokens,
+                ));
+            }
+            view.child(
+                div()
+                    .text_size(px(TEXT_MICRO_PX))
+                    .text_color(tokens.text_muted)
+                    .child(t(locale, TextKey::ContextAdaptiveCompressionHint)),
+            )
+        }
+    }
 }
 
 fn metric_row(
@@ -245,10 +580,12 @@ fn metric_row(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     div()
+        .debug_selector(move || format!("ctx-row-{key}"))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(px(7.))
         .child(
             Label::new(label)
                 .id(SharedString::from(format!("ctx-metric-label-{key}")))
@@ -258,7 +595,239 @@ fn metric_row(
         .child(
             Label::new(SharedString::from(value))
                 .id(SharedString::from(format!("ctx-metric-val-{key}")))
+                .max_w(gpui_kit::relative(0.62))
                 .text_size(px(TEXT_SMALL_PX))
                 .text_color(tokens.text_primary),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_stats() -> SessionStats {
+        SessionStats {
+            turns: 2,
+            steps: 10,
+            total_tokens: Some(1_237_458),
+            prompt_tokens: Some(1_229_138),
+            completion_tokens: Some(8_320),
+            cache_read_tokens: Some(941_760),
+            uncached_input_tokens: Some(287_378),
+            cache_hit_percent: Some(76.62),
+            model_ms: Some(274_000),
+            tool_ms: Some(12_100),
+            mean_ttft_ms: Some(24_500.),
+            output_tps: Some(154.),
+            partial: false,
+        }
+    }
+
+    #[test]
+    fn session_inspector_matches_both_reference_cards() {
+        let rows = InspectorRows::new(Locale::ZhCn, Some(&fixture_stats()));
+        assert_eq!(
+            [
+                rows.total.as_str(),
+                &rows.hit,
+                &rows.uncached,
+                &rows.cached,
+                &rows.output
+            ],
+            [
+                "1,237,458 tok",
+                "77%",
+                "287,378 tok",
+                "941,760 tok",
+                "8,320 tok"
+            ]
+        );
+        assert_eq!(
+            [
+                rows.counts.as_str(),
+                &rows.model_time,
+                &rows.tool_time,
+                &rows.ttft,
+                &rows.tps
+            ],
+            ["2 轮 · 10 步", "4分 34秒", "12.1秒", "24.5秒", "154 tok/s"]
+        );
+        assert!(!rows.partial);
+    }
+
+    #[test]
+    fn session_inspector_keeps_unknown_distinct_from_zero() {
+        let rows = InspectorRows::new(Locale::En, None);
+        assert_eq!([rows.total, rows.counts, rows.ttft, rows.tps], [UNKNOWN; 4]);
+        assert!(rows.partial);
+        let partial = SessionStats {
+            turns: 1,
+            completion_tokens: Some(0),
+            tool_ms: Some(0),
+            partial: true,
+            ..Default::default()
+        };
+        let rows = InspectorRows::new(Locale::En, Some(&partial));
+        assert_eq!(
+            [
+                rows.output.as_str(),
+                &rows.tool_time,
+                &rows.uncached,
+                &rows.hit,
+                &rows.counts
+            ],
+            ["0 tok", "0 s", UNKNOWN, UNKNOWN, "Turns: 1 · Steps: —"]
+        );
+        assert!(rows.partial);
+        assert_eq!(
+            InspectorRows::new(Locale::En, Some(&SessionStats::default())).counts,
+            "Turns: 0 · Steps: 0"
+        );
+    }
+
+    #[cfg(feature = "ui-test-support")]
+    mod window {
+        use super::*;
+        use crate::state::UiThemeMode;
+        use gpui_kit::{AppContext as _, Context, Render, TestAppContext, size};
+
+        struct Harness {
+            actions: ContextPopoverActions,
+            stats: Option<SessionStats>,
+            height: f32,
+        }
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let viewport = size(px(460.), px(self.height));
+                div()
+                    .relative()
+                    .w(viewport.width)
+                    .h(viewport.height)
+                    .child(super::super::render(
+                        Locale::ZhCn,
+                        "model",
+                        TokenUsage {
+                            prompt: 0,
+                            completion: 0,
+                        },
+                        self.stats.clone(),
+                        viewport,
+                        5_666,
+                        1_050_000,
+                        None,
+                        ContextCompactionPolicy::from_acp(
+                            &quench_core::acp::AcpConfig::default_for_window(1_050_000),
+                            0.8,
+                        ),
+                        5_666. / 1_050_000.,
+                        true,
+                        false,
+                        self.actions.clone(),
+                        &ThemeTokens::for_mode(UiThemeMode::PureWhite),
+                    ))
+            }
+        }
+
+        #[gpui_kit::test]
+        fn populated_context_inspector_fits_normal_window_and_stacks_rows(cx: &mut TestAppContext) {
+            cx.update(gpui_kit::init);
+            let (_, cx) = cx.add_window_view(|window, cx| {
+                let view = cx.new(|_| Harness {
+                    actions: Default::default(),
+                    stats: Some(fixture_stats()),
+                    height: 680.,
+                });
+                gpui_kit::base::Root::new(view, window, cx)
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let card = cx.debug_bounds("ctx-card").unwrap();
+            let body = cx.debug_bounds("ctx-scroll-body").unwrap();
+            assert!(card.left() >= px(0.) && card.right() <= px(460.) && card.bottom() <= px(680.));
+            let mut prior = body.top();
+            for name in [
+                "ctx-token-total",
+                "ctx-row-cache-hit",
+                "ctx-row-uncached",
+                "ctx-row-cache-read",
+                "ctx-row-output",
+                "ctx-session-counts",
+                "ctx-row-model-time",
+                "ctx-row-tool-time",
+                "ctx-row-ttft",
+                "ctx-row-tps",
+            ] {
+                let row = cx.debug_bounds(name).expect(name);
+                assert!(
+                    row.top() >= prior && row.bottom() <= body.bottom(),
+                    "{name}: {row:?} outside {body:?}"
+                );
+                prior = row.bottom();
+            }
+        }
+
+        #[gpui_kit::test]
+        fn absent_context_inspector_stays_in_short_window(cx: &mut TestAppContext) {
+            cx.update(gpui_kit::init);
+            let (_, cx) = cx.add_window_view(|window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                let view = cx.new(|_| Harness {
+                    actions: ContextPopoverActions {
+                        focus: Some(focus),
+                        ..Default::default()
+                    },
+                    stats: None,
+                    height: 280.,
+                });
+                gpui_kit::base::Root::new(view, window, cx)
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let card = cx.debug_bounds("ctx-card").unwrap();
+            let body = cx.debug_bounds("ctx-scroll-body").unwrap();
+            assert!(card.top() >= px(TOP_BAR_HEIGHT) && card.bottom() <= px(280.));
+            assert!(
+                body.top() > card.top()
+                    && body.size.height > px(0.)
+                    && body.bottom() <= card.bottom()
+            );
+            cx.simulate_keystrokes("end");
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let last = cx.debug_bounds("ctx-row-tps").expect("last row after End");
+            assert!(
+                last.top() >= body.top() && last.bottom() <= body.bottom(),
+                "{last:?} outside {body:?}"
+            );
+        }
+    }
+    #[test]
+    fn context_pressure_matches_adaptive_bands_and_fixed_mode() {
+        let acp = quench_core::acp::AcpConfig::default_for_window(128_000);
+        let adaptive = ContextCompactionPolicy::from_acp(&acp, 0.8);
+        assert_eq!(context_pressure(adaptive, 0.749), ContextPressure::Normal);
+        assert_eq!(context_pressure(adaptive, 0.75), ContextPressure::High);
+        assert_eq!(context_pressure(adaptive, 0.80), ContextPressure::High);
+        assert_eq!(context_pressure(adaptive, 0.92), ContextPressure::Fallback);
+        assert_eq!(context_pressure(adaptive, 0.95), ContextPressure::Emergency);
+
+        let adaptive_custom = ContextCompactionPolicy::from_acp(&acp, 0.97);
+        assert_eq!(
+            context_pressure(adaptive_custom, 0.92),
+            ContextPressure::High
+        );
+        assert_eq!(
+            context_pressure(adaptive_custom, 0.95),
+            ContextPressure::Emergency
+        );
+
+        let fixed = ContextCompactionPolicy::Fixed { threshold: 0.62 };
+        assert_eq!(context_pressure(fixed, 0.619), ContextPressure::Normal);
+        assert_eq!(context_pressure(fixed, 0.62), ContextPressure::High);
+        assert_eq!(context_pressure(fixed, 0.95), ContextPressure::High);
+    }
+
+    #[test]
+    fn threshold_label_shows_configured_precision_without_float_artifacts() {
+        assert_eq!(threshold_label(0.92), "92%");
+        assert_eq!(threshold_label(0.9325), "93.25%");
+    }
 }

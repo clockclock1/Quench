@@ -8,6 +8,7 @@ pub mod compaction;
 pub mod config;
 pub mod config_sync;
 pub mod conversation;
+pub mod delegation;
 pub mod error;
 pub mod event;
 pub mod filesearch;
@@ -18,6 +19,7 @@ pub mod llm;
 pub mod marketplace;
 pub mod mcp;
 pub mod media;
+pub mod metrics;
 pub mod model_catalog;
 pub mod models;
 pub mod modes;
@@ -81,8 +83,9 @@ pub use filesearch::{
 pub use import::{
     DiscoveredExternalSession, ExternalConfigImport, ImportedTranscript, MAX_IMPORTED_TITLE_CHARS,
     TranscriptFormat, discover_external_sessions, discover_external_sessions_in,
-    import_external_tool_configs, import_transcript, parse_external_mcp_json, parse_timestamp_ms,
-    parse_transcript, transcript_title,
+    import_external_tool_configs, import_mcp_file, import_transcript, parse_external_mcp_json,
+    parse_mcp_editor_args, parse_timestamp_ms, parse_transcript, preview_external_mcp_json,
+    transcript_title,
 };
 pub use instructions::{
     INSTRUCTION_DIR, INSTRUCTION_FILES, INSTRUCTIONS_HEADER, MAX_INSTRUCTION_BYTES,
@@ -125,7 +128,7 @@ pub use modes::{
 pub use orchestrator::{
     COLLECT_WORKER_TOOL, DEFAULT_COLLECT_WAIT_SECS, LIST_WORKERS_TOOL, MAX_COLLECT_WAIT_SECS,
     MAX_ORCHESTRATED_WORKERS, SEND_WORKER_TOOL, SPAWN_WORKER_TOOL, SessionOrchestrator,
-    WorkerProviderFactory, WorkerStatus, WorkerSummary, orchestrator_tools,
+    WorkerActivity, WorkerProviderFactory, WorkerStatus, WorkerSummary, orchestrator_tools,
 };
 pub use paths::{
     PORTABLE_DATA_DIR, PORTABLE_MARKER, data_root, platform_data_root, portable_data_root,

@@ -46,6 +46,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::state::{AppState, PlanEntry};
 
+/// A pasted config may contain credentials. Never include its contents in a command debug log.
+#[derive(Clone)]
+pub struct McpImportText(pub String);
+impl std::fmt::Debug for McpImportText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("McpImportText([redacted])")
+    }
+}
+
 /// Desktop sign-in state for one MCP server.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum McpOAuthStatus {
@@ -430,10 +439,18 @@ pub enum BridgeCommand {
         /// Skill id (`<plugin>/<slug>`).
         skill_id: String,
     },
-    /// Import MCP servers from Claude Code / Cursor / workspace `.mcp.json` files.
+    /// Read a file or discover standard external MCP configs for preview only.
     ImportExternalConfigs {
         /// Active workspace root.
         workspace: PathBuf,
+        /// Optional file explicitly selected in the picker.
+        file: Option<PathBuf>,
+    },
+    /// Preview a pasted external MCP config without touching the disk or starting a process.
+    PreviewMcpText { text: McpImportText },
+    /// Persist the displayed candidates without activating them or overwriting names.
+    ApplyMcpImport {
+        preview: quench_core::ExternalConfigImport,
     },
     /// Probe host OS, installed shells (with versions), and CLI tools on the background thread.
     LoadHostEnvironment,
@@ -1209,12 +1226,15 @@ pub enum BridgeEvent {
         /// Error message on failure.
         error: Option<String>,
     },
-    /// Outcome of importing external Claude Code / Cursor MCP configs.
-    ExternalConfigsImported {
-        /// Number of new MCP servers added.
+    /// Result of a read-only scan; no processes or HTTP requests have started.
+    McpImportPreview {
+        preview: quench_core::ExternalConfigImport,
+    },
+    /// Import feedback is sent only after the settings write has completed.
+    McpImportFinished {
         added: usize,
-        /// Source file paths that contributed servers.
-        sources: Vec<String>,
+        issues: Vec<String>,
+        success: bool,
     },
     /// Detected host OS, installed shells (with versions), and developer CLI tools.
     HostEnvironmentLoaded {
@@ -1295,12 +1315,21 @@ pub enum BridgeEvent {
         /// Status or error message.
         message: String,
     },
+    /// Actual model and capacity accepted for an already-running session.
+    SessionModelConfigured {
+        session_id: SessionId,
+        model: String,
+        context_window_tokens: u32,
+        auto_compact_ratio: f32,
+    },
     /// Full list of persisted scheduled tasks.
     ScheduledTasksLoaded {
         /// Current scheduled tasks.
         tasks: Vec<ScheduledTask>,
         /// Recent execution history, newest first.
         runs: Vec<ScheduledRunRecord>,
+        /// Only runs owned by this bridge. Stored history may include another process.
+        owned_running_sessions: Vec<String>,
     },
     /// LAN WebUI server started, stopped, or failed to bind.
     WebUiStatusChanged {
@@ -1637,6 +1666,7 @@ pub struct PreparedSession {
 /// Handle to the background thread plus its event stream.
 /// Dropping it stops every session and joins the thread.
 pub struct TokioAgentBridge {
+    detached_workers: quench_core::WorkerActivity,
     preview_tx: watch::Sender<Option<SessionPreviewRequest>>,
     cmd_tx: UnboundedSender<BridgeCommand>,
     thread: Option<JoinHandle<()>>,
@@ -1644,6 +1674,11 @@ pub struct TokioAgentBridge {
 }
 
 impl TokioAgentBridge {
+    /// True for detached child turns even after their parent task has become idle.
+    pub(crate) fn has_active_workers(&self) -> bool {
+        self.detached_workers.is_running()
+    }
+
     /// Starts a bridge that keeps its sessions and settings in the platform default locations.
     ///
     /// # Errors
@@ -1701,11 +1736,14 @@ impl TokioAgentBridge {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (startup_tx, startup_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = oneshot::channel();
+        let detached_workers = quench_core::WorkerActivity::default();
+        let worker_activity = detached_workers.clone();
 
         let thread = thread::Builder::new()
             .name(RUNTIME_THREAD_NAME.to_string())
             .spawn(move || {
                 run_background_thread(
+                    worker_activity,
                     base_config,
                     store,
                     settings_store,
@@ -1722,6 +1760,7 @@ impl TokioAgentBridge {
         match startup_rx.recv() {
             Ok(Startup::Ready) => Ok((
                 Self {
+                    detached_workers,
                     cmd_tx,
                     preview_tx,
                     thread: Some(thread),
@@ -1885,6 +1924,7 @@ async fn read_session_previews(
 
 #[allow(clippy::too_many_arguments)]
 fn run_background_thread(
+    detached_workers: quench_core::WorkerActivity,
     base_config: AgentConfig,
     store: Arc<dyn SessionStore>,
     settings_store: Arc<dyn SettingsStore>,
@@ -1934,6 +1974,7 @@ fn run_background_thread(
         let (term_change_tx, mut term_change_rx) = tokio::sync::mpsc::unbounded_channel();
         let (bg_change_tx, mut bg_change_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut worker = Worker {
+            detached_workers,
             base: base_config,
             store,
             settings_store,
@@ -2039,6 +2080,7 @@ fn run_background_thread(
 /// One live agent session owned by the worker.
 struct RunningSession {
     workspace: PathBuf,
+    model: String,
     agent_mode: AgentMode,
     permission_mode: PermissionMode,
     cmd_tx: UnboundedSender<UserCommand>,
@@ -2065,6 +2107,7 @@ impl RunningSession {
 
 /// State of the background worker: base config, stores plus every live session.
 struct Worker {
+    detached_workers: quench_core::WorkerActivity,
     base: AgentConfig,
     store: Arc<dyn SessionStore>,
     settings_store: Arc<dyn SettingsStore>,
@@ -3165,38 +3208,71 @@ impl Worker {
                     .unwrap_or_default();
                 self.emit(BridgeEvent::SkillsLoaded { workspace, skills });
             }
-            BridgeCommand::ImportExternalConfigs { workspace } => {
-                let dir = workspace.clone();
-                let imported =
-                    tokio::task::spawn_blocking(move || import_external_tool_configs(&dir))
-                        .await
-                        .unwrap_or_default();
-                let mut added = 0usize;
-                if !imported.mcp_servers.is_empty() {
-                    let mut settings = settings_call(self.settings_store.clone(), |store| {
-                        Ok(store.load_settings()?.unwrap_or_default())
+            BridgeCommand::ImportExternalConfigs { workspace, file } => {
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let preview = tokio::task::spawn_blocking(move || match file {
+                        Some(path) => quench_core::import_mcp_file(&path),
+                        None => import_external_tool_configs(&workspace),
                     })
                     .await
-                    .unwrap_or_default();
-                    let mut existing: std::collections::HashSet<String> = settings
-                        .mcp_servers
-                        .iter()
-                        .map(|s| s.name.to_ascii_lowercase())
-                        .collect();
-                    for server in imported.mcp_servers {
-                        if existing.insert(server.name.to_ascii_lowercase()) {
-                            settings.mcp_servers.push(server);
-                            added += 1;
-                        }
+                    .unwrap_or_else(|_| quench_core::ExternalConfigImport {
+                        issues: vec!["MCP file reader did not finish".into()],
+                        ..Default::default()
+                    });
+                    tracing::info!(
+                        files = preview.sources.len(),
+                        valid = preview.mcp_servers.len(),
+                        issues = preview.issues.len(),
+                        "MCP import preview"
+                    );
+                    let _ = events.send(BridgeEvent::McpImportPreview { preview });
+                });
+            }
+            BridgeCommand::PreviewMcpText { text } => {
+                let events = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    let preview = quench_core::preview_external_mcp_json(&text.0);
+                    let _ = events.send(BridgeEvent::McpImportPreview { preview });
+                });
+            }
+            BridgeCommand::ApplyMcpImport { mut preview } => {
+                // Recheck duplicates against persisted settings at commit, never load defaults on a read error.
+                preview.retain_new(&self.mcp_plugin_configs);
+                let saved = settings_call(self.settings_store.clone(), move |store| {
+                    let mut settings = store.load_settings()?.unwrap_or_default();
+                    preview.retain_new(&settings.mcp_servers);
+                    let added = preview.mcp_servers.len();
+                    for mut server in preview.mcp_servers {
+                        server.disabled = true;
+                        settings.mcp_servers.push(server);
                     }
                     if added > 0 {
-                        self.save_settings(settings).await;
+                        store.save_settings(&settings)?;
                     }
+                    Ok((settings, added, preview.issues))
+                })
+                .await;
+                match saved {
+                    Ok((settings, added, issues)) => {
+                        // All new entries are disabled. Saving an import is not permission to reconnect.
+                        self.mcp_configs = settings.mcp_servers.clone();
+                        self.emit(BridgeEvent::SettingsSaved { settings });
+                        self.emit(BridgeEvent::McpImportFinished {
+                            added,
+                            issues,
+                            success: true,
+                        });
+                    }
+                    Err(_) => self.emit(BridgeEvent::McpImportFinished {
+                        added: 0,
+                        issues: vec![
+                            "Could not read or save settings. Original entries were not replaced."
+                                .into(),
+                        ],
+                        success: false,
+                    }),
                 }
-                self.emit(BridgeEvent::ExternalConfigsImported {
-                    added,
-                    sources: imported.sources,
-                });
             }
             BridgeCommand::LoadHostEnvironment => {
                 let events = self.events.clone();
@@ -4928,6 +5004,11 @@ impl Worker {
                 return;
             }
         }
+        let mut meta = meta;
+        // Disk metadata describes the creation model, not a later live model switch.
+        if let Some(session) = self.sessions.get(&session_id) {
+            meta.model.clone_from(&session.model);
+        }
         self.emit(BridgeEvent::SessionOpened {
             meta: meta.clone(),
             records,
@@ -5004,16 +5085,35 @@ impl Worker {
             }
         }
 
-        let delivered = match self.sessions.get(&session_id) {
+        let mut updated_model = None;
+        let delivered = match self.sessions.get_mut(&session_id) {
             Some(session) => {
                 if let UserCommand::UpdateConfig { config } = &mut command {
                     config.agent_mode = session.agent_mode;
                     config.permission_mode = session.permission_mode;
+                    updated_model = Some((
+                        config.model.clone(),
+                        config.effective_context_window_tokens(),
+                        config.auto_compact_ratio,
+                    ));
                 }
-                session.cmd_tx.send(command).is_ok()
+                let sent = session.cmd_tx.send(command).is_ok();
+                if sent && let Some((model, ..)) = &updated_model {
+                    session.model.clone_from(model);
+                }
+                sent
             }
             None => false,
         };
+        if delivered && let Some((model, context_window_tokens, auto_compact_ratio)) = updated_model
+        {
+            self.emit(BridgeEvent::SessionModelConfigured {
+                session_id: session_id.clone(),
+                model,
+                context_window_tokens,
+                auto_compact_ratio,
+            });
+        }
         if !delivered {
             self.report(Some(session_id), "the agent runtime is no longer running");
         }
@@ -5268,11 +5368,14 @@ impl Worker {
         // Top-level sessions also expose the multi-worker Session Orchestrator so the agent
         // can spawn, message, and collect parallel persistent Worker Sessions.
         if meta.parent_session_id.is_none() && scheduled.is_none() {
-            let orchestrator = std::sync::Arc::new(quench_core::SessionOrchestrator::new(
-                meta.id.clone(),
-                config.clone(),
-                self.store.clone(),
-            ));
+            let orchestrator = std::sync::Arc::new(
+                quench_core::SessionOrchestrator::new(
+                    meta.id.clone(),
+                    config.clone(),
+                    self.store.clone(),
+                )
+                .with_activity(self.detached_workers.clone()),
+            );
             for tool in quench_core::orchestrator_tools(orchestrator) {
                 tools.register(tool);
             }
@@ -5307,6 +5410,7 @@ impl Worker {
                 )));
             }
         }
+        let model = config.model.clone();
         let agent_mode = config.agent_mode;
         let permission_mode = config.permission_mode;
         let handle = AgentRuntime::spawn_handle_with_session_and_tools(
@@ -5321,6 +5425,7 @@ impl Worker {
             meta.id.clone(),
             RunningSession {
                 workspace: meta.workspace.clone(),
+                model,
                 agent_mode,
                 permission_mode,
                 cmd_tx,
@@ -5457,16 +5562,11 @@ impl Worker {
             .await;
             let outcome = match probe {
                 Ok((set, failures)) if failures.is_empty() => Ok(set.len()),
-                Ok((_, failures))
-                    if failures
-                        .iter()
-                        .any(|(_, err)| err.to_string().contains("sign-in required")) =>
-                {
-                    Err("OAuth sign-in is required.".to_owned())
-                }
-                Ok(_) => {
-                    Err("Could not initialize the MCP server or inspect its tools.".to_owned())
-                }
+                Ok((_, failures)) => Err(failures
+                    .into_iter()
+                    .next()
+                    .map(|(_, err)| err.to_string())
+                    .unwrap_or_else(|| "The MCP server did not report its tools.".to_owned())),
                 Err(_) => Err("MCP connection test timed out.".to_owned()),
             };
             let _ = events.send(BridgeEvent::McpServerTested {
@@ -6040,6 +6140,22 @@ impl Worker {
         }
     }
 
+    fn scheduled_snapshot(
+        &self,
+        tasks: Vec<ScheduledTask>,
+        runs: Vec<ScheduledRunRecord>,
+    ) -> BridgeEvent {
+        BridgeEvent::ScheduledTasksLoaded {
+            tasks,
+            runs,
+            owned_running_sessions: self
+                .scheduled_inflight
+                .values()
+                .filter_map(|run| run.session_id.clone())
+                .collect(),
+        }
+    }
+
     async fn load_scheduled_tasks(&self) {
         let Some(store) = self.scheduled_store.clone() else {
             return;
@@ -6049,7 +6165,7 @@ impl Worker {
         })
         .await
         {
-            Ok(Ok((tasks, runs))) => self.emit(BridgeEvent::ScheduledTasksLoaded { tasks, runs }),
+            Ok(Ok((tasks, runs))) => self.emit(self.scheduled_snapshot(tasks, runs)),
             Ok(Err(err)) => self.report(None, err.to_string()),
             Err(err) => self.report(None, err.to_string()),
         }
@@ -6215,7 +6331,7 @@ impl Worker {
         .await;
         match update {
             Ok(Ok((tasks, runs))) => {
-                self.emit(BridgeEvent::ScheduledTasksLoaded { tasks, runs });
+                self.emit(self.scheduled_snapshot(tasks, runs));
                 true
             }
             Ok(Err(err)) => {
@@ -6684,6 +6800,64 @@ mod tests {
                 Err(TryRecvError::Disconnected) => panic!("bridge event stream closed"),
             }
         }
+    }
+
+    #[test]
+    fn mcp_import_bridge_requires_preview_and_confirm_preserving_the_existing_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let file = workspace.join("config.json");
+        fs::write(&file,r#"{"servers":{"Existing":{"command":"must-not-replace"},"added":{"command":"nonexistent-import-test","args":["two words"]},"bad":{"command":false}}}"#).unwrap();
+        let store = Arc::new(FileSessionStore::open(temp.path().join("sessions")).unwrap());
+        let settings = Arc::new(FileSettingsStore::open(temp.path().join("profile")));
+        let mut old = McpServerConfig::new("existing", "original", Vec::<String>::new());
+        old.disabled = true;
+        let mut initial = settings_with_active_profile();
+        initial.mcp_servers = vec![old.clone()];
+        settings.save_settings(&initial).unwrap();
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_stores(test_config(&workspace), store, settings.clone())
+                .unwrap();
+        bridge
+            .send(BridgeCommand::ImportExternalConfigs {
+                workspace: workspace.clone(),
+                file: Some(file),
+            })
+            .unwrap();
+        let BridgeEvent::McpImportPreview { preview } = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::McpImportPreview { .. })
+        }) else {
+            unreachable!()
+        };
+        assert_eq!(settings.load_settings().unwrap().unwrap(), initial);
+        let mut ui = crate::state::WorkbenchState::new(&workspace, "test-model");
+        ui.settings = initial.clone();
+        ui.apply_bridge_event(BridgeEvent::McpImportPreview { preview });
+        let eligible = ui.mcp_import_preview.take().unwrap();
+        assert_eq!(eligible.mcp_servers.len(), 1);
+        assert_eq!(eligible.mcp_servers[0].name, "added");
+        assert!(eligible.issues.len() >= 2);
+        bridge
+            .send(BridgeCommand::ApplyMcpImport { preview: eligible })
+            .unwrap();
+        let e = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::McpImportFinished { .. })
+        });
+        assert!(matches!(
+            e,
+            BridgeEvent::McpImportFinished {
+                added: 1,
+                success: true,
+                ..
+            }
+        ));
+        let saved = settings.load_settings().unwrap().unwrap();
+        assert_eq!(saved.profiles, initial.profiles);
+        assert_eq!(saved.mcp_servers[0], old);
+        assert_eq!(saved.mcp_servers.len(), 2);
+        assert!(saved.mcp_servers[1].disabled);
+        assert_eq!(saved.mcp_servers[1].args, ["two words"]);
     }
 
     #[test]

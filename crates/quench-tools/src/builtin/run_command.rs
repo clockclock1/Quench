@@ -1,7 +1,7 @@
 //! `run_command` — sandboxed subprocess execution with streaming output, timeout and kill-tree.
 
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -30,8 +30,10 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 /// Byte window after which pending output is flushed as a chunk.
 const FLUSH_BYTES: usize = 4 * 1024;
-/// Poll interval used while waiting for the child to exit (keeps cancellation responsive).
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Descendants can inherit the pipes and outlive a shell which has already exited.
+const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
+#[cfg(windows)]
+const KILL_HELPER_TIMEOUT: Duration = Duration::from_millis(800);
 /// Runs a shell command inside the workspace and streams its output.
 pub struct RunCommandTool;
 
@@ -58,6 +60,10 @@ impl Tool for RunCommandTool {
                 "additionalProperties": false
             }),
         }
+    }
+
+    fn needs_cancel_cleanup(&self) -> bool {
+        true
     }
 
     async fn prepare(
@@ -170,68 +176,46 @@ impl Tool for RunCommandTool {
             .take()
             .ok_or_else(|| ToolError::Execution("child stderr pipe unavailable".to_string()))?;
 
-        let call_id = ctx.call_id.clone();
-        let out_task = tokio::spawn(pump(
-            stdout,
-            OutputStream::Stdout,
-            call_id.clone(),
-            ctx.output_tx.clone(),
-        ));
-        let err_task = tokio::spawn(pump(
-            stderr,
-            OutputStream::Stderr,
-            call_id.clone(),
-            ctx.output_tx.clone(),
-        ));
+        let mut out = PipeCapture::new(OutputStream::Stdout, ctx);
+        let mut err = PipeCapture::new(OutputStream::Stderr, ctx);
 
-        let deadline = Duration::from_millis(timeout_ms);
-        let started = Instant::now();
-        let status = loop {
-            if ctx.cancel.is_cancelled() {
-                terminate(&mut child, pid).await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                    let _ = out_task.await;
-                    let _ = err_task.await;
-                })
-                .await;
-                return Err(ToolError::Cancelled);
-            }
-            if started.elapsed() >= deadline {
-                terminate(&mut child, pid).await;
-                let (so, _) = tokio::time::timeout(Duration::from_secs(2), out_task)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default();
-                let (se, _) = tokio::time::timeout(Duration::from_secs(2), err_task)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default();
-                return Err(ToolError::Execution(format!(
-                    "command timed out after {timeout_ms}ms and was killed (stdout {} bytes, stderr {} bytes captured)",
-                    so.len(),
-                    se.len()
-                )));
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {}
-                Err(e) => {
-                    return Err(ToolError::Execution(format!(
-                        "failed to poll `{command}`: {e}"
-                    )));
+        // No detached reader tasks: the deadline and cancellation cover the entire
+        // operation, including final pipe draining after the foreground shell exits.
+        let outcome = {
+            let readers = async {
+                tokio::join!(out.pump(stdout), err.pump(stderr));
+            };
+            tokio::pin!(readers);
+            let collect = async {
+                let wait = child.wait();
+                tokio::pin!(wait);
+                tokio::select! {
+                    status = &mut wait => {
+                        let status = status?;
+                        let incomplete = tokio::time::timeout(POST_EXIT_DRAIN, &mut readers).await.is_err();
+                        Ok((status, incomplete))
+                    }
+                    _ = &mut readers => wait.await.map(|status| (status, false)),
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+                result = tokio::time::timeout(Duration::from_millis(timeout_ms), collect) => match result {
+                    Ok(status) => status.map_err(|e| ToolError::Execution(format!("failed to wait for command: {e}"))),
+                    Err(_) => Err(ToolError::Execution(format!("command timed out after {timeout_ms}ms"))),
                 }
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
         };
-
-        let (stdout_text, stdout_cut) = out_task
-            .await
-            .map_err(|e| ToolError::Execution(format!("stdout reader failed: {e}")))?;
-        let (stderr_text, stderr_cut) = err_task
-            .await
-            .map_err(|e| ToolError::Execution(format!("stderr reader failed: {e}")))?;
+        let (stdout_text, stdout_cut) = out.finish();
+        let (stderr_text, stderr_cut) = err.finish();
+        let (status, output_incomplete) = match outcome {
+            Ok(exit) => exit,
+            Err(e) => {
+                terminate(&mut child, pid).await;
+                return Err(e);
+            }
+        };
 
         let truncated = stdout_cut || stderr_cut;
         let mut content = String::new();
@@ -254,6 +238,11 @@ impl Tool for RunCommandTool {
             ));
         }
 
+        if output_incomplete {
+            content.push_str(
+                "\n[output capture ended: a descendant kept a pipe open after the shell exited]",
+            );
+        }
         let code = status.code();
         let success = status.success();
         content.push_str(&format!(
@@ -274,12 +263,18 @@ impl Tool for RunCommandTool {
                 "exit_code": code,
                 "success": success,
                 "truncated": truncated,
+                "output_incomplete": output_incomplete,
             })),
         })
     }
 }
 
 async fn terminate(child: &mut Child, pid: Option<u32>) {
+    // On a cancellation during the post-exit drain the PID may have been
+    // recycled. A successfully exited foreground shell is no longer ours to kill.
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
     #[cfg(windows)]
     {
         if let Some(pid) = pid {
@@ -289,7 +284,9 @@ async fn terminate(child: &mut Child, pid: Option<u32>) {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             hide_console_window(&mut kill);
-            let _ = kill.status().await;
+            kill.kill_on_drop(true);
+            // A stalled OS helper must not hang the cancellation path itself.
+            let _ = tokio::time::timeout(KILL_HELPER_TIMEOUT, kill.status()).await;
         }
     }
     #[cfg(unix)]
@@ -302,81 +299,164 @@ async fn terminate(child: &mut Child, pid: Option<u32>) {
         }
     }
     let _ = child.start_kill();
-    let _ = child.wait().await;
+    let _ = tokio::time::timeout(Duration::from_millis(600), child.wait()).await;
 }
 
-async fn pump<R>(
-    mut reader: R,
+#[cfg(windows)]
+trait CommandPipe: AsyncRead + Unpin + std::os::windows::io::AsRawHandle {}
+#[cfg(windows)]
+impl<T: AsyncRead + Unpin + std::os::windows::io::AsRawHandle> CommandPipe for T {}
+#[cfg(not(windows))]
+trait CommandPipe: AsyncRead + Unpin {}
+#[cfg(not(windows))]
+impl<T: AsyncRead + Unpin> CommandPipe for T {}
+
+async fn read_pipe<R: CommandPipe>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    #[cfg(windows)]
+    {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        // Tokio reads Windows anonymous child pipes on its blocking pool. Dropping
+        // a pending empty read would strand that thread until the *last descendant*
+        // closed its handle, even after our own future was cancelled. We are the
+        // sole reader: only issue reads for bytes already available.
+        loop {
+            let mut available = 0u32;
+            // SAFETY: the child pipe is live throughout the call; only the byte count is requested.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    reader.as_raw_handle(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut available,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if available > 0 {
+                let n = buf.len().min(available as usize);
+                return reader.read(&mut buf[..n]).await;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+    #[cfg(not(windows))]
+    reader.read(buf).await
+}
+
+struct PipeCapture<'a> {
     stream: OutputStream,
-    call_id: String,
-    tx: Option<UnboundedSender<CommandOutputChunk>>,
-) -> (String, bool)
-where
-    R: AsyncRead + Unpin,
-{
-    let mut content = String::new();
-    let mut pending = String::new();
-    let mut last_flush = Instant::now();
-    let mut truncated = false;
-    let mut scratch = vec![0u8; 4096];
-
-    loop {
-        let read = match reader.read(&mut scratch).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        let text = String::from_utf8_lossy(&scratch[..read]).into_owned();
-        if !truncated {
-            let remaining = MAX_OUTPUT_BYTES.saturating_sub(content.len());
-            if text.len() <= remaining {
-                content.push_str(&text);
-            } else {
-                let cut = floor_char_boundary(&text, remaining);
-                content.push_str(&text[..cut]);
-                truncated = true;
-            }
-        }
-        pending.push_str(&text);
-
-        let due = pending.len() >= FLUSH_BYTES
-            || pending.contains('\n')
-            || last_flush.elapsed() >= FLUSH_INTERVAL;
-        if due && !pending.is_empty() {
-            if let Some(tx) = &tx {
-                let _ = tx.send(CommandOutputChunk {
-                    call_id: call_id.clone(),
-                    stream,
-                    text: std::mem::take(&mut pending),
-                });
-            } else {
-                pending.clear();
-            }
-            last_flush = Instant::now();
-        }
-    }
-
-    if !pending.is_empty() {
-        if let Some(tx) = &tx {
-            let _ = tx.send(CommandOutputChunk {
-                call_id: call_id.clone(),
-                stream,
-                text: pending,
-            });
-        }
-    }
-    let _ = stream;
-    (content, truncated)
+    call_id: &'a str,
+    tx: Option<&'a UnboundedSender<CommandOutputChunk>>,
+    bytes: Vec<u8>,
+    pending: Vec<u8>,
+    truncated: bool,
 }
 
-fn floor_char_boundary(text: &str, mut index: usize) -> usize {
-    if index >= text.len() {
-        return text.len();
+impl<'a> PipeCapture<'a> {
+    fn new(stream: OutputStream, ctx: &'a ToolContext) -> Self {
+        Self {
+            stream,
+            call_id: &ctx.call_id,
+            tx: ctx.output_tx.as_ref(),
+            bytes: Vec::new(),
+            pending: Vec::new(),
+            truncated: false,
+        }
     }
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
+
+    async fn pump<R: CommandPipe>(&mut self, mut reader: R) {
+        let mut scratch = [0u8; FLUSH_BYTES];
+        let mut flush_at = None;
+        loop {
+            // Persist the deadline across reads: even a short write with no newline
+            // is visible while the command is silent or still running.
+            let result = {
+                let read = read_pipe(&mut reader, &mut scratch);
+                tokio::pin!(read);
+                if let Some(at) = flush_at {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(at) => {
+                            self.flush(false);
+                            flush_at = None;
+                            // Keep this read alive: Windows may already have moved
+                            // the bytes into Tokio's blocking adapter after our peek.
+                            read.await
+                        }
+                        result = &mut read => result,
+                    }
+                } else {
+                    read.await
+                }
+            };
+            let n = match result {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let keep = n.min(MAX_OUTPUT_BYTES.saturating_sub(self.bytes.len()));
+            self.bytes.extend_from_slice(&scratch[..keep]);
+            self.truncated |= keep < n;
+            if self.tx.is_some() {
+                self.pending.extend_from_slice(&scratch[..n]);
+                if self.pending.len() >= FLUSH_BYTES {
+                    self.flush(false);
+                    flush_at = None;
+                } else if flush_at.is_none() {
+                    flush_at = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
+                }
+            }
+        }
+        self.flush(true);
     }
-    index
+
+    fn flush(&mut self, final_chunk: bool) {
+        let Some(tx) = self.tx else {
+            return;
+        };
+        let mut n = self.pending.len();
+        if !final_chunk {
+            // Keep an unfinished UTF-8 scalar for the next chunk. Invalid bytes
+            // elsewhere are still lossily decoded, exactly as in the final result.
+            let start = n.saturating_sub(3);
+            for i in start..n {
+                let width = match self.pending[i] {
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => continue,
+                };
+                if n - i < width
+                    && self.pending[i + 1..]
+                        .iter()
+                        .all(|b| (0x80..=0xbf).contains(b))
+                {
+                    n = i;
+                    break;
+                }
+            }
+        }
+        if n > 0 {
+            let text = String::from_utf8_lossy(&self.pending[..n]).into_owned();
+            let _ = tx.send(CommandOutputChunk {
+                call_id: self.call_id.to_owned(),
+                stream: self.stream,
+                text,
+            });
+            self.pending.drain(..n);
+        }
+    }
+
+    fn finish(mut self) -> (String, bool) {
+        self.flush(true);
+        (
+            String::from_utf8_lossy(&self.bytes).into_owned(),
+            self.truncated,
+        )
+    }
 }
 
 #[cfg(all(test, windows))]

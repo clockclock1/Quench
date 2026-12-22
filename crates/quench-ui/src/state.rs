@@ -231,10 +231,12 @@ pub enum TimelineItem {
         /// When execution started, used to compute `duration_ms`.
         started_at: Option<Instant>,
     },
-    /// A compaction divider: the kernel summarized older messages.
+    /// A compaction checkpoint in a turn, or an independent manual action.
     ContextCompacted {
         /// Stable row id.
         id: ItemId,
+        /// Automatic checkpoints belong to the turn that triggered them.
+        turn_id: Option<TurnId>,
         /// Message count before compaction.
         before_messages: usize,
         /// Message count after compaction.
@@ -687,11 +689,6 @@ impl TimelineItems {
         ))
     }
 
-    fn get_mut(&mut self, index: usize) -> Option<&mut TimelineItem> {
-        self.invalidate_layout();
-        self.row_mut(index)
-    }
-
     // Appending streaming text changes neither grouping nor turn positions.
     fn streaming_tail(&mut self) -> Option<&mut TimelineItem> {
         self.row_mut(self.len.checked_sub(1)?)
@@ -757,6 +754,10 @@ pub struct AppState {
     pub model: String,
     /// Latest runtime state reported by the kernel.
     pub agent_state: AgentState,
+    /// Observed metrics for this session only, independent of the active model profile.
+    session_metrics: quench_core::metrics::SessionMetrics,
+    /// Streamed text repaints must not repeatedly scan the entire session history.
+    session_stats_cache: std::sync::OnceLock<quench_core::metrics::SessionStats>,
     /// Cumulative prompt tokens.
     pub prompt_tokens: u64,
     /// Cumulative completion tokens.
@@ -800,7 +801,7 @@ pub struct AppState {
     /// Latest per-turn snapshot summary `(turn_id, files_changed, insertions, deletions)`.
     pub latest_snapshot_summary: Option<(TurnId, usize, usize, usize)>,
     /// Start instant of the currently active turn, used to populate per-turn elapsed time.
-    turn_started_at: Option<Instant>,
+    pub(crate) turn_started_at: Option<Instant>,
     /// Latest `(prompt, completion)` token counts seen during the active turn.
     turn_latest_usage: Option<(u32, u32)>,
     next_id: ItemId,
@@ -824,6 +825,8 @@ impl AppState {
             workspace: workspace.into(),
             model: model.into(),
             agent_state: AgentState::Idle,
+            session_metrics: Default::default(),
+            session_stats_cache: Default::default(),
             prompt_tokens: 0,
             completion_tokens: 0,
             items: TimelineItems::default(),
@@ -897,6 +900,12 @@ impl AppState {
                     turn_id: owner,
                     expanded,
                     ..
+                }
+                | TimelineItem::ContextCompacted {
+                    id,
+                    turn_id: Some(owner),
+                    expanded,
+                    ..
                 } if *owner == turn_id => {
                     self.process_disclosures
                         .remove(&ProcessDisclosure::Activity(*id));
@@ -912,7 +921,10 @@ impl AppState {
         }
         for index in collapse_rows {
             match self.items.row_mut(index) {
-                Some(TimelineItem::ToolCallCard { expanded, .. }) => *expanded = false,
+                Some(
+                    TimelineItem::ToolCallCard { expanded, .. }
+                    | TimelineItem::ContextCompacted { expanded, .. },
+                ) => *expanded = false,
                 Some(TimelineItem::AssistantMessage {
                     reasoning_expanded, ..
                 }) if auto_collapse_thinking => *reasoning_expanded = false,
@@ -1023,6 +1035,7 @@ impl AppState {
             if !keep_going() {
                 return None;
             }
+            state.session_metrics.observe_record(record);
             let before = state.items.len();
             let timestamp = record.timestamp_ms();
             if timestamp != 0
@@ -1170,6 +1183,8 @@ impl AppState {
                         state.completion_tokens += u64::from(*completion_tokens);
                     }
                 }
+                // Metrics never create transcript rows or advance its scrolling anchor.
+                SessionRecord::TurnMetrics { .. } => {}
                 SessionRecord::TurnCancelled { turn_id, .. } => {
                     std::sync::Arc::make_mut(&mut state.turn_presentation)
                         .entry(*turn_id)
@@ -1188,6 +1203,7 @@ impl AppState {
                     );
                 }
                 SessionRecord::Compacted {
+                    turn_id,
                     summary,
                     before_messages,
                     after_messages,
@@ -1196,6 +1212,7 @@ impl AppState {
                     let id = state.alloc_id();
                     state.items.push(TimelineItem::ContextCompacted {
                         id,
+                        turn_id: *turn_id,
                         before_messages: *before_messages,
                         after_messages: *after_messages,
                         summary_preview: summary_preview(summary),
@@ -1299,7 +1316,11 @@ impl AppState {
     pub(crate) fn reveal_transcript_row(&mut self, row: usize) -> Option<usize> {
         let block = self.block_containing(&row)?;
         self.process_search_reveal = Some(row);
-        if let Some(TimelineItem::ToolCallCard { expanded, .. }) = self.items.get_mut(row) {
+        if let Some(
+            TimelineItem::ToolCallCard { expanded, .. }
+            | TimelineItem::ContextCompacted { expanded, .. },
+        ) = self.items.row_mut(row)
+        {
             *expanded = true;
         }
         Some(block)
@@ -1503,6 +1524,12 @@ impl AppState {
         )
     }
 
+    /// Cached until the next measured checkpoint; independent of model selection and occupancy.
+    pub(crate) fn session_stats(&self) -> &quench_core::metrics::SessionStats {
+        self.session_stats_cache
+            .get_or_init(|| self.session_metrics.stats())
+    }
+
     /// Applies one kernel event to the state.
     pub fn apply_event(&mut self, event: AgentEvent) -> ReduceEffect {
         self.apply_event_with_folding(event, true)
@@ -1514,6 +1541,11 @@ impl AppState {
         auto_collapse_thinking: bool,
     ) -> ReduceEffect {
         match event {
+            event @ AgentEvent::TurnMetrics { .. } => {
+                self.session_metrics.observe_event(&event);
+                self.session_stats_cache.take();
+                ReduceEffect::REPAINT
+            }
             AgentEvent::StateChanged { state } => {
                 let changed = self.agent_state != state;
                 let thinking = state == AgentState::Thinking;
@@ -1651,12 +1683,14 @@ impl AppState {
                 let Some(index) = self.tool_card_index(&call_id) else {
                     return ReduceEffect::NONE;
                 };
-                let TimelineItem::ToolCallCard {
+                // Output does not affect block boundaries, turn positions, or touched
+                // files. Generic mutable indexing discards those whole-history caches.
+                let Some(TimelineItem::ToolCallCard {
                     command_output,
                     command_output_truncated,
                     started_at,
                     ..
-                } = &mut self.items[index]
+                }) = self.items.row_mut(index)
                 else {
                     return ReduceEffect::NONE;
                 };
@@ -1677,7 +1711,11 @@ impl AppState {
                 ReduceEffect {
                     repaint: true,
                     appended: false,
-                    updated_last: index + 1 == self.items.len(),
+                    // Several underlying events may share one visible turn row.
+                    updated_last: self.items.blocks().last().is_some_and(|block| match block {
+                        TimelineBlock::AssistantTurn { indices, .. } => indices.contains(&index),
+                        TimelineBlock::Single(i) => *i == index,
+                    }),
                 }
             }
             AgentEvent::ToolCallFinished {
@@ -1886,16 +1924,25 @@ impl AppState {
                 ReduceEffect::REPAINT
             }
             AgentEvent::ContextCompacted {
+                turn_id,
                 before_messages,
                 after_messages,
                 summary_preview,
-                ..
             } => {
                 self.last_prompt_tokens = None;
                 self.estimated_context_chars = 0;
+                // ACP reports a fold between its tool request and its durable result.
+                // Keep one activity entry, just as it appears when the transcript reopens.
+                if matches!(self.items.last(), Some(TimelineItem::ToolCallCard {
+                    turn_id: owner, tool_name, status: ToolCardStatus::Running, ..
+                }) if Some(*owner) == turn_id && tool_name == "compress")
+                {
+                    return ReduceEffect::REPAINT;
+                }
                 let id = self.alloc_id();
                 self.push_item(TimelineItem::ContextCompacted {
                     id,
+                    turn_id,
                     before_messages,
                     after_messages,
                     summary_preview,
@@ -2505,6 +2552,7 @@ fn process_turn(item: &TimelineItem) -> Option<TurnId> {
     match item {
         TimelineItem::AssistantMessage { turn_id, .. }
         | TimelineItem::ToolCallCard { turn_id, .. } => Some(*turn_id),
+        TimelineItem::ContextCompacted { turn_id, .. } => *turn_id,
         _ => None,
     }
 }
@@ -2613,8 +2661,11 @@ pub fn is_subagent_tool(tool_name: &str) -> bool {
 
 /// Collapses `text` to one line and keeps at most `max_chars` characters, marking truncation.
 pub fn single_line_preview(text: &str, max_chars: usize) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = collapsed.chars();
+    // Skip hard breaks and stop at the preview budget, even for a long script.
+    let mut chars = text
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(i, word)| (i != 0).then_some(' ').into_iter().chain(word.chars()));
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
         head + "…"
@@ -2645,6 +2696,10 @@ pub fn is_intermediate_assistant(items: &(impl TimelineRows + ?Sized), index: us
             } => return tool_turn == turn_id,
             TimelineItem::AssistantMessage {
                 turn_id: next_turn, ..
+            }
+            | TimelineItem::ContextCompacted {
+                turn_id: Some(next_turn),
+                ..
             } if next_turn == turn_id => {}
             _ => return false,
         }
@@ -2768,9 +2823,11 @@ pub fn live_activity(state: &AppState) -> Option<LiveActivity> {
 
 /// Only add a standalone status row while the turn has no process content to own it.
 pub fn visible_live_activity(state: &AppState) -> Option<LiveActivity> {
-    let activity = live_activity(state)?;
-    if activity.kind == LiveActivityKind::Cancelling {
-        return Some(activity);
+    if state.agent_state == AgentState::Idle {
+        return None;
+    }
+    if state.agent_state == AgentState::Cancelling {
+        return live_activity(state);
     }
     let process_visible = state
         .items
@@ -2778,7 +2835,10 @@ pub fn visible_live_activity(state: &AppState) -> Option<LiveActivity> {
         .rev()
         .take_while(|item| !matches!(item, TimelineItem::UserMessage { .. }))
         .any(|item| match item {
-            TimelineItem::ToolCallCard { .. } => true,
+            TimelineItem::ToolCallCard { .. }
+            | TimelineItem::ContextCompacted {
+                turn_id: Some(_), ..
+            } => true,
             TimelineItem::AssistantMessage {
                 text,
                 reasoning,
@@ -2787,7 +2847,7 @@ pub fn visible_live_activity(state: &AppState) -> Option<LiveActivity> {
             } => !text.trim().is_empty() || (*streaming && !reasoning.trim().is_empty()),
             _ => false,
         });
-    (!process_visible).then_some(activity)
+    (!process_visible).then(|| live_activity(state)).flatten()
 }
 
 /// One worker row inside the inline subagent topology card.
@@ -4424,6 +4484,8 @@ pub struct WorkbenchState {
     pub storage_stats: Option<StorageStats>,
     /// Feedback message after importing external MCP configs or clearing archived sessions.
     pub external_import_feedback: Option<String>,
+    /// Read-only import candidates awaiting confirmation in Settings → MCP.
+    pub mcp_import_preview: Option<quench_core::ExternalConfigImport>,
     /// Feedback after clearing archived sessions.
     pub storage_cleanup_feedback: Option<String>,
     /// Optional 1-based turn index filtering the Git Review changed-files list.
@@ -4454,6 +4516,8 @@ pub struct WorkbenchState {
     pub scheduled_tasks: Vec<ScheduledTask>,
     /// Recent scheduled execution history.
     pub scheduled_runs: Vec<quench_core::ScheduledRunRecord>,
+    /// Live scheduler sessions owned by this bridge, independent of shared history.
+    owned_scheduled_sessions: HashSet<String>,
     /// Live LAN WebUI status, when running.
     pub webui_status: Option<WebUiStatus>,
     /// Error from starting LAN WebUI, if any.
@@ -4660,6 +4724,7 @@ impl WorkbenchState {
             transcript_hits: Vec::new(),
             storage_stats: None,
             external_import_feedback: None,
+            mcp_import_preview: None,
             storage_cleanup_feedback: None,
             review_turn_filter: None,
             collapsed_tree_dirs: HashSet::new(),
@@ -4675,6 +4740,7 @@ impl WorkbenchState {
             sync_feedback: None,
             scheduled_tasks: Vec::new(),
             scheduled_runs: Vec::new(),
+            owned_scheduled_sessions: HashSet::new(),
             webui_status: None,
             webui_error: None,
             remote_probes: HashMap::new(),
@@ -6839,10 +6905,65 @@ impl WorkbenchState {
         Some((base, branch))
     }
 
+    /// An actual exit stops the bridge and all its sessions, not just the visible one.
+    pub(crate) fn exit_interrupts_tasks(&self) -> bool {
+        self.states.values().any(AppState::is_busy)
+            || self.background_tasks.iter().any(|task| task.running)
+            || !self.owned_scheduled_sessions.is_empty()
+    }
+
+    /// Capacity of the model actually used by this session (or the selected default on welcome).
+    pub(crate) fn displayed_context_window(&self) -> u32 {
+        self.active_state()
+            .map_or(self.active_context_window_tokens, |s| {
+                s.context_window_tokens
+            })
+    }
+
+    /// Show why the effective window can be smaller than a configured provider-wide budget.
+    pub(crate) fn larger_configured_context_budget(&self) -> Option<u32> {
+        let profile = self.settings.active_profile()?;
+        let model = self
+            .active_state()
+            .map_or(profile.model.as_str(), |s| s.model.as_str());
+        let budget = self
+            .settings
+            .provider_model_override(&profile.id, model)
+            .and_then(|manual| manual.context_window_tokens)
+            .or_else(|| {
+                (profile.context_window_tokens != DEFAULT_CONTEXT_WINDOW_TOKENS)
+                    .then_some(profile.context_window_tokens)
+            })?;
+        (budget > self.displayed_context_window()).then_some(budget)
+    }
+
+    /// Historical projection starts without live settings. Bind its exact model at installation,
+    /// not while replaying records on the worker, where settings may have since changed.
+    fn hydrate_session_budget(&self, state: &mut AppState) {
+        state.locale = self.locale;
+        if let Some(profile) = self.settings.active_profile() {
+            state.context_window_tokens = self
+                .settings
+                .resolved_model_context_window(profile, &state.model);
+            state.auto_compact_ratio = profile.auto_compact_ratio;
+        } else {
+            state.context_window_tokens = self.active_context_window_tokens;
+            state.auto_compact_ratio = self.active_auto_compact_ratio;
+        }
+    }
+
     /// Usage ratio of the active session's context window.
     pub fn active_context_usage_ratio(&self) -> f32 {
         self.active_state()
             .map_or(0.0, AppState::context_usage_ratio)
+    }
+
+    /// Automatic compaction thresholds from the currently selected model profile and ACP setting.
+    pub fn active_context_compaction_policy(
+        &self,
+    ) -> quench_core::compaction::ContextCompactionPolicy {
+        self.settings
+            .context_compaction_policy_for_window(self.displayed_context_window())
     }
 
     /// Applies persisted appearance & operating mode preferences from `self.settings`.
@@ -6876,7 +6997,11 @@ impl WorkbenchState {
             .resolved_model_context_window(&profile, &profile.model);
         self.active_context_window_tokens = context_window;
         self.active_auto_compact_ratio = profile.auto_compact_ratio;
-        for state in self.states.values_mut() {
+        for (id, state) in &mut self.states {
+            // The bridge keeps an in-flight automation's captured configuration.
+            if self.owned_scheduled_sessions.contains(id.as_str()) {
+                continue;
+            }
             state.model = profile.model.clone();
             state.context_window_tokens = context_window;
             state.auto_compact_ratio = profile.auto_compact_ratio;
@@ -6940,7 +7065,11 @@ impl WorkbenchState {
         {
             return Some(state);
         }
-        state.locale = self.locale;
+        // First submission from a browsed archive resumes on the currently selected model.
+        if let Some(profile) = self.settings.active_profile() {
+            state.model.clone_from(&profile.model);
+        }
+        self.hydrate_session_budget(&mut state);
         self.session_execution_settings
             .entry(id.clone())
             .or_insert((self.settings.agent_mode, self.settings.permission_mode));
@@ -7085,7 +7214,7 @@ impl WorkbenchState {
                 {
                     return WorkbenchEffect::NONE;
                 }
-                state.locale = self.locale;
+                self.hydrate_session_budget(&mut state);
                 let active = self.active_session_id.as_ref() == Some(&session_id);
                 self.states.insert(session_id, *state);
                 if active {
@@ -7099,7 +7228,8 @@ impl WorkbenchState {
                 if self.states.get(&meta.id).is_some_and(AppState::is_busy) {
                     return WorkbenchEffect::REPAINT;
                 }
-                let state = AppState::from_meta_and_records(&meta, &records);
+                let mut state = AppState::from_meta_and_records(&meta, &records);
+                self.hydrate_session_budget(&mut state);
                 self.session_execution_settings
                     .entry(meta.id.clone())
                     .or_insert((self.settings.agent_mode, self.settings.permission_mode));
@@ -7125,7 +7255,7 @@ impl WorkbenchState {
             } => {
                 self.keep_live_transcript(&session_id);
                 let mut state = AppState::from_meta_and_records(&meta, &records);
-                state.locale = self.locale;
+                self.hydrate_session_budget(&mut state);
                 self.states.insert(session_id.clone(), state);
                 self.upsert_meta(meta);
                 if self
@@ -7499,14 +7629,44 @@ impl WorkbenchState {
                 };
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::ExternalConfigsImported { added, sources } => {
-                self.external_import_feedback = Some(if added > 0 {
-                    format!("+{added} MCP ({})", sources.len())
-                } else if sources.is_empty() {
-                    "No Claude / Cursor MCP config files found".to_string()
-                } else {
-                    "All discovered MCP servers already configured".to_string()
-                });
+            BridgeEvent::McpImportPreview { mut preview } => {
+                preview.retain_new(&self.settings.mcp_servers);
+                let cn = matches!(self.locale, Locale::ZhCn | Locale::ZhTw);
+                let names: Vec<_> = preview
+                    .mcp_servers
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect();
+                let mut lines = vec![match (cn, names.is_empty()) {
+                    (true, true) => "没有可导入的新服务。".into(),
+                    (true, false) => format!("待导入（默认停用）：{}", names.join("、")),
+                    (false, true) => "No new servers to import.".into(),
+                    (false, false) => format!("Preview (disabled): {}", names.join(", ")),
+                }];
+                lines.extend(preview.issues.iter().cloned());
+                self.external_import_feedback = Some(lines.join("\n"));
+                self.mcp_import_preview = (!names.is_empty()).then_some(preview);
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::McpImportFinished {
+                added,
+                issues,
+                success,
+            } => {
+                let cn = matches!(self.locale, Locale::ZhCn | Locale::ZhTw);
+                let mut lines = vec![match (success, cn) {
+                    (true, true) => format!("已导入 {added} 个服务。请检查配置后按需启用。"),
+                    (true, false) => {
+                        format!("Imported {added} inactive servers. Review before enabling.")
+                    }
+                    (false, true) => "导入未保存。".into(),
+                    (false, false) => "Import was not saved.".into(),
+                }];
+                lines.extend(issues);
+                self.external_import_feedback = Some(lines.join("\n"));
+                if success {
+                    self.mcp_import_preview = None;
+                }
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::HostEnvironmentLoaded { env } => {
@@ -7595,7 +7755,28 @@ impl WorkbenchState {
                 self.sync_feedback = Some((ok, message));
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::ScheduledTasksLoaded { tasks, runs } => {
+            BridgeEvent::SessionModelConfigured {
+                session_id,
+                model,
+                context_window_tokens,
+                auto_compact_ratio,
+            } => {
+                if let Some(state) = self.states.get_mut(&session_id) {
+                    state.model = model.clone();
+                    state.context_window_tokens = context_window_tokens;
+                    state.auto_compact_ratio = auto_compact_ratio;
+                }
+                if let Some(meta) = self.sessions.iter_mut().find(|meta| meta.id == session_id) {
+                    meta.model = model;
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::ScheduledTasksLoaded {
+                tasks,
+                runs,
+                owned_running_sessions,
+            } => {
+                self.owned_scheduled_sessions = owned_running_sessions.into_iter().collect();
                 self.scheduled_tasks = tasks;
                 self.scheduled_runs = runs;
                 WorkbenchEffect::REPAINT
@@ -8109,7 +8290,7 @@ impl WorkbenchState {
         if self.states.contains_key(id) {
             return;
         }
-        let state = match self.sessions.iter().find(|meta| &meta.id == id) {
+        let mut state = match self.sessions.iter().find(|meta| &meta.id == id) {
             Some(meta) => AppState::from_meta_and_records(meta, &[]),
             None => {
                 let mut state =
@@ -8118,6 +8299,7 @@ impl WorkbenchState {
                 state
             }
         };
+        self.hydrate_session_budget(&mut state);
         self.states.insert(id.clone(), state);
     }
 
@@ -9677,6 +9859,55 @@ mod workbench_tests {
     }
 
     #[test]
+    fn session_metrics_follow_active_session_not_profile_and_replay_is_idempotent() {
+        let a = meta("metrics-a", "a");
+        let b = meta("metrics-b", "b");
+        let counters: quench_core::metrics::TurnMetrics = serde_json::from_value(json!({
+            "revision": 2, "steps": 3, "prompt": 41, "output": 7, "total": 48
+        }))
+        .unwrap();
+        let records = vec![SessionRecord::TurnMetrics {
+            timestamp_ms: 1,
+            turn_id: 1,
+            metrics: counters.clone(),
+        }];
+        let mut workbench = WorkbenchState::new("C:/work", "model-one");
+        workbench.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![a.clone(), b.clone()],
+        });
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: a.clone(),
+            records,
+        });
+        workbench.apply_bridge_event(BridgeEvent::Agent {
+            session_id: a.id.clone(),
+            event: AgentEvent::TurnMetrics {
+                turn_id: 1,
+                metrics: counters,
+            },
+        });
+        let active = workbench.active_state_mut().unwrap();
+        active.model = "model-two".into();
+        assert!(active.items.is_empty(), "telemetry isn't a transcript row");
+        assert_eq!(active.session_metrics.stats().total_tokens, Some(48));
+        workbench.select_session(&b.id);
+        workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: b,
+            records: Vec::new(),
+        });
+        assert_eq!(
+            workbench
+                .active_state()
+                .unwrap()
+                .session_metrics
+                .stats()
+                .turns,
+            0
+        );
+        assert_eq!(workbench.states[&a.id].session_metrics.stats().steps, 3);
+    }
+
+    #[test]
     fn usage_updates_mirror_into_the_session_metadata() {
         let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
         let alpha = meta("sess-alpha", "alpha");
@@ -10121,7 +10352,7 @@ mod workbench_tests {
     }
 
     #[test]
-    fn compacted_records_replay_as_a_collapsible_divider() {
+    fn manual_compaction_replays_as_a_standalone_expandable_activity() {
         let records = vec![
             SessionRecord::UserMessage {
                 timestamp_ms: 1,
@@ -10150,6 +10381,7 @@ mod workbench_tests {
                     after_messages,
                     summary_preview,
                     expanded,
+                    ..
                 } => Some((
                     *id,
                     *before_messages,
@@ -10169,6 +10401,123 @@ mod workbench_tests {
             Some(TimelineItem::ContextCompacted { expanded: true, .. })
         ));
         assert!(!state.toggle_compacted_card(id + 1_000));
+    }
+
+    #[test]
+    fn replayed_checkpoint_stays_with_its_turn_and_manual_action_stays_independent() {
+        let assistant = |turn_id| SessionRecord::AssistantMessage {
+            timestamp_ms: 1,
+            turn_id,
+            content: "answer".into(),
+            reasoning_content: None,
+            tool_calls: vec![],
+        };
+        let checkpoint = |turn_id| SessionRecord::Compacted {
+            timestamp_ms: 2,
+            turn_id,
+            summary: "checkpoint detail".into(),
+            kept_messages: vec![],
+            before_messages: 12,
+            after_messages: 4,
+        };
+        let records = [
+            checkpoint(Some(5)),
+            assistant(5),
+            checkpoint(None),
+            assistant(6),
+        ];
+        let mut state = AppState::from_meta_and_records(&meta("fixture", "folds"), &records);
+        assert_eq!(
+            state.items.blocks(),
+            [
+                TimelineBlock::AssistantTurn {
+                    indices: 0..2,
+                    turn_id: 5
+                },
+                TimelineBlock::Single(2),
+                TimelineBlock::AssistantTurn {
+                    indices: 3..4,
+                    turn_id: 6
+                },
+            ]
+        );
+        assert_eq!(state.reveal_transcript_row(0), Some(0));
+        assert!(matches!(
+            state.items.get(0),
+            Some(TimelineItem::ContextCompacted { expanded: true, .. })
+        ));
+    }
+
+    #[test]
+    fn nested_stream_output_reuses_layout_and_remeasures_the_visible_turn() {
+        let mut state = AppState::new("C:/scratch", "fixture");
+        for id in ["stream", "other"] {
+            state.apply_event(AgentEvent::ToolCallRequested {
+                turn_id: 4,
+                call_id: id.into(),
+                tool_name: "run_command".into(),
+                arguments: serde_json::json!({"command":"echo ok"}),
+            });
+        }
+        let before = state.items.clone();
+        let blocks = before.blocks();
+        let effect = state.apply_event(AgentEvent::CommandOutput {
+            turn_id: 4,
+            call_id: "stream".into(),
+            chunk: "first line".into(),
+            stream: quench_core::OutputStream::Stdout,
+        });
+        assert!(effect.updated_last);
+        assert!(
+            std::ptr::eq(blocks, state.items.blocks()),
+            "streaming must not invalidate the structural index"
+        );
+        assert!(
+            matches!(&before[0], TimelineItem::ToolCallCard { command_output, .. } if command_output.is_empty())
+        );
+        assert!(
+            matches!(&state.items[0], TimelineItem::ToolCallCard { command_output, .. } if command_output == "first line")
+        );
+        let effect = state.apply_event(AgentEvent::ToolCallFinished {
+            turn_id: 4,
+            call_id: "stream".into(),
+            tool_name: "run_command".into(),
+            output: "finished".into(),
+            is_error: false,
+        });
+        assert!(effect.updated_last);
+        assert!(
+            matches!(&state.items[0], TimelineItem::ToolCallCard { command_output, output, status:ToolCardStatus::Succeeded, .. }
+            if command_output == "first line" && output == "finished")
+        );
+    }
+
+    #[test]
+    fn acp_fold_does_not_insert_a_duplicate_transient_checkpoint() {
+        let mut state = AppState::new("C:/scratch", "fixture");
+        state.apply_event(AgentEvent::ToolCallRequested {
+            turn_id: 4,
+            call_id: "fold".into(),
+            tool_name: "compress".into(),
+            arguments: serde_json::json!({"content":"note"}),
+        });
+        state.last_prompt_tokens = Some(800);
+        let effect = state.apply_event(AgentEvent::ContextCompacted {
+            turn_id: Some(4),
+            before_messages: 8,
+            after_messages: 3,
+            summary_preview: "folded".into(),
+        });
+        assert!(effect.repaint && !effect.appended);
+        assert_eq!(state.last_prompt_tokens, None);
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(
+            state.items.blocks(),
+            [TimelineBlock::AssistantTurn {
+                indices: 0..1,
+                turn_id: 4
+            }]
+        );
     }
 
     #[test]
@@ -10232,7 +10581,7 @@ mod workbench_tests {
     }
 
     #[test]
-    fn context_compacted_event_resets_the_estimate_and_appends_a_divider() {
+    fn automatic_compaction_resets_usage_and_joins_its_turn() {
         let mut state = AppState::new("C:/work", "deepseek-chat");
         state.last_prompt_tokens = Some(900);
         state.estimated_context_chars = 400;
@@ -10248,12 +10597,116 @@ mod workbench_tests {
         assert!(matches!(
             state.items.last(),
             Some(TimelineItem::ContextCompacted {
+                turn_id: Some(7),
                 before_messages: 24,
                 after_messages: 6,
                 expanded: false,
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn hydrated_context_matches_runtime_and_meter_after_reload_and_switch() {
+        let mut primary = profile("first", "private-large");
+        primary.context_window_tokens = 1_050_000;
+        let second = profile("second", "other");
+        let mut settings = AppSettings {
+            active_profile_id: Some(primary.id.clone()),
+            profiles: vec![primary.clone(), second],
+            ..Default::default()
+        };
+        settings
+            .provider_model_metadata
+            .entry(primary.id.clone())
+            .or_default()
+            .insert(
+                "server-limited".into(),
+                quench_core::ProviderModelMetadata {
+                    context_window_tokens: Some(65_536),
+                    ..Default::default()
+                },
+            );
+        let settings: AppSettings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let mut w = WorkbenchState::new("C:/fixture", "startup");
+        w.apply_bridge_event(BridgeEvent::SettingsLoaded {
+            settings: settings.clone(),
+            needs_onboarding: false,
+        });
+        let mut saved = meta("restored", "fixture");
+        saved.model = "server-limited".into();
+        w.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: saved.clone(),
+            records: vec![],
+        });
+        assert_eq!(w.displayed_context_window(), 65_536);
+        assert_eq!(w.larger_configured_context_budget(), Some(1_050_000));
+        w.states.get_mut(&saved.id).unwrap().last_prompt_tokens = Some(32_768);
+        assert!((w.active_context_usage_ratio() - 0.5).abs() < 1e-6);
+
+        // Browsing after a restart resumes on the chosen provider model, not the archived one.
+        w.states.remove(&saved.id);
+        let archived = AppState::from_meta_and_records(&saved, &[]);
+        assert!(
+            w.install_browsed_transcript(saved.id.clone(), archived, 128)
+                .is_none()
+        );
+        assert_eq!(
+            w.displayed_context_window(),
+            settings
+                .to_agent_config(".")
+                .effective_context_window_tokens()
+        );
+        assert_eq!(w.displayed_context_window(), 1_050_000);
+        assert_eq!(w.larger_configured_context_budget(), None);
+        w.states.get_mut(&saved.id).unwrap().last_prompt_tokens = Some(525_000);
+        assert!((w.active_context_usage_ratio() - 0.5).abs() < 1e-6);
+
+        let mut switched = settings;
+        switched.active_profile_id = Some("second".into());
+        w.apply_bridge_event(BridgeEvent::SettingsSaved { settings: switched });
+        assert_eq!(w.active_state().unwrap().model, "other");
+        assert_eq!(w.displayed_context_window(), 32_768);
+    }
+
+    #[test]
+    fn closing_checks_live_work_from_other_sessions_and_background_jobs() {
+        let mut w = WorkbenchState::new("C:/fixture", "model");
+        let other = meta("offscreen", "fixture");
+        let id = other.id.clone();
+        w.states
+            .insert(id.clone(), AppState::from_meta_and_records(&other, &[]));
+        assert!(!w.exit_interrupts_tasks());
+        for state in [
+            AgentState::Thinking,
+            AgentState::AwaitingApproval,
+            AgentState::ExecutingTool,
+            AgentState::Cancelling,
+        ] {
+            w.states.get_mut(&id).unwrap().agent_state = state;
+            assert!(w.exit_interrupts_tasks());
+        }
+        w.states.get_mut(&id).unwrap().agent_state = AgentState::Idle;
+        let job = BackgroundTaskInfo {
+            id: "fixture".into(),
+            command: String::new(),
+            shell_name: String::new(),
+            workspace: ".".into(),
+            pid: None,
+            running: true,
+            exit_code: None,
+            started_at_ms: 0,
+            logs: String::new(),
+        };
+        w.background_tasks.push(job);
+        assert!(w.exit_interrupts_tasks());
+        w.background_tasks[0].running = false;
+        assert!(!w.exit_interrupts_tasks());
+        w.owned_scheduled_sessions.insert("local".into());
+        assert!(w.exit_interrupts_tasks());
+        w.owned_scheduled_sessions.clear();
+        assert!(!w.exit_interrupts_tasks());
     }
 
     #[test]
@@ -10287,6 +10740,86 @@ mod workbench_tests {
             settings: AppSettings::default(),
         });
         assert!(workbench.settings_onboarding);
+    }
+
+    #[test]
+    fn context_compaction_policy_tracks_active_profile_and_acp_preference() {
+        use quench_core::compaction::ContextCompactionPolicy::{Adaptive, Fixed};
+        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
+        let mut default = profile("default", "qwen3-coder");
+        default.auto_compact_ratio = quench_core::DEFAULT_AUTO_COMPACT_RATIO;
+        let mut custom = profile("custom", "deepseek-chat");
+        custom.auto_compact_ratio = 0.97;
+        workbench.settings.profiles = vec![default, custom];
+
+        assert!(workbench.set_active_profile("default"));
+        assert!(workbench.settings.acp_enabled.is_none());
+        assert_eq!(
+            workbench.active_context_compaction_policy(),
+            Adaptive {
+                high_pressure: 0.75,
+                fallback: 0.92,
+                emergency: 0.95,
+            }
+        );
+        assert!(workbench.set_active_profile("custom"));
+        assert_eq!(
+            workbench.active_context_compaction_policy(),
+            Adaptive {
+                high_pressure: 0.75,
+                fallback: 0.97,
+                emergency: 0.95,
+            }
+        );
+        assert_eq!(
+            workbench.active_context_compaction_policy(),
+            workbench
+                .settings
+                .to_agent_config("C:/work")
+                .context_compaction_policy()
+        );
+
+        workbench.settings.acp_enabled = Some(false);
+        assert_eq!(
+            workbench.active_context_compaction_policy(),
+            Fixed { threshold: 0.97 }
+        );
+        workbench.apply_bridge_event(BridgeEvent::SettingsSaved {
+            settings: workbench.settings.clone(),
+        });
+        assert_eq!(
+            workbench.active_context_compaction_policy(),
+            Fixed { threshold: 0.97 }
+        );
+        assert!(workbench.set_active_profile("default"));
+        assert_eq!(
+            workbench.active_context_compaction_policy(),
+            Fixed {
+                threshold: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
+            }
+        );
+        assert_eq!(
+            workbench.active_context_compaction_policy(),
+            workbench
+                .settings
+                .to_agent_config("C:/work")
+                .context_compaction_policy()
+        );
+
+        let mut reenabled = workbench.settings.clone();
+        reenabled.acp_enabled = Some(true);
+        workbench.apply_bridge_event(BridgeEvent::SettingsLoaded {
+            settings: reenabled,
+            needs_onboarding: false,
+        });
+        assert_eq!(
+            workbench.active_context_compaction_policy(),
+            Adaptive {
+                high_pressure: 0.75,
+                fallback: 0.92,
+                emergency: 0.95
+            }
+        );
     }
 
     #[test]

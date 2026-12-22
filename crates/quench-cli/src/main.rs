@@ -291,6 +291,7 @@ async fn main() -> Result<()> {
                         println!("{DIM}todos updated ({done}/{} done){RESET}", items.len());
                         flush_stdout();
                     }
+                    AgentEvent::TurnMetrics { .. } => {}
                     AgentEvent::TurnSnapshotUpdated {
                         files_changed,
                         insertions,

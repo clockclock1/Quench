@@ -394,6 +394,13 @@ pub fn build_one_shot_command(shell: &DetectedShell, cwd: &Path, command: &str) 
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
         }
         ShellKind::Cmd => {
+            // cmd does not implement C/CRT backslash-quote escaping. /S /C removes
+            // exactly the enclosing quote pair; the approved command's interior
+            // quotes, spaces and shell operators must be passed through untouched.
+            #[cfg(windows)]
+            cmd.args(["/D", "/S", "/C"])
+                .raw_arg(format!("\"chcp 65001 >nul & {command}\""));
+            #[cfg(not(windows))]
             cmd.args(["/D", "/C", &format!("chcp 65001 >nul & {command}")]);
         }
         ShellKind::GitBash | ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish | ShellKind::Sh => {

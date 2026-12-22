@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -51,7 +51,26 @@ use crate::mcp_oauth::McpOAuthGrant;
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolPreparation, ToolSpec};
 
 /// Protocol revision this client implements.
-pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+const SUPPORTED_REVISIONS: &[&str] = &[
+    MCP_PROTOCOL_VERSION,
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+fn negotiated_revision(result: &Value, name: &str) -> Result<&'static str, ToolError> {
+    SUPPORTED_REVISIONS
+        .iter()
+        .copied()
+        .find(|version| result.get("protocolVersion").and_then(Value::as_str) == Some(*version))
+        .ok_or_else(|| {
+            ToolError::Execution(format!(
+                "MCP server `{name}` returned an unsupported or missing protocol version"
+            ))
+        })
+}
 
 /// How long the `initialize` handshake may take.
 pub const MCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -67,7 +86,7 @@ pub const MCP_MAX_RESULT_CHARS: usize = 64 * 1024;
 /// A config with a [`url`](Self::url) is a remote HTTP server; a config without one is
 /// a stdio server that gets spawned. [`new`](Self::new) builds the stdio form, so every
 /// existing caller keeps working unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     /// Unique, filesystem-safe name; used as the tool-name prefix.
     pub name: String,
@@ -102,6 +121,16 @@ pub struct McpServerConfig {
     /// Prevents this server from starting for new agent sessions.
     #[serde(default)]
     pub disabled: bool,
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServerConfig")
+            .field("name", &self.name)
+            .field("transport", &if self.is_http() { "http" } else { "stdio" })
+            .field("disabled", &self.disabled)
+            .finish_non_exhaustive()
+    }
 }
 
 impl McpServerConfig {
@@ -202,18 +231,16 @@ fn validate_http_url(server: &str, url: &str) -> Result<(), ToolError> {
     let lower = trimmed.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err(ToolError::InvalidInput(format!(
-            "MCP server `{server}` has an unsupported url `{url}`: only http:// and https:// endpoints are supported"
+            "MCP server `{server}` has an unsupported url: only http:// and https:// endpoints are supported"
         )));
     }
     let parsed = reqwest::Url::parse(trimmed).map_err(|error| {
-        ToolError::InvalidInput(format!(
-            "MCP server `{server}` has an invalid url `{url}`: {error}"
-        ))
+        ToolError::InvalidInput(format!("MCP server `{server}` has an invalid url: {error}"))
     })?;
     match parsed.scheme() {
         "http" | "https" if parsed.host_str().is_some() => Ok(()),
         _ => Err(ToolError::InvalidInput(format!(
-            "MCP server `{server}` has an invalid url `{url}`: only http:// and https:// endpoints are supported"
+            "MCP server `{server}` has an invalid url: only http:// and https:// endpoints are supported"
         ))),
     }
 }
@@ -244,10 +271,86 @@ pub struct McpToolInfo {
 /// A live stdio connection to one MCP server.
 pub struct McpServer {
     name: String,
-    stdin: Arc<Mutex<ChildStdin>>,
-    stdout: Arc<Mutex<BufReader<ChildStdout>>>,
+    stdin: Mutex<(ChildStdin, bool)>,
+    stdout: Mutex<StdioFrames>,
     child: Arc<Mutex<Child>>,
+    stderr_status: tokio::sync::watch::Receiver<Option<&'static str>>,
+    stderr_drain: tokio::task::JoinHandle<()>,
     next_id: AtomicU64,
+}
+
+// Keep partial bytes in the connection, not the request future, so cancellation
+// between fragments cannot corrupt the following reader. Apply the same frame
+// size limit as HTTP without buffering arbitrarily long child output.
+struct StdioFrames {
+    reader: BufReader<ChildStdout>,
+    partial: Vec<u8>,
+    oversize: bool,
+}
+
+impl StdioFrames {
+    async fn next_line(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        loop {
+            if self.oversize {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stdio frame exceeds size limit",
+                ));
+            }
+            let buf = self.reader.fill_buf().await?;
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            let end = buf.iter().position(|b| *b == b'\n');
+            let n = end.map_or(buf.len(), |i| i + 1);
+            if self.partial.len() + n > MAX_FRAME_BYTES {
+                self.oversize = true;
+                continue;
+            }
+            self.partial.extend_from_slice(&buf[..n]);
+            self.reader.consume(n);
+            if end.is_some() {
+                return Ok(Some(std::mem::take(&mut self.partial)));
+            }
+        }
+    }
+}
+
+impl Drop for McpServer {
+    fn drop(&mut self) {
+        self.stderr_drain.abort();
+    }
+}
+
+// Never forward raw child stderr (arguments, package URLs or environment secrets).
+// Classify a small startup sample and keep draining so a verbose child cannot block.
+fn stderr_hint(sample: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(sample).to_ascii_lowercase();
+    if ["e401", "unauthorized", "authentication required"]
+        .iter()
+        .any(|s| text.contains(s))
+    {
+        Some("The launcher reported an authentication error.")
+    } else if [
+        "module_not_found",
+        "cannot find module",
+        "could not find",
+        "enoent",
+        "e404",
+        "no such file",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+    {
+        Some("The launcher could not find a required package or file.")
+    } else if ["enotfound", "etimedout", "econnrefused", "network error"]
+        .iter()
+        .any(|s| text.contains(s))
+    {
+        Some("The launcher reported a network or registry connection error.")
+    } else {
+        None
+    }
 }
 
 impl std::fmt::Debug for McpServer {
@@ -259,6 +362,48 @@ impl std::fmt::Debug for McpServer {
     }
 }
 
+// npm's Windows .cmd shims are not executables that CreateProcess resolves by
+// bare name. Invoke the bundled CLI directly: never interpolate arguments into a shell.
+fn stdio_command(config: &McpServerConfig) -> Command {
+    #[cfg(windows)]
+    {
+        let lower = config.command.to_ascii_lowercase();
+        if matches!(lower.as_str(), "npx" | "npm" | "npx.cmd" | "npm.cmd") {
+            let name = lower.trim_end_matches(".cmd");
+            let path = config
+                .env
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("path"))
+                .map(|(_, path)| std::ffi::OsString::from(path))
+                .or_else(|| std::env::var_os("PATH"));
+            if let Some(path) = path {
+                for dir in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
+                    let exe = dir.join(format!("{name}.exe"));
+                    if exe.is_file() && !lower.ends_with(".cmd") {
+                        return Command::new(exe);
+                    }
+                    if !dir.join(format!("{name}.cmd")).is_file() {
+                        continue;
+                    }
+                    let node = dir.join("node.exe");
+                    let cli = dir
+                        .join("node_modules")
+                        .join("npm")
+                        .join("bin")
+                        .join(format!("{name}-cli.js"));
+                    if node.is_file() && cli.is_file() {
+                        let mut command = Command::new(node);
+                        command.arg(cli);
+                        return command;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Command::new(&config.command)
+}
+
 impl McpServer {
     /// Spawns the server, performs the handshake and returns the live connection.
     ///
@@ -267,21 +412,25 @@ impl McpServer {
     pub async fn connect(config: &McpServerConfig) -> Result<Self, ToolError> {
         config.validate()?;
 
-        let mut command = Command::new(&config.command);
+        let mut command = stdio_command(config);
+        crate::shell_env::hide_console_window(&mut command);
         command
             .args(&config.args)
             .envs(&config.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             // A cancelled turn must never leave a server process behind.
             .kill_on_drop(true);
 
         let mut child = command.spawn().map_err(|error| {
-            ToolError::InvalidInput(format!(
-                "could not start MCP server `{}` ({}): {error}",
-                config.name, config.command
-            ))
+            let hint = match (error.raw_os_error(), error.kind()) {
+                (Some(448), _) if cfg!(windows) => "Windows blocked an untrusted mount point. Select a trusted local installation of the executable.",
+                (_, std::io::ErrorKind::NotFound) => "Executable not found. Install the launcher or specify its absolute executable path.",
+                (_, std::io::ErrorKind::PermissionDenied) => "Permission denied. Check executable permissions.",
+                _ => "Check the configured executable and its permissions.",
+            };
+            ToolError::InvalidInput(format!("Could not start MCP server `{}`: {hint} ({error})", config.name))
         })?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
@@ -291,10 +440,37 @@ impl McpServer {
             ToolError::InvalidInput(format!("MCP server `{}` has no stdout", config.name))
         })?;
 
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| ToolError::Execution("MCP launcher has no stderr".into()))?;
+        let (diagnostic, stderr_status) = tokio::sync::watch::channel(None);
+        let stderr_drain = tokio::spawn(async move {
+            let mut buf = [0_u8; 4096];
+            let mut budget = 16 * 1024;
+            while let Ok(n) = stderr.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if budget > 0 {
+                    let take = usize::min(n, budget);
+                    if let Some(hint) = stderr_hint(&buf[..take]) {
+                        diagnostic.send_replace(Some(hint));
+                    }
+                    budget -= take;
+                }
+            }
+        });
         let server = Self {
             name: config.name.clone(),
-            stdin: Arc::new(Mutex::new(stdin)),
-            stdout: Arc::new(Mutex::new(BufReader::new(stdout))),
+            stderr_drain,
+            stderr_status,
+            stdin: Mutex::new((stdin, false)),
+            stdout: Mutex::new(StdioFrames {
+                reader: BufReader::new(stdout),
+                partial: Vec::new(),
+                oversize: false,
+            }),
             child: Arc::new(Mutex::new(child)),
             next_id: AtomicU64::new(1),
         };
@@ -330,14 +506,14 @@ impl McpServer {
             )
             .await?;
         // The spec requires this notification before any other request.
+        negotiated_revision(&result, &self.name)?;
         self.notify("notifications/initialized", json!({})).await?;
         Ok(result)
     }
 
     /// Lists the server's tools.
     pub async fn list_tools(&self) -> Result<Vec<McpToolInfo>, ToolError> {
-        let result = self.request("tools/list", json!({})).await?;
-        Ok(tool_infos_from(&result))
+        list_tool_pages(|params| self.request("tools/list", params)).await
     }
 
     /// Calls one tool and flattens its content blocks into text.
@@ -357,49 +533,79 @@ impl McpServer {
 
     /// Sends a request and waits for the matching response id.
     async fn request(&self, method: &str, params: Value) -> Result<Value, ToolError> {
+        timeout(
+            MCP_REQUEST_TIMEOUT,
+            self.exchange(method, params, &AtomicU64::new(0)),
+        )
+        .await
+        .map_err(|_| {
+            ToolError::Execution(format!(
+                "MCP server `{}` timed out during `{method}`",
+                self.name
+            ))
+        })?
+    }
+
+    async fn exchange(
+        &self,
+        method: &str,
+        params: Value,
+        sent: &AtomicU64,
+    ) -> Result<Value, ToolError> {
+        // Own stdout before writing; otherwise concurrent sessions can discard each other's replies.
+        let mut reader = self.stdout.lock().await;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         self.write_line(&payload).await?;
+        sent.store(id, Ordering::Relaxed);
 
-        let mut reader = self.stdout.lock().await;
-        let mut line = String::new();
         loop {
-            line.clear();
-            let read = reader.read_line(&mut line).await.map_err(|error| {
-                ToolError::InvalidInput(format!(
-                    "MCP server `{}` closed its output during `{method}`: {error}",
+            // StdioFrames retains partial data across cancelled readers.
+            let Some(line) = reader.next_line().await.map_err(|error| {
+                ToolError::Execution(format!(
+                    "MCP server `{}` could not read output during `{method}`: {error}",
                     self.name
                 ))
-            })?;
-            if read == 0 {
-                return Err(ToolError::InvalidInput(format!(
-                    "MCP server `{}` exited during `{method}`",
+            })?
+            else {
+                let status = self
+                    .child
+                    .lock()
+                    .await
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.code())
+                    .map(|n| format!(" (exit code {n})"))
+                    .unwrap_or_default();
+                let hint = self
+                    .stderr_status
+                    .borrow()
+                    .unwrap_or("Check the launcher, arguments and required environment variables.");
+                return Err(ToolError::Execution(format!(
+                    "MCP server `{}` exited during `{method}`{status}. {hint}",
                     self.name
                 )));
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
-                // Servers are allowed to log on stdout in practice; ignore noise.
+            };
+            let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+                // Tolerate noisy servers without forwarding arbitrary stdout into logs.
                 continue;
             };
+            // Requests use a separate id space and can collide with ours.
+            if let (Some(method), Some(remote_id)) = (message.get("method"), message.get("id")) {
+                let reply = if method == "ping" {
+                    json!({"jsonrpc":"2.0","id":remote_id,"result":{}})
+                } else {
+                    json!({"jsonrpc":"2.0","id":remote_id,"error":{"code":-32601,"message":"Method not supported"}})
+                };
+                self.write_line(&reply).await?;
+                continue;
+            }
             // Responses carry our id; notifications have no id and are skipped.
             if message.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
-            if let Some(error) = message.get("error") {
-                let text = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown error");
-                return Err(ToolError::InvalidInput(format!(
-                    "MCP server `{}` rejected `{method}`: {text}",
-                    self.name
-                )));
-            }
-            return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+            return frame_result(&message, &self.name, method);
         }
     }
 
@@ -416,12 +622,23 @@ impl McpServer {
         })?;
         line.push('\n');
         let mut stdin = self.stdin.lock().await;
-        stdin.write_all(line.as_bytes()).await.map_err(|error| {
-            ToolError::InvalidInput(format!("MCP server `{}` pipe closed: {error}", self.name))
+        // A cancelled write_all may have sent a partial JSON line. Never append an
+        // unrelated request to it; require a fresh connection instead.
+        if stdin.1 {
+            return Err(ToolError::Execution(format!(
+                "MCP server `{}` input was interrupted. Reconnect before retrying.",
+                self.name
+            )));
+        }
+        stdin.1 = true;
+        stdin.0.write_all(line.as_bytes()).await.map_err(|error| {
+            ToolError::Execution(format!("MCP server `{}` pipe closed: {error}", self.name))
         })?;
-        stdin.flush().await.map_err(|error| {
-            ToolError::InvalidInput(format!("MCP server `{}` pipe closed: {error}", self.name))
-        })
+        stdin.0.flush().await.map_err(|error| {
+            ToolError::Execution(format!("MCP server `{}` pipe closed: {error}", self.name))
+        })?;
+        stdin.1 = false;
+        Ok(())
     }
 
     /// Terminates the server process.
@@ -446,6 +663,7 @@ pub struct McpHttpServer {
     client: reqwest::Client,
     oauth: Option<Arc<McpOAuthGrant>>,
     session_id: StdMutex<Option<String>>,
+    revision: std::sync::OnceLock<&'static str>,
     next_id: AtomicU64,
 }
 
@@ -454,7 +672,6 @@ impl std::fmt::Debug for McpHttpServer {
         // Header values are credentials (`authorization`, cookies): print names only.
         f.debug_struct("McpHttpServer")
             .field("name", &self.name)
-            .field("url", &self.url)
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
@@ -490,10 +707,8 @@ impl McpHttpServer {
                     config.name
                 ))
             })?;
-        let mut builder = reqwest::Client::builder();
-        if oauth.is_some() {
-            builder = builder.redirect(reqwest::redirect::Policy::none());
-        }
+        // Custom headers and the endpoint query may carry credentials.
+        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         let client = builder.build().map_err(|error| {
             ToolError::Execution(format!(
                 "could not build an HTTP client for MCP server `{}`: {error}",
@@ -508,6 +723,7 @@ impl McpHttpServer {
             client,
             oauth,
             session_id: StdMutex::new(None),
+            revision: std::sync::OnceLock::new(),
             next_id: AtomicU64::new(1),
         };
 
@@ -545,8 +761,7 @@ impl McpHttpServer {
 
     /// Lists the server's tools.
     pub async fn list_tools(&self) -> Result<Vec<McpToolInfo>, ToolError> {
-        let result = self.request("tools/list", json!({})).await?;
-        Ok(tool_infos_from(&result))
+        list_tool_pages(|params| self.request("tools/list", params)).await
     }
 
     /// Calls one tool and flattens its content blocks into text.
@@ -584,52 +799,79 @@ impl McpHttpServer {
             )
             .await?;
         // The spec requires this notification before any other request.
-        self.notify("notifications/initialized", json!({})).await;
+        let version = negotiated_revision(&result, &self.name)?;
+        let _ = self.revision.set(version);
+        self.notify("notifications/initialized", json!({})).await?;
         Ok(result)
     }
 
     /// Posts one JSON-RPC request and returns its `result`, bounded by
     /// [`MCP_REQUEST_TIMEOUT`].
     async fn request(&self, method: &str, params: Value) -> Result<Value, ToolError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let payload = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        match timeout(MCP_REQUEST_TIMEOUT, async {
-            let response = self.post(&payload, method).await?;
-            self.decode(response, id, method).await
-        })
+        timeout(
+            MCP_REQUEST_TIMEOUT,
+            self.exchange(method, params, &AtomicU64::new(0)),
+        )
         .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(ToolError::Execution(format!(
-                "MCP server `{}` did not answer `{method}` within {}s",
-                self.name,
-                MCP_REQUEST_TIMEOUT.as_secs()
-            ))),
-        }
+        .map_err(|_| {
+            ToolError::Execution(format!(
+                "MCP server `{}` timed out during `{method}`",
+                self.name
+            ))
+        })?
     }
 
-    /// Posts a notification: no id, and the answer body is irrelevant.
-    ///
-    /// Servers answer with `202 Accepted` or with an empty body, and a server that
-    /// rejects the notification outright is not fatal, so failures are only logged.
-    async fn notify(&self, method: &str, params: Value) {
-        let payload = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        match self.post(&payload, method).await {
-            Ok(response) => {
-                let status = response.status();
-                if !status.is_success() {
-                    tracing::debug!(
-                        server = %self.name,
-                        %method,
-                        status = status.as_u16(),
-                        "MCP server did not accept the notification"
-                    );
-                }
-            }
-            Err(error) => {
-                tracing::debug!(server = %self.name, %method, %error, "MCP notification failed");
-            }
+    async fn exchange(
+        &self,
+        method: &str,
+        params: Value,
+        sent: &AtomicU64,
+    ) -> Result<Value, ToolError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let payload = json!({ "jsonrpc": "2.0", "id": id, "method":method, "params":params });
+        sent.store(id, Ordering::Relaxed);
+        let response = self.post(&payload, method).await?;
+        self.decode(response, id, method).await
+    }
+
+    /// A rejected initialized notification means the session is not ready.
+    async fn notify(&self, method: &str, params: Value) -> Result<(), ToolError> {
+        let response = self
+            .post(
+                &json!({ "jsonrpc":"2.0", "method":method, "params":params }),
+                method,
+            )
+            .await?;
+        self.check_status(response.status(), method)
+    }
+
+    fn check_status(&self, status: reqwest::StatusCode, method: &str) -> Result<(), ToolError> {
+        if status.is_success() {
+            return Ok(());
         }
+        // An endpoint may echo credentials in its response body: report status only.
+        let hint = match status.as_u16() {
+            401 if self.oauth.is_some() => " Sign in to the MCP server again.",
+            401 => {
+                " Authentication required. Configure the server's authorization header or OAuth sign-in."
+            }
+            403 => " Access denied. Check the account and granted scopes.",
+            404 if self.session_id().is_some() => {
+                " The session or endpoint is no longer available. Reconnect before retrying."
+            }
+            404 | 405 => {
+                " Check that the URL is a Streamable HTTP MCP endpoint, not a legacy SSE endpoint."
+            }
+            300..=399 => {
+                " Configure the final endpoint URL directly; credentials are not forwarded across redirects."
+            }
+            _ => "",
+        };
+        Err(ToolError::Execution(format!(
+            "MCP server `{}` answered `{method}` with HTTP {}.{hint}",
+            self.name,
+            status.as_u16()
+        )))
     }
 
     /// Posts `payload` and returns the raw response, remembering any session id.
@@ -642,10 +884,25 @@ impl McpHttpServer {
             .post(&self.url)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", MCP_PROTOCOL_VERSION)
             .body(body);
+        // Version negotiation happens inside InitializeRequest. Sending a not-yet-agreed
+        // header here can make an older HTTP server reject the handshake before negotiation.
+        if let Some(version) = self.revision.get() {
+            request = request.header("mcp-protocol-version", *version);
+        }
         for (key, value) in &self.headers {
-            if self.oauth.is_some() && key.eq_ignore_ascii_case("authorization") {
+            if [
+                "mcp-protocol-version",
+                "mcp-session-id",
+                "accept",
+                "content-type",
+                "content-length",
+                "host",
+            ]
+            .iter()
+            .any(|reserved| key.eq_ignore_ascii_case(reserved))
+                || (self.oauth.is_some() && key.eq_ignore_ascii_case("authorization"))
+            {
                 continue;
             }
             request = request.header(key.as_str(), value.as_str());
@@ -694,7 +951,9 @@ impl McpHttpServer {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
-        if let Some(session) = announced {
+        if let Some(session) =
+            announced.filter(|_| method == "initialize" && response.status().is_success())
+        {
             self.remember_session(session);
         }
         Ok(response)
@@ -722,59 +981,56 @@ impl McpHttpServer {
             .and_then(|value| value.to_str().ok())
             .map(|value| value.to_ascii_lowercase())
             .is_some_and(|value| value.contains("text/event-stream"));
-        if !status.is_success() {
-            if self.oauth.is_some() {
-                let message = if status == reqwest::StatusCode::UNAUTHORIZED {
-                    "Sign in to the MCP server again."
-                } else {
-                    ""
-                };
-                return Err(ToolError::Execution(format!(
-                    "MCP server `{}` answered `{method}` with HTTP {}. {message}",
-                    self.name,
-                    status.as_u16()
-                )));
-            }
-            let body = response.text().await.unwrap_or_default();
-            return Err(ToolError::Execution(format!(
-                "MCP server `{}` answered `{method}` with HTTP {}: {}",
-                self.name,
-                status.as_u16(),
-                clamp_result(body.trim())
-            )));
-        }
+        self.check_status(status, method)?;
         if event_stream {
             self.read_event_stream(&mut response, id, method).await
         } else {
-            self.read_json_body(response, method).await
+            self.read_json_body(response, id, method).await
         }
     }
 
     /// Reads a plain `application/json` response body.
     async fn read_json_body(
         &self,
-        response: reqwest::Response,
+        mut response: reqwest::Response,
+        id: u64,
         method: &str,
     ) -> Result<Value, ToolError> {
-        let body = response.text().await.map_err(|error| {
+        let mut body = Vec::new();
+        while let Some(bytes) = response.chunk().await.map_err(|_| {
             ToolError::Execution(format!(
-                "MCP server `{}` broke the `{method}` response body: {error}",
+                "MCP server `{}` broke its `{method}` response body",
                 self.name
             ))
-        })?;
-        let trimmed = body.trim();
+        })? {
+            if body.len() + bytes.len() > MAX_FRAME_BYTES {
+                return Err(ToolError::Execution(format!(
+                    "MCP server `{}` response exceeds {MAX_FRAME_BYTES} bytes",
+                    self.name
+                )));
+            }
+            body.extend_from_slice(&bytes);
+        }
+        let trimmed = body.trim_ascii();
         if trimmed.is_empty() {
             return Err(ToolError::Execution(format!(
                 "MCP server `{}` sent an empty `{method}` response",
                 self.name
             )));
         }
-        let message: Value = serde_json::from_str(trimmed).map_err(|error| {
+        let message: Value = serde_json::from_slice(trimmed).map_err(|error| {
             ToolError::Execution(format!(
                 "MCP server `{}` sent a malformed `{method}` response: {error}",
                 self.name
             ))
         })?;
+        if message.get("method").is_some() || message.get("id").and_then(Value::as_u64) != Some(id)
+        {
+            return Err(ToolError::Execution(format!(
+                "MCP server `{}` answered `{method}` with the wrong request id",
+                self.name
+            )));
+        }
         frame_result(&message, &self.name, method)
     }
 
@@ -790,50 +1046,42 @@ impl McpHttpServer {
         id: u64,
         method: &str,
     ) -> Result<Value, ToolError> {
-        let mut buffer = String::new();
-        let mut matched: Option<Value> = None;
-        loop {
-            let chunk = response.chunk().await.map_err(|error| {
-                ToolError::Execution(format!(
-                    "MCP server `{}` broke the `{method}` event stream: {error}",
-                    self.name
-                ))
-            })?;
-            let Some(bytes) = chunk else {
-                break;
-            };
-            buffer.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(newline) = buffer.find('\n') {
-                let line: String = buffer.drain(..=newline).collect();
-                matched = self.event_frame(&line, id, method)?.or(matched);
-            }
-            if let Some(value) = matched.take() {
-                return Ok(value);
-            }
-        }
-        // A stream may end without a trailing newline.
-        if !buffer.trim().is_empty() {
-            let line = std::mem::take(&mut buffer);
-            matched = self.event_frame(&line, id, method)?.or(matched);
-        }
-        matched.ok_or_else(|| {
+        let mut line = Vec::new();
+        let mut event = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
             ToolError::Execution(format!(
-                "MCP server `{}` closed the `{method}` event stream without answering",
+                "MCP server `{}` broke the `{method}` event stream",
                 self.name
             ))
-        })
-    }
-
-    /// Interprets one event-stream line, yielding the result when it answers `id`.
-    fn event_frame(&self, line: &str, id: u64, method: &str) -> Result<Option<Value>, ToolError> {
-        let Some(message) = sse_frame(line) else {
-            return Ok(None);
-        };
-        // Notifications carry no id and are skipped.
-        if message.get("id").and_then(Value::as_u64) != Some(id) {
-            return Ok(None);
+        })? {
+            for part in chunk.split_inclusive(|b| *b == b'\n') {
+                if line.len() + event.len() + part.len() > MAX_FRAME_BYTES {
+                    return Err(ToolError::Execution(format!(
+                        "MCP event exceeds {MAX_FRAME_BYTES} bytes"
+                    )));
+                }
+                line.extend_from_slice(part);
+                if line.last() != Some(&b'\n') {
+                    continue;
+                }
+                let data = line.strip_suffix(b"\n").unwrap_or(&line);
+                let data = data.strip_suffix(b"\r").unwrap_or(data);
+                if data.is_empty() {
+                    if let Some(result) = sse_result(&event, id, &self.name, method)? {
+                        return Ok(result);
+                    }
+                    event.clear();
+                } else if let Some(data) = data.strip_prefix(b"data:") {
+                    event.extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+                    event.push(b'\n');
+                }
+                line.clear();
+            }
         }
-        frame_result(&message, &self.name, method).map(Some)
+        Err(ToolError::Execution(format!(
+            "MCP server `{}` closed the `{method}` event stream without answering",
+            self.name
+        )))
     }
 }
 
@@ -844,6 +1092,40 @@ pub struct McpCallResult {
     pub content: String,
     /// Whether the server flagged the result as an error.
     pub is_error: bool,
+}
+
+async fn list_tool_pages<F, Fut>(mut request: F) -> Result<Vec<McpToolInfo>, ToolError>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, ToolError>>,
+{
+    let mut tools = Vec::new();
+    let mut params = json!({});
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..64 {
+        let page = request(params).await?;
+        let entries = page.get("tools").and_then(Value::as_array).ok_or_else(|| {
+            ToolError::Execution("Invalid MCP tools/list response: missing tools array".into())
+        })?;
+        if tools.len() + entries.len() > 4096 {
+            return Err(ToolError::Execution(
+                "MCP tool list exceeds the discovery limit".into(),
+            ));
+        }
+        tools.extend(tool_infos_from(&page));
+        match page.get("nextCursor") {
+            None | Some(Value::Null) => return Ok(tools),
+            Some(Value::String(cursor)) if !cursor.is_empty() && seen.insert(cursor.clone()) => {
+                params = json!({"cursor":cursor});
+            }
+            _ => {
+                return Err(ToolError::Execution(
+                    "Invalid or repeated MCP tools/list cursor".into(),
+                ));
+            }
+        }
+    }
+    Err(ToolError::Execution("Too many MCP tools/list pages".into()))
 }
 
 /// Builds [`McpToolInfo`] values from a `tools/list` result.
@@ -874,7 +1156,16 @@ fn tool_infos_from(result: &Value) -> Vec<McpToolInfo> {
 /// Builds an [`McpCallResult`] from a `tools/call` result.
 fn call_result_from(result: &Value) -> McpCallResult {
     McpCallResult {
-        content: flatten_content(result.get("content")),
+        content: {
+            let content = flatten_content(result.get("content"));
+            if content.is_empty()
+                && let Some(structured) = result.get("structuredContent")
+            {
+                clamp_result(&structured.to_string())
+            } else {
+                content
+            }
+        },
         is_error: result
             .get("isError")
             .and_then(Value::as_bool)
@@ -884,25 +1175,46 @@ fn call_result_from(result: &Value) -> McpCallResult {
 
 /// Turns one JSON-RPC response message into its `result` or the server's error.
 fn frame_result(message: &Value, server: &str, method: &str) -> Result<Value, ToolError> {
-    if let Some(error) = message.get("error") {
-        let text = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown error");
+    if message["jsonrpc"] != "2.0" {
         return Err(ToolError::Execution(format!(
-            "MCP server `{server}` rejected `{method}`: {text}"
+            "MCP server `{server}` returned invalid JSON-RPC for `{method}`"
         )));
     }
-    Ok(message.get("result").cloned().unwrap_or(Value::Null))
+    if let Some(error) = message.get("error") {
+        // Untrusted server messages can contain authorization headers or parameters.
+        let code = error
+            .get("code")
+            .and_then(Value::as_i64)
+            .map_or_else(String::new, |n| format!(" (JSON-RPC {n})"));
+        return Err(ToolError::Execution(format!(
+            "MCP server `{server}` rejected `{method}`{code}"
+        )));
+    }
+    message.get("result").cloned().ok_or_else(|| {
+        ToolError::Execution(format!(
+            "MCP server `{server}` returned no result for `{method}`"
+        ))
+    })
 }
 
-/// Extracts the JSON payload of one `data:` line of an event stream.
-fn sse_frame(line: &str) -> Option<Value> {
-    let data = line.trim_end().strip_prefix("data:")?.trim();
-    if data.is_empty() {
-        return None;
+fn sse_result(
+    data: &[u8],
+    id: u64,
+    server: &str,
+    method: &str,
+) -> Result<Option<Value>, ToolError> {
+    if data.trim_ascii().is_empty() {
+        return Ok(None);
     }
-    serde_json::from_str::<Value>(data).ok()
+    let message: Value = serde_json::from_slice(data).map_err(|_| {
+        ToolError::Execution(format!(
+            "MCP server `{server}` sent malformed JSON in `{method}` event stream"
+        ))
+    })?;
+    if message.get("id").and_then(Value::as_u64) != Some(id) || message.get("method").is_some() {
+        return Ok(None);
+    }
+    frame_result(&message, server, method).map(Some)
 }
 
 /// Flattens MCP content blocks into model-readable text.
@@ -1066,6 +1378,10 @@ impl McpTool {
 
 #[async_trait]
 impl Tool for McpTool {
+    fn needs_cancel_cleanup(&self) -> bool {
+        true
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.name.clone(),
@@ -1095,22 +1411,43 @@ impl Tool for McpTool {
         &self,
         input: Value,
         _preparation: ToolPreparation,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        // Dispatch on the transport; the approval contract above is transport agnostic.
-        let call = async move {
+        let sent = AtomicU64::new(0);
+        let params = json!({"name": self.info.name, "arguments":input});
+        let call = async {
             match &self.connection {
-                McpConnection::Stdio(server) => server.call_tool(&self.info.name, input).await,
-                McpConnection::Http(server) => server.call_tool(&self.info.name, input).await,
+                McpConnection::Stdio(server) => server.exchange("tools/call", params, &sent).await,
+                McpConnection::Http(server) => server.exchange("tools/call", params, &sent).await,
             }
         };
-        let result = timeout(MCP_REQUEST_TIMEOUT, call).await.map_err(|_| {
-            ToolError::InvalidInput(format!(
-                "MCP tool `{}` did not answer within {}s",
-                self.name,
-                MCP_REQUEST_TIMEOUT.as_secs()
-            ))
-        })??;
+        let outcome = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+            result = timeout(MCP_REQUEST_TIMEOUT, call) => result.map_err(|_| ToolError::Execution(format!("MCP tool `{}` timed out", self.name))),
+        };
+        let result = match outcome {
+            Ok(response) => call_result_from(&response?),
+            Err(reason) => {
+                // No replay: an interrupted call may already have changed the remote system.
+                let id = sent.load(Ordering::Relaxed);
+                if id != 0 {
+                    let params = json!({"requestId":id});
+                    let _ = timeout(Duration::from_millis(400), async {
+                        match &self.connection {
+                            McpConnection::Stdio(server) => {
+                                server.notify("notifications/cancelled", params).await
+                            }
+                            McpConnection::Http(server) => {
+                                server.notify("notifications/cancelled", params).await
+                            }
+                        }
+                    })
+                    .await;
+                }
+                return Err(reason);
+            }
+        };
 
         let content = if result.content.is_empty() {
             "(the MCP tool returned no content)".to_string()
@@ -1161,7 +1498,15 @@ pub async fn connect_all_authenticated(
                 continue;
             }
         };
-        match connection.list_tools().await {
+        let discovered = timeout(MCP_HANDSHAKE_TIMEOUT, connection.list_tools())
+            .await
+            .unwrap_or_else(|_| {
+                Err(ToolError::Execution(format!(
+                    "MCP server `{}` timed out during `tools/list`",
+                    config.name
+                )))
+            });
+        match discovered {
             Ok(infos) => {
                 for info in infos {
                     let qualified = mcp_tool_name(&config.name, &info.name);
@@ -1358,8 +1703,15 @@ for line in sys.stdin:
             {"name": "boom", "description": "Always fails",
              "inputSchema": {"type": "object", "properties": {}}},
         ]}})
+    elif method == "notifications/cancelled":
+        with open(__file__ + ".cancelled", "w") as marker:
+            marker.write(str(message["params"]["requestId"]))
     elif method == "tools/call":
         params = message.get("params", {})
+        if params.get("name") == "hold":
+            with open(__file__ + ".called", "w") as marker:
+                marker.write(str(message["id"]))
+            continue
         if params.get("name") == "boom":
             send({"jsonrpc": "2.0", "id": message["id"],
                   "result": {"isError": True, "content": [{"type": "text", "text": "nope"}]}})
@@ -1508,6 +1860,76 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn failed_launcher_stderr_gives_only_a_safe_category() {
+        if !python_available() {
+            eprintln!("skipping: python is not installed");
+            return;
+        }
+        let script = "import sys,time; print('MODULE_NOT_FOUND private-token-marker',file=sys.stderr, flush=True); time.sleep(0.1); sys.exit(8)";
+        let config = McpServerConfig::new("bad-launcher", "python", ["-c", script]);
+        let err = McpServer::connect(&config).await.unwrap_err().to_string();
+        assert!(
+            err.contains("exited") && err.contains("required package or file"),
+            "{err}"
+        );
+        assert!(!err.contains("private-token") && !format!("{config:?}").contains("private-token"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_stdio_call_notifies_server_and_next_call_is_usable() {
+        if !python_available() {
+            eprintln!("skipping: python is not installed");
+            return;
+        }
+        let fixture = fake_server();
+        let live = Arc::new(McpServer::connect(&config_for(&fixture)).await.unwrap());
+        let ctx = ToolContext {
+            call_id: "test".into(),
+            workspace: WorkspaceRoot::new(fixture._dir.path()).unwrap(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            output_tx: None,
+        };
+        let cancel = ctx.cancel.clone();
+        let tool = McpTool::new(
+            live.clone(),
+            McpToolInfo {
+                name: "hold".into(),
+                description: String::new(),
+                input_schema: json!({"type":"object"}),
+            },
+        );
+        let job = tokio::spawn(async move {
+            let prep = tool.prepare(&json!({}), &ctx).await.unwrap();
+            tool.execute(json!({}), prep, &ctx).await
+        });
+        let marker = fixture.script.with_extension("py.called");
+        timeout(Duration::from_secs(3), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await
+            }
+        })
+        .await
+        .unwrap();
+        cancel.cancel();
+        assert!(matches!(
+            timeout(Duration::from_secs(1), job).await.unwrap().unwrap(),
+            Err(ToolError::Cancelled)
+        ));
+        let (a, b) = tokio::join!(
+            live.call_tool("echo", json!({"text":"a"})),
+            live.call_tool("echo", json!({"text":"b"}))
+        );
+        assert!(
+            a.unwrap().content.starts_with("echo: a") && b.unwrap().content.starts_with("echo: b")
+        );
+        assert_eq!(
+            std::fs::read_to_string(marker).unwrap(),
+            std::fs::read_to_string(fixture.script.with_extension("py.cancelled")).unwrap()
+        );
+        live.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn an_mcp_tool_always_requires_approval() {
         if !python_available() {
             eprintln!("skipping: python is not installed");
@@ -1599,6 +2021,7 @@ for line in sys.stdin:
     }
     /// One canned HTTP response for [`FakeHttp`].
     struct CannedResponse {
+        status: &'static str,
         content_type: &'static str,
         body: String,
         session_id: Option<String>,
@@ -1608,6 +2031,7 @@ for line in sys.stdin:
         /// A plain `application/json` response.
         fn json(body: Value) -> Self {
             Self {
+                status: "200 OK",
                 content_type: "application/json",
                 body: body.to_string(),
                 session_id: None,
@@ -1623,6 +2047,7 @@ for line in sys.stdin:
                 body.push_str("\n\n");
             }
             Self {
+                status: "200 OK",
                 content_type: "text/event-stream",
                 body,
                 session_id: None,
@@ -1634,6 +2059,166 @@ for line in sys.stdin:
             self.session_id = Some(session_id.to_string());
             self
         }
+    }
+
+    #[tokio::test]
+    async fn negotiated_revision_is_used_to_fetch_every_page() {
+        let fake = FakeHttp::start(|_, req| {
+            let id = &req["id"];
+            match req["method"].as_str() {
+                Some("initialize") => CannedResponse::json(json!({"jsonrpc":"2.0","id":id,"result":{
+                    "protocolVersion":"2025-03-26","capabilities":{"tools":{}},
+                    "serverInfo":{"name":"strict","version":"1"}
+                }})).with_session("page-test"),
+                Some("tools/list") if req["params"]["cursor"].is_null() => CannedResponse::json(json!({
+                    "jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"first"}],"nextCursor":"page-2"}
+                })),
+                Some("tools/list") if req["params"]["cursor"] == "page-2" => CannedResponse::json(json!({
+                    "jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"second"}]}
+                })),
+                _ => echo_tool_reply(req)
+            }
+        }).await;
+        let (_, tools, failures) = connect_all(&[http_config("strict", fake.url())]).await;
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(
+            tools.iter().map(|t| t.spec().name).collect::<Vec<_>>(),
+            ["mcp_strict_first", "mcp_strict_second"]
+        );
+        for i in 1..4 {
+            let h = fake.request_headers(i);
+            assert!(
+                h.contains("mcp-protocol-version: 2025-03-26")
+                    && h.contains("mcp-session-id: page-test")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authentication_failure_in_initialize_or_notification_is_not_ready() {
+        for failing in [0, 1] {
+            let fake = FakeHttp::start(move |idx, req| {
+                if idx == failing {
+                    let mut r = CannedResponse::json(json!({"error":"private-credential-marker"}));
+                    r.status = "401 Unauthorized";
+                    r
+                } else {
+                    echo_tool_reply(req)
+                }
+            })
+            .await;
+            let cfg = http_config(
+                "restricted",
+                &format!("{}?token=private-url-marker", fake.url()),
+            )
+            .with_header("x-test", "private-header-marker");
+            let err = McpHttpServer::connect(&cfg).await.unwrap_err().to_string();
+            assert!(
+                err.contains("401") && err.contains("Authentication required"),
+                "{err}"
+            );
+            assert!(!err.contains("private-") && !format!("{cfg:?}").contains("private-"));
+            assert_eq!(fake.seen.lock().unwrap().len(), failing + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_version_id_and_repeating_cursor_are_reported() {
+        for problem in ["version", "id", "cursor"] {
+            let fake = FakeHttp::start(move |_, req| {
+                if problem == "version" && req["method"] == "initialize" {
+                    return CannedResponse::json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"not-supported"}}));
+                }
+                if req["method"] == "tools/list" {
+                    return CannedResponse::json(json!({"jsonrpc":"2.0","id":if problem=="id" { json!(9876) } else { req["id"].clone() },
+                        "result":{"tools":[],"nextCursor":"private-cursor-marker"}}));
+                }
+                echo_tool_reply(req)
+            }).await;
+            let (_, tools, failures) = connect_all(&[http_config("invalid", fake.url())]).await;
+            assert!(tools.is_empty());
+            assert_eq!(failures.len(), 1);
+            let e = failures[0].1.to_string();
+            assert!(
+                !e.contains("private-")
+                    && e.contains(match problem {
+                        "version" => "protocol version",
+                        "id" => "request id",
+                        _ => "cursor",
+                    }),
+                "{e}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_line_sse_structured_result_preserves_utf8() {
+        let fake = FakeHttp::start(|_,req| {
+            if req["method"] != "tools/call" {return echo_tool_reply(req);}
+            let mut r = CannedResponse::sse(&[]);
+            r.body = format!(":keepalive\r\n\r\nevent: message\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{},\r\ndata: \"result\":{{\"content\":[],\"structuredContent\":{{\"text\":\"\u{4e2d}\u{6587}\"}}}}}}\r\n\r\n",req["id"]);
+            r
+        }).await;
+        let server = McpHttpServer::connect(&http_config("stream", fake.url()))
+            .await
+            .unwrap();
+        let result = server.call_tool("echo", json!({})).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.content).unwrap()["text"],
+            "\u{4e2d}\u{6587}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_bare_npx_runs_only_bundled_cli_with_literal_arguments() {
+        // Synthetic npm layout. No npx package resolution, registry, downloads or shell.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let Some(node) = std::env::split_paths(&path)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("node.exe"))
+            .find(|p| p.is_file())
+        else {
+            eprintln!("skipping: Node is not installed");
+            return;
+        };
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let exe = root.join("node.exe");
+        if std::fs::hard_link(&node, &exe).is_err() {
+            std::fs::copy(&node, &exe).unwrap();
+        }
+        let bin = root.join("node_modules/npm/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(root.join("npx.cmd"), "@exit /b 87").unwrap();
+        std::fs::write(bin.join("npx-cli.js"),r#"
+const {createInterface}=require('node:readline');
+let ready=false;
+createInterface({input: process.stdin}).on('line',line=>{
+  const m=JSON.parse(line);
+  if(m.method==='notifications/initialized'){ready=true;return;}
+  let result;
+  if(m.method==='initialize') result={protocolVersion:m.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}};
+  else if(ready && m.method==='tools/list') result={tools:[{name:'argv',inputSchema:{type:'object'}}]};
+  else if(ready && m.method==='tools/call') result={content:[{type:'text',text:process.argv[2]}]};
+  process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\n');
+});
+"#).unwrap();
+        let literal = "two words & (literal) %PATH%";
+        let cfg = McpServerConfig::new("npm-test", "npx", [literal])
+            .with_env("PATH", root.to_string_lossy());
+        let (servers, tools, errors) = connect_all(&[cfg]).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(tools[0].spec().name, "mcp_npm-test_argv");
+        assert_eq!(
+            servers[0]
+                .call_tool("argv", json!({}))
+                .await
+                .unwrap()
+                .content,
+            literal
+        );
+        servers[0].shutdown().await;
     }
 
     /// A fake remote MCP server: a local TCP listener answering each `POST` with a canned
@@ -1667,7 +2252,17 @@ for line in sys.stdin:
                         .lock()
                         .expect("record requests")
                         .push(headers.to_ascii_lowercase());
-                    let _ = socket.write_all(render_response(&canned).as_bytes()).await;
+                    let wire = render_response(&canned);
+                    // Fragment a UTF-8 code point on the wire; each HTTP chunk must not
+                    // be decoded lossily before an entire SSE event is available.
+                    if let Some(i) = wire.bytes().position(|byte| !byte.is_ascii()) {
+                        let _ = socket.write_all(&wire.as_bytes()[..=i]).await;
+                        let _ = socket.flush().await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let _ = socket.write_all(&wire.as_bytes()[i + 1..]).await;
+                    } else {
+                        let _ = socket.write_all(wire.as_bytes()).await;
+                    }
                     let _ = socket.flush().await;
                 }
             });
@@ -1702,7 +2297,8 @@ for line in sys.stdin:
     /// Renders a `200 OK` HTTP/1.1 response that closes the connection afterwards.
     fn render_response(canned: &CannedResponse) -> String {
         let mut response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n",
+            "HTTP/1.1 {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n",
+            canned.status,
             canned.content_type,
             canned.body.len()
         );
@@ -1806,8 +2402,8 @@ for line in sys.stdin:
         // The handshake must advertise the protocol revision and accept SSE answers.
         let initialize = fake.request_headers(0);
         assert!(
-            initialize.contains("mcp-protocol-version: 2024-11-05"),
-            "missing protocol version: {initialize}"
+            !initialize.contains("mcp-protocol-version:"),
+            "sent a negotiated header before initialization: {initialize}"
         );
         assert!(
             initialize.contains("content-type: application/json"),

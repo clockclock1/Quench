@@ -172,11 +172,43 @@ impl LlmRequest {
     }
 }
 
+/// Provider-reported cumulative counters for a single generation, not estimates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProviderUsage {
+    /// Total input, including read-from-cache and written-to-cache tokens.
+    pub prompt_tokens: Option<u32>,
+    /// Total output, including reasoning where the provider counts it separately.
+    pub completion_tokens: Option<u32>,
+    /// The subset of input served from cache; absence is not a zero hit rate.
+    pub cache_read_tokens: Option<u32>,
+}
+
+impl ProviderUsage {
+    /// Ignore an impossible cache count rather than publishing a misleading hit rate.
+    fn reported(mut self) -> Option<Self> {
+        if let (Some(read), Some(input)) = (self.cache_read_tokens, self.prompt_tokens)
+            && read > input
+        {
+            self.cache_read_tokens = None;
+        }
+        (self != Self::default()).then_some(self)
+    }
+}
+
+/// Accept nonnegative integer counters only; never silently truncate a gateway's value.
+fn token(value: &serde_json::Value, key: &str) -> Option<u32> {
+    value.get(key)?.as_u64()?.try_into().ok()
+}
+
 /// Incremental event produced while a completion streams in.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlmStreamEvent {
     /// A chunk of assistant text.
     TextDelta(String),
+    /// Text recovered from a completed response, not a timed streaming delta.
+    BufferedText(String),
+    /// A first real model-output fragment with no displayable payload (e.g. tool arguments).
+    OutputStarted,
     /// A chunk of the model's hidden reasoning (thinking models such as DeepSeek reasoner).
     ///
     /// Reasoning is never shown as answer text, but it must be echoed back with the assistant
@@ -193,6 +225,8 @@ pub enum LlmStreamEvent {
         /// Completion tokens.
         completion_tokens: u32,
     },
+    /// Final usage snapshot from a native adapter. Missing fields were not reported.
+    UsageSnapshot(ProviderUsage),
     /// Provider is waiting before retrying a transient request-setup failure.
     Retrying {
         /// One-based retry attempt that is about to be made.

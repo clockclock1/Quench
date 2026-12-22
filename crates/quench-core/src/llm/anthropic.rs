@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use super::{ProviderUsage, token};
 use crate::conversation::{Message, Role, ToolCall};
 use crate::error::LlmError;
 use crate::llm::openai::{
@@ -42,19 +43,16 @@ pub fn messages_url(api_base: &str) -> String {
 /// Outcome of feeding one SSE line (or byte chunk) into [`AnthropicStreamParser`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnthropicEvent {
+    /// First streamed tool argument fragment; never an executable tool call.
+    OutputStarted,
     /// Assistant text delta (`text_delta`).
     Text(String),
     /// Hidden reasoning delta (`thinking_delta`).
     Reasoning(String),
     /// Fully assembled `tool_use` block, emitted when the block closes.
     ToolCall(ToolCall),
-    /// Token accounting, emitted right before the stream terminates.
-    Usage {
-        /// Prompt tokens (`input_tokens`).
-        prompt_tokens: u32,
-        /// Completion tokens (`output_tokens`).
-        completion_tokens: u32,
-    },
+    /// Final normalized token accounting, emitted immediately before termination.
+    Usage(ProviderUsage),
     /// The server reported an `error` event.
     Error(String),
     /// The `message_stop` event, or the end of an unterminated stream.
@@ -100,9 +98,10 @@ pub struct AnthropicStreamParser {
     pending: Vec<u8>,
     /// One entry per content-block index; `Some` marks a `tool_use` block.
     blocks: BTreeMap<u64, Option<ToolUseBuilder>>,
-    prompt_tokens: u32,
-    completion_tokens: u32,
-    usage_seen: bool,
+    input: Option<u32>,
+    cache_creation: Option<u32>,
+    usage: ProviderUsage,
+    output_started: bool,
     done: bool,
     failed: bool,
 }
@@ -235,6 +234,7 @@ impl AnthropicStreamParser {
                     "text_delta" => {
                         if let Some(text) = delta.get("text").and_then(Value::as_str) {
                             if !text.is_empty() {
+                                self.output_started = true;
                                 events.push(AnthropicEvent::Text(text.to_string()));
                             }
                         }
@@ -242,6 +242,7 @@ impl AnthropicStreamParser {
                     "thinking_delta" => {
                         if let Some(thinking) = delta.get("thinking").and_then(Value::as_str) {
                             if !thinking.is_empty() {
+                                self.output_started = true;
                                 events.push(AnthropicEvent::Reasoning(thinking.to_string()));
                             }
                         }
@@ -250,6 +251,10 @@ impl AnthropicStreamParser {
                         if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
                             let index = block_index(chunk);
                             if let Some(Some(tool)) = self.blocks.get_mut(&index) {
+                                if !self.output_started && !partial.is_empty() {
+                                    self.output_started = true;
+                                    events.push(AnthropicEvent::OutputStarted);
+                                }
                                 tool.json.push_str(partial);
                             }
                         }
@@ -293,14 +298,19 @@ impl AnthropicStreamParser {
     }
 
     fn absorb_usage(&mut self, usage: &Value) {
-        if let Some(prompt) = usage.get("input_tokens").and_then(Value::as_u64) {
-            self.prompt_tokens = prompt as u32;
-        }
-        // `message_delta` reports the cumulative output token count.
-        if let Some(completion) = usage.get("output_tokens").and_then(Value::as_u64) {
-            self.completion_tokens = completion as u32;
-        }
-        self.usage_seen = true;
+        // Anthropic input_tokens excludes *both* cache reads and cache writes.
+        // The fields in message_delta are cumulative and may update just output.
+        self.input = token(usage, "input_tokens").or(self.input);
+        self.cache_creation = token(usage, "cache_creation_input_tokens").or(self.cache_creation);
+        self.usage.cache_read_tokens =
+            token(usage, "cache_read_input_tokens").or(self.usage.cache_read_tokens);
+        self.usage.completion_tokens =
+            token(usage, "output_tokens").or(self.usage.completion_tokens);
+        self.usage.prompt_tokens = self.input.and_then(|input| {
+            input
+                .checked_add(self.cache_creation.unwrap_or(0))?
+                .checked_add(self.usage.cache_read_tokens.unwrap_or(0))
+        });
     }
 
     /// Flushes open blocks, emits the accumulated usage, then `Done`.
@@ -313,11 +323,8 @@ impl AnthropicStreamParser {
                 }
             }
         }
-        if self.usage_seen {
-            events.push(AnthropicEvent::Usage {
-                prompt_tokens: self.prompt_tokens,
-                completion_tokens: self.completion_tokens,
-            });
+        if let Some(usage) = self.usage.reported() {
+            events.push(AnthropicEvent::Usage(usage));
         }
         self.done = true;
         events.push(AnthropicEvent::Done);
@@ -728,6 +735,9 @@ fn forward(
     event: AnthropicEvent,
 ) -> Result<(), LlmError> {
     match event {
+        AnthropicEvent::OutputStarted => {
+            let _ = sink.send(LlmStreamEvent::OutputStarted);
+        }
         AnthropicEvent::Text(text) => {
             let _ = sink.send(LlmStreamEvent::TextDelta(text));
         }
@@ -737,14 +747,8 @@ fn forward(
         AnthropicEvent::ToolCall(call) => {
             let _ = sink.send(LlmStreamEvent::ToolCall(call));
         }
-        AnthropicEvent::Usage {
-            prompt_tokens,
-            completion_tokens,
-        } => {
-            let _ = sink.send(LlmStreamEvent::Usage {
-                prompt_tokens,
-                completion_tokens,
-            });
+        AnthropicEvent::Usage(usage) => {
+            let _ = sink.send(LlmStreamEvent::UsageSnapshot(usage));
         }
         AnthropicEvent::Done => {
             let _ = sink.send(LlmStreamEvent::Done);
@@ -872,6 +876,29 @@ impl LlmProvider for AnthropicProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_distinguishes_cache_creation_from_reads_across_partial_snapshots() {
+        let mut parser = AnthropicStreamParser::new();
+        parser.push_line(r#"data: {"type":"message_start","message":{"usage":{"input_tokens":5,"cache_creation_input_tokens":3,"cache_read_input_tokens":8,"output_tokens":1}}}"#);
+        for _ in 0..2 {
+            parser.push_line(r#"data: {"type":"message_delta","usage":{"output_tokens":4}}"#);
+        }
+        assert_eq!(
+            parser.finish(),
+            vec![
+                AnthropicEvent::Usage(ProviderUsage {
+                    prompt_tokens: Some(16),
+                    completion_tokens: Some(4),
+                    cache_read_tokens: Some(8),
+                }),
+                AnthropicEvent::Done
+            ]
+        );
+        let mut unknown = AnthropicStreamParser::new();
+        unknown.push_line(r#"data: {"type":"message_start","message":{"usage":{}}}"#);
+        assert_eq!(unknown.finish(), vec![AnthropicEvent::Done]);
+    }
 
     #[test]
     fn model_discovery_anthropic_reasoning_never_expands_explicit_output_ceiling() {
@@ -1145,14 +1172,15 @@ mod tests {
 
         let usage_index = events
             .iter()
-            .position(|event| matches!(event, LlmStreamEvent::Usage { .. }))
+            .position(|event| matches!(event, LlmStreamEvent::UsageSnapshot(_)))
             .expect("usage must be reported");
         assert_eq!(
             events[usage_index],
-            LlmStreamEvent::Usage {
-                prompt_tokens: 11,
-                completion_tokens: 5,
-            },
+            LlmStreamEvent::UsageSnapshot(ProviderUsage {
+                prompt_tokens: Some(11),
+                completion_tokens: Some(5),
+                cache_read_tokens: None,
+            }),
             "message_start input tokens plus the cumulative output tokens"
         );
         assert_eq!(
@@ -1204,6 +1232,13 @@ mod tests {
             .expect("stream must succeed");
         let events = collect(&mut rx);
 
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, LlmStreamEvent::OutputStarted))
+                .count(),
+            1
+        );
         let calls = stream_of(&events, |event| {
             matches!(event, LlmStreamEvent::ToolCall(_))
         });

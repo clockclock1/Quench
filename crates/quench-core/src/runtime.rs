@@ -26,7 +26,32 @@ use crate::error::CoreError;
 use crate::event::{
     AgentEvent, AgentState, ApprovalDecision, ApprovalKind, ApprovalRequest, TurnId, UserCommand,
 };
-use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent};
+use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent, ProviderUsage};
+use crate::metrics::TurnMetrics;
+use tokio::time::Instant;
+
+fn elapsed_us(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+#[derive(Default)]
+struct RequestMeasurements {
+    first_us: Option<u64>,
+    streamed_interval: bool,
+    snapshot: Option<ProviderUsage>,
+    legacy_usage: Option<ProviderUsage>,
+}
+impl RequestMeasurements {
+    fn output(&mut self, delta: &str, us: u64) {
+        if !delta.is_empty() {
+            if let Some(first) = self.first_us {
+                self.streamed_interval |= us > first;
+            } else {
+                self.first_us = Some(us);
+            }
+        }
+    }
+}
 use crate::session::{SessionId, SessionRecord, SessionStore};
 
 /// Maximum number of consecutive empty assistant responses tolerated before a turn gives up.
@@ -157,6 +182,7 @@ enum TurnOutcome {
 
 struct TurnRunner {
     turn_id: TurnId,
+    metrics: TurnMetrics,
     cancel: CancellationToken,
     config: Arc<AgentConfig>,
     /// System prompt composed once at turn start (built-in mode + custom mode + project files).
@@ -168,7 +194,6 @@ struct TurnRunner {
     conversation: Arc<Mutex<Conversation>>,
     events: mpsc::UnboundedSender<AgentEvent>,
     approvals: mpsc::UnboundedReceiver<(String, ApprovalDecision)>,
-    output_tx: mpsc::UnboundedSender<CommandOutputChunk>,
     base_len: usize,
     persistence: Option<SessionPersistence>,
     last_usage: Arc<Mutex<Option<(u32, usize)>>>,
@@ -176,31 +201,67 @@ struct TurnRunner {
 }
 
 impl TurnRunner {
-    async fn run(mut self) {
-        let forward_events = self.events.clone();
-        let turn_id = self.turn_id;
-        let mut output_rx = {
-            // Re-create the receiver paired with `output_tx` through a small relay task.
-            let (tx, rx) = mpsc::unbounded_channel::<CommandOutputChunk>();
-            self.output_tx = tx;
-            rx
-        };
-        let forwarder = tokio::spawn(async move {
-            while let Some(chunk) = output_rx.recv().await {
+    fn checkpoint_metrics(&mut self) {
+        self.metrics.advance();
+        emit(
+            &self.events,
+            AgentEvent::TurnMetrics {
+                turn_id: self.turn_id,
+                metrics: self.metrics.clone(),
+            },
+        );
+        persist(
+            &self.persistence,
+            SessionRecord::TurnMetrics {
+                timestamp_ms: timestamp_ms(),
+                turn_id: self.turn_id,
+                metrics: self.metrics.clone(),
+            },
+        );
+    }
+
+    async fn finish_request(&mut self, measurement: RequestMeasurements, us: u64) {
+        let usage = measurement
+            .snapshot
+            .or(measurement.legacy_usage)
+            .unwrap_or_default();
+        self.metrics.request(
+            usage,
+            us,
+            measurement.first_us,
+            measurement.streamed_interval,
+        );
+        // The context gauge and compatibility usage record describe the most recent request,
+        // never the cumulative session total. Emit only once, even for cumulative streams.
+        if let Some(prompt_tokens) = usage.prompt_tokens {
+            let len = self.conversation.lock().await.len();
+            *self.last_usage.lock().await = Some((prompt_tokens, len));
+            if let Some(completion_tokens) = usage.completion_tokens {
                 emit(
-                    &forward_events,
-                    AgentEvent::CommandOutput {
-                        turn_id,
-                        call_id: chunk.call_id,
-                        stream: chunk.stream,
-                        chunk: chunk.text,
+                    &self.events,
+                    AgentEvent::UsageUpdated {
+                        turn_id: self.turn_id,
+                        prompt_tokens,
+                        completion_tokens,
+                    },
+                );
+                persist(
+                    &self.persistence,
+                    SessionRecord::UsageUpdated {
+                        timestamp_ms: timestamp_ms(),
+                        turn_id: self.turn_id,
+                        prompt_tokens,
+                        completion_tokens,
                     },
                 );
             }
-        });
+        }
+        self.checkpoint_metrics();
+    }
 
+    async fn run(mut self) {
+        self.checkpoint_metrics();
         let outcome = self.drive().await;
-        forwarder.abort();
 
         match outcome {
             TurnOutcome::Completed(final_text) => {
@@ -415,6 +476,7 @@ impl TurnRunner {
             if !self.config.allows_model_image_input() {
                 request.omit_image_parts();
             }
+            self.metrics.step();
             let mut stream_retries: u32 = 0;
 
             let (text, reasoning, continuation, tool_calls) = loop {
@@ -433,10 +495,14 @@ impl TurnRunner {
                     .enabled
                     .then(crate::acp::AcpTagStreamFilter::new);
 
+                self.metrics.begin_request();
+                self.checkpoint_metrics();
                 let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
                 let provider = self.llm.clone();
                 let llm_cancel = self.cancel.clone();
                 let step_request = request.clone();
+                let start = Instant::now();
+                let mut measurement = RequestMeasurements::default();
                 let llm_task =
                     tokio::spawn(
                         async move { provider.stream(step_request, llm_cancel, llm_tx).await },
@@ -447,11 +513,29 @@ impl TurnRunner {
                         biased;
                         _ = self.cancel.cancelled() => {
                             llm_task.abort();
+                            // A terminal usage packet can already be queued when cancellation wins.
+                            // Never deliver stale text, but retain counters the provider reported.
+                            while let Ok(event) = llm_rx.try_recv() {
+                                match event {
+                                    LlmStreamEvent::UsageSnapshot(snapshot) => measurement.snapshot = Some(snapshot),
+                                    LlmStreamEvent::Usage { prompt_tokens, completion_tokens } => measurement.legacy_usage = Some(ProviderUsage {
+                                        prompt_tokens: Some(prompt_tokens), completion_tokens: Some(completion_tokens), cache_read_tokens: None,
+                                    }),
+                                    _ => {}
+                                }
+                            }
+                            self.finish_request(measurement, elapsed_us(start)).await;
                             return TurnOutcome::Cancelled;
                         }
-                        event = llm_rx.recv() => match event {
+                        event = llm_rx.recv() => match event.inspect(|event| {
+                            match event {
+                                LlmStreamEvent::TextDelta(delta) | LlmStreamEvent::ReasoningDelta(delta) =>
+                                    measurement.output(delta, elapsed_us(start)),
+                                _ => {}
+                            }
+                        }) {
                             None => break,
-                            Some(LlmStreamEvent::TextDelta(delta)) => {
+                            Some(LlmStreamEvent::TextDelta(delta) | LlmStreamEvent::BufferedText(delta)) => {
                                 let clean = match acp_text_filter.as_mut() {
                                     Some(filter) => filter.push(&delta),
                                     None => delta,
@@ -477,24 +561,15 @@ impl TurnRunner {
                                     );
                                 }
                             }
+                            Some(LlmStreamEvent::OutputStarted) => { measurement.first_us.get_or_insert_with(|| elapsed_us(start)); }
                             Some(LlmStreamEvent::ToolCall(call)) => tool_calls.push(call),
                             Some(LlmStreamEvent::Usage { prompt_tokens, completion_tokens }) => {
-                                let len = self.conversation.lock().await.len();
-                                *self.last_usage.lock().await = Some((prompt_tokens, len));
-                                emit(&self.events, AgentEvent::UsageUpdated {
-                                    turn_id: self.turn_id,
-                                    prompt_tokens,
-                                    completion_tokens,
+                                measurement.legacy_usage = Some(ProviderUsage {
+                                    prompt_tokens: Some(prompt_tokens), completion_tokens: Some(completion_tokens), cache_read_tokens: None,
                                 });
-                                persist(
-                                    &self.persistence,
-                                    SessionRecord::UsageUpdated {
-                                        timestamp_ms: timestamp_ms(),
-                                        turn_id: self.turn_id,
-                                        prompt_tokens,
-                                        completion_tokens,
-                                    },
-                                );
+                            }
+                            Some(LlmStreamEvent::UsageSnapshot(snapshot)) => {
+                                measurement.snapshot = Some(snapshot);
                             }
                             Some(LlmStreamEvent::Retrying { attempt, max_attempts, delay_ms, reason }) => {
                                 emit(&self.events, AgentEvent::Retrying {
@@ -511,6 +586,8 @@ impl TurnRunner {
                     }
                 }
 
+                let elapsed = elapsed_us(start);
+                self.finish_request(measurement, elapsed).await;
                 if let Some(filter) = acp_text_filter.as_mut() {
                     let tail = filter.finish();
                     if !tail.is_empty() {
@@ -654,6 +731,9 @@ impl TurnRunner {
                         arguments: call.arguments_value(),
                     },
                 );
+                let internal = call.name == crate::tool_budget::ACTIVATE_TOOLS_NAME
+                    || (self.config.acp.enabled && crate::acp::is_acp_tool_name(&call.name));
+                let internal_start = Instant::now();
                 let outcome = if call.name == crate::tool_budget::ACTIVATE_TOOLS_NAME {
                     let reply =
                         lazy_tools.handle_activate_call(&call.arguments_value(), &all_tool_specs);
@@ -722,6 +802,10 @@ impl TurnRunner {
                     lazy_tools.mark_active(&call.name);
                     self.invoke_tool(&call, &workspace).await
                 };
+                if internal {
+                    self.metrics.tool(elapsed_us(internal_start));
+                }
+                self.checkpoint_metrics();
                 match outcome {
                     ToolOutcome::Cancelled => return TurnOutcome::Cancelled,
                     ToolOutcome::Output(output) => {
@@ -783,7 +867,8 @@ impl TurnRunner {
         // When Billion-Context ACP is enabled, evaluate pressure against the pruned visible view
         // and reserve hard compaction as a high-water safety net (>= 92%) so incremental model-
         // driven T1/T2/T3 folding runs first without prematurely wiping the prefix cache.
-        let (budget, threshold) = if self.config.acp.enabled {
+        let policy = self.config.context_compaction_policy();
+        let budget = if self.config.acp.enabled {
             let cores = crate::acp::quench_messages_to_core(&messages);
             let visible_tokens: usize = {
                 let env = self.acp_envelope.lock().await;
@@ -797,25 +882,19 @@ impl TurnRunner {
                 .and_then(|(tok, len)| (len == messages.len()).then_some(u64::from(tok)))
                 .unwrap_or(visible_tokens as u64);
             let ratio = (effective_tokens as f64 / f64::from(window)).min(1.0) as f32;
-            (
-                crate::compaction::ContextBudget {
-                    estimated_tokens: effective_tokens,
-                    context_window_tokens: window,
-                    ratio,
-                },
-                self.config.auto_compact_ratio.max(0.92),
-            )
+            crate::compaction::ContextBudget {
+                estimated_tokens: effective_tokens,
+                context_window_tokens: window,
+                ratio,
+            }
         } else {
-            (
-                estimate_context_budget(
-                    &messages,
-                    last_usage,
-                    self.config.effective_context_window_tokens(),
-                ),
-                self.config.auto_compact_ratio,
+            estimate_context_budget(
+                &messages,
+                last_usage,
+                self.config.effective_context_window_tokens(),
             )
         };
-        if budget.ratio < threshold {
+        if budget.ratio < policy.fallback_threshold() {
             return;
         }
         tracing::debug!(
@@ -916,11 +995,12 @@ impl TurnRunner {
         };
 
         let input = call.arguments_value();
+        let (output_tx, mut output_rx) = mpsc::unbounded_channel();
         let ctx = ToolContext {
             call_id: call.id.clone(),
             workspace: workspace.clone(),
             cancel: self.cancel.clone(),
-            output_tx: Some(self.output_tx.clone()),
+            output_tx: Some(output_tx),
         };
 
         let prepared = tokio::select! {
@@ -1093,11 +1173,46 @@ impl TurnRunner {
                 state: AgentState::ExecutingTool,
             },
         );
-        let executed = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => return ToolOutcome::Cancelled,
-            result = tool.execute(input, preparation, &ctx) => result,
+        let emit_chunk = |chunk: CommandOutputChunk| {
+            emit(
+                &self.events,
+                AgentEvent::CommandOutput {
+                    turn_id: self.turn_id,
+                    call_id: chunk.call_id,
+                    stream: chunk.stream,
+                    chunk: chunk.text,
+                },
+            );
         };
+        // A call owns its output stream. Deliver its queued bytes before sending
+        // ToolCallFinished (even for a tool that produces output and returns in one poll).
+        // A late/stale sender cannot write into another call or the next turn.
+        let started = Instant::now();
+        let execute = tool.execute(input, preparation, &ctx);
+        tokio::pin!(execute);
+        let executed = loop {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    if tool.needs_cancel_cleanup() {
+                        // Let the running shell kill/reap its tree, without letting a broken
+                        // helper hold the turn open indefinitely. Approved side effects never
+                        // start after cancellation: run_command checks the token before spawn.
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(1500), &mut execute
+                        ).await;
+                    }
+                    break Err(ToolError::Cancelled);
+                }
+                result = &mut execute => break result,
+                Some(chunk) = output_rx.recv() => emit_chunk(chunk),
+            }
+        };
+        self.metrics.tool(elapsed_us(started));
+        output_rx.close();
+        while let Ok(chunk) = output_rx.try_recv() {
+            emit_chunk(chunk);
+        }
         match executed {
             Ok(output) => {
                 if !output.is_error
@@ -1759,10 +1874,10 @@ impl AgentRuntime {
         let cancel = CancellationToken::new();
         let (approval_tx, approval_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
-        let (output_tx, _) = mpsc::unbounded_channel();
 
         let runner = TurnRunner {
             turn_id,
+            metrics: Default::default(),
             cancel: cancel.clone(),
             config: Arc::new(self.config.clone()),
             tools: self.tools.clone(),
@@ -1770,7 +1885,6 @@ impl AgentRuntime {
             conversation: self.conversation.clone(),
             events: self.events.clone(),
             approvals: approval_rx,
-            output_tx,
             base_len,
             persistence: self.persistence.clone(),
             last_usage: self.last_usage.clone(),
@@ -1779,7 +1893,10 @@ impl AgentRuntime {
             acp_envelope: Arc::clone(&self.acp_envelope),
         };
         let task = tokio::spawn(async move {
-            runner.run().await;
+            let parent = (runner.config.clone(), runner.llm.clone());
+            crate::delegation::PARENT_TURN
+                .scope(parent, runner.run())
+                .await;
             let _ = done_tx.send(());
         });
         self.active = Some(ActiveTurn {

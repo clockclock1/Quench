@@ -304,6 +304,7 @@ pub fn record_search_text(record: &SessionRecord) -> Option<&str> {
         SessionRecord::Error { message, .. } => Some(message),
         SessionRecord::ToolCallRequested { .. }
         | SessionRecord::ApprovalResolved { .. }
+        | SessionRecord::TurnMetrics { .. }
         | SessionRecord::UsageUpdated { .. }
         | SessionRecord::TurnCancelled { .. } => None,
     }
@@ -433,6 +434,12 @@ pub enum SessionRecord {
         /// Whether the output represents a tool error.
         is_error: bool,
     },
+    /// Monotone, replaceable checkpoint, independent of the current context-window gauge.
+    TurnMetrics {
+        timestamp_ms: u64,
+        turn_id: TurnId,
+        metrics: crate::metrics::TurnMetrics,
+    },
     /// Token usage reported by the provider.
     UsageUpdated {
         /// Wall clock time of the record.
@@ -486,6 +493,7 @@ impl SessionRecord {
             | Self::ToolCallRequested { turn_id, .. }
             | Self::ApprovalResolved { turn_id, .. }
             | Self::ToolCallFinished { turn_id, .. }
+            | Self::TurnMetrics { turn_id, .. }
             | Self::UsageUpdated { turn_id, .. }
             | Self::TurnCancelled { turn_id, .. } => Some(*turn_id),
             Self::Compacted { turn_id, .. } | Self::Error { turn_id, .. } => *turn_id,
@@ -500,6 +508,7 @@ impl SessionRecord {
             | Self::ToolCallRequested { timestamp_ms, .. }
             | Self::ApprovalResolved { timestamp_ms, .. }
             | Self::ToolCallFinished { timestamp_ms, .. }
+            | Self::TurnMetrics { timestamp_ms, .. }
             | Self::UsageUpdated { timestamp_ms, .. }
             | Self::Compacted { timestamp_ms, .. }
             | Self::TurnCancelled { timestamp_ms, .. }
@@ -612,6 +621,7 @@ pub fn rebuild_conversation(
             }
             SessionRecord::ToolCallRequested { .. }
             | SessionRecord::ApprovalResolved { .. }
+            | SessionRecord::TurnMetrics { .. }
             | SessionRecord::UsageUpdated { .. }
             | SessionRecord::Error { turn_id: None, .. } => {}
         }
@@ -1147,6 +1157,10 @@ impl SessionStore for FileSessionStore {
             .map_err(io_error)?;
         writeln!(file, "{line}").map_err(io_error)?;
         file.flush().map_err(io_error)?;
+        // Checkpoints carry no index fields. Avoid rewriting the global session list on every tool.
+        if matches!(record, SessionRecord::TurnMetrics { .. }) {
+            return Ok(());
+        }
 
         let mut sessions = self.read_index()?;
         if let Some(meta) = sessions.iter_mut().find(|meta| meta.id == *id) {

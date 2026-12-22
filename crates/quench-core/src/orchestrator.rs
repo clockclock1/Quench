@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{AgentConfig, PermissionMode};
+use crate::config::AgentConfig;
 use crate::conversation::Conversation;
 use crate::error::CoreError;
 use crate::event::{AgentEvent, ApprovalDecision, UserCommand};
@@ -79,10 +79,65 @@ pub struct WorkerSummary {
     pub latest_output: String,
 }
 
+/// Lock-free indicator shared by the worker sessions owned by one desktop bridge.
+#[derive(Clone, Debug, Default)]
+pub struct WorkerActivity(Arc<std::sync::atomic::AtomicUsize>);
+
+impl WorkerActivity {
+    /// True while at least one detached worker is running; idle reusable workers do not count.
+    pub fn is_running(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
+    fn acquire(&self) -> WorkerTurnLease {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        WorkerTurnLease(self.clone())
+    }
+}
+
+struct WorkerTurnLease(WorkerActivity);
+
+impl Drop for WorkerTurnLease {
+    fn drop(&mut self) {
+        let WorkerActivity(count) = &self.0;
+        count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 struct ManagedWorker {
+    // Detached turns cannot silently keep an old provider or a broader policy after
+    // the parent switches configuration. Start a fresh worker in that case.
+    parent_config: Arc<AgentConfig>,
+    cancel_link: Option<CancelLink>,
+    active_turn: Option<WorkerTurnLease>,
     summary: WorkerSummary,
     cmd_tx: mpsc::UnboundedSender<UserCommand>,
     notify: Arc<Notify>,
+}
+
+/// Stops forwarding cancellation immediately when this worker turn finishes.
+struct CancelLink(CancellationToken);
+impl Drop for CancelLink {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+fn link_cancel(
+    owner: Option<CancellationToken>,
+    cmd: &mpsc::UnboundedSender<UserCommand>,
+) -> Option<CancelLink> {
+    let owner = owner?;
+    let done = CancellationToken::new();
+    let watch_done = done.clone();
+    let cmd = cmd.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = watch_done.cancelled() => {},
+            _ = owner.cancelled() => { let _ = cmd.send(UserCommand::CancelCurrentTurn); }
+        }
+    });
+    Some(CancelLink(done))
 }
 
 /// Optional factory hook allowing tests to inject a mock [`LlmProvider`] for workers.
@@ -94,6 +149,7 @@ pub struct SessionOrchestrator {
     base_config: AgentConfig,
     store: Arc<dyn SessionStore>,
     provider_factory: Option<WorkerProviderFactory>,
+    activity: WorkerActivity,
     workers: Arc<Mutex<HashMap<SessionId, ManagedWorker>>>,
 }
 
@@ -110,8 +166,15 @@ impl SessionOrchestrator {
             base_config,
             store,
             provider_factory: None,
+            activity: WorkerActivity::default(),
             workers: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Shares the owning bridge's activity indicator with this orchestrator.
+    pub fn with_activity(mut self, activity: WorkerActivity) -> Self {
+        self.activity = activity;
+        self
     }
 
     /// Injects a custom LLM provider factory (primarily for deterministic tests).
@@ -128,30 +191,63 @@ impl SessionOrchestrator {
         title: Option<String>,
         model_override: Option<String>,
     ) -> Result<WorkerSummary, CoreError> {
-        {
-            let guard = self.workers.lock().await;
-            if guard.len() >= MAX_ORCHESTRATED_WORKERS {
-                return Err(CoreError::Agent(format!(
-                    "worker limit reached ({MAX_ORCHESTRATED_WORKERS}); collect or reuse an existing worker"
-                )));
+        self.spawn_cancellable(role, prompt, title, model_override, None)
+            .await
+    }
+
+    async fn spawn_cancellable(
+        &self,
+        role: String,
+        prompt: String,
+        title: Option<String>,
+        model_override: Option<String>,
+        owner: Option<CancellationToken>,
+    ) -> Result<WorkerSummary, CoreError> {
+        let mut slots = self.workers.lock().await;
+        if owner.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(CoreError::Agent("worker launch cancelled".into()));
+        }
+        let session_id = SessionId::generate();
+        let turn = crate::delegation::active_turn();
+        let parent_config = turn
+            .as_ref()
+            .map(|(c, _)| c.clone())
+            .unwrap_or_else(|| Arc::new(self.base_config.clone()));
+        // Atomically reserve capacity through registration. Retire stale idle handles
+        // (their transcripts stay on disk) when switching profiles at the slot limit.
+        if slots.len() >= MAX_ORCHESTRATED_WORKERS {
+            let stale = slots.iter().find_map(|(id, w)| {
+                (w.active_turn.is_none() && *w.parent_config != *parent_config).then(|| id.clone())
+            });
+            if let Some(id) = stale
+                && let Some(worker) = slots.remove(&id)
+            {
+                let _ = worker.cmd_tx.send(UserCommand::Shutdown);
             }
         }
-
-        let session_id = SessionId::generate();
-        let mut config = self.base_config.clone();
-        if let Some(model) = model_override.filter(|m| !m.trim().is_empty()) {
+        if slots.len() >= MAX_ORCHESTRATED_WORKERS {
+            return Err(CoreError::Agent(format!(
+                "worker limit reached ({MAX_ORCHESTRATED_WORKERS}); reuse an existing worker"
+            )));
+        }
+        let persona = crate::delegation::role(&role, &parent_config.custom_subagents);
+        if role.starts_with("builtin:") && persona.is_none() {
+            return Err(CoreError::Agent(format!(
+                "unknown built-in worker role: {role}"
+            )));
+        }
+        let mut config = (*parent_config).clone();
+        config.goal_auto_approve = false; // Interactive Goal shortcuts are not worker consent.
+        if let Some(model) = model_override
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| persona.as_ref().and_then(|r| r.model.map(str::to_owned)))
+        {
             config.model = model;
         }
-        // Orchestrated workers inherit workspace safety but run non-interactively within
-        // the parent's granted ceiling (auto-approving diffs/tools so parallel workers do
-        // not deadlock waiting for a hidden prompt).
-        if config.permission_mode == PermissionMode::Ask {
-            config.permission_mode = PermissionMode::Auto;
-        }
+        let instructions = persona.as_ref().map_or("", |r| r.instructions);
+        let inspect_only = persona.as_ref().is_some_and(|r| r.inspect_only);
         config.system_prompt = format!(
-            "You are a dedicated Worker Session (role: {role}) coordinated by parent session `{}`.\n\
-             Complete your assigned slice thoroughly inside the workspace, verify your work, and \
-             return a concise factual report.\n\n{}",
+            "You are a Quench Worker Session (role: {role}) coordinated by parent session {}.\n{instructions}\nComplete only your assigned work within the parent's permissions. Report steps requiring human approval back to the parent.\n\n{}",
             self.parent_session_id.as_str(),
             config.system_prompt
         );
@@ -172,10 +268,24 @@ impl SessionOrchestrator {
 
         let persistence = SessionPersistence::new(session_id.clone(), self.store.clone());
         let conversation = Conversation::new(config.full_system_prompt());
-        let tools = ToolRegistry::with_builtin();
+        let tools = if inspect_only {
+            let mut tools = ToolRegistry::new();
+            for tool in quench_tools::builtin_tools() {
+                if crate::delegation::inspection_tool(&tool.spec().name) {
+                    tools.register(tool);
+                }
+            }
+            tools
+        } else {
+            ToolRegistry::with_builtin()
+        };
 
-        let (cmd_tx, mut event_rx) = if let Some(factory) = &self.provider_factory {
-            let provider = factory(&config);
+        let provider = self
+            .provider_factory
+            .as_ref()
+            .map(|factory| factory(&config))
+            .or_else(|| turn.as_ref().map(|(_, p)| p.clone()));
+        let (cmd_tx, mut event_rx) = if let Some(provider) = provider {
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
             let (evt_tx, evt_rx) = mpsc::unbounded_channel();
             let runtime = AgentRuntime::new_with_session(
@@ -214,10 +324,12 @@ impl SessionOrchestrator {
         };
 
         {
-            let mut guard = self.workers.lock().await;
-            guard.insert(
+            slots.insert(
                 session_id.clone(),
                 ManagedWorker {
+                    parent_config,
+                    cancel_link: None,
+                    active_turn: Some(self.activity.acquire()),
                     summary: summary.clone(),
                     cmd_tx: cmd_tx.clone(),
                     notify: notify.clone(),
@@ -225,23 +337,47 @@ impl SessionOrchestrator {
             );
         }
 
-        // Background monitor drains worker events, auto-approves within policy, and wakes collectors.
+        // Workers have no interactive approval UI. Never silently grant an approval.
         let workers_ref = self.workers.clone();
         let monitor_sid = session_id.clone();
         let monitor_cmd = cmd_tx.clone();
         let monitor_notify = notify.clone();
+        let monitor_activity = self.activity.clone();
         tokio::spawn(async move {
+            let mut reported_active = false;
             while let Some(event) = event_rx.recv().await {
                 match event {
+                    AgentEvent::StateChanged { state } => {
+                        let busy = state != crate::AgentState::Idle;
+                        if busy != reported_active {
+                            let mut guard = workers_ref.lock().await;
+                            if let Some(worker) = guard.get_mut(&monitor_sid) {
+                                if busy {
+                                    worker
+                                        .active_turn
+                                        .get_or_insert_with(|| monitor_activity.acquire());
+                                } else {
+                                    worker.active_turn = None;
+                                    worker.cancel_link = None;
+                                }
+                            }
+                        }
+                        reported_active = busy;
+                    }
                     AgentEvent::ApprovalPending { request } => {
                         let _ = monitor_cmd.send(UserCommand::RespondApproval {
                             call_id: request.call_id,
-                            decision: ApprovalDecision::Approve,
+                            decision: ApprovalDecision::Reject {
+                                reason: Some("Worker has no approval UI. Ask the parent to perform this action.".into())
+                            },
                         });
                     }
                     AgentEvent::TurnCompleted { final_text, .. } => {
+                        reported_active = false;
                         let mut guard = workers_ref.lock().await;
                         if let Some(worker) = guard.get_mut(&monitor_sid) {
+                            worker.active_turn = None;
+                            worker.cancel_link = None;
                             worker.summary.status = WorkerStatus::Idle;
                             worker.summary.turns_completed =
                                 worker.summary.turns_completed.saturating_add(1);
@@ -250,8 +386,11 @@ impl SessionOrchestrator {
                         monitor_notify.notify_waiters();
                     }
                     AgentEvent::TurnCancelled { .. } => {
+                        reported_active = false;
                         let mut guard = workers_ref.lock().await;
                         if let Some(worker) = guard.get_mut(&monitor_sid) {
+                            worker.active_turn = None;
+                            worker.cancel_link = None;
                             worker.summary.status = WorkerStatus::Cancelled;
                         }
                         monitor_notify.notify_waiters();
@@ -259,6 +398,12 @@ impl SessionOrchestrator {
                     AgentEvent::Error { message, .. } => {
                         let mut guard = workers_ref.lock().await;
                         if let Some(worker) = guard.get_mut(&monitor_sid) {
+                            // A rejected command or approval can emit Error during a live turn.
+                            // Its subsequent Idle event, not this diagnostic, ends the activity.
+                            if !reported_active {
+                                worker.active_turn = None;
+                                worker.cancel_link = None;
+                            }
                             worker.summary.status = WorkerStatus::Failed;
                             worker.summary.latest_output = format!("Error: {message}");
                         }
@@ -267,13 +412,31 @@ impl SessionOrchestrator {
                     _ => {}
                 }
             }
+            let mut guard = workers_ref.lock().await;
+            if let Some(worker) = guard.get_mut(&monitor_sid)
+                && worker.active_turn.take().is_some()
+            {
+                worker.summary.status = WorkerStatus::Cancelled;
+            }
+            monitor_notify.notify_waiters();
         });
 
-        let _ = cmd_tx.send(UserCommand::SendMessage {
-            content: prompt,
-            images: Vec::new(),
-        });
+        if cmd_tx
+            .send(UserCommand::SendMessage {
+                content: prompt,
+                images: Vec::new(),
+            })
+            .is_err()
+        {
+            slots.remove(&session_id);
+            return Err(CoreError::Agent("worker runtime channel closed".into()));
+        }
 
+        if let Some(worker) = slots.get_mut(&session_id)
+            && worker.summary.status == WorkerStatus::Running
+        {
+            worker.cancel_link = link_cancel(owner, &worker.cmd_tx);
+        }
         Ok(summary)
     }
 
@@ -291,11 +454,32 @@ impl SessionOrchestrator {
         worker_id: &SessionId,
         message: String,
     ) -> Result<WorkerSummary, CoreError> {
+        self.send_cancellable(worker_id, message, None).await
+    }
+
+    async fn send_cancellable(
+        &self,
+        worker_id: &SessionId,
+        message: String,
+        owner: Option<CancellationToken>,
+    ) -> Result<WorkerSummary, CoreError> {
+        if owner.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(CoreError::Agent("worker follow-up cancelled".into()));
+        }
         let mut guard = self.workers.lock().await;
         let worker = guard.get_mut(worker_id).ok_or_else(|| {
             CoreError::Agent(format!("unknown worker session `{}`", worker_id.as_str()))
         })?;
-        worker.summary.status = WorkerStatus::Running;
+        if crate::delegation::active_turn()
+            .is_some_and(|(parent, _)| *parent != *worker.parent_config)
+        {
+            return Err(CoreError::Agent("Parent configuration changed. Start a new worker to use the current model and permissions.".into()));
+        }
+        if worker.active_turn.is_some() {
+            return Err(CoreError::Agent(
+                "Worker is busy. Collect its current turn before sending a follow-up.".into(),
+            ));
+        }
         worker
             .cmd_tx
             .send(UserCommand::SendMessage {
@@ -303,6 +487,11 @@ impl SessionOrchestrator {
                 images: Vec::new(),
             })
             .map_err(|_| CoreError::Agent("worker runtime channel closed".to_string()))?;
+        worker
+            .active_turn
+            .get_or_insert_with(|| self.activity.acquire());
+        worker.cancel_link = link_cancel(owner, &worker.cmd_tx);
+        worker.summary.status = WorkerStatus::Running;
         Ok(worker.summary.clone())
     }
 
@@ -400,6 +589,10 @@ struct SpawnWorkerTool {
 #[async_trait]
 impl Tool for SpawnWorkerTool {
     fn spec(&self) -> ToolSpec {
+        let turn = crate::delegation::active_turn();
+        let config = turn
+            .as_ref()
+            .map_or(&self.orchestrator.base_config, |(c, _)| c.as_ref());
         ToolSpec {
             name: SPAWN_WORKER_TOOL.to_string(),
             description: "Spawn a full persistent Worker Session running in parallel with its own \
@@ -409,7 +602,7 @@ impl Tool for SpawnWorkerTool {
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
-                    "role": { "type": "string", "description": "Short worker role (e.g. `frontend`, `tests`, `reviewer`)." },
+                    "role": { "type": "string", "description": format!("Quench role ID ({}), or a short ad-hoc role. Built-ins inherit the current provider/model.", crate::delegation::role_ids(Some(config)).join(", ")) },
                     "prompt": { "type": "string", "description": "Self-contained task instructions for the worker." },
                     "title": { "type": "string", "description": "Optional display title for the worker session." },
                     "model": { "type": "string", "description": "Optional model override for this worker." }
@@ -447,7 +640,7 @@ impl Tool for SpawnWorkerTool {
         &self,
         input: Value,
         _preparation: ToolPreparation,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         let role = input["role"]
             .as_str()
@@ -459,7 +652,7 @@ impl Tool for SpawnWorkerTool {
         let model = input.get("model").and_then(Value::as_str).map(String::from);
         let summary = self
             .orchestrator
-            .spawn_worker(role, prompt, title, model)
+            .spawn_cancellable(role, prompt, title, model, Some(ctx.cancel.clone()))
             .await
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         Ok(ToolOutput {
@@ -592,13 +785,13 @@ impl Tool for SendWorkerMessageTool {
         &self,
         input: Value,
         _preparation: ToolPreparation,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         let wid = SessionId::from(input["worker_session_id"].as_str().unwrap_or("").trim());
         let msg = input["message"].as_str().unwrap_or("").trim().to_string();
         let summary = self
             .orchestrator
-            .send_message(&wid, msg)
+            .send_cancellable(&wid, msg, Some(ctx.cancel.clone()))
             .await
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         Ok(ToolOutput {
@@ -696,6 +889,21 @@ mod tests {
 
     struct EchoMockProvider;
 
+    struct PausedMockProvider(Arc<Notify>);
+
+    #[async_trait]
+    impl LlmProvider for PausedMockProvider {
+        async fn stream(
+            &self,
+            req: LlmRequest,
+            cancel: CancellationToken,
+            tx: mpsc::UnboundedSender<LlmStreamEvent>,
+        ) -> Result<(), LlmError> {
+            self.0.notified().await;
+            EchoMockProvider.stream(req, cancel, tx).await
+        }
+    }
+
     #[async_trait]
     impl LlmProvider for EchoMockProvider {
         async fn stream(
@@ -719,6 +927,195 @@ mod tests {
         }
     }
 
+    struct AttemptWrite;
+    #[async_trait]
+    impl LlmProvider for AttemptWrite {
+        async fn stream(
+            &self,
+            req: LlmRequest,
+            _: CancellationToken,
+            tx: mpsc::UnboundedSender<LlmStreamEvent>,
+        ) -> Result<(), LlmError> {
+            let last = req.messages.last().unwrap();
+            let event = if last.role == crate::conversation::Role::Tool {
+                LlmStreamEvent::TextDelta(last.content.clone())
+            } else {
+                LlmStreamEvent::ToolCall(crate::ToolCall {
+                    id: "fixture-write".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path":"attempt.txt","content":"fixture"}).to_string(),
+                })
+            };
+            tx.send(event).unwrap();
+            tx.send(LlmStreamEvent::Done).unwrap();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_worker_tools_inherit_role_model_and_never_grant_hidden_approval() {
+        let ws = tempfile::tempdir().unwrap();
+        let database = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileSessionStore::open(database.path()).unwrap());
+        let base = AgentConfig::new(ws.path()).with_model("stale-registration-model");
+        let orch = Arc::new(SessionOrchestrator::new(
+            SessionId::generate(),
+            base.clone(),
+            store,
+        ));
+        let mut registry = ToolRegistry::new();
+        for tool in orchestrator_tools(orch.clone()) {
+            registry.register(tool);
+        }
+        let spawn = registry.get(SPAWN_WORKER_TOOL).unwrap();
+        let mut parent = base.with_model("current-turn-model");
+        for (mode, perm, role, expected) in [
+            (
+                crate::AgentMode::Agent,
+                crate::PermissionMode::Ask,
+                "builtin:worker",
+                "Worker has no approval UI",
+            ),
+            (
+                crate::AgentMode::Plan,
+                crate::PermissionMode::Auto,
+                "builtin:worker",
+                "Plan mode",
+            ),
+            (
+                crate::AgentMode::Agent,
+                crate::PermissionMode::Auto,
+                "builtin:reviewer",
+                "unknown tool",
+            ),
+        ] {
+            parent.agent_mode = mode;
+            parent.permission_mode = perm;
+            let turn: crate::delegation::ParentTurn =
+                (Arc::new(parent.clone()), Arc::new(AttemptWrite));
+            let ctx = ToolContext {
+                call_id: "fixture".into(),
+                workspace: crate::WorkspaceRoot::new(ws.path()).unwrap(),
+                cancel: CancellationToken::new(),
+                output_tx: None,
+            };
+            let args = json!({"role":role, "prompt":"exercise role permissions"});
+            let prep = spawn.prepare(&args, &ctx).await.unwrap();
+            let result = crate::delegation::PARENT_TURN
+                .scope(turn, spawn.execute(args, prep, &ctx))
+                .await
+                .unwrap();
+            let w: WorkerSummary = serde_json::from_value(result.metadata.unwrap()).unwrap();
+            assert_eq!(w.model, "current-turn-model");
+            assert_eq!(w.role, role);
+            let report = orch
+                .collect_result(&w.session_id, Duration::from_secs(5), &ctx.cancel)
+                .await
+                .unwrap();
+            assert!(
+                report.latest_output.contains(expected),
+                "{}",
+                report.latest_output
+            );
+            assert!(!ws.path().join("attempt.txt").exists());
+        }
+        orch.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn worker_cancellation_follows_parent_without_affecting_siblings() {
+        let ws = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Notify::new());
+        let provider = Arc::new(PausedMockProvider(gate.clone()));
+        let orch = SessionOrchestrator::new(
+            SessionId::generate(),
+            AgentConfig::new(ws.path()),
+            Arc::new(FileSessionStore::open(db.path()).unwrap()),
+        )
+        .with_provider_factory(Arc::new(move |_| provider.clone()));
+        let cancel = CancellationToken::new();
+        let owned = orch
+            .spawn_cancellable(
+                "builtin:worker".into(),
+                "one".into(),
+                None,
+                None,
+                Some(cancel.clone()),
+            )
+            .await
+            .unwrap();
+        let independent = orch
+            .spawn_worker("other".into(), "two".into(), None, None)
+            .await
+            .unwrap();
+        cancel.cancel();
+        let tick = CancellationToken::new();
+        let report = orch
+            .collect_result(&owned.session_id, Duration::from_secs(5), &tick)
+            .await
+            .unwrap();
+        assert_eq!(report.status, WorkerStatus::Cancelled);
+        gate.notify_one();
+        assert_eq!(
+            orch.collect_result(&independent.session_id, Duration::from_secs(5), &tick)
+                .await
+                .unwrap()
+                .status,
+            WorkerStatus::Idle
+        );
+        orch.shutdown_all().await;
+    }
+
+    #[test]
+    fn detached_worker_activity_counts_independent_runs_and_releases_on_drop() {
+        let activity = WorkerActivity::default();
+        let a = activity.acquire();
+        let b = activity.clone().acquire();
+        assert!(activity.is_running());
+        drop(a);
+        assert!(activity.is_running());
+        drop(b);
+        assert!(!activity.is_running());
+    }
+
+    #[tokio::test]
+    async fn detached_worker_stays_visible_to_exit_guard_until_its_real_turn_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+        let permit = Arc::new(Notify::new());
+        let provider = Arc::new(PausedMockProvider(permit.clone()));
+        let activity = WorkerActivity::default();
+        let orch =
+            SessionOrchestrator::new(SessionId::generate(), AgentConfig::new(dir.path()), store)
+                .with_activity(activity.clone())
+                .with_provider_factory(Arc::new(move |_| provider.clone()));
+        let worker = orch
+            .spawn_worker("fixture".into(), "first".into(), None, None)
+            .await
+            .unwrap();
+        for turn in 1..=2 {
+            if turn == 2 {
+                orch.send_message(&worker.session_id, "follow-up".into())
+                    .await
+                    .unwrap();
+            }
+            assert!(activity.is_running());
+            permit.notify_one();
+            let completed = orch
+                .collect_result(
+                    &worker.session_id,
+                    Duration::from_secs(5),
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(completed.turns_completed, turn);
+            assert!(!activity.is_running());
+        }
+        orch.shutdown_all().await;
+    }
+
     #[tokio::test]
     async fn orchestrator_spawns_parallel_workers_continues_and_persists_transcripts() {
         let ws = tempfile::tempdir().unwrap();
@@ -729,12 +1126,14 @@ mod tests {
         let parent_meta = SessionMeta::new(parent_id.clone(), "Parent", ws.path(), "mock-model");
         store.save_meta(&parent_meta).unwrap();
 
+        let activity = WorkerActivity::default();
         let orch = Arc::new(
             SessionOrchestrator::new(
                 parent_id.clone(),
                 AgentConfig::new(ws.path()),
                 store.clone(),
             )
+            .with_activity(activity.clone())
             .with_provider_factory(Arc::new(|_| Arc::new(EchoMockProvider))),
         );
 
@@ -770,6 +1169,10 @@ mod tests {
             .unwrap();
         assert_eq!(r1_turn2.turns_completed, 2);
         assert_eq!(r1_turn2.latest_output, "worker-ack: Now add tests");
+        assert!(
+            !activity.is_running(),
+            "idle reusable workers must not block exit"
+        );
 
         // Verify persisted worker sessions are linked to `parent_id`.
         let all = store.list_sessions().unwrap();

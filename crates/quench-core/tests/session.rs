@@ -266,7 +266,18 @@ async fn tool_call_turn_is_recorded_in_the_session_log() {
     );
     harness.shutdown().await;
 
-    let records = store.load_records(&id).expect("records");
+    let mut records = store.load_records(&id).expect("records");
+    let stats = quench_core::metrics::SessionMetrics::from_records(&records).stats();
+    assert_eq!((stats.turns, stats.steps), (1, 2));
+    assert_eq!(
+        (stats.prompt_tokens, stats.completion_tokens),
+        (Some(12), Some(3))
+    );
+    assert!(
+        stats.partial,
+        "the tool-only request did not report any usage"
+    );
+    records.retain(|r| !matches!(r, SessionRecord::TurnMetrics { .. }));
     assert!(
         records.len() >= 7,
         "expected the full turn transcript, got {records:?}"
@@ -364,7 +375,14 @@ async fn restart_replays_persisted_transcript_into_the_next_request() {
         .expect("session meta");
     assert_eq!(meta.title, "remember alpha");
     let records = reopened.load_records(&id).expect("records");
-    assert_eq!(records.len(), 2, "user message + assistant answer");
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| !matches!(r, SessionRecord::TurnMetrics { .. }))
+            .count(),
+        2,
+        "user message + assistant answer"
+    );
     let conversation = rebuild_conversation("mock system prompt", &records);
     assert_eq!(conversation.len(), 3);
 
@@ -401,7 +419,10 @@ async fn restart_replays_persisted_transcript_into_the_next_request() {
         "current user message missing: {contents:?}"
     );
 
-    let records = reopened.load_records(&id).expect("records after restart");
+    let mut records = reopened.load_records(&id).expect("records after restart");
+    let stats = quench_core::metrics::SessionMetrics::from_records(&records).stats();
+    assert_eq!((stats.turns, stats.steps), (2, 2));
+    records.retain(|r| !matches!(r, SessionRecord::TurnMetrics { .. }));
     assert_eq!(
         records.len(),
         4,

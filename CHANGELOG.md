@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+- Show the active context-compaction strategy and effective model window. Keep compaction events inside the run details rather than splitting the conversation.
+- Add cumulative cache, input/output, model and tool timing, first-token latency, and output-rate metrics to the context panel. Keep unavailable provider measurements distinct from measured zero values.
+- Improve live tool-event rendering and Windows command output delivery. Ask before closing the desktop app while work is still running.
+- Preview and merge MCP configurations from a JSON file, a pasted `mcpServers`/`servers` object, or supported local config locations. Preserve existing entries, show per-entry diagnostics, and import new servers disabled until explicitly enabled.
+- Improve Windows MCP command resolution, Streamable HTTP/SSE response handling, and credential-safe connection errors. Legacy standalone SSE is not supported; start a new session for changes to enabled tools to take effect.
+- Expose built-in Explorer, Reviewer and Worker subagent roles alongside custom roles. Quench runs these locally using the active provider/model and the parent’s permission limits; no vendor-hosted subagent API is assumed.
+
 ## [0.8.1] - 2026-12-22
 
 - Redesign Settings > About with clearer version information, download progress, and actionable update errors.

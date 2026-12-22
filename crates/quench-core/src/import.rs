@@ -1743,109 +1743,11 @@ mod tests {
     }
 }
 
-/// Result of importing external MCP server definitions from Claude Code / Cursor / workspace files.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ExternalConfigImport {
-    /// Deduplicated MCP server configurations discovered across known files.
-    pub mcp_servers: Vec<quench_tools::McpServerConfig>,
-    /// Human-readable file paths that contributed at least one server.
-    pub sources: Vec<String>,
-}
-
-/// Parses an `mcpServers` object (Claude Code / Cursor / `.mcp.json` schema) into Quench configs.
-pub fn parse_external_mcp_json(raw: &str) -> Vec<quench_tools::McpServerConfig> {
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
-    };
-    let Some(Value::Object(servers)) = root.get("mcpServers") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (name, value) in servers {
-        let Some(obj) = value.as_object() else {
-            continue;
-        };
-        if obj.get("disabled").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        if let Some(url) = obj.get("url").and_then(Value::as_str)
-            && !url.trim().is_empty()
-        {
-            let headers: Vec<(String, String)> = obj
-                .get("headers")
-                .and_then(Value::as_object)
-                .map(|map| {
-                    map.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let cfg = quench_tools::McpServerConfig::http(name.clone(), url.trim(), headers);
-            if cfg.validate().is_ok() {
-                out.push(cfg);
-            }
-            continue;
-        }
-        if let Some(command) = obj.get("command").and_then(Value::as_str)
-            && !command.trim().is_empty()
-        {
-            let args: Vec<String> = obj
-                .get("args")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut cfg = quench_tools::McpServerConfig::new(name.clone(), command.trim(), args);
-            if let Some(env_map) = obj.get("env").and_then(Value::as_object) {
-                for (k, v) in env_map {
-                    if let Some(val) = v.as_str() {
-                        cfg = cfg.with_env(k.clone(), val.to_string());
-                    }
-                }
-            }
-            if cfg.validate().is_ok() {
-                out.push(cfg);
-            }
-        }
-    }
-    out
-}
-
-/// Scans standard Claude Code / Cursor / workspace MCP JSON files and collects unique servers.
-pub fn import_external_tool_configs(workspace: &Path) -> ExternalConfigImport {
-    let mut candidates: Vec<std::path::PathBuf> = vec![
-        workspace.join(".mcp.json"),
-        workspace.join(".cursor").join("mcp.json"),
-    ];
-    if let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) {
-        candidates.push(home.join(".claude.json"));
-        candidates.push(home.join(".claude").join("settings.json"));
-        candidates.push(home.join(".cursor").join("mcp.json"));
-    }
-    let mut result = ExternalConfigImport::default();
-    let mut seen = std::collections::HashSet::new();
-    for path in candidates {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let servers = parse_external_mcp_json(&raw);
-        let mut added_any = false;
-        for server in servers {
-            let key = server.name.to_ascii_lowercase();
-            if seen.insert(key) {
-                result.mcp_servers.push(server);
-                added_any = true;
-            }
-        }
-        if added_any {
-            result.sources.push(path.display().to_string());
-        }
-    }
-    result
-}
+mod mcp_import;
+pub use mcp_import::{
+    ExternalConfigImport, import_external_tool_configs, import_mcp_file, parse_external_mcp_json,
+    parse_mcp_editor_args, preview_external_mcp_json,
+};
 
 /// One external agent session file discovered on disk (Claude Code, Codex, OpenCode, or Pi).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

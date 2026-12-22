@@ -306,7 +306,7 @@ async fn streams_text_usage_and_completes_the_turn() {
                 assert_eq!(*id, turn_id);
                 final_text = Some(text.clone());
             }
-            AgentEvent::StateChanged { .. } => {}
+            AgentEvent::StateChanged { .. } | AgentEvent::TurnMetrics { .. } => {}
             other => panic!("unexpected event: {other:?}"),
         }
     }
@@ -642,6 +642,97 @@ async fn cancelling_a_long_running_tool_returns_to_idle_within_two_seconds() {
         started.elapsed()
     );
     harness.wait_for_state(AgentState::Idle).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn shell_runtime_delivers_final_output_before_tool_finished() {
+    let command = if cfg!(windows) {
+        "[Console]::Write('last-byte')"
+    } else {
+        "printf last-byte"
+    };
+    let call = ToolCall::new(
+        "shell_order",
+        "run_command",
+        json!({"command": command}).to_string(),
+    );
+    let mut harness = Harness::start_with(
+        Arc::new(ScriptedProvider::new(vec![
+            tool_call_response(call),
+            text_response("done"),
+        ])),
+        |p| {
+            AgentConfig::new(p)
+                .with_api_key("sk-test")
+                .with_permission_mode(PermissionMode::Auto)
+        },
+    );
+    harness.send(UserCommand::SendMessage {
+        content: "test ordering".into(),
+        images: vec![],
+    });
+    let events = harness
+        .until(Duration::from_secs(10), |e| {
+            matches!(e, AgentEvent::TurnCompleted { .. })
+        })
+        .await;
+    let chunk = events.iter().position(|e|matches!(e,AgentEvent::CommandOutput{call_id,chunk,..} if call_id=="shell_order" && chunk=="last-byte")).unwrap();
+    let finish = events
+        .iter()
+        .position(
+            |e| matches!(e,AgentEvent::ToolCallFinished{call_id,..} if call_id=="shell_order"),
+        )
+        .unwrap();
+    assert!(
+        chunk < finish,
+        "final bytes must precede their completion event"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn shell_runtime_cancellation_reaps_a_running_descendant() {
+    #[cfg(windows)]
+    let command = "Start-Process -WindowStyle Hidden -FilePath $env:ComSpec -ArgumentList '/d','/c','child.cmd'; while (-not (Test-Path 'child.ready')) { Start-Sleep -Milliseconds 20 }; [Console]::Write('ready'); Start-Sleep -Seconds 12";
+    #[cfg(not(windows))]
+    let command = "(printf yes > child.ready; sleep 2; printf escaped > child.finished) & while [ ! -f child.ready ]; do sleep 0.02; done; printf ready; sleep 12";
+    let call = ToolCall::new(
+        "shell_tree",
+        "run_command",
+        json!({"command":command}).to_string(),
+    );
+    let mut harness = Harness::start_with(
+        Arc::new(ScriptedProvider::new(vec![tool_call_response(call)])),
+        |p| {
+            AgentConfig::new(p)
+                .with_api_key("sk-test")
+                .with_permission_mode(PermissionMode::Auto)
+        },
+    );
+    #[cfg(windows)]
+    std::fs::write(harness.path("child.cmd"), "@echo off\r\necho yes>child.ready\r\npowershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 2\r\necho escaped>child.finished\r\n").unwrap();
+    harness.send(UserCommand::SendMessage {
+        content: "test cancellation".into(),
+        images: vec![],
+    });
+    harness.until(Duration::from_secs(10), |e| matches!(e,AgentEvent::CommandOutput{call_id,chunk,..} if call_id=="shell_tree" && chunk.contains("ready"))).await;
+    assert!(harness.path("child.ready").is_file());
+    let started = Instant::now();
+    harness.send(UserCommand::CancelCurrentTurn);
+    harness
+        .until(Duration::from_secs(2), |e| {
+            matches!(e, AgentEvent::TurnCancelled { .. })
+        })
+        .await;
+    let cancelled = started.elapsed();
+    harness.wait_for_state(AgentState::Idle).await;
+    tokio::time::sleep(Duration::from_millis(2700)).await;
+    assert!(
+        !harness.path("child.finished").exists(),
+        "cancel dropped the shell without reaping the descendant"
+    );
+    eprintln!("runtime cancelled tree in {cancelled:?}");
     harness.shutdown().await;
 }
 
@@ -1435,5 +1526,62 @@ async fn unlimited_steps_runs_past_default_cap_and_completes() {
         event,
         AgentEvent::TurnCompleted { final_text, .. } if final_text == "finished after 25 tool steps"
     )));
+    harness.shutdown().await;
+}
+
+/// Provider retries and cumulative snapshots are not extra model steps or token deltas.
+#[tokio::test]
+async fn telemetry_emits_final_usage_once_and_ignores_buffered_response_for_ttft() {
+    use quench_core::{llm::ProviderUsage, metrics::SessionMetrics};
+    let snapshot = |c| {
+        LlmStreamEvent::UsageSnapshot(ProviderUsage {
+            prompt_tokens: Some(100),
+            completion_tokens: Some(c),
+            cache_read_tokens: Some(75),
+        })
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        LlmStreamEvent::Retrying {
+            attempt: 1,
+            max_attempts: 3,
+            delay_ms: 1,
+            reason: "fixture".into(),
+        },
+        LlmStreamEvent::Usage {
+            prompt_tokens: 99,
+            completion_tokens: 1,
+        },
+        snapshot(5),
+        snapshot(20),
+        LlmStreamEvent::BufferedText("final only".into()),
+        LlmStreamEvent::Done,
+    ]]));
+    let mut harness = Harness::start(provider, 20);
+    harness.send(UserCommand::SendMessage {
+        content: "fixture".into(),
+        images: vec![],
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::TurnCompleted { .. })
+        })
+        .await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::UsageUpdated { .. }))
+            .count(),
+        1
+    );
+    let mut session = SessionMetrics::default();
+    for event in events.iter().chain(events.iter()) {
+        session.observe_event(event);
+    }
+    let s = session.stats();
+    assert_eq!(
+        (s.turns, s.steps, s.total_tokens, s.cache_hit_percent),
+        (1, 1, Some(120), Some(75.0))
+    );
+    assert_eq!((s.mean_ttft_ms, s.output_tps), (None, None));
     harness.shutdown().await;
 }

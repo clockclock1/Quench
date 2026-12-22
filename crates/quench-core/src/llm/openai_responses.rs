@@ -15,11 +15,12 @@ use crate::error::LlmError;
 use crate::settings::ModelRequestPolicy;
 
 use super::{
-    LlmProvider, LlmRequest, LlmStreamEvent, RetryPolicy,
+    LlmProvider, LlmRequest, LlmStreamEvent, ProviderUsage, RetryPolicy,
     openai::{
         backoff_delay, is_local_endpoint, is_retryable_error, is_retryable_status,
         parse_retry_after,
     },
+    token,
 };
 
 const PROTOCOL: &str = "openai-responses";
@@ -214,8 +215,13 @@ impl Events {
     }
 }
 
-fn tokens(value: &Value) -> u32 {
-    value.as_u64().unwrap_or(0).try_into().unwrap_or(u32::MAX)
+fn response_usage(usage: &Value) -> Option<ProviderUsage> {
+    ProviderUsage {
+        prompt_tokens: token(usage, "input_tokens"),
+        completion_tokens: token(usage, "output_tokens"),
+        cache_read_tokens: token(&usage["input_tokens_details"], "cached_tokens"),
+    }
+    .reported()
 }
 
 fn nonempty(value: &Value) -> Option<&str> {
@@ -280,13 +286,10 @@ fn completed(
         }
     }
     for text in fallback {
-        let _ = sink.send(LlmStreamEvent::TextDelta(text.into()));
+        let _ = sink.send(LlmStreamEvent::BufferedText(text.into()));
     }
-    if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
-        let _ = sink.send(LlmStreamEvent::Usage {
-            prompt_tokens: tokens(&usage["input_tokens"]),
-            completion_tokens: tokens(&usage["output_tokens"]),
-        });
+    if let Some(usage) = response_usage(&response["usage"]) {
+        let _ = sink.send(LlmStreamEvent::UsageSnapshot(usage));
     }
     if !items.is_empty() {
         let _ = sink.send(LlmStreamEvent::ProviderContinuation(ProviderContinuation {
@@ -431,6 +434,7 @@ impl LlmProvider for OpenAiResponsesProvider {
         let mut stream = reply.bytes_stream();
         let mut frames = Events::default();
         let mut streamed_text = false;
+        let mut output_started = false;
         loop {
             let chunk = tokio::select! {
                 biased;
@@ -450,13 +454,21 @@ impl LlmProvider for OpenAiResponsesProvider {
                     Some("response.output_text.delta" | "response.refusal.delta") => {
                         if let Some(delta) = nonempty(&frame["delta"]) {
                             streamed_text = true;
+                            output_started = true;
                             let _ = sink.send(LlmStreamEvent::TextDelta(delta.into()));
                         }
                     }
                     Some("response.reasoning_summary_text.delta") => {
                         if let Some(delta) = nonempty(&frame["delta"]) {
+                            output_started = true;
                             let _ = sink.send(LlmStreamEvent::ReasoningDelta(delta.into()));
                         }
+                    }
+                    Some("response.function_call_arguments.delta")
+                        if !output_started && nonempty(&frame["delta"]).is_some() =>
+                    {
+                        output_started = true;
+                        let _ = sink.send(LlmStreamEvent::OutputStarted);
                     }
                     Some("response.completed") => {
                         return completed(
@@ -498,6 +510,45 @@ mod tests {
     use crate::conversation::Message;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn responses_usage_uses_reported_counts_without_double_counting_details() {
+        assert_eq!(
+            response_usage(&json!({
+                "input_tokens":32, "input_tokens_details":{"cached_tokens":12, "cache_write_tokens":3},
+                "output_tokens":8, "output_tokens_details":{"reasoning_tokens":2}
+            })),
+            Some(ProviderUsage {
+                prompt_tokens: Some(32),
+                completion_tokens: Some(8),
+                cache_read_tokens: Some(12)
+            })
+        );
+        assert_eq!(
+            response_usage(&json!({"input_tokens":0})),
+            Some(ProviderUsage {
+                prompt_tokens: Some(0),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            response_usage(&json!({"input_tokens":4294967296_u64, "output_tokens":"3"})),
+            None
+        );
+        assert_eq!(response_usage(&json!({"total_tokens":200})), None);
+    }
+
+    #[test]
+    fn completed_text_without_deltas_is_not_a_timed_token() {
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let frame = json!({"response":{"output":[{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"buffered"}]}]}});
+        completed(&frame, "local", "model", false, &sink).unwrap();
+        assert_eq!(
+            events.try_recv().unwrap(),
+            LlmStreamEvent::BufferedText("buffered".into())
+        );
+    }
 
     #[test]
     fn accepts_exact_and_base_routes_and_refuses_ambiguous_targets() {
@@ -639,6 +690,8 @@ mod tests {
                 assert!(head.to_ascii_lowercase().contains("authorization: bearer local-fixture"));
                 assert_eq!(body["input"][0]["content"][0]["text"], "hello");
                 reply_wire(&mut socket, &[
+                    json!({"type":"response.function_call_arguments.delta","delta":"{"}),
+                    json!({"type":"response.function_call_arguments.delta","delta":"}"}),
                     json!({"type":"response.reasoning_summary_text.delta","delta":"planning"}),
                     json!({"type":"response.output_text.delta","delta":"checking"}),
                     json!({"type":"response.completed","response":{
@@ -670,6 +723,7 @@ mod tests {
             let mut state=None;
             let mut call=None;
             let mut done=false;
+            let mut started=0;
             let mut usage=false;
             let mut text=false;
             while let Ok(event) = rx.try_recv() {
@@ -677,12 +731,14 @@ mod tests {
                     LlmStreamEvent::ProviderContinuation(value) => state=Some(value),
                     LlmStreamEvent::ToolCall(value) => call=Some(value),
                     LlmStreamEvent::Done => done=true,
-                    LlmStreamEvent::Usage { prompt_tokens:32, completion_tokens:6 } => usage=true,
+                    LlmStreamEvent::OutputStarted => started+=1,
+                    LlmStreamEvent::UsageSnapshot(ProviderUsage { prompt_tokens:Some(32), completion_tokens:Some(6), cache_read_tokens:None }) => usage=true,
                     LlmStreamEvent::TextDelta(value) if value=="checking" => text=true,
                     _ => {}
                 }
             }
             assert!(text && done && usage);
+            assert_eq!(started, 1);
             let call=call.unwrap();
             let messages = vec![prompt, Message::assistant("checking",vec![call.clone()])
                 .with_provider_continuation(state), Message::tool(&call,"fixture answer")];

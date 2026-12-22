@@ -39,14 +39,19 @@ pub fn parse_server_configs(text: &str) -> Result<Vec<McpServerConfig>, ToolErro
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let configs: Vec<McpServerConfig> = serde_json::from_str(trimmed)
-        .map_err(|error| ToolError::InvalidInput(format!("invalid MCP server JSON: {error}")))?;
+    let configs: Vec<McpServerConfig> = serde_json::from_str(trimmed).map_err(|error| {
+        ToolError::InvalidInput(format!(
+            "invalid MCP server JSON at line {}, column {}",
+            error.line(),
+            error.column()
+        ))
+    })?;
     for config in &configs {
         config.validate()?;
     }
     let mut names = std::collections::HashSet::new();
     for config in &configs {
-        if !names.insert(config.name.as_str()) {
+        if !names.insert(config.name.to_ascii_lowercase()) {
             return Err(ToolError::InvalidInput(format!(
                 "duplicate MCP server name `{}`",
                 config.name

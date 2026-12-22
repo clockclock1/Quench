@@ -687,6 +687,14 @@ mod tests {
                         let request: serde_json::Value = serde_json::from_str(&body).unwrap();
                         if request["method"] == "notifications/initialized" {
                             ("202 Accepted", json!({}))
+                        } else if request["method"] == "initialize" {
+                            (
+                                "200 OK",
+                                json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                    "protocolVersion":crate::mcp::MCP_PROTOCOL_VERSION, "capabilities":{"tools":{}},
+                                    "serverInfo":{"name":"auth-test","version":"1"}
+                                }}),
+                            )
                         } else {
                             (
                                 "200 OK",

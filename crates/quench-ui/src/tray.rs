@@ -182,6 +182,11 @@ mod win_tray {
             ShowWindow(hwnd, SW_HIDE);
         }
     }
+    pub fn restore_if_hidden(hwnd: isize) {
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            restore(hwnd);
+        }
+    }
     fn restore(hwnd: isize) {
         unsafe {
             // Preserve maximized windows when unhiding from tray; only restore minimized ones.
@@ -290,6 +295,20 @@ mod win_tray {
             fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
             fn DestroyWindow(hwnd: isize) -> i32;
         }
+        // Stand in for GPUI's WM_CLOSE veto underneath the actual tray subclass.
+        unsafe extern "system" fn veto(
+            hwnd: isize,
+            msg: u32,
+            w: usize,
+            l: isize,
+            _: usize,
+            _: usize,
+        ) -> isize {
+            if msg == WM_CLOSE {
+                return 0;
+            }
+            unsafe { DefSubclassProc(hwnd, msg, w, l) }
+        }
         const WS_VISIBLE: i32 = 0x10000000;
         const WS_CHILD: u32 = 0x40000000;
         unsafe {
@@ -323,14 +342,24 @@ mod win_tray {
                 std::ptr::null(),
             );
             assert_ne!(hwnd, 0);
+            assert_ne!(SetWindowSubclass(hwnd, veto, 8, 0), 0);
             assert!(install(hwnd, 7, true));
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
             assert_ne!(IsWindow(hwnd), 0);
             assert_eq!(GetWindowLongW(hwnd, -16) & WS_VISIBLE, 0);
+            SendMessageW(hwnd, WM_TRAY_QUIT, 7, 0);
+            assert_ne!(
+                IsWindow(hwnd),
+                0,
+                "a vetoed tray quit must keep the window and icon"
+            );
             SendMessageW(hwnd, WM_TRAY, 7, WM_LBUTTONUP);
             assert_ne!(GetWindowLongW(hwnd, -16) & WS_VISIBLE, 0);
             assert!(install(hwnd, 7, false));
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            assert_ne!(IsWindow(hwnd), 0, "normal close must observe the same veto");
+            assert_ne!(RemoveWindowSubclass(hwnd, veto, 8), 0);
+            SendMessageW(hwnd, WM_TRAY_QUIT, 7, 0);
             assert_eq!(IsWindow(hwnd), 0);
             DestroyWindow(hidden);
         }
@@ -473,6 +502,14 @@ impl PersistentTrayIcon {
         }
         #[cfg(not(windows))]
         let _ = locale;
+    }
+
+    /// A quit from a hidden tray icon must not leave its confirmation on a hidden owner.
+    pub(crate) fn show_for_exit_prompt(&self) {
+        #[cfg(windows)]
+        if self.active {
+            win_tray::restore_if_hidden(self.hwnd);
+        }
     }
 
     /// Route a custom title bar close through the same native handler as Alt+F4.

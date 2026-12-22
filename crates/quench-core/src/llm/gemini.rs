@@ -15,9 +15,10 @@ use crate::{
 };
 
 use super::{
-    LlmProvider, LlmRequest, LlmStreamEvent, RetryPolicy, build_http_client_builder,
+    LlmProvider, LlmRequest, LlmStreamEvent, ProviderUsage, RetryPolicy, build_http_client_builder,
     is_local_endpoint,
     openai::{backoff_delay, is_retryable_error, is_retryable_status, parse_retry_after},
+    token,
 };
 
 /// Default base of the Gemini Developer API.
@@ -342,8 +343,10 @@ struct GeminiStream {
     parts_bytes: usize,
     calls: Vec<ToolCall>,
     ids: std::collections::HashSet<String>,
-    prompt: Option<u32>,
-    completion: Option<u32>,
+    usage: ProviderUsage,
+    output_started: bool,
+    candidates_tokens: Option<u32>,
+    thoughts_tokens: Option<u32>,
     finished: bool,
 }
 
@@ -404,11 +407,18 @@ impl GeminiStream {
             return Err(LlmError::Api("Gemini blocked the prompt".into()));
         }
         if let Some(usage) = value.get("usageMetadata") {
-            self.prompt = token(usage, "promptTokenCount").or(self.prompt);
-            if let Some(output) = token(usage, "candidatesTokenCount") {
-                self.completion =
-                    Some(output.saturating_add(token(usage, "thoughtsTokenCount").unwrap_or(0)));
-            }
+            // These counters are cumulative. Keep separately reported thought tokens
+            // across partial frames instead of adding them to every text delta.
+            self.usage.prompt_tokens =
+                token(usage, "promptTokenCount").or(self.usage.prompt_tokens);
+            self.usage.cache_read_tokens =
+                token(usage, "cachedContentTokenCount").or(self.usage.cache_read_tokens);
+            self.candidates_tokens =
+                token(usage, "candidatesTokenCount").or(self.candidates_tokens);
+            self.thoughts_tokens = token(usage, "thoughtsTokenCount").or(self.thoughts_tokens);
+            self.usage.completion_tokens = self
+                .candidates_tokens
+                .and_then(|candidates| candidates.checked_add(self.thoughts_tokens.unwrap_or(0)));
         }
         let Some(candidate) = value
             .get("candidates")
@@ -426,8 +436,18 @@ impl GeminiStream {
         {
             for part in parts {
                 let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
-                if !is_thought && let Some(text) = part.get("text").and_then(Value::as_str) {
-                    let _ = sink.send(LlmStreamEvent::TextDelta(text.to_owned()));
+                if let Some(text) = part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !is_thought {
+                        let _ = sink.send(LlmStreamEvent::TextDelta(text.to_owned()));
+                    } else if !self.output_started {
+                        // Only signal timing; thought content remains private.
+                        let _ = sink.send(LlmStreamEvent::OutputStarted);
+                    }
+                    self.output_started = true;
                 }
                 if let Some(call) = part.get("functionCall") {
                     if self.calls.len() >= MAX_CALLS {
@@ -517,22 +537,12 @@ impl GeminiStream {
         for call in self.calls {
             let _ = sink.send(LlmStreamEvent::ToolCall(call));
         }
-        if self.prompt.is_some() || self.completion.is_some() {
-            let _ = sink.send(LlmStreamEvent::Usage {
-                prompt_tokens: self.prompt.unwrap_or(0),
-                completion_tokens: self.completion.unwrap_or(0),
-            });
+        if let Some(usage) = self.usage.reported() {
+            let _ = sink.send(LlmStreamEvent::UsageSnapshot(usage));
         }
         let _ = sink.send(LlmStreamEvent::Done);
         Ok(())
     }
-}
-
-fn token(value: &Value, key: &str) -> Option<u32> {
-    value
-        .get(key)
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
 }
 
 #[async_trait]
@@ -811,6 +821,48 @@ mod tests {
     use crate::{Message, ProviderKind, settings::AppSettings};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn hidden_thought_fragments_report_only_first_output_timing() {
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let mut parser = GeminiStream::default();
+        for text in ["", "a", "b"] {
+            let frame =
+                json!({"candidates":[{"content":{"parts":[{"thought":true,"text":text}]}}]});
+            parser
+                .push(format!("data: {frame}\n\n").as_bytes(), &sink)
+                .unwrap();
+        }
+        assert_eq!(events.try_recv().unwrap(), LlmStreamEvent::OutputStarted);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn usage_merges_partial_gemini_frames_including_thought_tokens_once() {
+        let (sink, mut received) = mpsc::unbounded_channel();
+        let mut parser = GeminiStream::default();
+        for usage in [
+            json!({"promptTokenCount":13,"cachedContentTokenCount":8,"thoughtsTokenCount":3,"candidatesTokenCount":1}),
+            json!({"candidatesTokenCount":4}),
+            json!({"candidatesTokenCount":4}),
+        ] {
+            let frame = json!({"usageMetadata":usage, "candidates":[{"finishReason":"STOP"}]});
+            parser
+                .push(format!("data: {frame}\n\n").as_bytes(), &sink)
+                .unwrap();
+        }
+        parser.finish("local", "fixture", &sink).unwrap();
+        assert_eq!(
+            received.try_recv().unwrap(),
+            LlmStreamEvent::UsageSnapshot(ProviderUsage {
+                prompt_tokens: Some(13),
+                completion_tokens: Some(7),
+                cache_read_tokens: Some(8),
+            })
+        );
+        assert_eq!(received.try_recv().unwrap(), LlmStreamEvent::Done);
+        assert!(received.try_recv().is_err());
+    }
+
     async fn fixture(
         responses: Vec<(&'static str, &'static str)>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
@@ -857,6 +909,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quench_task_uses_gemini_wire_and_inherits_the_current_turn_after_switch() {
+        use quench_tools::{Tool, ToolContext, ToolPreparation, ToolRegistry, WorkspaceRoot};
+        let reply = (
+            "text/event-stream",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"fixture OK\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        );
+        let (base, captured) = fixture(vec![reply, reply]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AgentConfig::new(dir.path())
+            .with_api_base(&base)
+            .with_api_key("fixture-only-key")
+            .with_model("fixture-first")
+            .with_provider_kind(ProviderKind::GoogleGemini);
+        config
+            .proxy
+            .set_mode(crate::config::NetworkProxyMode::Direct);
+        let tool = crate::SubagentTool::from_config(&config, ToolRegistry::with_builtin());
+        let ctx = ToolContext {
+            call_id: "fixture".into(),
+            workspace: WorkspaceRoot::new(dir.path()).unwrap(),
+            cancel: CancellationToken::new(),
+            output_tx: None,
+        };
+        let args = json!({"role":"builtin:reviewer","prompt":"Review fixture","timeout_seconds":5});
+        let result = tool
+            .execute(args.clone(), ToolPreparation::Ready, &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        config.model = "fixture-second".into();
+        let parent = (
+            std::sync::Arc::new(config.clone()),
+            super::super::provider_for(&config),
+        );
+        let result = crate::delegation::PARENT_TURN
+            .scope(parent, tool.execute(args, ToolPreparation::Ready, &ctx))
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        let requests = captured.await.unwrap();
+        for (i, model) in ["fixture-first", "fixture-second"].iter().enumerate() {
+            let (headers, body) = requests[i].split_once("\r\n\r\n").unwrap();
+            assert!(
+                headers
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .contains(&format!("/models/{model}:streamGenerateContent"))
+            );
+            assert!(body.contains("Review the workspace without making changes"));
+            assert!(!body.contains("write_file") && !body.contains("run_command"));
+        }
+    }
+
+    #[tokio::test]
     async fn native_wire_streams_text_usage_and_replays_signed_call_and_id() {
         let (base, capture) = fixture(vec![
             ("text/event-stream", concat!(
@@ -900,10 +1007,11 @@ mod tests {
         assert_eq!(call.arguments_value(), json!({"x":2}));
         assert_eq!(
             rx.try_recv().unwrap(),
-            LlmStreamEvent::Usage {
-                prompt_tokens: 12,
-                completion_tokens: 7
-            }
+            LlmStreamEvent::UsageSnapshot(ProviderUsage {
+                prompt_tokens: Some(12),
+                completion_tokens: Some(7),
+                cache_read_tokens: None,
+            })
         );
         assert_eq!(rx.try_recv().unwrap(), LlmStreamEvent::Done);
         let mut generated = Message::assistant("合成", vec![call.clone()]);

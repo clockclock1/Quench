@@ -133,6 +133,13 @@ pub trait Tool: Send + Sync {
     /// Static description of the tool.
     fn spec(&self) -> ToolSpec;
 
+    /// Whether the runtime should briefly poll an already-started execution on
+    /// cancellation so it can release external resources (for example a process tree).
+    /// Other tools are dropped immediately. This does not grant execution approval.
+    fn needs_cancel_cleanup(&self) -> bool {
+        false
+    }
+
     /// Validate input and decide whether the user has to approve something.
     ///
     /// This phase must never write to disk.

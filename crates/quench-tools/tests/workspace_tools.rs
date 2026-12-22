@@ -653,6 +653,84 @@ async fn run_command_kills_the_process_when_the_timeout_elapses() {
 }
 
 #[tokio::test]
+async fn run_command_does_not_wait_for_a_descendant_to_close_inherited_pipes() {
+    let temp = TempDir::new().expect("temp dir");
+    let ctx = context(&workspace_of(&temp));
+    let runner = tool("run_command");
+    // The foreground shell writes both streams and exits; the short-lived synthetic
+    // descendant inherits its output pipes but does not own the command's lifetime.
+    #[cfg(windows)]
+    let input = {
+        std::fs::write(temp.path().join("launch.cmd"),
+            "@echo off\r\necho first\r\necho second 1>&2\r\nstart \"\" /b powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 6\r\nexit /b 0\r\n").unwrap();
+        json!({"shell":"cmd", "command":"launch.cmd", "timeout_ms":6_000})
+    };
+    #[cfg(not(windows))]
+    let input = json!({"shell":"sh", "command":"printf first; printf second >&2; sleep 6 &"});
+    let prepared = runner.prepare(&input, &ctx).await.expect("prepare");
+    let started = Instant::now();
+    let output = runner
+        .execute(input, prepared, &ctx)
+        .await
+        .expect("shell succeeded");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "waited for descendant: {elapsed:?}"
+    );
+    assert!(!output.is_error, "{}", output.content);
+    assert!(output.content.contains("first"), "lost stdout");
+    assert!(output.content.contains("second"), "lost stderr");
+    assert_eq!(output.metadata.as_ref().unwrap()["output_incomplete"], true);
+    eprintln!("inherited pipes: completed in {elapsed:?}");
+}
+
+#[tokio::test]
+async fn run_command_streams_short_progress_without_a_newline_or_second_write() {
+    let temp = TempDir::new().expect("temp dir");
+    let mut ctx = context(&workspace_of(&temp));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ctx.output_tx = Some(tx);
+    #[cfg(windows)]
+    let command = "[Console]::Write('ready'); while (-not (Test-Path 'release.test')) { Start-Sleep -Milliseconds 30 }; [Console]::Write('done')";
+    #[cfg(not(windows))]
+    let command = "printf ready; while [ ! -f release.test ]; do sleep 0.03; done; printf done";
+    let input = json!({"command":command, "timeout_ms":10_000});
+    let runner = tool("run_command");
+    let prepared = runner.prepare(&input, &ctx).await.expect("prepare");
+    let started = Instant::now();
+    let handle = tokio::spawn(async move { runner.execute(input, prepared, &ctx).await });
+    let first = tokio::time::timeout(Duration::from_secs(4), rx.recv()).await;
+    let visible = started.elapsed();
+    std::fs::write(temp.path().join("release.test"), b"go").unwrap();
+    let output = handle.await.unwrap().unwrap();
+    assert_eq!(
+        first
+            .expect("progress must be visible without another write")
+            .unwrap()
+            .text,
+        "ready"
+    );
+    assert_eq!(rx.recv().await.unwrap().text, "done");
+    assert!(output.content.starts_with("readydone"));
+    eprintln!("no-newline progress before release: {visible:?} (includes shell startup)");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn run_command_cmd_preserves_quoted_spaces_and_compound_commands() {
+    let temp = TempDir::new().unwrap();
+    let ctx = context(&workspace_of(&temp));
+    let output = run_command(&ctx, json!({"shell":"cmd", "command":"set \"QUENCH_QUOTING_FIXTURE=left right\" && set QUENCH_QUOTING_FIXTURE"})).await.unwrap();
+    assert!(!output.is_error, "{}", output.content);
+    assert!(
+        output.content.contains("QUENCH_QUOTING_FIXTURE=left right"),
+        "{}",
+        output.content
+    );
+}
+
+#[tokio::test]
 async fn run_command_stops_immediately_when_the_turn_is_cancelled() {
     let temp = TempDir::new().expect("temp dir");
     let workspace = workspace_of(&temp);

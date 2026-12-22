@@ -24,6 +24,7 @@ use gpui_kit::{
     App, Context, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
 };
+use quench_core::compaction::ContextCompactionPolicy;
 use quench_core::{AgentMode, AppSettings, PermissionMode, ThinkingLevel};
 
 use crate::i18n::{Locale, TextKey, t};
@@ -384,6 +385,7 @@ pub struct ComposerProps<'a> {
     pub slash_selected: usize,
     pub show_context_pill: bool,
     pub context_ratio: f32,
+    pub context_compaction_policy: ContextCompactionPolicy,
     pub retrying: Option<String>,
     /// Set when the user dismissed the autocomplete panel with `Esc`.
     pub completion_dismissed: bool,
@@ -724,6 +726,7 @@ fn render_capsule(
         slash_selected,
         show_context_pill,
         context_ratio,
+        context_compaction_policy,
         retrying,
         completion_dismissed,
         compact_toolbar,
@@ -1987,11 +1990,11 @@ fn render_capsule(
     let show_inline_context = show_context_pill && (!compact_toolbar || context_ratio >= 0.01);
     let context_chip = show_inline_context.then(|| {
         let actions_ref = actions.clone();
-        let dot_color = if context_ratio >= 0.8 {
-            tokens.status_approval
-        } else {
-            tokens.accent
-        };
+        let dot_color = super::context_popover::pressure_color(
+            context_compaction_policy,
+            context_ratio,
+            tokens,
+        );
         Button::new("composer-context-chip")
             .accessibility_label(format!(
                 "{ctx_pct_text} {}",
@@ -2009,6 +2012,8 @@ fn render_capsule(
             .h(px(26.0))
             .px(px(7.0))
             .rounded(px(ITEM_RADIUS))
+            .tab_stop(true)
+            .accessibility_label(t(locale, TextKey::ContextWindowTitle))
             .tooltip(t(locale, TextKey::ContextWindowTitle))
             .on_click(move |_, window, cx| call(&actions_ref.toggle_context_inspector, window, cx))
             .child(
