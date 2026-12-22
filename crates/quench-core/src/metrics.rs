@@ -3,6 +3,7 @@ use crate::llm::ProviderUsage;
 use crate::{AgentEvent, SessionRecord, TurnId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 /// Counters for one turn. Missing token measurements are distinct from a measured zero.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,9 +224,12 @@ impl SessionMetrics {
         }
         s.model_ms = model.map(|us| us / 1000);
         s.tool_ms = tools.map(|us| us / 1000);
-        s.cache_hit_percent = (denom > 0).then(|| read as f64 * 100.0 / denom as f64);
-        s.mean_ttft_ms = (samples > 0).then(|| first as f64 / (samples as f64 * 1000.0));
-        s.output_tps = (span > 0).then(|| output as f64 * 1_000_000.0 / span as f64);
+        s.cache_hit_percent =
+            NonZeroU64::new(denom).map(|denom| read as f64 * 100.0 / denom.get() as f64);
+        s.mean_ttft_ms =
+            NonZeroU64::new(samples).map(|samples| first as f64 / (samples.get() as f64 * 1000.0));
+        s.output_tps =
+            NonZeroU64::new(span).map(|span| output as f64 * 1_000_000.0 / span.get() as f64);
         s
     }
 }
