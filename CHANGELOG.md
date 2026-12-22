@@ -7,9 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-22
+
 - Align task progress with the composer, show live completion counts and let users expand a scrollable checklist.
-- Fold sent prompts longer than 1,200 characters or 12 lines into a four-line preview. Copy, edit and resend retain the full text and attachments.
+- Fold sent prompts longer than 1,200 characters or 12 lines into a four-line preview. Copy keeps the full text. Editing also restores attachments.
 - Add native keyless search with source selection, batch queries, fallback and per-provider cooldowns. Public page reads have a separate approval and bounded response size. See [native web tools](docs/NATIVE_WEB_SEARCH.md).
+- Avoid a division by zero when a metrics sample has no elapsed time or token count.
 
 ## [0.9.0] - 2026-12-22
 
