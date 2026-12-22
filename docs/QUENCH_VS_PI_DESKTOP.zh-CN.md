@@ -7,10 +7,10 @@
 
 ## 0. 先说结论
 
-- 18 个维度里：**10 项明确超越**（模式、MCP、Worktree、Provider、权限、压缩、桌面端平台、计算机使用、浏览器/工作面板、快捷键/搜索），**8 项对齐**（多智能体、插件、会话、重试、i18n、图像、计划产物、会话导入），**0 项部分对齐，0 项落后**。
-- 唯一无法用代码补齐的是**插件市场与技能生态体量**——那是产品运营，不是工程能力。
+- 18 个维度里：**10 项明确超越**（模式、MCP、Worktree、Provider、权限、压缩、桌面端平台、计算机使用、浏览器/工作面板、快捷键/搜索），**7 项对齐**（多智能体、会话、重试、i18n、图像、计划产物、会话导入）；插件生态有意不做。
+- Quench 选择直接使用已有的本地独立技能和直接配置的 MCP 服务；不内置软件包商店。
 - Quench 的结构性优势来自“**单进程原生 Rust**”：没有 Electron / Node 运行时，计算机控制委托给跨平台的 [trycua/cua](https://github.com/trycua/cua) `cua-driver`（子进程 + stdin JSON，本仓库零平台/图像依赖），MCP 同时支持 stdio 与 HTTP/SSE，Provider 同时支持 OpenAI Chat Completions 与 Anthropic Messages。
-- 本轮把上一版文档里列出的 P0 缺口全部关掉：Anthropic 原生适配、MCP HTTP 传输、模型能力目录、插件贡献模式与 MCP 服务器、计算机使用 6 工具、9 语言界面、工具级权限、子代理深度、Provider 协议选择。
+- 本轮把上一版文档里列出的 P0 缺口全部关掉：Anthropic 原生适配、MCP HTTP 传输、模型能力目录、计算机使用 6 工具、9 语言界面、工具级权限、子代理深度、Provider 协议选择。
 
 ---
 
@@ -22,7 +22,7 @@
 | --- | ---: | --- |
 | `quench-core` | 15 663 | 状态机、LLM 接入、会话 JSONL、设置、压缩、子代理、模式、计划、导入、浏览器语义 |
 | `quench-ui` | 26 780 | GPUI 桌面壳（唯一允许依赖 `gpui-kit` 的 crate）、i18n、视图、WebView2 宿主 |
-| `quench-tools` | 10 439 | 沙箱、内置工具、git worktree、MCP、插件、计算机使用、渲染 |
+| `quench-tools` | 10 439 | 沙箱、内置工具、git worktree、MCP、独立技能、计算机使用、渲染 |
 | `quench-eval` | 2 388 | 无头端到端评测运行器 + 10 道隐藏验收题 |
 | `quench-cli` | 576 | 终端测试壳 |
 | **合计** | **55 846** | 5 个 crate，零 JavaScript 运行时（口径：整 crate 非空行，含 `tests/`） |
@@ -52,10 +52,10 @@ Electron 外壳 + React 前端 + `crates/host-core`（Rust，经 napi 桥接）+
 
 | # | 维度 | PI-Desktop | Quench 现状 | 判定 |
 | --- | --- | --- | --- | --- |
-| 1 | 智能体模式 | 模式（agent / plan / goal 等）+ 模式菜单 | `quench-core/src/modes.rs`：`.quench/modes/*.md` + front-matter（`read_only`、`max_steps`、`permission`、`tools`），内置 `DEFAULT_MODES`，**三级优先级合并**（插件 < 用户 < 工作区），运行时**强制**模式工具白名单（`MAX_MODE_TOOLS = 32`、`MAX_MODE_STEPS = 200`、`MAX_MODE_BYTES = 32 KiB`） | 超越 |
+| 1 | 智能体模式 | 模式（agent / plan / goal 等）+ 模式菜单 | `quench-core/src/modes.rs`：`.quench/modes/*.md` + front-matter（`read_only`、`max_steps`、`permission`、`tools`），内置 `DEFAULT_MODES`，**两级优先级合并**（用户 < 工作区），运行时**强制**模式工具白名单（`MAX_MODE_TOOLS = 32`、`MAX_MODE_STEPS = 200`、`MAX_MODE_BYTES = 32 KiB`） | 超越 |
 | 2 | 多智能体 | 子代理 + 并行 fan-out | `task` 工具 + `max_subagent_depth`（默认 2，clamp 1–4，可递归注册）；fan-out 顺序执行；**每个 task job 落成真实 worker 会话**并继承父会话 workspace / worktree / model；侧栏嵌套展示 | 对齐（并行度保守） |
-| 3 | 插件系统 | 插件 SDK、技能、可执行钩子 | `plugin.json`（schema v1）三件贡献：**skills**（≤32/插件、≤128 KiB、24 KiB 目录预算）、**modes**（≤16/插件、≤32 KiB）、**MCP 服务器**（≤8/插件，本轮新增）。用户级 + 工作区级双作用域，manifest 路径逃逸与插件名校验，`MAX_PLUGINS = 64`。**边界原则：插件只贡献声明式数据，永不执行宿主代码** | 对齐（缺市场生态，多一层安全保证） |
-| 4 | MCP | stdio | **stdio + HTTP/SSE 双传输**（`MCP_PROTOCOL_VERSION = 2024-11-05`、握手 20 s、请求 120 s、`Mcp-Session-Id` 记忆与回显、`mcp_<server>_<tool>` 命名、64 KiB 结果截断、`Debug` 只打 header 名不打印值）；设置内 JSON 编辑、变更才重连；插件贡献的服务器与设置合并、**设置永远优先** | 超越 |
+| 3 | 插件系统 | 插件 SDK、技能、可执行钩子 | 无插件加载器；独立 Markdown 技能和直接配置的 MCP 服务不依赖插件。 | 有意不做 |
+| 4 | MCP | stdio | **stdio + HTTP/SSE 双传输**（`MCP_PROTOCOL_VERSION = 2024-11-05`、握手 20 s、请求 120 s、`Mcp-Session-Id` 记忆与回显、`mcp_<server>_<tool>` 命名、64 KiB 结果截断、`Debug` 只打 header 名不打印值）；设置内 JSON 编辑、变更才重连；只连接用户直接配置并启用的服务器 | 超越 |
 | 5 | 会话 | 会话列表、搜索、归档 | JSONL `SessionStore` + `index.json` 原子写；归档/恢复、重命名、搜索、Fork（逐字复制）、压缩检查点、worktree 关联、worker 会话嵌套、`import` 导入（见 #18） | 对齐 |
 | 6 | Worktree | 多任务并行 + 合并 | `quench/` 前缀分支隔离；注册表 `.quench/worktrees.json`（schema 1，`WorktreeRecord`，原子重写）由 bridge 在**创建会话时登记、删除与清理合并后注销**，`prune_missing` 回收目录已消失的条目，登记失败从不阻塞会话；重启后侧栏列出**无会话认领的 worktree**，可「恢复」（复用现有 checkout 重建会话）或「清理」（有未提交改动时需**强制二次确认**，否则拒绝并展示 `git status` 摘要）；主工作区脏检查后才允许合并，而 Quench 自己的 `.quench/` 记录**不计入脏检查**；冲突**立即 `git merge --abort`** 恢复洁净；抽屉式 UI | 超越（合并安全性更强） |
 | 7 | Provider | OpenAI 兼容 + Anthropic | `ProviderKind { OpenAi, Anthropic }`，`llm::provider_for(&AgentConfig)` 单一构造入口；Anthropic **原生 Messages**（流式事件解析、tool_use/tool_result、自定义 headers、`max_tokens`）；多 profile 预设、per-profile headers 与能力开关；`models::CATALOG`（28 条）**只下调不放大**上下文窗口 | 超越 |
@@ -95,14 +95,13 @@ Electron 外壳 + React 前端 + `crates/host-core`（Rust，经 napi 桥接）+
 
 - **Markdown 渲染**：工作面板对 `.md` 仍是纯文本；`render.renderer` 提供了外置渲染路径，内置富文本渲染仍缺。
 - `web_search` 工具缺失（只有 `web_fetch`）。
-- 插件市场/技能生态体量远不及 pi-desktop（非代码能力）。
 
 ---
 
 ## 5. PI-Desktop 的真实短板
 
 1. 三层运行时（Electron 主进程 + 渲染进程 + Rust 侧载）带来的体积、内存与启动成本。
-2. 插件可以执行代码，安全边界依赖沙箱约定；Quench 的插件边界是**纯声明式数据**。
+2. 插件可以执行代码，安全边界依赖沙箱约定；Quench 不提供插件加载器，只索引独立技能文档。
 3. Worktree 合并冲突处理不如 Quench 激进（Quench 强制 `merge --abort` 保证主工作区永远洁净）。
 4. 没有 Quench 式的端到端评测基准（`quench-eval` 10 题 + 隐藏验收 + 评分卡）；其测试是脚本回归，不产出能力分数。
 5. 上下文压缩不保证 `tool_calls` 与 `tool` 结果的配对完整性（Quench 是硬约束 + 检查点）。
@@ -117,8 +116,6 @@ Electron 外壳 + React 前端 + `crates/host-core`（Rust，经 napi 桥接）+
 | Provider 协议选择 | `config.rs` / `settings.rs` | `ProviderKind`、`ProviderProfile.kind`、`AgentConfig::with_provider_kind` |
 | 模型能力目录 | `quench-core/src/models.rs` | `CATALOG`（28）、`ModelCapabilities`、`context_window_or`、`supports_vision` |
 | MCP HTTP/SSE | `quench-tools/src/mcp.rs` | `McpHttpServer`、`McpConnection`、`with_url` / `with_header`、`MCP_HANDSHAKE_TIMEOUT` |
-| 插件贡献模式 | `plugins.rs` + `modes.rs` | `PluginMode`、`ModeSource::Plugin`、`MAX_MODES_PER_PLUGIN = 16` |
-| 插件贡献 MCP | `plugins.rs` | `PluginManifest.mcp_servers`、`PluginSet::mcp_servers()`、`MAX_MCP_SERVERS_PER_PLUGIN = 8` |
 | 工具级权限 | `config.rs` / `runtime.rs` | `ToolPermission`、`AgentConfig::tool_permissions`、`effective_tool_allowlist` |
 | 子代理深度 | `config.rs` / `subagent.rs` | `DEFAULT_MAX_SUBAGENT_DEPTH = 2`、`with_max_subagent_depth`（clamp 1–4） |
 | 9 语言界面 | `quench-ui/src/i18n.rs` | `ALL_LOCALES: [Locale; 9]`、261 个 `TextKey`（`ALL_TEXT_KEYS` 258）、17 个 `fmt_*` |
@@ -127,7 +124,7 @@ Electron 外壳 + React 前端 + `crates/host-core`（Rust，经 napi 桥接）+
 | Windows-only PowerShell 包装 | `quench-tools/src/builtin/run_command.rs` | `build_shell`（`#[cfg(windows)]` 的 `powershell.exe` + `[Console]::OutputEncoding` 前缀）与 `#[cfg(windows)]` 的 `EXIT_CODE_EPILOGUE`，Linux 侧不编译，避免 clippy `-D warnings` 失败 |
 | 计划产物面板 | `quench-ui/src/views/plans_panel.rs`（新） | `PlanEntry`、`BridgeCommand::ListPlans` / `ReadPlan`、`BridgeEvent::PlansListed` / `PlanLoaded`、重开 / 执行 |
 | 会话导入入口 | `quench-ui/src/views/sidebar.rs` + `app.rs` | `import_transcript` + 系统文件对话框 + 侧栏刷新 |
-| 双 provider / 双传输的合并接线 | `quench-ui/src/bridge.rs` | `connect_mcp_servers(settings, plugins)`、`merged_mcp_configs`、按 workspace 发现插件 MCP |
+| 双 provider / 双传输的合并接线 | `quench-ui/src/bridge.rs` | `connect_mcp_servers(settings)`，只使用手动配置和确认导入的服务器 |
 
 ---
 
@@ -150,4 +147,3 @@ CI 为双平台矩阵（ubuntu + windows），且 `quench-ui` 用浮动 nightly 
 
 - Linux 与 macOS 的二进制**未在本机验证**：缺 `x86_64-linux-gnu-gcc` 与 macOS 工具链，交叉编译不可用；仅由 CI 的 ubuntu job 与 release tag 触发验证。
 - **内嵌浏览器面板只在 Windows 验证过**（WebView2 平台独占，见 §4 P1）；macOS / Linux 的「系统浏览器回落」路径未实测。快捷键自定义 UI、文件搜索命中、侧栏按工作区分组、内嵌浏览器面板**均已实现**（`de10b68` / `517d640` / `63262ba` / `eac7327` + `0f4cd7d`）。
-- pi-desktop 的私有插件市场内容不可比对，故“生态体量”只做定性判断。

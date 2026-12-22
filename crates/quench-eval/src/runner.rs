@@ -159,13 +159,12 @@ where
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<UserCommand>();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AgentEvent>();
-    let runtime = AgentRuntime::new(
-        config,
-        quench_tools::builtin_registry(),
-        provider,
-        cmd_rx,
-        event_tx,
-    );
+    // This unattended harness auto-approves local fixture operations. It has no
+    // operator to authorize public searches or pages from an evaluation prompt.
+    let mut tools = quench_tools::builtin_registry();
+    tools.remove("web_search");
+    tools.remove("web_fetch");
+    let runtime = AgentRuntime::new(config, tools, provider, cmd_rx, event_tx);
     let runtime_task: JoinHandle<_> = tokio::spawn(runtime.run());
 
     let mut tracker = TurnTracker::default();

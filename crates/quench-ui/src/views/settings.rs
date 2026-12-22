@@ -28,20 +28,16 @@ use gpui_kit::{
 };
 use quench_core::settings::SidebarModule;
 use quench_core::{
-    AgentMode, AppSettings, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS,
-    DiscoveredExternalSession, MarketplaceCatalog, McpMarketEntry, ModeDefinition, ModeSource,
-    ModelTuningConfig, PluginConsentScope, PluginMarketEntry, PluginSource, ProjectRecord,
-    ProviderKind, ProviderProfile, ProviderTlsConfig, ReleaseAsset, ReleaseInfo, ScheduledTask,
-    SkillMarketEntry, StorageStats, ThinkingLevel, ToolPermission, TurnPermissionCeiling,
-    UNLIMITED_MAX_STEPS, WebSearchBackend, WebUiStatus,
+    AgentMode, AppSettings, DiscoveredExternalSession, ModeDefinition, ModeSource, ProjectRecord,
+    ProviderKind, ProviderProfile, ReleaseAsset, ReleaseInfo, ScheduledTask, StorageStats,
+    ThinkingLevel, ToolPermission, TurnPermissionCeiling, WebSearchBackend, WebUiStatus,
 };
 
 use super::settings_controls::AnimatedSwitch;
-use crate::bridge::{PluginSummary, SkillSummary};
+use crate::bridge::SkillSummary;
 
 use crate::i18n::{
-    ALL_LOCALES, LanguageSetting, Locale, TextKey, detect_system_locale, fmt_active_budget,
-    fmt_follow_system, t,
+    ALL_LOCALES, LanguageSetting, Locale, TextKey, detect_system_locale, fmt_follow_system, t,
 };
 use crate::icons::Icons;
 use crate::shortcuts::{
@@ -81,13 +77,14 @@ pub enum ModeEditorTab {
     Prompt,
 }
 
-/// Compact read-only snapshot for the Projects, Plugins, Modes, and Network & Sync settings tabs.
+/// Compact read-only snapshot for the Projects, Modes, and Network & Sync settings tabs.
 pub struct ExtendedSettingsView<'a> {
     pub instructions: &'a [(String, usize)],
     pub memory_feedback: Option<&'a (bool, String)>,
-    pub plugins: &'a [PluginSummary],
     pub modes: &'a [ModeDefinition],
     pub active_custom_mode_id: Option<&'a str>,
+    pub active_custom_mode_matches: bool,
+    pub can_select_custom_mode: bool,
     pub new_mode_read_only: bool,
     pub mode_editor_tab: ModeEditorTab,
     pub mode_feedback: Option<&'a (bool, String)>,
@@ -104,17 +101,12 @@ pub struct ExtendedSettingsView<'a> {
     pub checking_updates: bool,
     pub settings_search: &'a str,
     pub provider_editor_open: bool,
-    pub marketplace_catalog: &'a MarketplaceCatalog,
-    pub market_search: &'a str,
-    pub market_feedback: Option<&'a (bool, String)>,
-    pub plugin_consents: &'a BTreeMap<String, BTreeSet<PluginConsentScope>>,
     pub projects: &'a [ProjectRecord],
     pub project_sessions: &'a [quench_core::SessionMeta],
     pub expanded_project_card: Option<&'a str>,
     pub project_query: &'a str,
     pub catalog_queries: &'a [String; 3],
     pub catalog_editor: Option<SettingsTab>,
-    pub catalog_market: Option<SettingsTab>,
     pub projects_sort_by_name: bool,
     pub project_add_pending: bool,
     pub project_feedback: Option<&'a (bool, String)>,
@@ -124,6 +116,7 @@ pub struct ExtendedSettingsView<'a> {
     pub relocate_feedback: Option<&'a (bool, String)>,
     pub relocate_destination: Option<&'a std::path::Path>,
     pub update_download_feedback: Option<&'a (bool, String)>,
+    pub staged_update_asset: Option<&'a quench_core::ReleaseAsset>,
     pub downloading_update: bool,
     pub update_download_bytes: Option<(u64, u64)>,
 }
@@ -436,14 +429,14 @@ pub(crate) fn provider_model_draft_thinking(
 
 /// Input entities bound by the Settings modal.
 pub struct SettingsInputs {
+    pub agent_guide_open: bool,
+    pub guide_note: Option<String>,
     settings_scope: FocusHandle,
     rail_scroll: gpui_kit::ScrollHandle,
     rail_focus: [FocusHandle; SettingsTab::ALL.len()],
     rail_last_reveal: Cell<Option<(usize, f32)>>,
     provider_scope: FocusHandle,
     pub(crate) provider_form_scroll: gpui_kit::ScrollHandle,
-    pub(crate) provider_advanced_scope: FocusHandle,
-    pub(crate) provider_advanced_trigger: FocusHandle,
     mcp_scope: FocusHandle,
     appearance_pickers: AppearancePickers,
     project_actions_menu: AppearancePicker,
@@ -485,16 +478,8 @@ pub struct SettingsInputs {
     pub(crate) provider_catalog_scroll: gpui_kit::ScrollHandle,
     pub(crate) provider_configured_scroll: gpui_kit::ScrollHandle,
     pub(crate) provider_manual_model: Entity<InputState>,
-    /// Tool-loop step ceiling.
-    pub max_steps: Entity<InputState>,
-    /// Context window in tokens.
-    pub context_window: Entity<InputState>,
-    /// Auto-compaction ratio in percent (10–95).
-    pub compact_ratio: Entity<InputState>,
     /// Optional external editor command (`code -g`, `hx {path}:{line}`, etc.).
     pub editor_command: Entity<InputState>,
-    /// Extra request headers, one `Name: value` per line (multiline textarea).
-    pub headers: Entity<TextareaState>,
     /// MCP servers as JSON, in the shape `parse_server_configs` accepts (multiline textarea).
     pub mcp_servers: Entity<TextareaState>,
     /// Visual MCP form: new server name.
@@ -557,22 +542,6 @@ pub struct SettingsInputs {
     pub recording_shortcut: Option<String>,
     /// Global settings search filter input.
     pub settings_search: Entity<InputState>,
-    /// Per-provider max output tokens tuning field.
-    pub tuning_max_output: Entity<InputState>,
-    /// Per-provider temperature tuning field.
-    pub tuning_temperature: Entity<InputState>,
-    /// Per-provider custom CA certificate PEM path.
-    pub tls_ca_cert: Entity<InputState>,
-    /// Per-provider mTLS client PEM bundle path.
-    pub tls_client_pem: Entity<InputState>,
-    /// Per-provider mTLS PKCS#12 path.
-    pub tls_client_pfx: Entity<InputState>,
-    /// New vendor account vendor slug (`openai`, `anthropic`, ...).
-    pub vendor_name: Entity<InputState>,
-    /// New vendor account display label/email.
-    pub vendor_label: Entity<InputState>,
-    /// New vendor account OAuth/access token (masked).
-    pub vendor_token: Entity<InputState>,
     /// Web search backend endpoint URL or API key.
     pub web_search_arg: Entity<InputState>,
     /// Max directly activated tools when tool budget is enabled.
@@ -743,8 +712,6 @@ impl SettingsInputs {
             rail_last_reveal: Cell::new(None),
             provider_scope: cx.focus_handle(),
             provider_form_scroll: gpui_kit::ScrollHandle::new(),
-            provider_advanced_scope: cx.focus_handle(),
-            provider_advanced_trigger: cx.focus_handle(),
             mcp_scope: cx.focus_handle(),
             appearance_pickers: AppearancePickers::default(),
             project_actions_menu: AppearancePicker::default(),
@@ -809,17 +776,12 @@ impl SettingsInputs {
                 ))
             }),
             provider_manual_model: cx.new(|cx| InputState::new(window, cx).placeholder("model-id")),
-            max_steps: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
-            context_window: cx.new(|cx| InputState::new(window, cx)),
-            compact_ratio: cx.new(|cx| InputState::new(window, cx)),
             editor_command: cx
                 .new(|cx| InputState::new(window, cx).placeholder("code -g {path}:{line}")),
             mcp_servers: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .placeholder("{\n  \"fs\": { \"command\": \"npx\", \"args\": [...] }\n}")
             }),
-            headers: cx
-                .new(|cx| TextareaState::new(window, cx).placeholder("X-Custom-Header: value")),
             mcp_name: cx.new(|cx| InputState::new(window, cx).placeholder("filesystem")),
             mcp_target: cx.new(|cx| InputState::new(window, cx).placeholder("npx")),
             mcp_url: cx
@@ -876,24 +838,12 @@ impl SettingsInputs {
             sched_permission: cx
                 .new(|cx| InputState::new(window, cx).placeholder("ask / accept-edits / auto")),
             webui_port: cx.new(|cx| InputState::new(window, cx).placeholder("17890")),
+            agent_guide_open: false,
+            guide_note: None,
             recording_shortcut: None,
             settings_search: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(t(locale, TextKey::SettingsSearchPlaceholder))
-            }),
-            tuning_max_output: cx.new(|cx| InputState::new(window, cx).placeholder("8192")),
-            tuning_temperature: cx.new(|cx| InputState::new(window, cx).placeholder("0.7")),
-            tls_ca_cert: cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/ca.pem")),
-            tls_client_pem: cx
-                .new(|cx| InputState::new(window, cx).placeholder("/path/to/client.pem")),
-            tls_client_pfx: cx
-                .new(|cx| InputState::new(window, cx).placeholder("/path/to/client.p12")),
-            vendor_name: cx.new(|cx| InputState::new(window, cx).placeholder("openai / anthropic")),
-            vendor_label: cx.new(|cx| InputState::new(window, cx).placeholder("Work account")),
-            vendor_token: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder("Token")
             }),
             web_search_arg: cx
                 .new(|cx| InputState::new(window, cx).placeholder("https://... or API key")),
@@ -967,49 +917,8 @@ impl SettingsInputs {
         Some(next)
     }
 
-    /// Populates the Studio inputs (TLS, tuning, AI capabilities) from `settings` and `profile_id`.
-    pub fn load_studio(
-        &self,
-        settings: &AppSettings,
-        profile_id: Option<&str>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let tuning = profile_id
-            .and_then(|id| settings.provider_tuning.get(id))
-            .cloned()
-            .unwrap_or_default();
-        set(
-            &self.tuning_max_output,
-            &tuning
-                .max_output_tokens
-                .map(|v| v.to_string())
-                .unwrap_or_default(),
-            window,
-            cx,
-        );
-        set(
-            &self.tuning_temperature,
-            &tuning
-                .temperature
-                .map(|v| format!("{v:.2}"))
-                .unwrap_or_default(),
-            window,
-            cx,
-        );
-        let tls = profile_id
-            .and_then(|id| settings.provider_tls.get(id))
-            .cloned()
-            .unwrap_or_default();
-        set(&self.tls_ca_cert, &tls.ca_cert_path, window, cx);
-        set(
-            &self.tls_client_pem,
-            &tls.client_identity_pem_path,
-            window,
-            cx,
-        );
-        set(&self.tls_client_pfx, &tls.client_pfx_path, window, cx);
-
+    /// Populates the app-wide search, image-generation and voice inputs.
+    pub fn load_studio(&self, settings: &AppSettings, window: &mut Window, cx: &mut App) {
         let ws_arg = match &settings.web_search_backend {
             WebSearchBackend::DuckDuckGo => String::new(),
             WebSearchBackend::Searxng { base_url } => base_url.clone(),
@@ -1058,46 +967,6 @@ impl SettingsInputs {
         );
     }
 
-    /// Reads per-provider TLS & tuning inputs into `settings` for `profile_id`.
-    pub fn apply_provider_studio(&self, settings: &mut AppSettings, profile_id: &str, cx: &App) {
-        let tuning = ModelTuningConfig {
-            max_output_tokens: read(&self.tuning_max_output, cx).trim().parse::<u32>().ok(),
-            temperature: read(&self.tuning_temperature, cx)
-                .trim()
-                .parse::<f32>()
-                .ok()
-                .map(|v| v.clamp(0.0, 2.0)),
-            default_thinking: settings
-                .provider_tuning
-                .get(profile_id)
-                .and_then(|t| t.default_thinking),
-        };
-        if tuning.max_output_tokens.is_some()
-            || tuning.temperature.is_some()
-            || tuning.default_thinking.is_some()
-        {
-            settings
-                .provider_tuning
-                .insert(profile_id.to_string(), tuning);
-        } else {
-            settings.provider_tuning.remove(profile_id);
-        }
-
-        let tls = ProviderTlsConfig {
-            ca_cert_path: read(&self.tls_ca_cert, cx).trim().to_string(),
-            client_identity_pem_path: read(&self.tls_client_pem, cx).trim().to_string(),
-            client_pfx_path: read(&self.tls_client_pfx, cx).trim().to_string(),
-        };
-        if !tls.ca_cert_path.is_empty()
-            || !tls.client_identity_pem_path.is_empty()
-            || !tls.client_pfx_path.is_empty()
-        {
-            settings.provider_tls.insert(profile_id.to_string(), tls);
-        } else {
-            settings.provider_tls.remove(profile_id);
-        }
-    }
-
     /// Reads AI & Capabilities tab inputs into `settings`.
     pub fn apply_ai_studio(&self, settings: &mut AppSettings, cx: &App) {
         let arg = read(&self.web_search_arg, cx).trim().to_string();
@@ -1143,19 +1012,6 @@ impl SettingsInputs {
         set(&self.api_base, &profile.api_base, window, cx);
         set(&self.model, &profile.model, window, cx);
         set(&self.api_key, &profile.api_key, window, cx);
-        set(&self.max_steps, &profile.max_steps.to_string(), window, cx);
-        set(
-            &self.context_window,
-            &profile.context_window_tokens.to_string(),
-            window,
-            cx,
-        );
-        set(
-            &self.compact_ratio,
-            &format!("{:.0}", profile.auto_compact_ratio * 100.0),
-            window,
-            cx,
-        );
         set(
             &self.editor_command,
             editor_command.unwrap_or_default(),
@@ -1164,14 +1020,76 @@ impl SettingsInputs {
         );
         self.api_key
             .update(cx, |state, cx| state.set_masked(true, window, cx));
-        set_textarea(&self.headers, &render_headers(&profile.headers), window, cx);
     }
 
-    pub(crate) fn context_window_is_valid(&self, cx: &App) -> bool {
-        model_advanced_limit(&read(&self.context_window, cx), 1024).is_ok()
+    /// Merge visible service fields and per-model choices into a copy of saved settings.
+    pub(crate) fn service_settings(
+        &self,
+        saved: &AppSettings,
+        profile: &ProviderProfile,
+        activate: bool,
+        cx: &App,
+    ) -> Result<AppSettings, String> {
+        let mut settings = saved.clone();
+        match settings
+            .profiles
+            .iter()
+            .position(|known| known.id == profile.id)
+        {
+            Some(index) => settings.profiles[index] = profile.clone(),
+            None => settings.profiles.push(profile.clone()),
+        }
+        let mut metadata = self.provider_enrolled_metadata.clone();
+        if let Some(detail) = self.provider_discovered_metadata.get(&profile.model) {
+            metadata.insert(profile.model.clone(), detail.clone());
+        }
+        metadata.retain(|id, _| profile.available_models.contains(id));
+        if metadata.is_empty() {
+            settings.provider_model_metadata.remove(&profile.id);
+        } else {
+            settings
+                .provider_model_metadata
+                .insert(profile.id.clone(), metadata);
+        }
+        let mut overrides = self.provider_model_overrides.clone();
+        for (id, fields) in &self.provider_model_fields {
+            if !profile.available_models.contains(id) {
+                continue;
+            }
+            if fields
+                .read_into(overrides.entry(id.clone()).or_default(), cx)
+                .is_err()
+            {
+                return Err(id.clone());
+            }
+        }
+        for model in &profile.available_models {
+            let published = self.automatic_model_facts(model, true).0;
+            if let Some(level) = self.new_model_default_thinking(model, published.as_ref()) {
+                overrides
+                    .entry(model.clone())
+                    .or_default()
+                    .default_thinking_level
+                    .get_or_insert(level);
+            }
+        }
+        overrides.retain(|id, value| {
+            profile.available_models.contains(id) && *value != Default::default()
+        });
+        if overrides.is_empty() {
+            settings.provider_model_overrides.remove(&profile.id);
+        } else {
+            settings
+                .provider_model_overrides
+                .insert(profile.id.clone(), overrides);
+        }
+        if activate || settings.active_profile_id.is_none() {
+            settings.active_profile_id = Some(profile.id.clone());
+        }
+        Ok(settings)
     }
 
-    /// Reads the panel fields back into `profile` and `editor_command`.
+    /// Reads only the editable identity and connection fields; leave other profile values intact.
     pub fn apply(
         &self,
         profile: &mut ProviderProfile,
@@ -1182,25 +1100,12 @@ impl SettingsInputs {
         profile.api_base = read(&self.api_base, cx).trim().to_string();
         profile.model = read(&self.model, cx).trim().to_string();
         profile.api_key = read(&self.api_key, cx).trim().to_string();
-        profile.max_steps = read(&self.max_steps, cx)
-            .trim()
-            .parse()
-            .unwrap_or(UNLIMITED_MAX_STEPS);
-        if let Ok(value) = model_advanced_limit(&read(&self.context_window, cx), 1024) {
-            profile.context_window_tokens = value.unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS);
-        }
-        profile.auto_compact_ratio = read(&self.compact_ratio, cx)
-            .trim()
-            .parse::<f32>()
-            .map(|percent| (percent / 100.0).clamp(0.1, 0.95))
-            .unwrap_or(DEFAULT_AUTO_COMPACT_RATIO);
         let editor = read(&self.editor_command, cx).trim().to_string();
         *editor_command = if editor.is_empty() {
             None
         } else {
             Some(editor)
         };
-        profile.headers = parse_headers(&read_textarea(&self.headers, cx));
     }
 }
 
@@ -1220,35 +1125,8 @@ fn read_textarea(input: &Entity<TextareaState>, cx: &App) -> String {
     input.read(cx).value().to_string()
 }
 
-/// Renders profile headers as one `Name: value` line each, for the settings textarea.
-pub fn render_headers(headers: &std::collections::BTreeMap<String, String>) -> String {
-    headers
-        .iter()
-        .map(|(name, value)| format!("{name}: {value}"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Parses `Name: value` lines into a header map.
-///
-/// Blank lines and lines without a colon are skipped; names are trimmed and the value keeps
-/// everything after the first colon so `Authorization: Bearer a:b` survives intact.
-pub fn parse_headers(text: &str) -> std::collections::BTreeMap<String, String> {
-    let mut headers = std::collections::BTreeMap::new();
-    for line in text.lines() {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let name = name.trim();
-        let value = value.trim();
-        if name.is_empty() || value.is_empty() {
-            continue;
-        }
-        headers.insert(name.to_string(), value.to_string());
-    }
-    headers
-}
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
+type BuiltinRoleHandler = Rc<dyn Fn(&'static str, bool, &mut Window, &mut App)>;
 type PageSizeHandler = Rc<dyn Fn(u8, &mut Window, &mut App)>;
 type PreferenceHandler = Rc<dyn Fn(Preference, bool, &mut Window, &mut App)>;
 type ProfileHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
@@ -1266,16 +1144,11 @@ type ProviderKindHandler = Rc<dyn Fn(ProviderKind, &mut Window, &mut App)>;
 type ShortcutHandler = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
 type ShortcutRecordHandler = Rc<dyn Fn(&'static str, Option<String>, &mut Window, &mut App)>;
 type MoveProfileHandler = Rc<dyn Fn(String, isize, &mut Window, &mut App)>;
-type CapabilityHandler = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
+type CustomModeHandler = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
 type AgentModeHandler = Rc<dyn Fn(AgentMode, &mut Window, &mut App)>;
-type DefaultPermissionHandler = Rc<dyn Fn(quench_core::PermissionMode, &mut Window, &mut App)>;
 type ArchiveDaysHandler = Rc<dyn Fn(Option<u16>, &mut Window, &mut App)>;
 type ThinkingLevelHandler = Rc<dyn Fn(ThinkingLevel, &mut Window, &mut App)>;
 type CeilingHandler = Rc<dyn Fn(TurnPermissionCeiling, &mut Window, &mut App)>;
-type MarketPluginHandler = Rc<dyn Fn(PluginMarketEntry, &mut Window, &mut App)>;
-type MarketMcpHandler = Rc<dyn Fn(McpMarketEntry, &mut Window, &mut App)>;
-type MarketSkillHandler = Rc<dyn Fn(SkillMarketEntry, &mut Window, &mut App)>;
-type PluginConsentHandler = Rc<dyn Fn(String, PluginConsentScope, bool, &mut Window, &mut App)>;
 type ProxyModeHandler = Rc<dyn Fn(quench_core::config::NetworkProxyMode, &mut Window, &mut App)>;
 type ProjectFlagsHandler = Rc<dyn Fn(String, Option<bool>, Option<bool>, &mut Window, &mut App)>;
 type UpdateAssetHandler = Rc<dyn Fn(ReleaseAsset, &mut Window, &mut App)>;
@@ -1284,21 +1157,12 @@ type UpdateAssetHandler = Rc<dyn Fn(ReleaseAsset, &mut Window, &mut App)>;
 #[derive(Clone, Default)]
 pub(crate) struct SettingsFocus {
     pub(crate) key: Option<TextKey>,
-    pub(crate) advanced: bool,
     scroll: gpui_kit::ScrollHandle,
     anchor: Option<gpui_kit::ScrollAnchor>,
 }
 impl SettingsFocus {
     pub(crate) fn reveal(&mut self, key: TextKey, window: &mut Window, _cx: &mut App) {
         self.key = Some(key);
-        self.advanced |= matches!(
-            key,
-            TextKey::MaxStepsLabel
-                | TextKey::ContextWindowLabel
-                | TextKey::AutoCompactPctLabel
-                | TextKey::ProviderHeadersLabel
-                | TextKey::McpServersLabel
-        );
         let anchor = gpui_kit::ScrollAnchor::for_handle(self.scroll.clone());
         self.anchor = Some(anchor.clone());
         window.on_next_frame(move |window, cx| {
@@ -1330,6 +1194,10 @@ pub(crate) enum Preference {
     ContextUsage,
     ContextRemaining,
     TranscriptCommandFirst,
+    RunningProcess,
+    ToolDurations,
+    ChangedFiles,
+    TurnStats,
     TranscriptEmbeddedLinks,
     SidebarRunningIndicators,
     SidebarSessionTimestamps,
@@ -1342,9 +1210,11 @@ type ProviderDefaultModelAction = Rc<dyn Fn(String, String, &mut Window, &mut Ap
 
 #[derive(Clone, Default)]
 pub struct SettingsActions {
+    pub(crate) toggle_guide: Option<Handler>,
+    pub(crate) copy_guide_instruction: Option<Handler>,
+    pub(crate) review_preference: Option<Handler>,
     pub(crate) focus: SettingsFocus,
     pub toggle_catalog_editor: Option<Handler>,
-    pub toggle_catalog_market: Option<Handler>,
     pub sort_projects_by_name: Option<BoolHandler>,
     pub(crate) set_preference: Option<PreferenceHandler>,
     pub(crate) set_sidebar_page_size: Option<PageSizeHandler>,
@@ -1358,7 +1228,6 @@ pub struct SettingsActions {
     pub(crate) set_reply_type_scale: Option<NumericFontScaleHandler>,
     pub(crate) inherit_prompt_scale: Option<Handler>,
     pub(crate) save_error: Option<String>,
-    pub(crate) toggle_advanced: Option<Handler>,
     /// Closes the modal.
     pub close: Option<Handler>,
     /// Switches the active Settings tab (`Providers` / `Appearance` / `Editor`).
@@ -1441,6 +1310,8 @@ pub struct SettingsActions {
     pub save_subagent: Option<Handler>,
     /// Load a saved custom role into the configuration form.
     pub edit_subagent: Option<ProfileHandler>,
+    /// Enable a registered built-in role for future turns.
+    pub set_builtin_role: Option<BuiltinRoleHandler>,
     /// Deletes a custom subagent persona by id.
     pub delete_subagent: Option<ProfileHandler>,
     /// Permanently clears all archived sessions and refreshes disk usage stats.
@@ -1451,9 +1322,7 @@ pub struct SettingsActions {
     pub save_global_instructions: Option<Handler>,
     /// Open one project instruction file in the external editor.
     pub open_project_instruction: Option<ProfileHandler>,
-    /// Toggles whether a plugin name is enabled.
-    pub toggle_plugin: Option<ProfileHandler>,
-    /// Refreshes project instructions, plugins, and custom modes.
+    /// Refreshes project instructions and custom modes.
     pub refresh_project_context: Option<Handler>,
     /// Toggles the read-only flag in the new-mode form.
     pub toggle_new_mode_read_only: Option<Handler>,
@@ -1468,7 +1337,7 @@ pub struct SettingsActions {
     /// Deletes a workspace custom mode by id.
     pub delete_workspace_mode: Option<ProfileHandler>,
     /// Activates (or clears) a custom mode by id on the live session.
-    pub activate_custom_mode: Option<ProfileHandler>,
+    pub activate_custom_mode: Option<CustomModeHandler>,
     /// Toggles network proxy enabled state and persists it.
     pub set_proxy_mode: Option<ProxyModeHandler>,
     /// Saves proxy URL & bypass hosts.
@@ -1519,21 +1388,13 @@ pub struct SettingsActions {
     pub move_profile: Option<MoveProfileHandler>,
     /// Deletes a profile by id directly from the service card.
     pub delete_profile_by_id: Option<ProfileHandler>,
-    /// Toggles a capability flag (`vision` / `tools` / `reasoning`) on the edited profile.
-    pub toggle_profile_capability: Option<CapabilityHandler>,
-    /// Adds a new vendor account from the Vendor Accounts form.
-    pub add_vendor_account: Option<Handler>,
-    /// Removes a vendor account by id.
-    pub remove_vendor_account: Option<ProfileHandler>,
     /// Sets the default AgentMode persisted in settings.
     pub set_default_agent_mode: Option<AgentModeHandler>,
-    /// Sets the permission policy for newly opened sessions.
-    pub set_default_permission_mode: Option<DefaultPermissionHandler>,
     /// Sets the number of inactive days before startup archival.
     pub set_session_archive_days: Option<ArchiveDaysHandler>,
     /// Sets the default ThinkingLevel persisted in settings.
     pub set_default_thinking_level: Option<ThinkingLevelHandler>,
-    /// Sets the active profile's per-turn tool step limit (`max_steps`).
+    /// Sets the global Behavior limit on per-turn tool steps.
     pub set_max_steps: Option<DepthHandler>,
     /// Switches the active WebSearchBackend variant (`duckduckgo` / `searxng` / `tavily` / `brave`).
     pub select_web_search_backend: Option<ProfileHandler>,
@@ -1563,16 +1424,6 @@ pub struct SettingsActions {
     pub remove_external_grant: Option<ProfileHandler>,
     /// Opens the session import flow from Settings → Import.
     pub open_import_dialog: Option<Handler>,
-    /// Installs a marketplace plugin bundle.
-    pub install_market_plugin: Option<MarketPluginHandler>,
-    /// Uninstalls a user plugin by id.
-    pub uninstall_market_plugin: Option<ProfileHandler>,
-    /// Installs a marketplace MCP server into `AppSettings::mcp_servers`.
-    pub install_market_mcp: Option<MarketMcpHandler>,
-    /// Installs a marketplace skill into the workspace.
-    pub install_market_skill: Option<MarketSkillHandler>,
-    /// Grants or revokes one plugin permission consent scope.
-    pub set_plugin_consent: Option<PluginConsentHandler>,
     /// Opens a registered project directory as the active workspace.
     pub open_project_workspace: Option<ProfileHandler>,
     pub notify_project_actions: Option<Handler>,
@@ -1637,7 +1488,6 @@ fn tab_icon(tab: SettingsTab, size: f32, color: Hsla) -> gpui_kit::component::Ic
         SettingsTab::Projects => IconName::Archive,
         SettingsTab::Network => IconName::Monitor,
         SettingsTab::Info => IconName::Info,
-        SettingsTab::Plugins => IconName::Puzzle,
         SettingsTab::Automation => IconName::Clock,
         SettingsTab::Import => IconName::Download,
         SettingsTab::Editor => IconName::SquareTerminal,
@@ -1707,7 +1557,6 @@ fn settings_description(locale: Locale, tab: SettingsTab) -> Option<&'static str
             "查看应用版本、更新和反馈入口。",
             "View the application version, updates, and feedback links.",
         ),
-        SettingsTab::Plugins => ("管理 Quench 插件。", "Manage Quench plugins."),
         SettingsTab::Automation => ("查看和管理计划运行。", "View and manage scheduled runs."),
         SettingsTab::Import => (
             "导入或导出 Quench 会话。",
@@ -1952,7 +1801,6 @@ pub fn render(
     storage_stats: Option<&StorageStats>,
     storage_cleanup_feedback: Option<&str>,
     extended: ExtendedSettingsView<'_>,
-    context_window_tokens: u32,
     focused: Option<FocusHandle>,
     inputs: &SettingsInputs,
     actions: SettingsActions,
@@ -2042,106 +1890,54 @@ pub fn render(
             fetched_models_error,
             viewport_width < 900.,
             viewport_height,
-            false,
-            context_window_tokens,
             inputs,
             &actions,
             tokens,
         )
         .into_any_element(),
-        SettingsTab::Mcp => div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .w_full()
-            .child(render_mcp_tab(
-                locale,
-                settings,
-                mcp_connected_tools,
-                mcp_failures,
-                mcp_oauth_status,
-                extended.mcp_test_status,
-                &extended.catalog_queries[1],
-                extended.catalog_market == Some(SettingsTab::Mcp),
-                extended.catalog_editor == Some(SettingsTab::Mcp),
-                mcp_raw_json_open || actions.focus.key == Some(TextKey::McpServersLabel),
-                external_import_feedback,
-                inputs,
-                &actions,
-                tokens,
-            ))
-            .children(
-                (extended.catalog_market == Some(SettingsTab::Mcp)).then(|| {
-                    crate::views::settings_market::render_mcp_marketplace(
-                        locale,
-                        settings,
-                        extended.marketplace_catalog,
-                        &extended.catalog_queries[1],
-                        extended.market_feedback,
-                        &actions,
-                        tokens,
-                    )
-                }),
-            )
-            .into_any_element(),
-        SettingsTab::Skills => div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .w_full()
-            .child(render_skills_tab(
-                locale,
-                settings,
-                discovered_skills,
-                skill_save_feedback,
-                &extended.catalog_queries[0],
-                extended.catalog_market == Some(SettingsTab::Skills),
-                extended.catalog_editor == Some(SettingsTab::Skills),
-                inputs,
-                &actions,
-                tokens,
-            ))
-            .children(
-                (extended.catalog_market == Some(SettingsTab::Skills)).then(|| {
-                    crate::views::settings_market::render_skill_marketplace(
-                        locale,
-                        extended.marketplace_catalog,
-                        &extended.catalog_queries[0],
-                        extended.market_feedback,
-                        &actions,
-                        tokens,
-                    )
-                }),
-            )
-            .into_any_element(),
-        SettingsTab::Subagents => div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .w_full()
-            .child(render_subagents_tab(
-                locale,
-                settings,
-                &extended.catalog_queries[2],
-                extended.catalog_editor == Some(SettingsTab::Subagents)
-                    || matches!(
-                        actions.focus.key,
-                        Some(TextKey::SubagentModelLabel | TextKey::SubagentFallbackLabel)
-                    ),
-                inputs,
-                &actions,
-                tokens,
-            ))
-            .child(render_subagent_depth(
-                locale,
-                settings
-                    .max_subagent_depth
-                    .unwrap_or(quench_core::DEFAULT_MAX_SUBAGENT_DEPTH),
-                &actions,
-                tokens,
-            ))
-            .into_any_element(),
-        SettingsTab::Projects => crate::views::settings_market::render_projects_manager(
+        SettingsTab::Mcp => render_mcp_tab(
+            locale,
+            settings,
+            mcp_connected_tools,
+            mcp_failures,
+            mcp_oauth_status,
+            extended.mcp_test_status,
+            &extended.catalog_queries[1],
+            extended.catalog_editor == Some(SettingsTab::Mcp),
+            mcp_raw_json_open || actions.focus.key == Some(TextKey::McpServersLabel),
+            external_import_feedback,
+            inputs,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
+        SettingsTab::Skills => render_skills_tab(
+            locale,
+            settings,
+            discovered_skills,
+            skill_save_feedback,
+            &extended.catalog_queries[0],
+            extended.catalog_editor == Some(SettingsTab::Skills),
+            inputs,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
+        SettingsTab::Subagents => render_subagents_tab(
+            locale,
+            settings,
+            &extended.catalog_queries[2],
+            extended.catalog_editor == Some(SettingsTab::Subagents)
+                || matches!(
+                    actions.focus.key,
+                    Some(TextKey::SubagentModelLabel | TextKey::SubagentFallbackLabel)
+                ),
+            inputs,
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
+        SettingsTab::Projects => crate::views::settings_management::render_projects_manager(
             locale,
             extended.projects,
             extended.project_sessions,
@@ -2165,33 +1961,12 @@ pub fn render(
             tokens,
         )
         .into_any_element(),
-        SettingsTab::Plugins => div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .w_full()
-            .child(render_plugins_tab(
-                locale,
-                settings,
-                extended.plugins,
-                &actions,
-                tokens,
-            ))
-            .child(crate::views::settings_market::render_plugin_marketplace(
-                locale,
-                extended.marketplace_catalog,
-                extended.market_search,
-                extended.plugins,
-                extended.plugin_consents,
-                extended.market_feedback,
-                &actions,
-                tokens,
-            ))
-            .into_any_element(),
         SettingsTab::Modes => render_modes_tab(
             locale,
             extended.modes,
             extended.active_custom_mode_id,
+            extended.active_custom_mode_matches,
+            extended.can_select_custom_mode,
             extended.new_mode_read_only,
             extended.mode_editor_tab,
             extended.mode_feedback,
@@ -2228,7 +2003,7 @@ pub fn render(
                 &actions,
                 tokens,
             ))
-            .child(crate::views::settings_market::render_data_relocation(
+            .child(crate::views::settings_management::render_data_relocation(
                 locale,
                 extended.relocate_feedback,
                 extended.relocate_destination,
@@ -2252,6 +2027,7 @@ pub fn render(
             .gap(px(14.))
             .w_full()
             .child(super::settings_system::about_hero(locale, tokens))
+            .child(render_agent_guide(locale, inputs, &actions, tokens))
             .child(render_info(
                 locale,
                 UpdateView {
@@ -2261,6 +2037,7 @@ pub fn render(
                     downloading: extended.downloading_update,
                     bytes: extended.update_download_bytes,
                     feedback: extended.update_download_feedback,
+                    staged_asset: extended.staged_update_asset,
                 },
                 &actions,
                 tokens,
@@ -2321,7 +2098,7 @@ pub fn render(
                 locale, &actions, tokens,
             ))
             .child(
-                crate::views::settings_market::render_external_sessions_and_export(
+                crate::views::settings_management::render_external_sessions_and_export(
                     locale,
                     extended.discovered_external_sessions,
                     extended.external_scan_done,
@@ -2708,326 +2485,21 @@ pub fn render(
         .on_click(move |_, window, cx| call(&close_scrim.close, window, cx))
         .child(modal)
         .children(provider_dialog_open.then(|| {
-            let cancel = actions.clone();
-            let save = actions.clone();
-            let test = actions.clone();
-            let advanced = actions.clone();
-            let usable_width = (viewport_width - 48.).clamp(280., 1040.);
-            let chooser = provider_chooser_open;
-            let editing = inputs.provider_preset_draft.is_none()
-                && !chooser
-                && editing_profile_id
-                    .is_some_and(|id| settings.profiles.iter().any(|profile| profile.id == id));
-            let title = if editing {
-                t(locale, TextKey::EditServiceTitle)
-            } else {
-                model_copy(locale, "Add AI service", "添加 AI 服务", "新增 AI 服務")
-            };
-            let content = if chooser {
-                render_provider_service_chooser(locale, inputs, &actions, tokens).into_any_element()
-            } else {
-                render_providers_tab(
-                    locale,
-                    settings,
-                    editing_profile_id,
-                    false,
-                    true,
-                    false,
-                    fetching_models,
-                    fetched_models_error,
-                    usable_width < 810.,
-                    viewport_height,
-                    false,
-                    context_window_tokens,
-                    inputs,
-                    &actions,
-                    tokens,
-                )
-                .into_any_element()
-            };
-            div()
-                .id("provider-setup-overlay")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(tokens.scrim)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .id("provider-setup-dialog")
-                        .w(px(usable_width))
-                        .h(px((viewport_height - 64.).clamp(280., 720.)))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .p(px(if usable_width < 730. { 14. } else { 20. }))
-                        .rounded(px(16.))
-                        .border_1()
-                        .border_color(tokens.border_subtle)
-                        .bg(tokens.surface)
-                        .shadow(tokens.shadow_popover())
-                        .occlude()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .flex_wrap()
-                                .gap(px(10.))
-                                .pb(px(11.))
-                                .border_b_1()
-                                .border_color(tokens.border_subtle)
-                                .child(
-                                    div()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .size(px(32.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(px(9.))
-                                                .bg(tokens.tile_hover)
-                                                .child(Icons::layers(16., tokens.text_secondary)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(tokens.ui_text(18.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(tokens.text_primary)
-                                                .child(title),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .children((!chooser).then(|| {
-                                            Button::new("pi-provider-advanced")
-                                                .track_focus(&inputs.provider_advanced_trigger)
-                                                .ghost()
-                                                .small()
-                                                .tab_stop(true)
-                                                .label(model_copy(
-                                                    locale,
-                                                    "Advanced settings",
-                                                    "高级设置",
-                                                    "進階設定",
-                                                ))
-                                                .on_click(move |_, window, cx| {
-                                                    call(&advanced.toggle_advanced, window, cx)
-                                                })
-                                        }))
-                                        .children(editing.then(|| {
-                                            Button::new("pi-provider-test")
-                                                .ghost()
-                                                .small()
-                                                .tab_stop(true)
-                                                .disabled(matches!(
-                                                    connection,
-                                                    ConnectionTestState::Testing
-                                                ))
-                                                .label(t(
-                                                    locale,
-                                                    if matches!(
-                                                        connection,
-                                                        ConnectionTestState::Testing
-                                                    ) {
-                                                        TextKey::TestingConnection
-                                                    } else {
-                                                        TextKey::TestConnection
-                                                    },
-                                                ))
-                                                .on_click(move |_, window, cx| {
-                                                    call(&test.test, window, cx)
-                                                })
-                                        }))
-                                        .child(
-                                            Button::new("pi-provider-cancel")
-                                                .ghost()
-                                                .small()
-                                                .tab_stop(true)
-                                                .label(t(locale, TextKey::Cancel))
-                                                .on_click(move |_, window, cx| {
-                                                    call(&cancel.cancel_provider_editor, window, cx)
-                                                }),
-                                        )
-                                        .children((!chooser).then(|| {
-                                            Button::new("pi-provider-save")
-                                                .primary()
-                                                .small()
-                                                .tab_stop(true)
-                                                .disabled(inputs.provider_model_draft.is_empty())
-                                                .label(model_copy(
-                                                    locale,
-                                                    "Save service",
-                                                    "保存服务",
-                                                    "儲存服務",
-                                                ))
-                                                .on_click(move |_, window, cx| {
-                                                    call(&save.save, window, cx)
-                                                })
-                                        })),
-                                ),
-                        )
-                        .children(actions.save_error.clone().map(|message| {
-                            div()
-                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                .text_color(tokens.status_error)
-                                .rounded(px(8.))
-                                .px(px(10.))
-                                .py(px(5.))
-                                .bg(tokens.status_error.opacity(0.08))
-                                .child(message)
-                        }))
-                        .children((!connection_text.is_empty() && !chooser).then(|| {
-                            div()
-                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                .text_color(connection_color)
-                                .child(connection_text.clone())
-                        }))
-                        .child(
-                            div()
-                                .relative()
-                                .w_full()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .child(
-                                    div()
-                                        .id("provider-setup-body")
-                                        .size_full()
-                                        .pr(px(9.))
-                                        .overflow_y_scroll()
-                                        .track_scroll(&inputs.provider_form_scroll)
-                                        .child(content),
-                                )
-                                .child(model_pane_scrollbar(
-                                    "provider-setup-visible-scroll",
-                                    &inputs.provider_form_scroll,
-                                    tokens,
-                                )),
-                        )
-                        .focus_trap("provider-setup-focus", &inputs.provider_scope)
-                        .with_animation(
-                            "provider-setup-in",
-                            crate::motion::surface_in(),
-                            |el, p| {
-                                el.opacity(crate::motion::fade(p))
-                                    .mt(px(crate::motion::slide_up(
-                                        p,
-                                        crate::motion::SURFACE_ENTER_OFFSET,
-                                    )))
-                            },
-                        ),
-                )
+            render_service_dialog(
+                viewport_width,
+                viewport_height,
+                locale,
+                settings,
+                editing_profile_id,
+                provider_chooser_open,
+                fetching_models,
+                fetched_models_error,
+                connection,
+                inputs,
+                &actions,
+                tokens,
+            )
         }))
-        .children(
-            (provider_dialog_open && !provider_chooser_open && actions.focus.advanced).then(|| {
-                let close = actions.clone();
-                div()
-                    .id("provider-advanced-overlay")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(tokens.scrim)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .id("provider-advanced-dialog")
-                            .w(px((viewport_width - 48.).clamp(280., 560.)))
-                            .max_h(px((viewport_height - 64.).clamp(260., 560.)))
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
-                            .rounded(px(16.))
-                            .p(px(16.))
-                            .border_1()
-                            .border_color(tokens.border_subtle)
-                            .occlude()
-                            .bg(settings_tone(tokens, 0x262626, tokens.surface))
-                            .shadow(tokens.shadow_popover())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_size(tokens.ui_text(16.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(model_copy(
-                                                locale,
-                                                "Advanced settings",
-                                                "高级设置",
-                                                "進階設定",
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("provider-advanced-return")
-                                            .ghost()
-                                            .small()
-                                            .tab_stop(true)
-                                            .label(model_copy(locale, "Done", "完成", "完成"))
-                                            .on_click(move |_, window, cx| {
-                                                call(&close.toggle_advanced, window, cx)
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("provider-advanced-scroll")
-                                    .min_h(px(0.))
-                                    .flex_1()
-                                    .overflow_y_scroll()
-                                    .child(render_providers_tab(
-                                        locale,
-                                        settings,
-                                        editing_profile_id,
-                                        false,
-                                        true,
-                                        false,
-                                        fetching_models,
-                                        fetched_models_error,
-                                        true,
-                                        viewport_height,
-                                        true,
-                                        context_window_tokens,
-                                        inputs,
-                                        &actions,
-                                        tokens,
-                                    )),
-                            )
-                            .focus_trap("provider-advanced-focus", &inputs.provider_advanced_scope)
-                            .with_animation(
-                                "provider-advanced-in",
-                                crate::motion::surface_in(),
-                                |el, p| {
-                                    el.opacity(crate::motion::fade(p)).mt(px(
-                                        crate::motion::slide_up(
-                                            p,
-                                            crate::motion::SURFACE_ENTER_OFFSET,
-                                        ),
-                                    ))
-                                },
-                            ),
-                    )
-            }),
-        )
         .children(mcp_dialog_open.then(|| {
             render_mcp_editor_dialog(
                 locale,
@@ -3280,6 +2752,221 @@ fn render_mcp_editor_dialog(
         })
 }
 
+/// A service editor has connection and model controls; advanced overrides belong to each model.
+#[allow(clippy::too_many_arguments)]
+fn render_service_dialog(
+    viewport_width: f32,
+    viewport_height: f32,
+    locale: Locale,
+    settings: &AppSettings,
+    editing_profile_id: Option<&str>,
+    chooser: bool,
+    fetching_models: bool,
+    fetched_models_error: Option<&str>,
+    connection: &ConnectionTestState,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement + use<> {
+    let cancel = actions.clone();
+    let save = actions.clone();
+    let test = actions.clone();
+    let usable_width = (viewport_width - 48.).clamp(280., 1040.);
+
+    let editing = inputs.provider_preset_draft.is_none()
+        && !chooser
+        && editing_profile_id
+            .is_some_and(|id| settings.profiles.iter().any(|profile| profile.id == id));
+    let title = if editing {
+        t(locale, TextKey::EditServiceTitle)
+    } else {
+        model_copy(locale, "Add AI service", "添加 AI 服务", "新增 AI 服務")
+    };
+    let (connection_text, connection_color) = connection_line(locale, connection, tokens);
+    let content = if chooser {
+        render_provider_service_chooser(locale, inputs, actions, tokens).into_any_element()
+    } else {
+        render_providers_tab(
+            locale,
+            settings,
+            editing_profile_id,
+            false,
+            true,
+            false,
+            fetching_models,
+            fetched_models_error,
+            usable_width < 810.,
+            viewport_height,
+            inputs,
+            actions,
+            tokens,
+        )
+        .into_any_element()
+    };
+    div()
+        .id("provider-setup-overlay")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(tokens.scrim)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .id("provider-setup-dialog")
+                .w(px(usable_width))
+                .h(px((viewport_height - 64.).clamp(280., 720.)))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .p(px(if usable_width < 730. { 14. } else { 20. }))
+                .rounded(px(16.))
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .bg(tokens.surface)
+                .shadow(tokens.shadow_popover())
+                .occlude()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(10.))
+                        .pb(px(11.))
+                        .border_b_1()
+                        .border_color(tokens.border_subtle)
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(32.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(9.))
+                                        .bg(tokens.tile_hover)
+                                        .child(Icons::layers(16., tokens.text_secondary)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(tokens.ui_text(18.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(tokens.text_primary)
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .debug_selector(|| "service-header-actions".into())
+                                .children(editing.then(|| {
+                                    Button::new("pi-provider-test")
+                                        .debug_selector(|| "service-test".into())
+                                        .ghost()
+                                        .small()
+                                        .tab_stop(true)
+                                        .disabled(matches!(
+                                            connection,
+                                            ConnectionTestState::Testing
+                                        ))
+                                        .label(t(
+                                            locale,
+                                            if matches!(connection, ConnectionTestState::Testing) {
+                                                TextKey::TestingConnection
+                                            } else {
+                                                TextKey::TestConnection
+                                            },
+                                        ))
+                                        .on_click(move |_, window, cx| call(&test.test, window, cx))
+                                }))
+                                .child(
+                                    Button::new("pi-provider-cancel")
+                                        .debug_selector(|| "service-cancel".into())
+                                        .ghost()
+                                        .small()
+                                        .tab_stop(true)
+                                        .label(t(locale, TextKey::Cancel))
+                                        .on_click(move |_, window, cx| {
+                                            call(&cancel.cancel_provider_editor, window, cx)
+                                        }),
+                                )
+                                .children((!chooser).then(|| {
+                                    Button::new("pi-provider-save")
+                                        .debug_selector(|| "service-save".into())
+                                        .primary()
+                                        .small()
+                                        .tab_stop(true)
+                                        .disabled(inputs.provider_model_draft.is_empty())
+                                        .label(model_copy(
+                                            locale,
+                                            "Save service",
+                                            "保存服务",
+                                            "儲存服務",
+                                        ))
+                                        .on_click(move |_, window, cx| call(&save.save, window, cx))
+                                })),
+                        ),
+                )
+                .children(actions.save_error.clone().map(|message| {
+                    div()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.status_error)
+                        .rounded(px(8.))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .bg(tokens.status_error.opacity(0.08))
+                        .child(message)
+                }))
+                .children((!connection_text.is_empty() && !chooser).then(|| {
+                    div()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(connection_color)
+                        .child(connection_text.clone())
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .child(
+                            div()
+                                .id("provider-setup-body")
+                                .size_full()
+                                .pr(px(9.))
+                                .overflow_y_scroll()
+                                .track_scroll(&inputs.provider_form_scroll)
+                                .child(content),
+                        )
+                        .child(model_pane_scrollbar(
+                            "provider-setup-visible-scroll",
+                            &inputs.provider_form_scroll,
+                            tokens,
+                        )),
+                )
+                .focus_trap("provider-setup-focus", &inputs.provider_scope)
+                .with_animation("provider-setup-in", crate::motion::surface_in(), |el, p| {
+                    el.opacity(crate::motion::fade(p))
+                        .mt(px(crate::motion::slide_up(
+                            p,
+                            crate::motion::SURFACE_ENTER_OFFSET,
+                        )))
+                }),
+        )
+}
+
 fn provider_editor_visible(
     onboarding: bool,
     explicitly_open: bool,
@@ -3300,8 +2987,6 @@ fn render_providers_tab(
     fetched_models_error: Option<&str>,
     compact_setup: bool,
     viewport_height: f32,
-    expanded: bool,
-    context_window_tokens: u32,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
@@ -3358,9 +3043,6 @@ fn render_providers_tab(
             menu
         });
 
-    let policy = settings.context_compaction_policy_for_window(context_window_tokens);
-    let acp_enabled = settings.is_acp_enabled();
-    let compact_percent = (policy.fallback_threshold() * 100.0).round() as u32;
     let show_editor = onboarding || provider_editor_open;
     let services = || {
         crate::views::settings_studio::render_providers_studio_header_and_cards(
@@ -3541,8 +3223,8 @@ fn render_providers_tab(
         .gap(px(12.))
         .w_full()
         .children((!show_editor).then(services))
-        .children((show_editor && !expanded).then(connection))
-        .children((onboarding && show_editor && !expanded).then(|| {
+        .children(show_editor.then(connection))
+        .children((onboarding && show_editor).then(|| {
             actions.focus.mark(
                 div()
                     .flex_none()
@@ -3557,7 +3239,7 @@ fn render_providers_tab(
                 tokens,
             )
         }))
-        .children((show_editor && !expanded).then(|| {
+        .children(show_editor.then(|| {
             let panes = render_provider_model_panes(
                 compact_setup,
                 !onboarding,
@@ -3578,117 +3260,6 @@ fn render_providers_tab(
                     .mark(panes, &[TextKey::ModelLabel], tokens)
                     .into_any_element()
             }
-        }))
-        .children((show_editor && expanded).then(|| {
-            crate::views::settings_studio::render_provider_advanced_and_accounts(
-                locale,
-                settings,
-                edited.as_ref(),
-                inputs,
-                actions,
-                tokens,
-            )
-        }))
-        .children((show_editor && expanded).then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .gap(px(14.))
-                .child(
-                    actions
-                        .focus
-                        .mark(
-                            settings_card(tokens),
-                            &[
-                                TextKey::MaxStepsLabel,
-                                TextKey::ContextWindowLabel,
-                                TextKey::AutoCompactPctLabel,
-                            ],
-                            tokens,
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(10.0))
-                                .child(field(
-                                    "max_steps",
-                                    model_copy(
-                                        locale,
-                                        "Max steps (0 = unlimited)",
-                                        "最大步数（0 = 不限制）",
-                                        "最大步數（0 = 不限制）",
-                                    ),
-                                    &inputs.max_steps,
-                                    tokens,
-                                ))
-                                .child(field(
-                                    "context_window",
-                                    t(locale, TextKey::ContextWindowLabel),
-                                    &inputs.context_window,
-                                    tokens,
-                                ))
-                                .child(field(
-                                    "compact_ratio",
-                                    t(
-                                        locale,
-                                        if acp_enabled {
-                                            TextKey::ContextCompressionFallbackPct
-                                        } else {
-                                            TextKey::AutoCompactPctLabel
-                                        },
-                                    ),
-                                    &inputs.compact_ratio,
-                                    tokens,
-                                )),
-                        )
-                        .child(
-                            Label::new(SharedString::from(if acp_enabled {
-                                format!(
-                                    "{} · {context_window_tokens} tok",
-                                    t(locale, TextKey::ContextWindowTitle)
-                                )
-                            } else {
-                                fmt_active_budget(locale, compact_percent, context_window_tokens)
-                            }))
-                            .id("settings-active-budget")
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.text_muted),
-                        )
-                        .children(acp_enabled.then(|| {
-                            super::context_popover::render_compaction_policy(locale, policy, tokens)
-                        })),
-                )
-                .child(
-                    actions
-                        .focus
-                        .mark(
-                            settings_card(tokens),
-                            &[TextKey::ProviderHeadersLabel, TextKey::McpServersLabel],
-                            tokens,
-                        )
-                        .child(
-                            Label::new(t(locale, TextKey::SectionAdvanced))
-                                .id("settings-advanced-heading")
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(tokens.text_primary),
-                        )
-                        .child(textarea_field(
-                            "provider_headers",
-                            t(locale, TextKey::ProviderHeadersLabel),
-                            &inputs.headers,
-                            64.0,
-                            tokens,
-                        ))
-                        .child(textarea_field(
-                            "mcp_servers",
-                            t(locale, TextKey::McpServersLabel),
-                            &inputs.mcp_servers,
-                            110.0,
-                            tokens,
-                        )),
-                )
         }))
 }
 
@@ -5097,6 +4668,7 @@ fn render_provider_model_panes(
                         )
                         .child(
                             Button::new(("advanced-configured-provider-model", index))
+                                .debug_selector(|| format!("model-advanced-{index}"))
                                 .ghost()
                                 .xsmall()
                                 .tab_stop(true)
@@ -5534,6 +5106,27 @@ fn catalog_match(query: &str, fields: &[&str]) -> bool {
         .any(|field| field.to_lowercase().contains(query))
 }
 
+/// Skills and MCP manage local resources: search, then add/edit; there is no
+/// gallery-specific route or second toolbar action.
+fn local_catalog_toolbar(
+    input: &Entity<InputState>,
+    action: impl IntoElement + 'static,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .debug_selector(|| "local-catalog-toolbar".into())
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(catalog_search(input, tokens))
+        .child(
+            div()
+                .flex_1()
+                .debug_selector(|| "local-catalog-spacer".into()),
+        )
+        .child(action)
+}
+
 pub(super) fn catalog_form_button(
     id: &'static str,
     label: TextKey,
@@ -5544,6 +5137,7 @@ pub(super) fn catalog_form_button(
 ) -> Button {
     let actions = actions.clone();
     Button::new(id)
+        .debug_selector(|| id.to_owned())
         .label(t(locale, if open { TextKey::PromptCancel } else { label }))
         .icon(if open {
             Icons::close(12., tokens.accent_fg)
@@ -5556,25 +5150,6 @@ pub(super) fn catalog_form_button(
         .on_click(move |_, window, cx| call(&actions.toggle_catalog_editor, window, cx))
 }
 
-fn catalog_market_button(
-    id: &'static str,
-    market_open: bool,
-    locale: Locale,
-    actions: &Rc<SettingsActions>,
-    tokens: &ThemeTokens,
-) -> Button {
-    let actions = actions.clone();
-    Button::new(id)
-        .label(t(locale, TextKey::CatalogMarketplace))
-        .icon(Icons::puzzle(12., tokens.text_secondary))
-        .small()
-        .h(px(32.))
-        .ghost()
-        .selected(market_open)
-        .toggled(market_open)
-        .on_click(move |_, window, cx| call(&actions.toggle_catalog_market, window, cx))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_mcp_tab(
     locale: Locale,
@@ -5584,7 +5159,6 @@ fn render_mcp_tab(
     oauth_status: &std::collections::HashMap<String, crate::bridge::McpOAuthStatus>,
     test_status: &HashMap<String, Option<Result<usize, String>>>,
     query: &str,
-    market_open: bool,
     editor_open: bool,
     raw_json_open: bool,
     import_feedback: Option<&str>,
@@ -5608,37 +5182,26 @@ fn render_mcp_tab(
         .iter()
         .filter(|item| matches(item))
         .count();
-    let toolbar = div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(catalog_search(&inputs.catalog_query[1], tokens))
-        .child(div().flex_1())
-        .child(catalog_market_button(
-            "mcp-toggle-market",
-            market_open,
-            locale,
-            actions,
-            tokens,
-        ))
-        .child(
-            actions.focus.mark(
-                div().child(
-                    catalog_form_button(
-                        "mcp-toggle-editor",
-                        TextKey::AddMcpServer,
-                        editor_open,
-                        locale,
-                        actions,
-                        tokens,
-                    )
-                    .track_focus(&inputs.mcp_editor_trigger)
-                    .tab_stop(true),
-                ),
-                &[TextKey::McpCommandOrUrlLabel],
-                tokens,
+    let toolbar = local_catalog_toolbar(
+        &inputs.catalog_query[1],
+        actions.focus.mark(
+            div().child(
+                catalog_form_button(
+                    "mcp-toggle-editor",
+                    TextKey::AddMcpServer,
+                    editor_open,
+                    locale,
+                    actions,
+                    tokens,
+                )
+                .track_focus(&inputs.mcp_editor_trigger)
+                .tab_stop(true),
             ),
-        );
+            &[TextKey::McpCommandOrUrlLabel],
+            tokens,
+        ),
+        tokens,
+    );
     let mut server_list = settings_card(tokens).child(
         div()
             .flex()
@@ -5727,7 +5290,7 @@ fn render_mcp_tab(
             let disabled = server.disabled;
             server_list = server_list.child(
                 div()
-                    .id(SharedString::from(format!("mcp-server-card-{idx}")))
+                    .id(SharedString::from(format!("mcp-server-card-{idx}"))).debug_selector(|| format!("local-mcp-{idx}"))
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
@@ -5919,6 +5482,7 @@ fn render_mcp_tab(
                 .gap(px(8.))
                 .child(
                     Button::new("mcp-pick-import")
+                        .debug_selector(|| "mcp-pick-import".into())
                         .small()
                         .outline()
                         .icon(Icons::download(12., tokens.accent))
@@ -6004,6 +5568,7 @@ fn render_mcp_tab(
         .child(import_bar)
         .child(
             Button::new("mcp-toggle-raw-json")
+                .debug_selector(|| "mcp-toggle-raw-json".into())
                 .ghost()
                 .small()
                 .icon(if raw_json_open {
@@ -6064,7 +5629,6 @@ fn render_skills_tab(
     skills: &[SkillSummary],
     feedback: Option<&(bool, String)>,
     query: &str,
-    market_open: bool,
     editor_open: bool,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
@@ -6073,30 +5637,29 @@ fn render_skills_tab(
     let refresh_actions = actions.clone();
     let query = query.trim().to_lowercase();
     let matches = |skill: &SkillSummary| {
-        catalog_match(&query, &[&skill.name, &skill.description, &skill.plugin])
+        catalog_match(
+            &query,
+            &[
+                &skill.name,
+                &skill.id,
+                &skill.description,
+                &skill.path.to_string_lossy(),
+            ],
+        )
     };
     let matched_count = skills.iter().filter(|item| matches(item)).count();
-    let toolbar = div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(catalog_search(&inputs.catalog_query[0], tokens))
-        .child(div().flex_1())
-        .child(catalog_market_button(
-            "skills-toggle-market",
-            market_open,
-            locale,
-            actions,
-            tokens,
-        ))
-        .child(catalog_form_button(
+    let toolbar = local_catalog_toolbar(
+        &inputs.catalog_query[0],
+        catalog_form_button(
             "skills-toggle-editor",
             TextKey::CreateSkillTitle,
             editor_open,
             locale,
             actions,
             tokens,
-        ));
+        ),
+        tokens,
+    );
     let mut catalog = settings_card(tokens).child(
         div()
             .flex()
@@ -6159,6 +5722,7 @@ fn render_skills_tab(
             catalog = catalog.child(
                 div()
                     .id(SharedString::from(format!("skill-card-{idx}")))
+                    .debug_selector(|| format!("local-skill-{idx}"))
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
@@ -6197,12 +5761,9 @@ fn render_skills_tab(
                                             .rounded(px(PILL_RADIUS))
                                             .bg(tokens.tile)
                                             .child(
-                                                Label::new(SharedString::from(format!(
-                                                    "{source_label} · {}",
-                                                    skill.plugin
-                                                )))
-                                                .text_size(px(TEXT_MICRO_PX))
-                                                .text_color(tokens.text_muted),
+                                                Label::new(SharedString::from(source_label))
+                                                    .text_size(px(TEXT_MICRO_PX))
+                                                    .text_color(tokens.text_muted),
                                             ),
                                     ),
                             )
@@ -6212,45 +5773,33 @@ fn render_skills_tab(
                                     .flex_row()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .children(
-                                        (skill.source == PluginSource::Workspace
-                                            && skill.plugin == quench_core::LOCAL_SKILLS_PLUGIN)
-                                            .then(|| {
-                                                let edit_actions = actions.clone();
-                                                let edit_id = skill.id.clone();
-                                                Button::new(SharedString::from(format!(
-                                                    "skill-edit-{idx}"
-                                                )))
-                                                .label(t(locale, TextKey::EditLabel))
-                                                .xsmall()
-                                                .ghost()
-                                                .on_click(move |_, window, cx| {
-                                                    if let Some(cb) = &edit_actions.edit_skill {
-                                                        cb(edit_id.clone(), window, cx);
-                                                    }
-                                                })
-                                            }),
-                                    )
-                                    .children(
-                                        (skill.source == PluginSource::Workspace
-                                            && skill.plugin == quench_core::LOCAL_SKILLS_PLUGIN)
-                                            .then(|| {
-                                                let del_actions = actions.clone();
-                                                let del_id = skill.id.clone();
-                                                Button::new(SharedString::from(format!(
-                                                    "skill-del-{idx}"
-                                                )))
-                                                .icon(Icons::trash(11.0, tokens.status_error))
-                                                .xsmall()
-                                                .ghost()
-                                                .tooltip(t(locale, TextKey::DeleteLabel))
-                                                .on_click(move |_, window, cx| {
-                                                    if let Some(cb) = &del_actions.delete_skill {
-                                                        cb(del_id.clone(), window, cx);
-                                                    }
-                                                })
-                                            }),
-                                    )
+                                    .children(skill.managed.then(|| {
+                                        let edit_actions = actions.clone();
+                                        let edit_id = skill.id.clone();
+                                        Button::new(SharedString::from(format!("skill-edit-{idx}")))
+                                            .label(t(locale, TextKey::EditLabel))
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &edit_actions.edit_skill {
+                                                    cb(edit_id.clone(), window, cx);
+                                                }
+                                            })
+                                    }))
+                                    .children(skill.managed.then(|| {
+                                        let del_actions = actions.clone();
+                                        let del_id = skill.id.clone();
+                                        Button::new(SharedString::from(format!("skill-del-{idx}")))
+                                            .icon(Icons::trash(11.0, tokens.status_error))
+                                            .xsmall()
+                                            .ghost()
+                                            .tooltip(t(locale, TextKey::DeleteLabel))
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(cb) = &del_actions.delete_skill {
+                                                    cb(del_id.clone(), window, cx);
+                                                }
+                                            })
+                                    }))
                                     .child(
                                         Button::new(SharedString::from(format!(
                                             "skill-toggle-{idx}"
@@ -6271,6 +5820,33 @@ fn render_skills_tab(
                                         ),
                                     ),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted)
+                                    .child(format!("{} · {}", skill.id, skill.path.display())),
+                            )
+                            .child({
+                                let path = skill.path.display().to_string();
+                                Button::new(SharedString::from(format!("skill-path-copy-{idx}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icons::copy(12., tokens.text_secondary))
+                                    .tooltip(t(locale, TextKey::GuideCopyPath))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(
+                                            gpui_kit::gpui::ClipboardItem::new_string(path.clone()),
+                                        )
+                                    })
+                            }),
                     )
                     .children((!skill.description.is_empty()).then(|| {
                         Label::new(SharedString::from(skill.description.clone()))
@@ -6367,143 +5943,243 @@ fn render_subagents_tab(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let query = query.trim().to_lowercase();
-    let matches =
-        |sub: &quench_core::CustomSubagent| catalog_match(&query, &[&sub.name, &sub.description]);
+    let inherited = model_copy(locale, "Session model", "会话模型", "對話模型");
+    let matches = |sub: &quench_core::CustomSubagent| {
+        catalog_match(
+            &query,
+            &[
+                &sub.name,
+                &sub.description,
+                &sub.id,
+                sub.model.as_deref().unwrap_or(""),
+                sub.fallback_model.as_deref().unwrap_or(""),
+            ],
+        )
+    };
     let matched_count = settings
         .custom_subagents
         .iter()
-        .filter(|item| matches(item))
+        .filter(|sub| matches(sub))
         .count();
-    let toolbar = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .child(catalog_search(&inputs.catalog_query[2], tokens))
-        .child(catalog_form_button(
+    let toolbar = local_catalog_toolbar(
+        &inputs.catalog_query[2],
+        catalog_form_button(
             "subagents-toggle-editor",
             TextKey::CatalogNewSubagent,
             editor_open,
             locale,
             actions,
             tokens,
-        ));
+        ),
+        tokens,
+    );
+    let available = quench_core::delegation::BUILTIN_ROLES;
+    let enabled = available
+        .iter()
+        .filter(|r| settings.builtin_subagent_enabled(r.id))
+        .count();
     let mut native_card = settings_card(tokens)
-        .child(Label::new(model_copy(locale, "Built into Quench", "Quench 内置子智能体", "Quench 內建子智能體")).text_color(tokens.text_primary))
-        .child(Label::new(model_copy(locale,
-            "Use these roles in chat without adding a second model. They run through the current session's provider and model; they are not hosted agents from that provider.",
-            "无需重复添加模型。在对话中可直接让助手委派任务；以下角色沿用当前会话的服务商和模型，由 Quench 运行，并非服务商托管的智能体。",
-            "無需重複新增模型。在對話中可直接請助手委派任務；以下角色沿用目前對話的服務商與模型，由 Quench 執行，並非服務商代管的智能體。"))
-            .text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_secondary));
-    if let Some(profile) = settings.active_profile() {
-        native_card = native_card.child(
-            Label::new(SharedString::from(format!(
-                "{}: {} · {}",
-                model_copy(locale, "Configured default", "默认配置", "預設設定"),
-                profile.name,
-                profile.model
-            )))
+        .debug_selector(|| "builtin-role-list".into())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    Label::new(model_copy(locale, "Built-in roles", "内置角色", "內建角色"))
+                        .text_color(tokens.text_primary),
+                )
+                .child(
+                    Label::new(SharedString::from(format!(
+                        "{} {enabled}/{}",
+                        t(locale, TextKey::EnabledLabel),
+                        available.len()
+                    )))
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.text_secondary),
+                ),
+        )
+        .child(
+            Label::new(model_copy(
+                locale,
+                "Uses the current chat’s model. Switches apply from the next turn.",
+                "委派时沿用当前会话的模型。开关从下一轮对话生效。",
+                "委派時沿用目前對話的模型。開關從下一輪對話生效。",
+            ))
+            .whitespace_normal()
             .text_size(px(TEXT_SMALL_PX))
             .text_color(tokens.text_secondary),
         );
-    }
     if ["task", "spawn_worker_session"].iter().all(|name| {
         settings.tool_permissions.get(*name) == Some(&quench_core::ToolPermission::Deny)
     }) {
         native_card = native_card.child(
             Label::new(model_copy(
                 locale,
-                "Delegation is disabled by your tool permissions.",
-                "当前工具权限已禁用任务委派。",
-                "目前工具權限已停用任務委派。",
+                "Both delegation tools are disabled in tool permissions.",
+                "工具权限已禁用两种委派工具。",
+                "工具權限已停用兩種委派工具。",
             ))
-            .text_size(px(TEXT_SMALL_PX))
-            .text_color(tokens.text_muted),
+            .text_color(tokens.status_approval)
+            .text_size(px(TEXT_SMALL_PX)),
         );
     }
-    let mut native_matches = 0;
-    for role in quench_core::delegation::BUILTIN_ROLES {
+    let mut results = 0;
+    for role in available {
         let name = model_copy(locale, role.name, role.zh, role.tw);
-        if !catalog_match(&query, &[name, role.id, role.name, role.zh, role.tw]) {
-            continue;
-        }
-        native_matches += 1;
+        let description = model_copy(
+            locale,
+            role.description,
+            role.description_zh,
+            role.description_tw,
+        );
         let scope = if role.inspect_only {
             model_copy(locale, "Read only", "只读", "唯讀")
         } else {
-            model_copy(
-                locale,
-                "Follows session permissions",
-                "沿用会话权限",
-                "沿用對話權限",
-            )
+            model_copy(locale, "Scoped edits", "受限写入", "受限寫入")
+        };
+        if !catalog_match(
+            &query,
+            &[
+                role.id,
+                role.name,
+                role.zh,
+                role.tw,
+                description,
+                role.description,
+                scope,
+            ],
+        ) {
+            continue;
+        }
+        results += 1;
+        let enabled = settings.builtin_subagent_enabled(role.id);
+        let id = role.id;
+        let change = actions.set_builtin_role.clone();
+        let icon = match id {
+            "builtin:explorer" => Icons::compass(15., tokens.accent),
+            "builtin:planner" => Icons::layers(15., tokens.accent),
+            "builtin:worker" => Icons::code(15., tokens.accent),
+            "builtin:reviewer" => Icons::shield_check(15., tokens.accent),
+            "builtin:tester" => Icons::circle_check(15., tokens.accent),
+            "builtin:documenter" => Icons::book_open(15., tokens.accent),
+            "builtin:researcher" => Icons::search(15., tokens.accent),
+            _ => Icons::bot(15., tokens.accent),
         };
         native_card = native_card.child(
             div()
-                .id(SharedString::from(format!("subagent-{}", role.id)))
+                .debug_selector(|| format!("role-row-{id}"))
                 .flex()
-                .items_center()
-                .justify_between()
-                .p(px(8.))
-                .rounded(px(ITEM_RADIUS))
-                .bg(tokens.surface_deep)
+                .items_start()
+                .gap(px(9.))
+                .py(px(5.))
+                .border_t_1()
+                .border_color(tokens.border_subtle)
                 .child(
-                    Label::new(SharedString::from(format!("{name} · {}", role.id)))
-                        .text_color(tokens.text_primary),
+                    div()
+                        .flex()
+                        .flex_none()
+                        .size(px(26.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .bg(tokens.surface_deep)
+                        .child(icon),
                 )
                 .child(
-                    Label::new(scope)
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_secondary),
+                    div()
+                        .debug_selector(|| format!("role-text-{id}"))
+                        .min_w(px(0.))
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(Label::new(name).text_color(tokens.text_primary))
+                                .child(
+                                    div()
+                                        .rounded(px(4.))
+                                        .bg(tokens.surface_deep)
+                                        .px(px(5.))
+                                        .text_size(px(TEXT_MICRO_PX))
+                                        .text_color(tokens.text_secondary)
+                                        .child(scope),
+                                ),
+                        )
+                        .child(
+                            Label::new(description)
+                                .whitespace_normal()
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary),
+                        ),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| format!("role-switch-{id}"))
+                        .flex_none()
+                        .child(
+                            AnimatedSwitch::new(SharedString::from(format!("enable-{id}")))
+                                .checked(enabled)
+                                .accessibility_label(SharedString::from(format!(
+                                    "{} · {name}",
+                                    t(locale, TextKey::EnabledLabel)
+                                )))
+                                .on_change(move |checked, win, cx| {
+                                    if let Some(cb) = &change {
+                                        cb(id, *checked, win, cx);
+                                    }
+                                }),
+                        ),
                 ),
         );
     }
-    if native_matches == 0 {
-        native_card = native_card
-            .child(Label::new(t(locale, TextKey::NoMatchingResults)).text_color(tokens.text_muted));
+    if results == 0 {
+        native_card = native_card.child(
+            Label::new(t(locale, TextKey::NoMatchingResults))
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
+        );
     }
-    let mut list_card = settings_card(tokens).child(
-        Label::new(SharedString::from(format!(
-            "{} ({})",
-            model_copy(locale, "Custom roles", "自定义角色", "自訂角色"),
-            settings.custom_subagents.len()
-        )))
-        .id("subagents-list-heading")
-        .text_size(px(TEXT_UI_PX))
-        .text_color(tokens.text_primary),
-    );
+    let mut list_card = settings_card(tokens)
+        .debug_selector(|| "custom-role-list".into())
+        .child(
+            Label::new(SharedString::from(format!(
+                "{} ({})",
+                model_copy(locale, "Custom roles", "自定义角色", "自訂角色"),
+                settings.custom_subagents.len()
+            )))
+            .id("subagents-list-heading")
+            .text_size(px(TEXT_UI_PX))
+            .text_color(tokens.text_primary),
+        );
     if matched_count == 0 {
-        list_card = list_card.child(catalog_empty(
-            Icons::bot(16., tokens.text_muted),
-            if settings.custom_subagents.is_empty() {
+        list_card = list_card.child(
+            Label::new(if settings.custom_subagents.is_empty() {
                 model_copy(
                     locale,
-                    "No custom roles. Built-in roles are already available.",
-                    "尚无自定义角色，内置角色已可用。",
-                    "尚無自訂角色，內建角色已可用。",
+                    "Add a role to specify its instructions, model or fallback.",
+                    "需要单独的指令、模型或备用模型时，点击「新建」。",
+                    "需要獨立指令、模型或備用模型時，請點選「新增」。",
                 )
             } else {
                 t(locale, TextKey::NoMatchingResults)
-            },
-            (settings.custom_subagents.is_empty() && !editor_open).then(|| {
-                catalog_form_button(
-                    "subagents-toggle-editor-empty",
-                    TextKey::CatalogNewSubagent,
-                    false,
-                    locale,
-                    actions,
-                    tokens,
-                )
-                .into_any_element()
-            }),
-            tokens,
-        ));
+            })
+            .whitespace_normal()
+            .text_size(px(TEXT_SMALL_PX))
+            .text_color(tokens.text_secondary),
+        );
     } else {
         for (idx, sub) in settings
             .custom_subagents
             .iter()
             .enumerate()
-            .filter(|(_, item)| matches(item))
+            .filter(|(_, sub)| matches(sub))
         {
             let del_actions = actions.clone();
             let del_id = sub.id.clone();
@@ -6512,12 +6188,13 @@ fn render_subagents_tab(
             let model_summary = match (&sub.model, &sub.fallback_model) {
                 (Some(m), Some(f)) => format!("{m} → {f}"),
                 (Some(m), None) => m.clone(),
-                (None, Some(f)) => format!("default → {f}"),
-                (None, None) => "inherit".to_string(),
+                (None, Some(f)) => format!("{} → {f}", inherited),
+                (None, None) => inherited.to_owned(),
             };
             list_card = list_card.child(
                 div()
                     .id(SharedString::from(format!("subagent-card-{idx}")))
+                    .debug_selector(|| format!("custom-role-{idx}"))
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
@@ -6530,6 +6207,7 @@ fn render_subagents_tab(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
@@ -6537,6 +6215,8 @@ fn render_subagents_tab(
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .min_w(px(0.))
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(Icons::bot(13.0, tokens.accent))
@@ -6561,6 +6241,7 @@ fn render_subagents_tab(
                             )
                             .child(
                                 Button::new(SharedString::from(format!("subagent-edit-{idx}")))
+                                    .debug_selector(|| format!("custom-role-edit-{idx}"))
                                     .label(t(locale, TextKey::EditLabel))
                                     .xsmall()
                                     .ghost()
@@ -6572,6 +6253,7 @@ fn render_subagents_tab(
                             )
                             .child(
                                 Button::new(SharedString::from(format!("subagent-del-{idx}")))
+                                    .debug_selector(|| format!("custom-role-delete-{idx}"))
                                     .icon(Icons::trash(12.0, tokens.status_error))
                                     .xsmall()
                                     .ghost()
@@ -6595,7 +6277,7 @@ fn render_subagents_tab(
     let save_actions = actions.clone();
     let create_card = settings_card(tokens)
         .child(
-            Label::new(t(locale, TextKey::AddSubagent))
+            Label::new(model_copy(locale, "Role details", "角色设置", "角色設定"))
                 .id("subagent-add-heading")
                 .text_size(px(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
@@ -6646,7 +6328,8 @@ fn render_subagents_tab(
         .child(
             div().flex().flex_row().justify_end().child(
                 Button::new("subagent-save-btn")
-                    .label(t(locale, TextKey::AddSubagent))
+                    .debug_selector(|| "role-save".into())
+                    .label(model_copy(locale, "Save role", "保存角色", "儲存角色"))
                     .small()
                     .primary()
                     .on_click(move |_, window, cx| call(&save_actions.save_subagent, window, cx)),
@@ -6659,9 +6342,17 @@ fn render_subagents_tab(
         .gap(px(14.0))
         .w_full()
         .child(toolbar)
+        .children(editor_open.then_some(create_card))
+        .child(render_subagent_depth(
+            locale,
+            settings
+                .max_subagent_depth
+                .unwrap_or(quench_core::DEFAULT_MAX_SUBAGENT_DEPTH),
+            actions,
+            tokens,
+        ))
         .child(native_card)
         .child(list_card)
-        .children((editor_open).then_some(create_card))
 }
 
 fn render_projects_tab(
@@ -6810,135 +6501,13 @@ fn render_projects_tab(
         .child(mem_card)
 }
 
-fn render_plugins_tab(
-    locale: Locale,
-    settings: &AppSettings,
-    plugins: &[PluginSummary],
-    actions: &Rc<SettingsActions>,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let refresh_actions = actions.clone();
-    let mut card = settings_card(tokens).child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(
-                Label::new(SharedString::from(format!(
-                    "{} ({})",
-                    t(locale, TextKey::PluginsTab),
-                    plugins.len()
-                )))
-                .id("plugins-heading")
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
-            )
-            .child(
-                Button::new("plugins-refresh")
-                    .icon(Icons::refresh(12.0, tokens.text_secondary))
-                    .xsmall()
-                    .ghost()
-                    .on_click(move |_, window, cx| {
-                        call(&refresh_actions.refresh_project_context, window, cx)
-                    }),
-            ),
-    );
-    if plugins.is_empty() {
-        card = card.child(
-            Label::new(t(locale, TextKey::PluginsEmptyState))
-                .id("plugins-empty")
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_muted),
-        );
-    } else {
-        for (idx, plugin) in plugins.iter().enumerate() {
-            let enabled = !settings.disabled_plugins.iter().any(|n| n == &plugin.name);
-            let toggle_actions = actions.clone();
-            let toggle_name = plugin.name.clone();
-            let ver = if plugin.version.is_empty() {
-                String::new()
-            } else {
-                format!(" v{}", plugin.version)
-            };
-            card = card.child(
-                div()
-                    .id(SharedString::from(format!("plugin-row-{idx}")))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .p(px(10.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.surface_deep)
-                    .border_1()
-                    .border_color(tokens.border_subtle)
-                    .opacity(if enabled { 1.0 } else { 0.6 })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(Icons::sparkles(13.0, tokens.accent))
-                                    .child(
-                                        Label::new(SharedString::from(format!(
-                                            "{}{ver}",
-                                            plugin.name
-                                        )))
-                                        .id(SharedString::from(format!("plugin-name-{idx}")))
-                                        .text_size(px(TEXT_UI_PX))
-                                        .text_color(tokens.text_primary),
-                                    )
-                                    .child(
-                                        Label::new(SharedString::from(format!(
-                                            "{} · {} skills · {} MCP · {} modes",
-                                            plugin.source.as_str(),
-                                            plugin.skills_count,
-                                            plugin.mcp_count,
-                                            plugin.modes_count
-                                        )))
-                                        .text_size(px(TEXT_MICRO_PX))
-                                        .text_color(tokens.text_muted),
-                                    ),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("plugin-toggle-{idx}")))
-                                    .label(if enabled {
-                                        t(locale, TextKey::EnabledLabel)
-                                    } else {
-                                        t(locale, TextKey::DisabledLabel)
-                                    })
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &toggle_actions.toggle_plugin {
-                                            cb(toggle_name.clone(), window, cx);
-                                        }
-                                    }),
-                            ),
-                    )
-                    .children((!plugin.description.is_empty()).then(|| {
-                        Label::new(SharedString::from(plugin.description.clone()))
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_secondary)
-                    })),
-            );
-        }
-    }
-    div().flex().flex_col().gap(px(14.0)).w_full().child(card)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_modes_tab(
     locale: Locale,
     modes: &[ModeDefinition],
     active_custom_mode_id: Option<&str>,
+    active_custom_mode_matches: bool,
+    can_select_custom_mode: bool,
     new_mode_read_only: bool,
     editor_tab: ModeEditorTab,
     feedback: Option<&(bool, String)>,
@@ -6958,6 +6527,38 @@ fn render_modes_tab(
         .text_size(px(TEXT_UI_PX))
         .text_color(tokens.text_primary),
     );
+    // Keep an explicit way back to built-in behavior if the chosen file disappeared,
+    // or its definition changed since it was approved for this conversation.
+    if let Some(id) = active_custom_mode_id {
+        let id = id.to_owned();
+        let label = match locale {
+            Locale::ZhCn => "此会话停用自定义模式",
+            Locale::ZhTw => "此對話停用自訂模式",
+            _ => "Clear this conversation’s custom mode",
+        };
+        if !active_custom_mode_matches {
+            list_card=list_card.child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(match locale{
+                Locale::ZhCn=>"保存的自定义模式已更改或不可用。请重新选择，或停用后使用内置模式。",
+                Locale::ZhTw=>"儲存的自訂模式已變更或無法使用。請重新選取，或停用後使用內建模式。",
+                _=>"The saved mode changed or is unavailable. Select it again or clear it to use the built-in mode.",
+            }));
+        }
+        let act = actions.activate_custom_mode.clone();
+        list_card = list_card.child(
+            Button::new("clear-session-custom-mode")
+                .small()
+                .outline()
+                .label(label)
+                .tooltip(SharedString::from(format!("{label}: {id}")))
+                .disabled(!can_select_custom_mode)
+                .accessibility_label(label)
+                .on_click(move |_, w, cx| {
+                    if let Some(cb) = &act {
+                        cb(None, w, cx);
+                    }
+                }),
+        );
+    }
     if modes.is_empty() {
         list_card = list_card.child(
             Label::new(t(locale, TextKey::ModesEmptyState))
@@ -6969,7 +6570,6 @@ fn render_modes_tab(
         for (source, title) in [
             (ModeSource::Workspace, TextKey::ModeGroupWorkspace),
             (ModeSource::User, TextKey::ModeGroupUser),
-            (ModeSource::Plugin, TextKey::ModeGroupPlugin),
         ] {
             if !modes.iter().any(|mode| mode.source == source) {
                 continue;
@@ -6980,7 +6580,8 @@ fn render_modes_tab(
                 .enumerate()
                 .filter(|(_, mode)| mode.source == source)
             {
-                let is_active = active_custom_mode_id == Some(mode.id.as_str());
+                let is_active =
+                    active_custom_mode_matches && active_custom_mode_id == Some(mode.id.as_str());
                 let act_actions = actions.clone();
                 let act_id = mode.id.clone();
                 let del_actions = actions.clone();
@@ -7047,6 +6648,7 @@ fn render_modes_tab(
                                             Button::new(SharedString::from(format!(
                                                 "mode-use-{idx}"
                                             )))
+                                            .disabled(!can_select_custom_mode)
                                             .label(if is_active {
                                                 t(locale, TextKey::ActiveBadge)
                                             } else {
@@ -7057,7 +6659,11 @@ fn render_modes_tab(
                                             .on_click(move |_, window, cx| {
                                                 if let Some(cb) = &act_actions.activate_custom_mode
                                                 {
-                                                    cb(act_id.clone(), window, cx);
+                                                    cb(
+                                                        (!is_active).then(|| act_id.clone()),
+                                                        window,
+                                                        cx,
+                                                    );
                                                 }
                                             }),
                                         )
@@ -7983,9 +7589,11 @@ fn render_lan_webui(
                                 }),
                         ),
                 )
-                .child(crate::views::settings_market::render_webui_qr_and_devices(
-                    locale, status, tokens,
-                )),
+                .child(
+                    crate::views::settings_management::render_webui_qr_and_devices(
+                        locale, status, tokens,
+                    ),
+                ),
         );
     }
     if let Some(err) = webui_error {
@@ -8737,7 +8345,6 @@ fn sidebar_module_label(module: SidebarModule) -> TextKey {
     match module {
         SidebarModule::NewTask => TextKey::SettingsSidebarModuleNewTask,
         SidebarModule::Scheduled => TextKey::SettingsSidebarModuleScheduled,
-        SidebarModule::PluginMarket => TextKey::SettingsSidebarModulePluginMarket,
         SidebarModule::Pinned => TextKey::SettingsSidebarModulePinned,
         SidebarModule::Recent => TextKey::SettingsSidebarModuleRecent,
         SidebarModule::RecentSort => TextKey::SettingsSidebarModuleRecentSort,
@@ -8848,14 +8455,19 @@ pub(crate) fn preference_row(
         settings_row(
             title,
             hint.map(|key| t(locale, key).into()),
-            AnimatedSwitch::new(("settings-preference", label as usize))
-                .accessibility_label(title)
-                .checked(checked)
-                .on_change(move |value, window, cx| {
-                    if let Some(cb) = &change {
-                        cb(preference, *value, window, cx);
-                    }
-                }),
+            div()
+                .flex_none()
+                .debug_selector(|| format!("settings-pref-{label:?}"))
+                .child(
+                    AnimatedSwitch::new(("settings-preference", label as usize))
+                        .accessibility_label(title)
+                        .checked(checked)
+                        .on_change(move |value, window, cx| {
+                            if let Some(cb) = &change {
+                                cb(preference, *value, window, cx);
+                            }
+                        }),
+                ),
             tokens,
         ),
         &[label],
@@ -8948,6 +8560,42 @@ fn render_conversation(
                         tokens,
                     )
                 }))
+                .child(preference_row(
+                    locale,
+                    TextKey::DialogueRunningProcess,
+                    Some(TextKey::DialogueRunningProcessHelp),
+                    settings.dialogue_display.expand_running,
+                    Preference::RunningProcess,
+                    actions,
+                    tokens,
+                ))
+                .child(preference_row(
+                    locale,
+                    TextKey::DialogueToolDurations,
+                    Some(TextKey::DialogueToolDurationsHelp),
+                    settings.dialogue_display.tool_durations,
+                    Preference::ToolDurations,
+                    actions,
+                    tokens,
+                ))
+                .child(preference_row(
+                    locale,
+                    TextKey::DialogueChangedFiles,
+                    Some(TextKey::DialogueChangedFilesHelp),
+                    settings.dialogue_display.changed_files,
+                    Preference::ChangedFiles,
+                    actions,
+                    tokens,
+                ))
+                .child(preference_row(
+                    locale,
+                    TextKey::DialogueTurnStats,
+                    Some(TextKey::DialogueTurnStatsHelp),
+                    settings.dialogue_display.turn_stats,
+                    Preference::TurnStats,
+                    actions,
+                    tokens,
+                ))
                 .child(conversation_choice_row(
                     locale,
                     (
@@ -9528,19 +9176,22 @@ fn render_subagent_depth(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let mut depth_chips = div().flex().flex_row().gap(px(6.0));
-    for depth in 1..=3usize {
+    for depth in 1..=4usize {
         let actions_ref = actions.clone();
-        depth_chips = depth_chips.child(tool_choice_chip(
-            SharedString::from(format!("settings-subagent-depth-{depth}")),
-            SharedString::from(depth.to_string()),
-            depth == subagent_depth,
-            tokens,
-            move |window, cx| {
-                if let Some(cb) = &actions_ref.set_subagent_depth {
-                    cb(depth, window, cx);
-                }
-            },
-        ));
+        depth_chips = depth_chips.child(
+            tool_choice_chip(
+                SharedString::from(format!("settings-subagent-depth-{depth}")),
+                SharedString::from(depth.to_string()),
+                depth == subagent_depth,
+                tokens,
+                move |window, cx| {
+                    if let Some(cb) = &actions_ref.set_subagent_depth {
+                        cb(depth, window, cx);
+                    }
+                },
+            )
+            .debug_selector(|| format!("role-depth-{depth}")),
+        );
     }
 
     actions
@@ -9548,16 +9199,37 @@ fn render_subagent_depth(
         .mark(div(), &[TextKey::ToolsSubagentDepthTitle], tokens)
         .flex()
         .flex_row()
+        .flex_wrap()
+        .gap(px(10.))
         .items_center()
         .justify_between()
         .p(px(12.0))
         .rounded(px(CARD_RADIUS))
         .bg(tokens.surface_deep)
         .child(
-            Label::new(t(locale, TextKey::ToolsSubagentDepthTitle))
-                .id("settings-subagent-depth-title")
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_primary),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .flex_1()
+                .min_w(px(156.))
+                .child(
+                    Label::new(t(locale, TextKey::ToolsSubagentDepthTitle))
+                        .id("settings-subagent-depth-title")
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary),
+                )
+                .child(
+                    Label::new(model_copy(
+                        locale,
+                        "1 runs a direct child; 2 allows it to delegate once more.",
+                        "1 层仅直接委派；2 层允许子智能体再委派一次。",
+                        "1 層僅直接委派；2 層允許子智能體再委派一次。",
+                    ))
+                    .whitespace_normal()
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.text_secondary),
+                ),
         )
         .child(depth_chips)
 }
@@ -9750,12 +9422,129 @@ fn release_note_excerpt(body: &str) -> Vec<String> {
 }
 
 struct UpdateView<'a> {
+    staged_asset: Option<&'a quench_core::ReleaseAsset>,
     release: Option<&'a ReleaseInfo>,
     error: Option<&'a str>,
     checking: bool,
     downloading: bool,
     bytes: Option<(u64, u64)>,
     feedback: Option<&'a (bool, String)>,
+}
+
+fn render_agent_guide(
+    locale: Locale,
+    inputs: &SettingsInputs,
+    actions: &Rc<SettingsActions>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let open = inputs.agent_guide_open;
+    let toggle = actions.clone();
+    let copy = actions.clone();
+    let review = actions.clone();
+    let mut card = actions
+        .focus
+        .mark(
+            settings_card(tokens),
+            &[TextKey::AgentGuideTitle, TextKey::AgentGuideReview],
+            tokens,
+        )
+        .child(
+            Label::new(t(locale, TextKey::AgentGuideTitle))
+                .text_color(tokens.text_primary)
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(
+            div()
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_secondary)
+                .child(t(locale, TextKey::AgentGuideHint)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .debug_selector(|| "agent-guide-open".to_owned())
+                        .child(
+                            Button::new("agent-guide-open")
+                                .small()
+                                .outline()
+                                .label(format!(
+                                    "{} {}",
+                                    if open { "▴" } else { "▾" },
+                                    t(locale, TextKey::AgentGuideOpen)
+                                ))
+                                .accessibility_label(t(locale, TextKey::AgentGuideTitle))
+                                .tooltip(t(locale, TextKey::AgentGuideTitle))
+                                .on_click(move |_, w, cx| call(&toggle.toggle_guide, w, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .debug_selector(|| "agent-guide-copy".to_owned())
+                        .child(
+                            Button::new("agent-guide-copy")
+                                .small()
+                                .outline()
+                                .label(t(locale, TextKey::AgentGuideCopy))
+                                .on_click(move |_, w, cx| {
+                                    call(&copy.copy_guide_instruction, w, cx)
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .debug_selector(|| "agent-guide-review".to_owned())
+                        .child(
+                            Button::new("agent-guide-review")
+                                .small()
+                                .outline()
+                                .label(t(locale, TextKey::AgentGuideReview))
+                                .on_click(move |_, w, cx| call(&review.review_preference, w, cx)),
+                        ),
+                ),
+        );
+    if let Some(note) = &inputs.guide_note {
+        card = card.child(
+            div()
+                .text_color(tokens.text_secondary)
+                .text_size(px(TEXT_SMALL_PX))
+                .child(note.clone()),
+        );
+    }
+    if open {
+        card = card.child(
+            div()
+                .id("agent-guide-document")
+                .debug_selector(|| "agent-guide-document".to_owned())
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(
+                    quench_core::agent_guide::GUIDE
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .map(|line| {
+                            let heading = line.starts_with('#');
+                            div()
+                                .text_size(px(if heading { TEXT_UI_PX } else { TEXT_SMALL_PX }))
+                                .text_color(if heading {
+                                    tokens.text_primary
+                                } else {
+                                    tokens.text_secondary
+                                })
+                                .child(line.trim_start_matches('#').trim_start())
+                        }),
+                ),
+        );
+    }
+    card
 }
 
 fn render_info(
@@ -9864,10 +9653,11 @@ fn render_info(
             );
         }
     }
-    card = card.child(crate::views::settings_market::render_update_installer(
+    card = card.child(crate::views::settings_management::render_update_installer(
         locale,
         view.release,
         view.feedback,
+        view.staged_asset,
         view.checking,
         view.downloading,
         view.bytes,
@@ -9950,7 +9740,7 @@ pub(crate) fn tool_choice_chip(
     selected: bool,
     tokens: &ThemeTokens,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> Button {
     use gpui_kit::component::Selectable as _;
 
     Button::new(id)
@@ -10174,23 +9964,13 @@ mod tests {
         assert!(label.contains("Reasoning not supported"));
     }
 
-    fn profile(id: &str) -> ProviderProfile {
-        ProviderProfile {
-            id: id.to_string(),
-            name: format!("P {id}"),
-            kind: quench_core::ProviderKind::OpenAi,
-            api_base: "https://api.example.com/v1".to_string(),
-            model: "test-model".to_string(),
-            api_key: "sk-secret".to_string(),
-            max_steps: 8,
-            context_window_tokens: 32_768,
-            auto_compact_ratio: 0.6,
-            headers: Default::default(),
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: false,
-            available_models: Vec::new(),
-        }
+    pub(super) fn profile(id: &str) -> ProviderProfile {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": format!("P {id}"), "kind": "open-ai",
+            "api_base": "https://api.example.com/v1", "model": "test-model",
+            "api_key": "sk-secret",
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -10200,34 +9980,6 @@ mod tests {
         assert_eq!(dialog_size(1500., 1000.), (1080., 760., 275.));
         assert_eq!(dialog_size(898., 658.), (850., 610., 275.));
         assert_eq!(dialog_size(700., 600.), (676., 552., 200.));
-    }
-
-    #[test]
-    fn header_text_round_trips_through_the_panel_format() {
-        let mut headers = std::collections::BTreeMap::new();
-        headers.insert("X-Team".to_string(), "core".to_string());
-        headers.insert("Authorization".to_string(), "Bearer a:b".to_string());
-
-        let text = render_headers(&headers);
-        assert_eq!(parse_headers(&text), headers);
-    }
-
-    #[test]
-    fn header_parsing_skips_blank_and_malformed_lines() {
-        let parsed =
-            parse_headers("\n   \nX-A: 1\nno-colon-here\n: orphan\nX-B:\nX-C:  spaced  \n");
-
-        let mut expected = std::collections::BTreeMap::new();
-        expected.insert("X-A".to_string(), "1".to_string());
-        expected.insert("X-C".to_string(), "spaced".to_string());
-        assert_eq!(parsed, expected);
-    }
-
-    #[test]
-    fn empty_header_text_clears_every_header() {
-        assert!(parse_headers("").is_empty());
-        assert!(parse_headers("   \n\n").is_empty());
-        assert!(render_headers(&std::collections::BTreeMap::new()).is_empty());
     }
 
     #[test]
@@ -10306,7 +10058,7 @@ mod rail_keyboard_integration {
                 },
                 ..AppSettings::default()
             };
-            inputs.load_studio(&settings, None, w, cx);
+            inputs.load_studio(&settings, w, cx);
             assert!(inputs.web_search_arg.read(cx).presentation().is_masked());
             assert!(
                 inputs
@@ -10328,6 +10080,542 @@ mod rail_keyboard_integration {
                 set(&inputs.web_search_arg, "previous-field", w, cx);
             }
         });
+    }
+
+    struct ServiceForm {
+        inputs: SettingsInputs,
+        saved: AppSettings,
+    }
+    impl Render for ServiceForm {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .w(px(1000.))
+                .h(px(740.))
+                .child(render_service_dialog(
+                    1000.,
+                    740.,
+                    Locale::En,
+                    &self.saved,
+                    Some("original"),
+                    false,
+                    false,
+                    None,
+                    &ConnectionTestState::Idle,
+                    &self.inputs,
+                    &Rc::new(SettingsActions::default()),
+                    &ThemeTokens::for_mode(UiThemeMode::PiDark),
+                ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn retired_service_panel_keeps_model_editor_and_saves_only_service_basics(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        let mut service = super::tests::profile("original");
+        service.available_models = vec![service.model.clone()];
+        let mut saved = AppSettings {
+            active_profile_id: Some(service.id.clone()),
+            profiles: vec![service.clone()],
+            ..Default::default()
+        };
+        saved
+            .provider_model_overrides
+            .entry(service.id.clone())
+            .or_default()
+            .insert(
+                service.model.clone(),
+                quench_core::ProviderModelOverride {
+                    alias: Some("fixture alias".into()),
+                    max_output_tokens: Some(6_317),
+                    context_window_tokens: Some(1_050_000),
+                    supports_vision: Some(false),
+                    default_thinking_level: Some(quench_core::ThinkingLevel::High),
+                    ..Default::default()
+                },
+            );
+        let mut encoded = serde_json::to_value(saved).unwrap();
+        let mut expected = encoded.clone();
+        expected["profiles"][0]["name"] = "Renamed".into();
+        // A real edit must not revive obsolete service defaults, including malformed
+        // values. Exact model overrides and basic service fields must survive.
+        for key in [
+            "supports_vision",
+            "supports_tools",
+            "supports_reasoning",
+            "headers",
+            "max_steps",
+            "context_window_tokens",
+            "auto_compact_ratio",
+        ] {
+            encoded["profiles"][0][key] = serde_json::json!({"stale": true});
+        }
+        for key in ["provider_tls", "provider_tuning", "vendor_accounts"] {
+            encoded[key] = serde_json::json!("obsolete");
+        }
+        let saved: AppSettings = serde_json::from_value(encoded).unwrap();
+        cx.update(gpui_kit::init);
+        let keep = Rc::new(RefCell::new(None));
+        let retained = keep.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inputs = SettingsInputs::new(Locale::En, window, cx);
+                inputs.provider_model_draft = service.available_models.clone();
+                inputs.provider_model_overrides =
+                    saved.provider_model_overrides[&service.id].clone();
+                inputs.load(&service, None, window, cx);
+                ServiceForm { inputs, saved }
+            });
+            retained.borrow_mut().replace(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // Real rendered header consists of exactly test, cancel, and save. An extra
+        // service-wide Advanced button on either end or in any gap fails this check.
+        let header = cx
+            .debug_bounds("service-header-actions")
+            .expect("service header");
+        let test = cx.debug_bounds("service-test").expect("test connection");
+        let cancel = cx.debug_bounds("service-cancel").expect("cancel");
+        let save = cx.debug_bounds("service-save").expect("save");
+        assert!((header.left() - test.left()).abs() <= px(1.));
+        assert!((cancel.left() - test.right() - px(6.)).abs() <= px(1.));
+        assert!((save.left() - cancel.right() - px(6.)).abs() <= px(1.));
+        assert!((header.right() - save.right()).abs() <= px(1.));
+        assert!(
+            cx.debug_bounds("model-advanced-0").is_some(),
+            "per-model advanced editor still available"
+        );
+        let form = keep.borrow_mut().take().unwrap();
+        let after = cx.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                set(&form.inputs.name, "Renamed", window, cx);
+                let mut profile = form.saved.profiles[0].clone();
+                form.inputs.apply(&mut profile, &mut None, cx);
+                form.inputs
+                    .service_settings(&form.saved, &profile, false, cx)
+                    .unwrap()
+            })
+        });
+        assert_eq!(serde_json::to_value(after).unwrap(), expected);
+    }
+
+    struct RolesFixture {
+        inputs: SettingsInputs,
+        settings: AppSettings,
+        query: String,
+        editor: bool,
+        events: Rc<RefCell<Vec<String>>>,
+    }
+    impl Render for RolesFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let view = cx.weak_entity();
+            let set = view.clone();
+            let depth = view.clone();
+            let edit = view.clone();
+            let save = view.clone();
+            let del = self.events.clone();
+            let actions = Rc::new(SettingsActions {
+                toggle_catalog_editor: Some(Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |f, cx| {
+                        f.editor = !f.editor;
+                        cx.notify()
+                    });
+                })),
+                set_builtin_role: Some(Rc::new(move |id, enabled, _, cx| {
+                    let _ = set.update(cx, |f, cx| {
+                        f.settings.set_builtin_subagent_enabled(id, enabled);
+                        cx.notify()
+                    });
+                })),
+                set_subagent_depth: Some(Rc::new(move |d, _, cx| {
+                    let _ = depth.update(cx, |f, cx| {
+                        f.settings.max_subagent_depth = Some(d);
+                        cx.notify()
+                    });
+                })),
+                edit_subagent: Some(Rc::new(move |id, _, cx| {
+                    let _ = edit.update(cx, |f, cx| {
+                        f.editor = true;
+                        f.events.borrow_mut().push(id);
+                        cx.notify()
+                    });
+                })),
+                save_subagent: Some(Rc::new(move |_, cx| {
+                    let _ = save.update(cx, |f, cx| {
+                        f.editor = false;
+                        f.events.borrow_mut().push("save".into());
+                        cx.notify()
+                    });
+                })),
+                delete_subagent: Some(Rc::new(move |id, _, _| {
+                    del.borrow_mut().push(format!("delete:{id}"));
+                })),
+                ..Default::default()
+            });
+            div().w(px(332.)).child(render_subagents_tab(
+                Locale::ZhCn,
+                &self.settings,
+                &self.query,
+                self.editor,
+                &self.inputs,
+                &actions,
+                &ThemeTokens::for_mode(UiThemeMode::PiDark),
+            ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn builtin_role_settings_filter_toggle_depth_and_custom_controls_at_332px(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        cx.update(gpui_kit::init);
+        let keep = Rc::new(RefCell::new(None));
+        let retained = keep.clone();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let logs = events.clone();
+        let (_, cx) = cx.add_window_view(move |w, cx| {
+            let view = cx.new(|cx| RolesFixture {
+                inputs: SettingsInputs::new(Locale::ZhCn, w, cx),
+                settings: AppSettings::default(),
+                query: String::new(),
+                editor: false,
+                events,
+            });
+            retained.borrow_mut().replace(view.clone());
+            Root::new(view, w, cx)
+        });
+        let form = keep.borrow_mut().take().unwrap();
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("builtin-role-list").is_some());
+        let empty = cx.debug_bounds("custom-role-list").unwrap();
+        assert!(
+            empty.size.height < px(110.),
+            "custom empty state is a line, not a full-page placeholder"
+        );
+        let full = cx.debug_bounds("role-row-builtin:explorer").unwrap();
+        let label = cx.debug_bounds("role-text-builtin:explorer").unwrap();
+        let switch = cx.debug_bounds("role-switch-builtin:explorer").unwrap();
+        assert!(
+            label.right() <= switch.left()
+                && switch.right() <= full.right()
+                && full.right() <= px(333.)
+        );
+        cx.simulate_click(switch.center(), Default::default());
+        cx.update(|_, cx| {
+            let state = &form.read(cx).settings;
+            assert!(!state.builtin_subagent_enabled("builtin:explorer"));
+            assert!(state.builtin_subagent_enabled("builtin:reviewer"));
+        });
+        let depth = cx
+            .debug_bounds("role-depth-4")
+            .expect("all runtime depths selectable");
+        cx.simulate_click(depth.center(), Default::default());
+        assert_eq!(
+            cx.update(|_, cx| form.read(cx).settings.max_subagent_depth),
+            Some(4)
+        );
+        // Search the published description rather than the name/ID.
+        let reviewer = quench_core::delegation::BUILTIN_ROLES
+            .iter()
+            .find(|r| r.id == "builtin:reviewer")
+            .unwrap();
+        cx.update(|w, cx| {
+            form.update(cx, |f, cx| {
+                f.query = reviewer.description_zh.into();
+                cx.notify()
+            });
+            w.draw(cx).clear(cx)
+        });
+        assert!(cx.debug_bounds("role-row-builtin:reviewer").is_some());
+        assert!(cx.debug_bounds("role-row-builtin:explorer").is_none());
+        cx.update(|w, cx| {
+            form.update(cx, |f, cx| {
+                f.query = "team-model".into();
+                f.settings
+                    .custom_subagents
+                    .push(quench_core::CustomSubagent {
+                        id: "team".into(),
+                        name: "My assistant".into(),
+                        description: "local".into(),
+                        system_prompt: "custom instructions".into(),
+                        model: Some("team-model".into()),
+                        fallback_model: None,
+                    });
+                cx.notify()
+            });
+            w.draw(cx).clear(cx)
+        });
+        assert!(cx.debug_bounds("custom-role-0").is_some());
+        for key in [
+            "subagents-toggle-editor",
+            "role-save",
+            "custom-role-edit-0",
+            "role-save",
+            "custom-role-delete-0",
+        ] {
+            let b = cx.debug_bounds(key).expect("custom role control");
+            cx.simulate_click(b.center(), Default::default());
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert_eq!(&*logs.borrow(), &["save", "team", "save", "delete:team"]);
+    }
+
+    struct DialogueHarness(Rc<RefCell<Vec<(usize, bool)>>>);
+    impl Render for DialogueHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let events = self.0.clone();
+            let actions = Rc::new(SettingsActions {
+                set_preference: Some(Rc::new(move |pref, value, _, _| {
+                    let index = match pref {
+                        Preference::RunningProcess => 0,
+                        Preference::ToolDurations => 1,
+                        Preference::ChangedFiles => 2,
+                        Preference::TurnStats => 3,
+                        _ => panic!("unrelated preference changed"),
+                    };
+                    events.borrow_mut().push((index, value));
+                })),
+                ..Default::default()
+            });
+            div().w(px(600.)).child(render_conversation(
+                Locale::En,
+                &AppSettings::default(),
+                true,
+                &actions,
+                &ThemeTokens::for_mode(UiThemeMode::PureWhite),
+            ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn dialogue_display_settings_switches_dispatch_and_are_searchable(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext as _;
+        cx.update(gpui_kit::init);
+        let changes = Rc::new(RefCell::new(vec![]));
+        let events = changes.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|_| DialogueHarness(events));
+            Root::new(view, window, cx)
+        });
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        for selector in [
+            "settings-pref-DialogueRunningProcess",
+            "settings-pref-DialogueToolDurations",
+            "settings-pref-DialogueChangedFiles",
+            "settings-pref-DialogueTurnStats",
+        ] {
+            let bounds = cx
+                .debug_bounds(selector)
+                .expect("the conversation setting must be rendered");
+            cx.simulate_click(bounds.center(), Default::default());
+        }
+        assert_eq!(
+            changes.borrow().as_slice(),
+            &[(0, false), (1, false), (2, false), (3, false)]
+        );
+        for keyword in [
+            "tool durations",
+            "modified files",
+            "turn stats",
+            "running process",
+        ] {
+            assert!(
+                SettingsTab::matching_tabs(keyword, Locale::En)
+                    .contains(&SettingsTab::Conversation)
+            );
+        }
+        assert!(SettingsTab::matching_tabs("plugin", Locale::En).is_empty());
+        assert!(SettingsTab::matching_tabs("插件", Locale::ZhCn).is_empty());
+    }
+
+    struct LocalCatalogForm {
+        tab: SettingsTab,
+        query: String,
+        inputs: SettingsInputs,
+        events: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Render for LocalCatalogForm {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let tokens = ThemeTokens::for_mode(UiThemeMode::PiDark);
+            let action = |id: &'static str| -> Handler {
+                let events = self.events.clone();
+                Rc::new(move |_, _| events.borrow_mut().push(id.into()))
+            };
+            let actions = Rc::new(SettingsActions {
+                toggle_catalog_editor: Some(action("add")),
+                pick_mcp_file: Some(action("file")),
+                toggle_mcp_raw_json: Some(action("paste")),
+                ..Default::default()
+            });
+            let settings = AppSettings {
+                mcp_servers: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "name":"local-docs", "command":"unused-test-fixture"
+                    }))
+                    .unwrap(),
+                ],
+                ..Default::default()
+            };
+            let element = match self.tab {
+                SettingsTab::Skills => render_skills_tab(
+                    Locale::ZhCn,
+                    &settings,
+                    &[SkillSummary {
+                        name: "Project notes".into(),
+                        id: "team/project-notes".into(),
+                        managed: true,
+                        description: "test fixture".into(),
+                        path: "project/skills/project-notes.md".into(),
+                        source: quench_core::SkillSource::Workspace,
+                    }],
+                    None,
+                    &self.query,
+                    false,
+                    &self.inputs,
+                    &actions,
+                    &tokens,
+                )
+                .into_any_element(),
+                SettingsTab::Mcp => render_mcp_tab(
+                    Locale::ZhCn,
+                    &settings,
+                    0,
+                    &[],
+                    &Default::default(),
+                    &Default::default(),
+                    &self.query,
+                    false,
+                    false,
+                    None,
+                    &self.inputs,
+                    &actions,
+                    &tokens,
+                )
+                .into_any_element(),
+                _ => unreachable!(),
+            };
+            div().w(px(640.)).h(px(850.)).child(element)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn local_catalog_pages_only_offer_local_actions(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext as _;
+        cx.update(gpui_kit::init);
+        let log = Rc::new(RefCell::new(Vec::<String>::new()));
+        let events = log.clone();
+        let keep = Rc::new(RefCell::new(None));
+        let retained = keep.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| LocalCatalogForm {
+                tab: SettingsTab::Skills,
+                query: String::new(),
+                inputs: SettingsInputs::new(Locale::ZhCn, window, cx),
+                events,
+            });
+            retained.borrow_mut().replace(view.clone());
+            Root::new(view, window, cx)
+        });
+        let form = keep.borrow_mut().take().unwrap();
+        for (tab, button, row) in [
+            (SettingsTab::Skills, "skills-toggle-editor", "local-skill-0"),
+            (SettingsTab::Mcp, "mcp-toggle-editor", "local-mcp-0"),
+        ] {
+            cx.update(|w, cx| {
+                form.update(cx, |f, cx| {
+                    f.tab = tab;
+                    f.query.clear();
+                    cx.notify()
+                });
+                w.draw(cx).clear(cx)
+            });
+            let toolbar = cx.debug_bounds("local-catalog-toolbar").unwrap();
+            let space = cx.debug_bounds("local-catalog-spacer").unwrap();
+            let add = cx
+                .debug_bounds(button)
+                .expect("manual local resource creation");
+            // The former gallery launcher sat between this spacer and the add button.
+            assert!((add.left() - space.right() - px(8.)).abs() <= px(1.));
+            assert!((toolbar.right() - add.right()).abs() <= px(1.));
+            assert!(
+                cx.debug_bounds(row).is_some(),
+                "actual configured item is listed"
+            );
+            cx.simulate_click(add.center(), Default::default());
+            if tab == SettingsTab::Mcp {
+                for name in ["mcp-pick-import", "mcp-toggle-raw-json"] {
+                    let control = cx.debug_bounds(name).expect("manual import");
+                    cx.simulate_click(control.center(), Default::default());
+                }
+            }
+            cx.update(|w, cx| {
+                form.update(cx, |f, cx| {
+                    f.query = "unmatched".into();
+                    cx.notify()
+                });
+                w.draw(cx).clear(cx)
+            });
+            assert!(cx.debug_bounds(row).is_none(), "search filters local rows");
+        }
+        assert_eq!(&*log.borrow(), &["add", "add", "file", "paste"]);
+    }
+
+    struct GuideHarness {
+        inputs: SettingsInputs,
+        called: Rc<Cell<u8>>,
+    }
+    impl Render for GuideHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let weak = cx.weak_entity();
+            let copy = self.called.clone();
+            let review = self.called.clone();
+            let actions = Rc::new(SettingsActions {
+                toggle_guide: Some(Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |v, cx| {
+                        v.inputs.agent_guide_open = !v.inputs.agent_guide_open;
+                        cx.notify();
+                    });
+                })),
+                copy_guide_instruction: Some(Rc::new(move |_, _| copy.set(copy.get() | 1))),
+                review_preference: Some(Rc::new(move |_, _| review.set(review.get() | 2))),
+                ..Default::default()
+            });
+            render_agent_guide(
+                Locale::ZhCn,
+                &self.inputs,
+                &actions,
+                &ThemeTokens::for_mode(UiThemeMode::PureWhite),
+            )
+            .into_any_element()
+        }
+    }
+    #[gpui_kit::test]
+    fn operations_guide_real_settings_buttons_dispatch_only_after_click(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let called = Rc::new(Cell::new(0));
+        let marker = called.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let v = cx.new(|cx| GuideHarness {
+                inputs: SettingsInputs::new(Locale::ZhCn, window, cx),
+                called: marker,
+            });
+            Root::new(v, window, cx)
+        });
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        assert_eq!(called.get(), 0);
+        assert!(cx.debug_bounds("agent-guide-document").is_none());
+        for id in ["agent-guide-copy", "agent-guide-review", "agent-guide-open"] {
+            let b = cx.debug_bounds(id).expect("visible action in Info");
+            cx.simulate_click(b.center(), Default::default());
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert_eq!(called.get(), 3);
+        assert!(cx.debug_bounds("agent-guide-document").is_some());
     }
 
     struct RailHarness {

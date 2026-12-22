@@ -9,11 +9,11 @@ pub mod computer;
 pub mod error;
 pub mod mcp;
 pub mod mcp_oauth;
-pub mod plugins;
 pub mod registry;
 pub mod render;
 pub mod sandbox;
 pub mod shell_env;
+pub mod skills;
 pub mod terminal;
 pub mod tool;
 pub mod worktree;
@@ -56,13 +56,10 @@ pub use mcp::{
     derive_pkce_s256, discover_mcp_oauth_metadata, is_valid_server_name, mcp_tool_name,
 };
 
-pub use plugins::{
-    LOCAL_SKILLS_PLUGIN, MAX_MCP_SERVERS_PER_PLUGIN, MAX_MODES_PER_PLUGIN, MAX_PLUGIN_MODE_BYTES,
-    MAX_PLUGINS, MAX_SKILL_BYTES, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS,
-    MAX_SKILLS_PER_PLUGIN, PLUGIN_MANIFEST, PLUGIN_SCHEMA_VERSION, PLUGINS_SUBDIR, Plugin,
-    PluginManifest, PluginMode, PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME,
-    SKILLS_HEADER, SkillTool, default_plugins_dir, delete_workspace_skill, edit_workspace_skill,
-    load_plugin, load_plugins_in, load_workspace_skill, read_skill_document, save_workspace_skill,
+pub use skills::{
+    LocalSkill, MAX_SKILL_BYTES, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS,
+    SKILL_TOOL_NAME, SKILLS_HEADER, SkillSet, SkillSource, SkillTool, delete_workspace_skill,
+    edit_workspace_skill, load_workspace_skill, read_skill_document, save_workspace_skill,
 };
 
 pub use registry::ToolRegistry;

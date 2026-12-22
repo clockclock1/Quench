@@ -158,6 +158,10 @@ const SETTING_FIELDS: &[(SettingsTab, &[TextKey])] = &[
         &[
             ShowThinkingLabel,
             SettingsAutoCollapseThinking,
+            DialogueRunningProcess,
+            DialogueToolDurations,
+            DialogueChangedFiles,
+            DialogueTurnStats,
             SettingsContextUsage,
             SettingsContextDisplay,
             SettingsTranscriptDisplay,
@@ -200,10 +204,6 @@ const SETTING_FIELDS: &[(SettingsTab, &[TextKey])] = &[
             ApiBaseUrlLabel,
             ApiKeyLabel,
             TestConnection,
-            MaxStepsLabel,
-            ContextWindowLabel,
-            AutoCompactPctLabel,
-            ProviderHeadersLabel,
         ],
     ),
     (
@@ -238,7 +238,15 @@ const SETTING_FIELDS: &[(SettingsTab, &[TextKey])] = &[
             NotificationsTitle,
         ],
     ),
-    (SettingsTab::Info, &[UpdatesTitle, CheckUpdatesBtn]),
+    (
+        SettingsTab::Info,
+        &[
+            UpdatesTitle,
+            CheckUpdatesBtn,
+            AgentGuideTitle,
+            AgentGuideReview,
+        ],
+    ),
     (SettingsTab::Automation, &[ScheduledTasksTitle]),
     (SettingsTab::Editor, &[EditorCommandLabel]),
 ];
@@ -677,7 +685,6 @@ mod tests {
             SettingsSidebarModuleRecentNew,
             SettingsSidebarModuleNewTask,
             SettingsSidebarModuleScheduled,
-            SettingsSidebarModulePluginMarket,
             SettingsSidebarModuleProjects,
             SettingsSidebarModuleProjectsAdd,
             SettingsSidebarModuleProjectNew,

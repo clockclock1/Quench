@@ -166,7 +166,7 @@ mod tests {
      {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = AgentConfig::new(tmp.path());
-        let original = quench_tools::builtin_registry();
+        let original = cfg.builtin_registry_with_skills();
         for name in ["web_search", "web_fetch"] {
             assert!(crate::tool_budget::ALWAYS_ACTIVE_TOOLS.contains(&name));
             assert!(bind(&original, &cfg, false).get(name).is_some());

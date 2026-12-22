@@ -11,19 +11,19 @@
 | [行为](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/features/settings/pages/AgentBehaviorSettings.tsx#L31) | 新会话默认 Agent/询问；自动归档默认关，7/14/30 天可选，原选择 90 天保留；Computer Use 有独立开关。 | PI Shell 选择、前台热身、后台继续、代码模式、无限重试与专用模型绑定未等价；不更改现有会话权限。 |
 | [模型](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/components/settings/ModelConfigPage.tsx#L450) | 真实供应商编辑、连接测试、模型发现、激活和 TLS/mTLS。 | PI 支持的协议和账户 OAuth、目录导入不能靠换标签补齐。 |
 | [指令](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/features/settings/agent-sections.tsx#L39) | 全局指令显式保存并追加（16 KiB 限制）；项目指令交给编辑器，项目记忆可单独编辑保存。 | 不同项目编辑方式保留；不扩大任意文件写入。 |
-| [技能](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/components/settings/AgentSkillsPage.tsx#L651) | 真实 Markdown 技能创建/编辑、启用和市场。 | PI 的内置/全局/项目经理、第三方工具导入及逐作用域状态不等同于全局禁用列表。 |
-| [MCP](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/components/settings/AgentMcpPage.tsx#L721) | 全局 stdio/HTTP、测试和启停、市场及 OAuth 配置；新会话采用新注册表。 | 未伪造项目级覆盖和迁移；外部 OAuth 账户未在本次使用。 |
-| [子智能体](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/components/settings/AgentSubagentsPage.tsx#L282) | 自定义定义可新增、编辑、更改实际模型与后备模型，另有深度限制。 | 非 PI 插件的独立跨会话编排。 |
-| [模式](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/features/modes/ModesSettingsPage.tsx#L409) | Mode/Prompt 分开，切换保留草稿；内置执行模式只读展示；工作区模式可编辑，用户/插件可复制为新工作区模式。 | 内置非可复制脚本；不照搬 bundle 多文档协议，不添加无效的每模式 Skills/Subagents。 |
+| [技能](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/components/settings/AgentSkillsPage.tsx#L651) | 本地 Markdown 技能发现、创建/编辑和启用。 | PI 的内置/全局/项目经理、第三方工具导入及逐作用域状态不等同于全局禁用列表。 |
+| [MCP](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/components/settings/AgentMcpPage.tsx#L721) | 全局 stdio/HTTP、测试和启停、导入及 OAuth 配置；新会话采用新注册表。 | 未伪造项目级覆盖和迁移；外部 OAuth 账户未在本次使用。 |
+| [子智能体](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/components/settings/AgentSubagentsPage.tsx#L282) | 内置角色来自 Quench 的运行时，可按角色搜索、启停并查看职责与权限；自定义角色可新增、编辑模型和备用模型。支持设置最大委派层数。 | 非 PI 插件的独立跨会话编排。 |
+| [模式](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/features/modes/ModesSettingsPage.tsx#L409) | Mode/Prompt 分开，切换保留草稿；内置执行模式只读展示；工作区模式可编辑，用户模式可复制为新工作区模式。 | 内置非可复制脚本；不照搬 bundle 多文档协议，不添加无效的每模式 Skills/Subagents。 |
 | [项目](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/pages/ProjectsPage.tsx#L333) | 本地登记、搜索、打开、固定、归档/恢复、克隆、移除；显示名称可从侧栏修改。 | 不把本地单目录包装为 PI 多目录/远程项目；排序和部分编辑入口仍有出入。 |
 | [系统](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/features/settings/pages/SystemSettings.tsx#L32) | 代理、LAN 配对与设备、存储清理迁移、唤醒和显示保护默认关闭、窗口关闭和通知。 | 不导入个人浏览器 Cookie。 |
 | [云同步](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/components/settings/ConfigSyncPage.tsx#L436) | 当前为手动加密 S3 备份/恢复及保管库。 | 无 PI 后台双向同步、冲突预览或版本历史。 |
 | [远程主机](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/components/settings/RemoteHostsPage.tsx#L402) | SSH 主机清单和连接验证。 | 不是 PI Agent Host 的配对、部署、远端会话生命周期。 |
 | [信息](https://github.com/vastsa/pi-desktop/blob/fc9ace4b93dc4c111cc7b2003ddbb8b3a0c14216/apps/desktop/src/features/settings/pages/AboutSettings.tsx#L42) | 版本、真实检查并校验更新、发布说明及反馈。 | PI 的首次引导、更新卡和部分日志入口未复刻。 |
 
-**扩展**：Quench 插件、计划任务、导入、编辑器仍有真实入口；PI 的插件和计划任务有独立工作区页面，不能因入口名字一样就视为等价。
+**扩展**：Quench 的计划任务、导入、编辑器仍有真实入口；PI 的插件和计划任务有独立工作区页面，不能因入口名字一样就视为等价。
 
-**本地实现入口**：crates/quench-ui/src/views/ 下的 settings.rs、settings_studio.rs、settings_market.rs、settings_system.rs；实际行为与持久化见 app.rs、bridge.rs 和 crates/quench-core/src/settings.rs。
+**本地实现入口**：crates/quench-ui/src/views/ 下的 settings.rs、settings_studio.rs、settings_management.rs、settings_system.rs；实际行为与持久化见 app.rs、bridge.rs 和 crates/quench-core/src/settings.rs。
 
 ## 本轮实测补充（2026-12-18）
 

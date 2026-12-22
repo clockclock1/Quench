@@ -1,6 +1,6 @@
 //! Compact top-right Context Usage Inspector popover (inspired by PI-Desktop).
 //!
-//! Shows context occupancy, the selected model's compression policy and a manual compact action.
+//! Keeps the current model-window budget separate from cumulative session usage and timing.
 
 use std::rc::Rc;
 
@@ -51,7 +51,7 @@ pub fn render(
     busy: bool,
     actions: ContextPopoverActions,
     tokens: &ThemeTokens,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let est_cost = stats
         .as_ref()
         .and_then(|s| s.prompt_tokens.zip(s.completion_tokens))
@@ -87,17 +87,39 @@ pub fn render(
     let close_btn = actions.close;
     let compact_btn = actions.compact;
 
-    let session_tokens = metric_card(tokens)
+    // Keep the status-bar figures together and above the fold. All read the same
+    // active session snapshot; the remaining-context gauge is not token usage.
+    let session_summary = metric_card(tokens)
+        .debug_selector(|| "ctx-session-summary".into())
         .child(section_heading(
-            "ctx-token-total",
-            t(locale, TextKey::SessionTokenUsage),
-            rows.total,
+            "ctx-session-counts",
+            t(locale, TextKey::SessionStatistics),
+            rows.counts,
+            tokens,
+        ))
+        .child(metric_row(
+            "tps",
+            t(locale, TextKey::SessionTps),
+            rows.tps,
+            tokens,
+        ))
+        .child(metric_row(
+            "lifetime",
+            t(locale, TextKey::SessionLifetimeTokens),
+            rows.total_compact,
             tokens,
         ))
         .child(metric_row(
             "cache-hit",
             t(locale, TextKey::SessionCacheHit),
             rows.hit,
+            tokens,
+        ));
+    let session_tokens = metric_card(tokens)
+        .child(section_heading(
+            "ctx-token-total",
+            t(locale, TextKey::SessionTokenUsage),
+            rows.total,
             tokens,
         ))
         .child(metric_row(
@@ -127,12 +149,15 @@ pub fn render(
             ))
         });
     let session_times = metric_card(tokens)
-        .child(section_heading(
-            "ctx-session-counts",
-            t(locale, TextKey::SessionStatistics),
-            rows.counts,
-            tokens,
-        ))
+        .child(
+            div()
+                .pb(px(3.))
+                .border_b_1()
+                .border_color(tokens.border)
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_primary)
+                .child(t(locale, TextKey::SessionTimings)),
+        )
         .child(metric_row(
             "model-time",
             t(locale, TextKey::SessionModelTime),
@@ -149,12 +174,6 @@ pub fn render(
             "ttft",
             t(locale, TextKey::SessionTtft),
             rows.ttft,
-            tokens,
-        ))
-        .child(metric_row(
-            "tps",
-            t(locale, TextKey::SessionTps),
-            rows.tps,
             tokens,
         ));
     let body = div()
@@ -209,6 +228,7 @@ pub fn render(
                         )),
                 ),
         )
+        .child(session_summary)
         .when_some(configured_budget, |el, budget| {
             el.child(metric_row(
                 "configured-context",
@@ -315,6 +335,7 @@ pub fn render(
                         )
                         .child(
                             Button::new("ctx-popover-close")
+                                .debug_selector(|| "ctx-popover-close".into())
                                 .icon(Icons::close(13., tokens.text_secondary))
                                 .small()
                                 .ghost()
@@ -378,6 +399,7 @@ const UNKNOWN: &str = "—";
 /// Values are preformatted separately from the layout so unknown, zero and partial
 /// measurements have identical semantics in a live, reopened or switched session.
 struct InspectorRows {
+    total_compact: String,
     total: String,
     hit: String,
     uncached: String,
@@ -412,6 +434,9 @@ impl InspectorRows {
             },
         );
         Self {
+            total_compact: stats
+                .and_then(|s| s.total_tokens)
+                .map_or_else(|| UNKNOWN.into(), compact_tokens),
             total: tokens(stats.and_then(|s| s.total_tokens)),
             hit: stats
                 .and_then(|s| s.cache_hit_percent)
@@ -435,6 +460,28 @@ impl InspectorRows {
                 .map_or_else(|| UNKNOWN.into(), |v| format!("{} tok/s", decimal(v))),
             partial: stats.is_none_or(|s| s.partial),
         }
+    }
+}
+
+/// Overview precision only; the exact same total appears in the breakdown below.
+fn compact_tokens(value: u64) -> String {
+    let mut scale = 1u128;
+    let units = ["", "K", "M", "B", "T", "Q", "E"];
+    let value = u128::from(value);
+    let mut unit = 0;
+    // Carry the suffix at the rounding boundary (999,950 -> 1M, not 1000K).
+    while unit + 1 < units.len() && (value * 10 + scale / 2) / scale >= 10_000 {
+        unit += 1;
+        scale *= 1_000;
+    }
+    let tenths = (value * 10 + scale / 2) / scale;
+    let main = tenths / 10;
+    let tenth = tenths % 10;
+    let suffix = units[unit];
+    if tenth == 0 {
+        format!("{main}{suffix} tok")
+    } else {
+        format!("{main}.{tenth}{suffix} tok")
     }
 }
 
@@ -656,6 +703,54 @@ mod tests {
     }
 
     #[test]
+    fn summary_matches_status_reference_without_confusing_occupancy_or_rounding_the_breakdown() {
+        let snapshot = SessionStats {
+            turns: 1,
+            steps: 16,
+            total_tokens: Some(2_923_456),
+            cache_hit_percent: Some(82.1),
+            output_tps: Some(146.),
+            ..Default::default()
+        };
+        let rows = InspectorRows::new(Locale::ZhCn, Some(&snapshot));
+        assert_eq!(
+            [
+                rows.counts,
+                rows.tps,
+                rows.total_compact,
+                rows.hit,
+                rows.total
+            ],
+            [
+                "1 轮 · 16 步",
+                "146 tok/s",
+                "2.9M tok",
+                "82%",
+                "2,923,456 tok"
+            ]
+        );
+        let unknown = InspectorRows::new(Locale::ZhCn, None);
+        assert_eq!(
+            [
+                unknown.counts,
+                unknown.tps,
+                unknown.total_compact,
+                unknown.hit
+            ],
+            [UNKNOWN; 4]
+        );
+        for (n, s) in [
+            (0, "0 tok"),
+            (999, "999 tok"),
+            (1_000, "1K tok"),
+            (999_949, "999.9K tok"),
+            (999_950, "1M tok"),
+        ] {
+            assert_eq!(compact_tokens(n), s);
+        }
+    }
+
+    #[test]
     fn session_inspector_keeps_unknown_distinct_from_zero() {
         let rows = InspectorRows::new(Locale::En, None);
         assert_eq!([rows.total, rows.counts, rows.ttft, rows.tps], [UNKNOWN; 4]);
@@ -695,36 +790,63 @@ mod tests {
             actions: ContextPopoverActions,
             stats: Option<SessionStats>,
             height: f32,
+            width: f32,
+            open: bool,
         }
         impl Render for Harness {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let viewport = size(px(460.), px(self.height));
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let viewport = size(px(self.width), px(self.height));
+                let open = cx.weak_entity();
+                let close = cx.weak_entity();
+                let mut actions = self.actions.clone();
+                actions.close = Some(Rc::new(move |_, cx| {
+                    let _ = close.update(cx, |v, cx| {
+                        v.open = false;
+                        cx.notify();
+                    });
+                }));
                 div()
                     .relative()
                     .w(viewport.width)
                     .h(viewport.height)
-                    .child(super::super::render(
+                    .child(crate::views::composer::context_inspector_trigger(
                         Locale::ZhCn,
-                        "model",
-                        TokenUsage {
-                            prompt: 0,
-                            completion: 0,
-                        },
-                        self.stats.clone(),
-                        viewport,
-                        5_666,
-                        1_050_000,
-                        None,
-                        ContextCompactionPolicy::from_acp(
-                            &quench_core::acp::AcpConfig::default_for_window(1_050_000),
-                            0.8,
-                        ),
-                        5_666. / 1_050_000.,
+                        0.002,
                         true,
-                        false,
-                        self.actions.clone(),
+                        true,
+                        ContextCompactionPolicy::Fixed { threshold: 0.8 },
+                        Some(Rc::new(move |_, cx| {
+                            let _ = open.update(cx, |v, cx| {
+                                v.open = true;
+                                cx.notify();
+                            });
+                        })),
                         &ThemeTokens::for_mode(UiThemeMode::PureWhite),
                     ))
+                    .children(self.open.then(|| {
+                        super::super::render(
+                            Locale::ZhCn,
+                            "model",
+                            TokenUsage {
+                                prompt: 0,
+                                completion: 0,
+                            },
+                            self.stats.clone(),
+                            viewport,
+                            5_666,
+                            1_050_000,
+                            None,
+                            ContextCompactionPolicy::from_acp(
+                                &quench_core::acp::AcpConfig::default_for_window(1_050_000),
+                                0.8,
+                            ),
+                            5_666. / 1_050_000.,
+                            true,
+                            false,
+                            actions,
+                            &ThemeTokens::for_mode(UiThemeMode::PureWhite),
+                        )
+                    }))
             }
         }
 
@@ -736,6 +858,8 @@ mod tests {
                     actions: Default::default(),
                     stats: Some(fixture_stats()),
                     height: 680.,
+                    width: 460.,
+                    open: true,
                 });
                 gpui_kit::base::Root::new(view, window, cx)
             });
@@ -745,16 +869,17 @@ mod tests {
             assert!(card.left() >= px(0.) && card.right() <= px(460.) && card.bottom() <= px(680.));
             let mut prior = body.top();
             for name in [
-                "ctx-token-total",
+                "ctx-session-counts",
+                "ctx-row-tps",
+                "ctx-row-lifetime",
                 "ctx-row-cache-hit",
+                "ctx-token-total",
                 "ctx-row-uncached",
                 "ctx-row-cache-read",
                 "ctx-row-output",
-                "ctx-session-counts",
                 "ctx-row-model-time",
                 "ctx-row-tool-time",
                 "ctx-row-ttft",
-                "ctx-row-tps",
             ] {
                 let row = cx.debug_bounds(name).expect(name);
                 assert!(
@@ -763,6 +888,56 @@ mod tests {
                 );
                 prior = row.bottom();
             }
+        }
+
+        #[gpui_kit::test]
+        fn actual_compact_trigger_opens_low_occupancy_summary_at_304px(cx: &mut TestAppContext) {
+            cx.update(gpui_kit::init);
+            let (_, cx) = cx.add_window_view(|window, cx| {
+                let v = cx.new(|_| Harness {
+                    actions: Default::default(),
+                    stats: Some(fixture_stats()),
+                    width: 304.,
+                    height: 300.,
+                    open: false,
+                });
+                gpui_kit::base::Root::new(v, window, cx)
+            });
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+            assert!(cx.debug_bounds("ctx-card").is_none());
+            let trigger = cx
+                .debug_bounds("composer-context-chip")
+                .expect("context details button even below one percent");
+            cx.simulate_click(trigger.center(), Default::default());
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+            let body = cx.debug_bounds("ctx-scroll-body").unwrap();
+            let summary = cx.debug_bounds("ctx-session-summary").unwrap();
+            assert!(
+                summary.left() >= px(0.)
+                    && summary.right() <= px(304.)
+                    && summary.top() >= body.top()
+                    && summary.bottom() <= body.bottom()
+            );
+            for name in [
+                "ctx-session-counts",
+                "ctx-row-tps",
+                "ctx-row-lifetime",
+                "ctx-row-cache-hit",
+            ] {
+                let row = cx
+                    .debug_bounds(name)
+                    .expect("summary metric visible before scrolling");
+                assert!(
+                    row.top() >= summary.top()
+                        && row.bottom() <= summary.bottom()
+                        && row.left() >= summary.left()
+                        && row.right() <= summary.right()
+                );
+            }
+            let close = cx.debug_bounds("ctx-popover-close").unwrap();
+            cx.simulate_click(close.center(), Default::default());
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+            assert!(cx.debug_bounds("ctx-card").is_none());
         }
 
         #[gpui_kit::test]
@@ -778,6 +953,8 @@ mod tests {
                     },
                     stats: None,
                     height: 280.,
+                    width: 304.,
+                    open: true,
                 });
                 gpui_kit::base::Root::new(view, window, cx)
             });
@@ -792,7 +969,7 @@ mod tests {
             );
             cx.simulate_keystrokes("end");
             cx.update(|window, cx| window.draw(cx).clear(cx));
-            let last = cx.debug_bounds("ctx-row-tps").expect("last row after End");
+            let last = cx.debug_bounds("ctx-row-ttft").expect("last row after End");
             assert!(
                 last.top() >= body.top() && last.bottom() <= body.bottom(),
                 "{last:?} outside {body:?}"

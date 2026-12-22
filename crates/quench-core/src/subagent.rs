@@ -184,8 +184,12 @@ async fn run_subagent_tool(
         }
     };
     let unattended = match &preparation {
-        ToolPreparation::Ready => true,
-        ToolPreparation::NeedsExecutionApproval { .. } => false,
+        ToolPreparation::Ready => !crate::network_tools::is_web(&call.name),
+        ToolPreparation::NeedsExecutionApproval { .. } => {
+            crate::network_tools::is_web(&call.name)
+                && config
+                    .is_some_and(|c| c.tool_permission(&call.name) == crate::ToolPermission::Allow)
+        }
         ToolPreparation::NeedsDiffApproval { .. } => config.is_some_and(|c| {
             !c.is_read_only()
                 && c.turn_permission_ceiling != crate::TurnPermissionCeiling::ReadOnly
@@ -537,7 +541,11 @@ impl SubagentTool {
     /// When the depth budget allows another level the child gets its own `task` tool, so it
     /// can delegate in turn; otherwise it is the historical leaf agent. Nested workers do not
     /// mint their own worker sessions — the whole tree is reported under the top-level job.
-    fn job_tools(&self, inspect_only: bool, config: Option<&AgentConfig>) -> ToolRegistry {
+    fn job_tools(
+        &self,
+        access: crate::delegation::RoleAccess,
+        config: Option<&AgentConfig>,
+    ) -> ToolRegistry {
         let permitted = |name: &str| {
             config.is_none_or(|c| {
                 c.tool_permission(name) != crate::ToolPermission::Deny
@@ -549,14 +557,17 @@ impl SubagentTool {
         let mut tools = ToolRegistry::new();
         for name in self.tools.names() {
             if (crate::delegation::inspection_tool(&name)
-                || (!inspect_only && matches!(name.as_str(), "edit_file" | "write_file")))
+                || matches!(name.as_str(), "edit_file" | "write_file")
+                || (access == crate::delegation::RoleAccess::Research
+                    && config.is_some()
+                    && crate::network_tools::is_web(&name)))
                 && permitted(&name)
-                && let Some(tool) = self.tools.get(&name)
+                && let Some(tool) = self.tools.get(&name).and_then(|tool| access.wrap(tool))
             {
                 tools.register(tool);
             }
         }
-        if !inspect_only
+        if access == crate::delegation::RoleAccess::General
             && permitted(TASK_TOOL_NAME)
             && self.depth + 1 < config.map_or(self.max_depth, |c| c.max_subagent_depth)
         {
@@ -571,7 +582,11 @@ impl SubagentTool {
                 max_depth: self.max_depth,
             }));
         }
-        tools
+        if let Some(cfg) = config {
+            crate::network_tools::bind(&tools, cfg, true)
+        } else {
+            tools
+        }
     }
 
     /// Persists `prompt` as the worker's opening record and returns its id.
@@ -659,7 +674,10 @@ impl Tool for SubagentTool {
             .map(|(c, _)| c.as_ref())
             .or(self.config.as_deref());
         let roles = crate::delegation::role_ids(cfg);
-        let role_schema = json!({"type":"string", "enum":roles, "description":"Quench role ID; defaults to builtin:worker. Built-ins inherit this turn's model and provider."});
+        let mut role_schema = json!({"type":"string", "description":format!("Choose an enabled Quench role ID. Omit only if builtin:worker is enabled. Built-ins inherit the current provider, model and effort. {}",crate::delegation::role_help(cfg))});
+        if !roles.is_empty() {
+            role_schema["enum"] = json!(roles);
+        }
         ToolSpec {
             name: TASK_TOOL_NAME.to_string(),
             description: "Delegate self-contained jobs to sub-agents that work on their own \
@@ -735,11 +753,10 @@ impl Tool for SubagentTool {
             .as_ref()
             .map(|(c, _)| c.as_ref())
             .or(self.config.as_deref());
-        let custom = config.map_or(&[][..], |c| c.custom_subagents.as_slice());
         for job in &jobs {
-            if crate::delegation::role(&job.role, custom).is_none() {
+            if crate::delegation::role(&job.role, config).is_none() {
                 return Err(ToolError::InvalidInput(format!(
-                    "unknown Quench subagent role: {}",
+                    "unknown or disabled Quench subagent role: {}",
                     job.role
                 )));
             }
@@ -748,7 +765,7 @@ impl Tool for SubagentTool {
             if ctx.cancel.is_cancelled() {
                 return Err(ToolError::Cancelled);
             }
-            let role = crate::delegation::role(&job.role, custom)
+            let role = crate::delegation::role(&job.role, config)
                 .ok_or_else(|| ToolError::InvalidInput("unknown role".into()))?;
             let model = role
                 .model
@@ -760,7 +777,7 @@ impl Tool for SubagentTool {
             let outcome = run_job(
                 provider.as_ref(),
                 model,
-                self.job_tools(role.inspect_only, config),
+                self.job_tools(role.access, config),
                 ctx.workspace.clone(),
                 &job.prompt,
                 clamp_steps(job.max_steps),
@@ -1199,7 +1216,10 @@ mod tests {
     fn fresh_settings_have_builtin_roles_and_preserve_saved_custom_choices() {
         let mut settings = crate::AppSettings::default();
         let config = settings.to_agent_config(".");
-        assert_eq!(crate::delegation::role_ids(Some(&config)).len(), 3);
+        assert_eq!(
+            crate::delegation::role_ids(Some(&config)).len(),
+            crate::delegation::BUILTIN_ROLES.len()
+        );
         assert!(config.custom_subagents.is_empty());
         settings.custom_subagents.push(crate::CustomSubagent {
             id: "user-review".into(),
@@ -1210,19 +1230,89 @@ mod tests {
             fallback_model: Some("backup".into()),
         });
         let config = settings.to_agent_config(".");
-        assert_eq!(crate::delegation::role_ids(Some(&config)).len(), 4);
-        let custom = crate::delegation::role("user-review", &config.custom_subagents).unwrap();
+        assert_eq!(
+            crate::delegation::role_ids(Some(&config)).len(),
+            crate::delegation::BUILTIN_ROLES.len() + 1
+        );
+        let custom = crate::delegation::role("user-review", Some(&config)).unwrap();
         assert_eq!(
             (custom.model, custom.fallback),
             (Some("specific-model"), Some("backup"))
         );
         assert_eq!(custom.instructions, "custom instructions");
         assert!(
-            crate::delegation::role("builtin:reviewer", &config.custom_subagents)
+            crate::delegation::role("builtin:reviewer", Some(&config))
                 .unwrap()
                 .model
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn native_web_researcher_only_uses_individually_granted_read_tools() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let fixture = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut bytes = [0u8; 2048];
+            let n = stream.read(&mut bytes).await.unwrap();
+            assert!(String::from_utf8_lossy(&bytes[..n]).contains("/search?"));
+            let body = r#"{"results":[{"url":"https://example.org/source","title":"Researcher fixture","content":"synthetic local response"}]}"#;
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        });
+        let mut config = AgentConfig::new(dir.path()).with_agent_mode(crate::AgentMode::Plan);
+        config.proxy.direct = true;
+        config.web_search_backend = crate::WebSearchBackend::Searxng { base_url: endpoint };
+        let call = || crate::ToolCall::new("fixture", "web_search", r#"{"query":"public query"}"#);
+        let provider = Arc::new(ScriptedProvider {
+            script: std::sync::Mutex::new(
+                vec![
+                    vec![LlmStreamEvent::ToolCall(call())],
+                    vec![LlmStreamEvent::TextDelta("checked".into())],
+                ]
+                .into(),
+            ),
+            prompts: Default::default(),
+        });
+        let tool = SubagentTool::new(provider.clone(), "fixture", ToolRegistry::with_builtin());
+        let research = crate::delegation::RoleAccess::Research;
+        assert!(
+            tool.job_tools(research, Some(&config))
+                .get("web_search")
+                .is_none()
+        );
+        config
+            .tool_permissions
+            .insert("web_search".into(), crate::ToolPermission::Allow);
+        let tools = tool.job_tools(research, Some(&config));
+        assert_eq!(
+            tools.names(),
+            ["glob", "grep_search", "read_file", "web_search"]
+        );
+        assert!(
+            tool.job_tools(crate::delegation::RoleAccess::Inspect, Some(&config))
+                .get("web_search")
+                .is_none()
+        );
+        let ctx = ToolContext {
+            call_id: "fixture".into(),
+            workspace: quench_tools::WorkspaceRoot::new(dir.path()).unwrap(),
+            cancel: CancellationToken::new(),
+            output_tx: None,
+        };
+        let output=crate::delegation::PARENT_TURN.scope((Arc::new(config),provider.clone()),tool.execute(json!({"role":"builtin:researcher","prompt":"read the public source","timeout_seconds":4}),ToolPreparation::Ready,&ctx)).await.unwrap();
+        assert!(!output.is_error, "{}", output.content);
+        assert!(
+            provider
+                .prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("Researcher fixture"))
+        );
+        fixture.await.unwrap();
     }
 
     #[test]

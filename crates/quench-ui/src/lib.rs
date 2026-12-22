@@ -25,7 +25,9 @@ pub mod state;
 pub mod theme;
 mod timeline_scroll;
 pub mod tray;
+pub mod update_handoff;
 pub mod views;
+pub mod window_placement;
 
 pub use app::{
     CancelTurn, NewChat, QuenchApp, ToggleDrawer, ToggleSearch, ToggleSettings, ToggleShortcuts,

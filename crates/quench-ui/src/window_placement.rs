@@ -1,0 +1,504 @@
+//! Last usable main-window placement, kept separate from user-editable settings.
+//! Logical sizes and offsets from a display's work area survive DPI and layout changes.
+use gpui_kit::{
+    App, Bounds, Pixels, PlatformDisplay, Window, WindowBounds, WindowOptions, point, px, size,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+const FILE: &str = "window-placement.json";
+const SETTLE: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Copy, Debug)]
+struct Rect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+impl From<Bounds<Pixels>> for Rect {
+    fn from(b: Bounds<Pixels>) -> Self {
+        Self {
+            x: b.origin.x.into(),
+            y: b.origin.y.into(),
+            width: b.size.width.into(),
+            height: b.size.height.into(),
+        }
+    }
+}
+impl Rect {
+    fn bounds(self) -> Bounds<Pixels> {
+        Bounds::new(
+            point(px(self.x), px(self.y)),
+            size(px(self.width), px(self.height)),
+        )
+    }
+    fn valid(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.x.abs() <= 262144.
+            && self.y.abs() <= 262144.
+            && (1. ..=65536.).contains(&self.width)
+            && (1. ..=65536.).contains(&self.height)
+    }
+    fn overlaps(self, other: Self) -> bool {
+        self.x < other.x + other.width
+            && self.x + self.width > other.x
+            && self.y < other.y + other.height
+            && self.y + self.height > other.y
+    }
+}
+
+/// Validated main-window geometry, loaded before the GPUI event loop starts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Placement {
+    version: u8,
+    display: Option<String>,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    maximized: bool,
+}
+
+impl Placement {
+    fn valid(&self) -> bool {
+        self.version == 1
+            && self.display.as_ref().is_none_or(|s| s.len() <= 128)
+            && Rect {
+                x: self.left,
+                y: self.top,
+                width: self.width,
+                height: self.height,
+            }
+            .valid()
+            && self.width >= 96.
+            && self.height >= 64.
+    }
+    fn record(rect: Rect, work: Rect, id: Option<String>, maximized: bool) -> Option<Self> {
+        if !rect.valid() || !work.valid() || !rect.overlaps(work) {
+            return None;
+        }
+        let value = Self {
+            version: 1,
+            display: id,
+            left: rect.x - work.x,
+            top: rect.y - work.y,
+            width: rect.width,
+            height: rect.height,
+            maximized,
+        };
+        value.valid().then_some(value)
+    }
+}
+
+/// GPUI's Windows window_bounds()/window_options pair uses WINDOWPLACEMENT workspace
+/// coordinates. A taskbar at the top/left shifts screen coordinates but not this origin.
+fn work_area(display: &dyn PlatformDisplay) -> Rect {
+    let area = display.visible_bounds();
+    #[cfg(windows)]
+    let area = Bounds::new(display.bounds().origin, area.size);
+    area.into()
+}
+
+fn resolve(saved: Option<&Placement>, work: Rect, same_display: bool) -> Option<WindowBounds> {
+    if !work.valid() {
+        return None;
+    }
+    let saved = saved.filter(|p| p.valid());
+    let width = saved
+        .map_or(crate::WINDOW_WIDTH, |p| p.width)
+        .min(work.width);
+    let height = saved
+        .map_or(crate::WINDOW_HEIGHT, |p| p.height)
+        .min(work.height);
+    let (left, top) = saved.filter(|_| same_display).map_or(
+        ((work.width - width) / 2., (work.height - height) / 2.),
+        |p| (p.left, p.top),
+    );
+    let rect = Rect {
+        x: work.x + left.clamp(0., work.width - width),
+        y: work.y + top.clamp(0., work.height - height),
+        width,
+        height,
+    }
+    .bounds();
+    Some(if saved.is_some_and(|p| p.maximized) {
+        WindowBounds::Maximized(rect)
+    } else {
+        WindowBounds::Windowed(rect)
+    })
+}
+
+/// Read a bounded placement snapshot at startup. Missing or invalid data uses defaults.
+pub fn load(root: &Path) -> Option<Placement> {
+    let file = fs::File::open(root.join(FILE)).ok()?;
+    let mut data = Vec::new();
+    file.take(4097).read_to_end(&mut data).ok()?;
+    if data.len() > 4096 {
+        return None;
+    }
+    let value: Placement = serde_json::from_slice(&data).ok()?;
+    value.valid().then_some(value)
+}
+
+fn save(root: &Path, placement: &Placement) -> io::Result<()> {
+    if !placement.valid() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid window placement",
+        ));
+    }
+    fs::create_dir_all(root)?;
+    let bytes = serde_json::to_vec(placement)?;
+    let tmp = root.join(format!(".window-placement-{}.tmp", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    let result = fs::rename(&tmp, root.join(FILE));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Consume the persisted placement once, before creating the HWND/window. Selecting the
+/// corresponding display as well as the bounds is essential on mixed-DPI Windows desktops.
+pub fn restore(mut options: WindowOptions, saved: Option<Placement>, cx: &App) -> WindowOptions {
+    let matching = saved
+        .as_ref()
+        .and_then(|s| s.display.as_ref())
+        .and_then(|id| {
+            cx.displays()
+                .into_iter()
+                .find(|d| d.uuid().ok().is_some_and(|u| u.to_string() == *id))
+        });
+    // Some backends cannot identify monitors persistently. A lone display still
+    // provides an unambiguous target for a saved placement without an ID.
+    let same_display = matching.is_some()
+        || (saved.as_ref().is_some_and(|p| p.display.is_none()) && cx.displays().len() == 1);
+    if let Some(display) = matching.or_else(|| cx.primary_display())
+        && let Some(bounds) = resolve(saved.as_ref(), work_area(display.as_ref()), same_display)
+    {
+        options.display_id = Some(display.id());
+        options.window_bounds = Some(bounds);
+    }
+    options
+}
+
+/// Only a primary main window has a writer. A single background writer coalesces drag
+/// events, serializes atomic replacements and flushes the final value on orderly exit.
+pub(crate) struct Tracker {
+    observed: Option<Placement>,
+    sender: Option<mpsc::Sender<Placement>>,
+    writer: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+fn acquire_lock(root: &Path) -> io::Result<fs::File> {
+    use std::os::fd::AsRawFd as _;
+    fs::create_dir_all(root)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(".window-placement.lock"))?;
+    // SAFETY: the open fd lives until the sole writer exits; the OS releases it on crash.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(lock)
+}
+
+impl Tracker {
+    pub(crate) fn start(root: PathBuf, primary: bool) -> Option<Self> {
+        if !primary {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel::<Placement>();
+        let writer = thread::Builder::new()
+            .name("quench-window-placement".into())
+            .spawn(move || {
+                #[cfg(unix)]
+                let Ok(_guard) = acquire_lock(&root) else {
+                    return;
+                };
+                while let Ok(mut last) = rx.recv() {
+                    while let Ok(next) = rx.recv_timeout(SETTLE) {
+                        last = next;
+                    }
+                    if let Err(error) = save(&root, &last) {
+                        tracing::debug!(%error,"could not save main window placement");
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            observed: None,
+            sender: Some(tx),
+            writer: Some(writer),
+        })
+    }
+
+    fn observe(&mut self, value: Option<Placement>) {
+        if let Some(value) = value
+            && self.observed.as_ref() != Some(&value)
+        {
+            if let Some(tx) = &self.sender {
+                let _ = tx.send(value.clone());
+            }
+            self.observed = Some(value);
+        }
+    }
+
+    fn sample(&mut self, bounds: WindowBounds, work: Rect, id: Option<String>) {
+        let (rect, maximized) = match bounds {
+            WindowBounds::Windowed(b) => (Rect::from(b), false),
+            WindowBounds::Maximized(b) => (Rect::from(b), true),
+            WindowBounds::Fullscreen(_) => return,
+        };
+        let same_rect = Placement::record(rect, work, id.clone(), maximized);
+        // Win+Shift+Arrow can move a maximized window without moving its normal
+        // restore rectangle. Keep the last measured normal offset on the new monitor.
+        let value = same_rect.or_else(|| {
+            let previous = self.observed.as_ref()?;
+            if !maximized || !rect.valid() || !work.valid() || id == previous.display {
+                return None;
+            }
+            Some(Placement {
+                display: id,
+                maximized: true,
+                ..previous.clone()
+            })
+        });
+        self.observe(value);
+    }
+
+    /// Ignore hidden, minimized, fullscreen, invalid and transient off-screen rectangles.
+    pub(crate) fn capture(&mut self, window: &Window, cx: &App) {
+        if !window.visibility().is_visible() {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(raw) = crate::app::window_parent_hwnd(window) {
+            use windows::Win32::{
+                Foundation::HWND,
+                UI::WindowsAndMessaging::{IsIconic, IsWindowVisible},
+            };
+            let hwnd = HWND(raw as _);
+            // SAFETY: this is the main window's borrowed HWND on its owning UI thread.
+            if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+                return;
+            }
+        }
+        if let Some(display) = window.display(cx) {
+            self.sample(
+                window.window_bounds(),
+                work_area(display.as_ref()),
+                display.uuid().ok().map(|u| u.to_string()),
+            );
+        }
+    }
+}
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+    fn recorded() -> Placement {
+        Placement::record(
+            rect(-1590., 135., 900., 650.),
+            rect(-1800., 40., 1800., 1040.),
+            Some("screen".into()),
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn restarts_retain_logical_geometry_when_monitors_move_or_dpi_changes() {
+        let saved = recorded();
+        assert_eq!(
+            (saved.left, saved.top, saved.width, saved.height),
+            (210., 95., 900., 650.)
+        );
+        // Moved from a display left of primary to the right. The same display now has a
+        // different logical resolution (150% DPI): do not scale its saved DIP values again.
+        assert_eq!(
+            resolve(Some(&saved), rect(1280., -320., 1280., 960.), true),
+            Some(WindowBounds::Windowed(
+                rect(1490., -225., 900., 650.).bounds()
+            ))
+        );
+        let mut maximized = saved;
+        maximized.maximized = true;
+        assert_eq!(
+            resolve(Some(&maximized), rect(1280., -320., 1280., 960.), true),
+            Some(WindowBounds::Maximized(
+                rect(1490., -225., 900., 650.).bounds()
+            ))
+        );
+    }
+    #[test]
+    fn disconnected_shrunken_and_corrupt_displays_are_handled_without_losing_the_titlebar() {
+        let mut saved = recorded();
+        let work = rect(0., 0., 1200., 800.);
+        assert_eq!(
+            resolve(Some(&saved), work, false),
+            Some(WindowBounds::Windowed(rect(150., 75., 900., 650.).bounds()))
+        );
+        saved.left = 9000.;
+        saved.top = 9000.;
+        assert_eq!(
+            resolve(Some(&saved), work, true),
+            Some(WindowBounds::Windowed(
+                rect(300., 150., 900., 650.).bounds()
+            ))
+        );
+        let small = rect(0., 0., 640., 480.);
+        assert_eq!(
+            resolve(Some(&saved), small, true),
+            Some(WindowBounds::Windowed(small.bounds()))
+        );
+        saved.width = f32::NAN;
+        assert_eq!(
+            resolve(Some(&saved), small, true),
+            resolve(None, small, false)
+        );
+        assert!(resolve(None, rect(0., 0., 0., 0.), false).is_none());
+        assert!(Placement::record(rect(-32000., -32000., 120., 90.), work, None, false).is_none());
+    }
+    #[test]
+    fn primary_writer_flushes_final_move_on_close_and_preserves_user_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), b"existing-settings").unwrap();
+        assert!(Tracker::start(dir.path().into(), false).is_none());
+        let mut tracker = Tracker::start(dir.path().into(), true).unwrap();
+        let mut last = recorded();
+        tracker.observe(Some(last.clone()));
+        last.left += 37.;
+        last.maximized = true;
+        tracker.observe(Some(last.clone()));
+        tracker.observe(None);
+        drop(tracker);
+        assert_eq!(load(dir.path()), Some(last));
+        assert_eq!(
+            fs::read(dir.path().join("settings.json")).unwrap(),
+            b"existing-settings"
+        );
+        fs::write(dir.path().join(FILE), b"{truncated").unwrap();
+        assert!(load(dir.path()).is_none());
+        fs::write(dir.path().join(FILE), vec![b' '; 5000]).unwrap();
+        assert!(load(dir.path()).is_none());
+    }
+
+    #[test]
+    fn fullscreen_and_minimized_rects_do_not_overwrite_last_normal_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = Tracker::start(dir.path().into(), true).unwrap();
+        let work = rect(0., 0., 1920., 1080.);
+        let original = rect(100., 80., 900., 680.).bounds();
+        tracker.sample(WindowBounds::Windowed(original), work, Some("first".into()));
+        tracker.sample(
+            WindowBounds::Fullscreen(work.bounds()),
+            work,
+            Some("first".into()),
+        );
+        tracker.sample(
+            WindowBounds::Windowed(rect(-32000., -32000., 320., 120.).bounds()),
+            work,
+            Some("first".into()),
+        );
+        let normal = tracker.observed.clone().unwrap();
+        assert_eq!(
+            (normal.left, normal.top, normal.maximized),
+            (100., 80., false)
+        );
+        tracker.sample(
+            WindowBounds::Maximized(original),
+            rect(2000., 0., 1600., 880.),
+            Some("second".into()),
+        );
+        drop(tracker);
+        let saved = load(dir.path()).unwrap();
+        assert_eq!(
+            (
+                saved.left,
+                saved.top,
+                saved.maximized,
+                saved.display.as_deref()
+            ),
+            (100., 80., true, Some("second"))
+        );
+    }
+
+    #[cfg(feature = "ui-test-support")]
+    #[gpui_kit::test]
+    fn isolated_workbench_window_closes_and_reopens_at_its_captured_bounds(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, Context, IntoElement, Render};
+        struct Harness;
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui_kit::div()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            let d = cx.primary_display().unwrap();
+            let target = rect(172., 116., 850., 630.).bounds();
+            let first = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(target)),
+                        display_id: Some(d.id()),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Harness),
+                )
+                .unwrap();
+            let mut tracker = Tracker::start(dir.path().into(), true).unwrap();
+            first
+                .update(cx, |_, window, cx| {
+                    tracker.capture(window, cx);
+                    window.remove_window();
+                })
+                .unwrap();
+            drop(tracker);
+            let saved = load(dir.path()).unwrap();
+            assert_eq!(saved.left, 172.);
+            fs::remove_file(dir.path().join(FILE)).unwrap();
+            let options = restore(crate::window_options(), Some(saved), cx);
+            let second = cx
+                .open_window(options, |_, cx| cx.new(|_| Harness))
+                .unwrap();
+            second
+                .update(cx, |_, window, _| {
+                    assert_eq!(window.window_bounds(), WindowBounds::Windowed(target));
+                    window.remove_window();
+                })
+                .unwrap();
+        });
+    }
+}

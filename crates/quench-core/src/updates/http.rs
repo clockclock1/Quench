@@ -23,7 +23,7 @@ impl From<HttpClient> for Client {
 }
 
 fn build(proxy: Option<&NetworkProxyConfig>, timeout: Duration) -> Result<HttpClient, CoreError> {
-    build_http_client_builder(proxy, None, Some(timeout))
+    build_http_client_builder(proxy, Some(timeout))
         .map_err(|e| update_error(e.to_string()))?
         .connect_timeout(Duration::from_secs(6))
         .read_timeout(Duration::from_secs(20))

@@ -153,14 +153,15 @@ pub fn context_pill(ratio: f32, used_tokens: u64, window_tokens: u32) -> String 
 
 /// Whether the context occupancy capsule should be rendered.
 ///
-/// Never renders a noisy `0%` pill when no tokens have been reported or estimated yet.
+/// A recorded turn has useful session statistics even without token telemetry.
+/// A new, unmetered welcome screen does not need this entry.
 pub fn should_show_context_pill(
-    _has_messages: bool,
+    has_recorded_turns: bool,
     context_ratio: f32,
     usage: TokenUsage,
 ) -> bool {
     let percent = (context_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-    usage.total() > 0 || percent > 0
+    usage.total() > 0 || percent > 0 || has_recorded_turns
 }
 
 /// Returns the header session title to display, suppressing default placeholder titles while empty.
@@ -692,7 +693,7 @@ mod tests {
             completion: 0,
         };
         assert!(!should_show_context_pill(false, 0.0, zero));
-        assert!(!should_show_context_pill(true, 0.0, zero));
+        assert!(should_show_context_pill(true, 0.0, zero));
         assert!(should_show_context_pill(
             false,
             0.0,

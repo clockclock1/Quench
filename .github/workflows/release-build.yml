@@ -86,7 +86,7 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.target }}${{ runner.os == 'macOS' && format('-{0}', matrix.os) || '' }}
 
       - name: Build release binaries
         run: cargo build --locked --release --target ${{ matrix.rust_target }} -p quench-cli -p quench-ui
@@ -277,6 +277,9 @@ jobs:
           NUM_VER="${{ steps.meta.outputs.numeric_version }}"
           TARGET="${{ matrix.target }}"
           BIN_DIR="target/${{ matrix.rust_target }}/release"
+          for binary in quench quench-ui; do
+            xcrun lipo "${BIN_DIR}/${binary}" -verify_arch arm64
+          done
 
           mkdir -p dist/stage
           cp "${BIN_DIR}/quench" "${BIN_DIR}/quench-ui" README.md README.zh-CN.md CHANGELOG.md LICENSE dist/stage/

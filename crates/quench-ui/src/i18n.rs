@@ -218,6 +218,8 @@ pub enum TextKey {
     ToggleDrawerTip,
     ContextWindowTitle,
     ContextInspectorClose,
+    SessionLifetimeTokens,
+    SessionTimings,
     SessionTokenUsage,
     SessionCacheHit,
     SessionUncachedInput,
@@ -469,9 +471,7 @@ pub enum TextKey {
     TestingConnection,
     MaxStepsLabel,
     ContextWindowLabel,
-    AutoCompactPctLabel,
     McpServersLabel,
-    ProviderHeadersLabel,
     Delete,
     UseThisProfile,
     SaveAndApply,
@@ -490,7 +490,6 @@ pub enum TextKey {
     EditTurn,
     AttachmentRejected,
     RegenerateTip,
-    SectionAdvanced,
     ComposerFindModel,
     ComposerNoModels,
     ComposerRecentModels,
@@ -635,21 +634,18 @@ pub enum TextKey {
     InspectWorkerLabel,
     // Batch 2 parity keys
     ProjectsTab,
-    PluginsTab,
     ModesTab,
     ModeEditorMetadata,
     ModeEditorPrompt,
     ModeGroupBuiltIn,
     ModeGroupWorkspace,
     ModeGroupUser,
-    ModeGroupPlugin,
     NetworkSyncTab,
     ProjectInstructionsTitle,
     ProjectMemoryTitle,
     GlobalInstructionsLabel,
     GlobalInstructionsHelp,
     SaveMemory,
-    PluginsEmptyState,
     ModesEmptyState,
     CreateModeTitle,
     ModeReadOnlyLabel,
@@ -694,6 +690,16 @@ pub enum TextKey {
     NotificationsTitle,
     NotificationsDesc,
     TestNotificationBtn,
+    AgentGuideOpen,
+    AgentGuideTitle,
+    AgentGuideCopy,
+    AgentGuideReview,
+    AgentGuideApply,
+    AgentGuideDefaultModelScope,
+    AgentGuideScope,
+    AgentGuideHint,
+    AgentGuideRead,
+    GuideCopyPath,
     UpdatesTitle,
     CheckUpdatesBtn,
     UpToDateBadge,
@@ -709,6 +715,11 @@ pub enum TextKey {
     UpdateDownloading,
     UpdateVerifyHint,
     UpdateVerifying,
+    UpdateExitInstall,
+    UpdateInstallReady,
+    UpdateInstallBusy,
+    UpdateLater,
+    UpdateLaunchFallback,
     UpdateOpened,
     UpdateRetry,
     UpdateDownloadFailed,
@@ -733,6 +744,14 @@ pub enum TextKey {
     SettingsCodeFontFamily,
     SettingsContextRemaining,
     SettingsContextDisplay,
+    DialogueRunningProcess,
+    DialogueRunningProcessHelp,
+    DialogueToolDurations,
+    DialogueToolDurationsHelp,
+    DialogueChangedFiles,
+    DialogueChangedFilesHelp,
+    DialogueTurnStats,
+    DialogueTurnStatsHelp,
     SettingsTranscriptDisplay,
     SettingsTranscriptDisplayHelp,
     SettingsTranscriptCommandFirst,
@@ -743,7 +762,6 @@ pub enum TextKey {
     ContextRemainingSuffix,
     SettingsSidebarModuleNewTask,
     SettingsSidebarModuleScheduled,
-    SettingsSidebarModulePluginMarket,
     SettingsSidebarModulePinned,
     SettingsSidebarModuleRecent,
     SettingsSidebarModuleRecentSort,
@@ -753,7 +771,6 @@ pub enum TextKey {
     SettingsProjectsHeading,
     SettingsMcpHeading,
     CatalogNewSubagent,
-    CatalogMarketplace,
     CatalogSearchSkills,
     CatalogSearchMcp,
     CatalogSearchSubagents,
@@ -809,23 +826,7 @@ pub enum TextKey {
     MoveDown,
     ModelsConfiguredSuffix,
     EditServiceTitle,
-    CapabilitiesTitle,
-    CapabilityVision,
-    CapabilityTools,
     CapabilityReasoning,
-    ModelTuningTitle,
-    MaxOutputTokensLabel,
-    TemperatureLabel,
-    TlsTitle,
-    CaCertPathLabel,
-    ClientIdentityPemLabel,
-    ClientPfxLabel,
-    VendorAccountsTitle,
-    VendorLabel,
-    VendorTagLabel,
-    AccessTokenLabel,
-    AddVendorAccount,
-    VendorEmptyState,
     AvailableModelsSection,
     AiAgentDefaultsTitle,
     DefaultAgentModeLabel,
@@ -894,6 +895,8 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::ToggleDrawerTip,
     TextKey::ContextWindowTitle,
     TextKey::ContextInspectorClose,
+    TextKey::SessionLifetimeTokens,
+    TextKey::SessionTimings,
     TextKey::SessionTokenUsage,
     TextKey::SessionCacheHit,
     TextKey::SessionUncachedInput,
@@ -1104,9 +1107,7 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::MaxStepsLabel,
     TextKey::ContextWindowLabel,
     TextKey::McpServersLabel,
-    TextKey::AutoCompactPctLabel,
     TextKey::Delete,
-    TextKey::ProviderHeadersLabel,
     TextKey::UseThisProfile,
     TextKey::SaveAndApply,
     TextKey::LanguageSection,
@@ -1124,7 +1125,6 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::EditTurn,
     TextKey::AttachmentRejected,
     TextKey::RegenerateTip,
-    TextKey::SectionAdvanced,
     TextKey::ComposerFindModel,
     TextKey::ComposerNoModels,
     TextKey::ComposerRecentModels,
@@ -1263,21 +1263,18 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::SubagentEmptyState,
     TextKey::InspectWorkerLabel,
     TextKey::ProjectsTab,
-    TextKey::PluginsTab,
     TextKey::ModesTab,
     TextKey::ModeEditorMetadata,
     TextKey::ModeEditorPrompt,
     TextKey::ModeGroupBuiltIn,
     TextKey::ModeGroupWorkspace,
     TextKey::ModeGroupUser,
-    TextKey::ModeGroupPlugin,
     TextKey::NetworkSyncTab,
     TextKey::ProjectInstructionsTitle,
     TextKey::ProjectMemoryTitle,
     TextKey::GlobalInstructionsLabel,
     TextKey::GlobalInstructionsHelp,
     TextKey::SaveMemory,
-    TextKey::PluginsEmptyState,
     TextKey::ModesEmptyState,
     TextKey::CreateModeTitle,
     TextKey::ModeReadOnlyLabel,
@@ -1320,6 +1317,16 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::NotificationsTitle,
     TextKey::NotificationsDesc,
     TextKey::TestNotificationBtn,
+    TextKey::AgentGuideOpen,
+    TextKey::AgentGuideTitle,
+    TextKey::AgentGuideCopy,
+    TextKey::AgentGuideReview,
+    TextKey::AgentGuideApply,
+    TextKey::AgentGuideDefaultModelScope,
+    TextKey::AgentGuideScope,
+    TextKey::AgentGuideHint,
+    TextKey::AgentGuideRead,
+    TextKey::GuideCopyPath,
     TextKey::UpdatesTitle,
     TextKey::CheckUpdatesBtn,
     TextKey::UpToDateBadge,
@@ -1335,6 +1342,11 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::UpdateDownloading,
     TextKey::UpdateVerifyHint,
     TextKey::UpdateVerifying,
+    TextKey::UpdateExitInstall,
+    TextKey::UpdateInstallReady,
+    TextKey::UpdateInstallBusy,
+    TextKey::UpdateLater,
+    TextKey::UpdateLaunchFallback,
     TextKey::UpdateOpened,
     TextKey::UpdateRetry,
     TextKey::UpdateDownloadFailed,
@@ -1358,6 +1370,14 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::SettingsCodeFontFamily,
     TextKey::SettingsContextRemaining,
     TextKey::SettingsContextDisplay,
+    TextKey::DialogueRunningProcess,
+    TextKey::DialogueRunningProcessHelp,
+    TextKey::DialogueToolDurations,
+    TextKey::DialogueToolDurationsHelp,
+    TextKey::DialogueChangedFiles,
+    TextKey::DialogueChangedFilesHelp,
+    TextKey::DialogueTurnStats,
+    TextKey::DialogueTurnStatsHelp,
     TextKey::SettingsTranscriptDisplay,
     TextKey::SettingsTranscriptDisplayHelp,
     TextKey::SettingsTranscriptCommandFirst,
@@ -1368,7 +1388,6 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::ContextRemainingSuffix,
     TextKey::SettingsSidebarModuleNewTask,
     TextKey::SettingsSidebarModuleScheduled,
-    TextKey::SettingsSidebarModulePluginMarket,
     TextKey::SettingsSidebarModulePinned,
     TextKey::SettingsSidebarModuleRecent,
     TextKey::SettingsSidebarModuleRecentSort,
@@ -1378,7 +1397,6 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::SettingsProjectsHeading,
     TextKey::SettingsMcpHeading,
     TextKey::CatalogNewSubagent,
-    TextKey::CatalogMarketplace,
     TextKey::CatalogSearchSkills,
     TextKey::CatalogSearchMcp,
     TextKey::CatalogSearchSubagents,
@@ -1434,23 +1452,7 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::MoveDown,
     TextKey::ModelsConfiguredSuffix,
     TextKey::EditServiceTitle,
-    TextKey::CapabilitiesTitle,
-    TextKey::CapabilityVision,
-    TextKey::CapabilityTools,
     TextKey::CapabilityReasoning,
-    TextKey::ModelTuningTitle,
-    TextKey::MaxOutputTokensLabel,
-    TextKey::TemperatureLabel,
-    TextKey::TlsTitle,
-    TextKey::CaCertPathLabel,
-    TextKey::ClientIdentityPemLabel,
-    TextKey::ClientPfxLabel,
-    TextKey::VendorAccountsTitle,
-    TextKey::VendorLabel,
-    TextKey::VendorTagLabel,
-    TextKey::AccessTokenLabel,
-    TextKey::AddVendorAccount,
-    TextKey::VendorEmptyState,
     TextKey::AvailableModelsSection,
     TextKey::AiAgentDefaultsTitle,
     TextKey::DefaultAgentModeLabel,
@@ -1676,6 +1678,28 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Cerrar ventana de contexto",
             Locale::Fr => "Fermer la fenêtre de contexte",
             Locale::PtBr => "Fechar janela de contexto",
+        },
+        TextKey::SessionLifetimeTokens => match locale {
+            Locale::En => "Session total",
+            Locale::ZhCn => "会话累计用量",
+            Locale::ZhTw => "對話累計用量",
+            Locale::Ja => "会話の累計",
+            Locale::Ko => "대화 누적 사용량",
+            Locale::De => "Sitzung gesamt",
+            Locale::Es => "Total de sesión",
+            Locale::Fr => "Total de session",
+            Locale::PtBr => "Total da sessão",
+        },
+        TextKey::SessionTimings => match locale {
+            Locale::En => "Timing details",
+            Locale::ZhCn => "耗时明细",
+            Locale::ZhTw => "耗時明細",
+            Locale::Ja => "所要時間",
+            Locale::Ko => "시간 내역",
+            Locale::De => "Zeitdetails",
+            Locale::Es => "Tiempos",
+            Locale::Fr => "Détail des durées",
+            Locale::PtBr => "Detalhes de tempo",
         },
         TextKey::SessionTokenUsage => match locale {
             Locale::En => "Token usage",
@@ -4072,28 +4096,6 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Fenêtre de contexte",
             Locale::PtBr => "Janela de contexto",
         },
-        TextKey::AutoCompactPctLabel => match locale {
-            Locale::En => "Auto-compact %",
-            Locale::ZhCn => "自动压缩比例 %",
-            Locale::ZhTw => "自動壓縮比例 %",
-            Locale::Ja => "自動圧縮 %",
-            Locale::Ko => "자동 압축 %",
-            Locale::De => "Auto-Kompakt %",
-            Locale::Es => "Autocompactar %",
-            Locale::Fr => "Auto-compactage %",
-            Locale::PtBr => "Compactação automática %",
-        },
-        TextKey::ProviderHeadersLabel => match locale {
-            Locale::En => "Extra request headers",
-            Locale::ZhCn => "额外请求头",
-            Locale::ZhTw => "額外請求標頭",
-            Locale::Ja => "追加リクエストヘッダー",
-            Locale::Ko => "추가 요청 헤더",
-            Locale::De => "Zusätzliche Request-Header",
-            Locale::Es => "Cabeceras de petición extra",
-            Locale::Fr => "En-têtes de requête supplémentaires",
-            Locale::PtBr => "Cabeçalhos extras da requisição",
-        },
         TextKey::McpServersLabel => match locale {
             Locale::En => "MCP servers (JSON)",
             Locale::ZhCn => "MCP 服务器（JSON）",
@@ -4880,9 +4882,9 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Permissões de ferramentas",
         },
         TextKey::ToolsSubagentDepthTitle => match locale {
-            Locale::En => "Subagent depth",
-            Locale::ZhCn => "子代理深度",
-            Locale::ZhTw => "子代理深度",
+            Locale::En => "Maximum delegation depth",
+            Locale::ZhCn => "最大委派层数",
+            Locale::ZhTw => "最大委派層數",
             Locale::Ja => "サブエージェント深度",
             Locale::Ko => "하위 에이전트 깊이",
             Locale::De => "Subagenten-Tiefe",
@@ -5098,17 +5100,6 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Regenerar",
             Locale::Fr => "Régénérer",
             Locale::PtBr => "Regenerar",
-        },
-        TextKey::SectionAdvanced => match locale {
-            Locale::En => "Advanced & MCP",
-            Locale::ZhCn => "高级配置与 MCP",
-            Locale::ZhTw => "進階設定與 MCP",
-            Locale::Ja => "詳細設定と MCP",
-            Locale::Ko => "고급 설정 및 MCP",
-            Locale::De => "Erweitert & MCP",
-            Locale::Es => "Avanzado y MCP",
-            Locale::Fr => "Avancé et MCP",
-            Locale::PtBr => "Avançado e MCP",
         },
         TextKey::ComposerFindModel => match locale {
             Locale::En => "Search models…",
@@ -5570,9 +5561,9 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Editor JSON bruto",
         },
         TextKey::SkillsEmptyState => match locale {
-            Locale::En => "No skills discovered in ~/.quench/plugins or .quench/plugins yet.",
-            Locale::ZhCn => "尚未在 ~/.quench/plugins 或 .quench/plugins 发现技能，可在下方新建。",
-            Locale::ZhTw => "尚未在 ~/.quench/plugins 或 .quench/plugins 發現技能，可在下方新建。",
+            Locale::En => "No skills discovered yet. Add a workspace skill below.",
+            Locale::ZhCn => "未发现技能，可在下方新建工作区技能。",
+            Locale::ZhTw => "未發現技能，可在下方新增工作區技能。",
             Locale::Ja => "スキルが見つかりません。下のフォームから作成できます。",
             Locale::Ko => "발견된 스킬이 없습니다. 아래에서 새로 만들 수 있습니다.",
             Locale::De => "Keine Skills gefunden. Unten neuen Skill erstellen.",
@@ -5888,17 +5879,6 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Projets",
             Locale::PtBr => "Projetos",
         },
-        TextKey::PluginsTab => match locale {
-            Locale::En => "Plugins",
-            Locale::ZhCn => "插件",
-            Locale::ZhTw => "外掛",
-            Locale::Ja => "プラグイン",
-            Locale::Ko => "플러그인",
-            Locale::De => "Plugins",
-            Locale::Es => "Plugins",
-            Locale::Fr => "Extensions",
-            Locale::PtBr => "Plugins",
-        },
         TextKey::ModeEditorMetadata => match locale {
             Locale::ZhCn => "模式",
             Locale::ZhTw => "模式",
@@ -5923,11 +5903,6 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhCn => "用户模式（复制后编辑）",
             Locale::ZhTw => "使用者模式（複製後編輯）",
             _ => "User modes (duplicate to edit)",
-        },
-        TextKey::ModeGroupPlugin => match locale {
-            Locale::ZhCn => "插件模式（复制后编辑）",
-            Locale::ZhTw => "外掛模式（複製後編輯）",
-            _ => "Plugin modes (duplicate to edit)",
         },
         TextKey::ModesTab => match locale {
             Locale::En => "Modes",
@@ -5999,17 +5974,6 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Guardar memoria",
             Locale::Fr => "Enregistrer",
             Locale::PtBr => "Salvar memória",
-        },
-        TextKey::PluginsEmptyState => match locale {
-            Locale::En => "No plugins found in ~/.quench/plugins or .quench/plugins.",
-            Locale::ZhCn => "未在 ~/.quench/plugins 或 .quench/plugins 中发现插件。",
-            Locale::ZhTw => "未在 ~/.quench/plugins 或 .quench/plugins 中找到外掛。",
-            Locale::Ja => "~/.quench/plugins または .quench/plugins にプラグインが見つかりません。",
-            Locale::Ko => "~/.quench/plugins 또는 .quench/plugins에 플러그인이 없습니다.",
-            Locale::De => "Keine Plugins in ~/.quench/plugins oder .quench/plugins gefunden.",
-            Locale::Es => "No se encontraron plugins en ~/.quench/plugins o .quench/plugins.",
-            Locale::Fr => "Aucune extension trouvée dans ~/.quench/plugins ou .quench/plugins.",
-            Locale::PtBr => "Nenhum plugin encontrado em ~/.quench/plugins ou .quench/plugins.",
         },
         TextKey::ModesEmptyState => match locale {
             Locale::En => "No custom modes yet. Create one below.",
@@ -6483,6 +6447,148 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Tester la notification",
             Locale::PtBr => "Testar notificação",
         },
+        TextKey::AgentGuideOpen => match locale {
+            Locale::En => "Read guide",
+            Locale::ZhCn => "阅读手册",
+            Locale::ZhTw => "閱讀手冊",
+            Locale::Ja => "ガイドを読む",
+            Locale::Ko => "안내서 읽기",
+            Locale::De => "Handbuch lesen",
+            Locale::Es => "Leer guía",
+            Locale::Fr => "Lire le guide",
+            Locale::PtBr => "Ler guia",
+        },
+        TextKey::AgentGuideTitle => match locale {
+            Locale::En => "AI operations guide",
+            Locale::ZhCn => "AI 操作手册",
+            Locale::ZhTw => "AI 操作手冊",
+            Locale::Ja => "AI 操作ガイド",
+            Locale::Ko => "AI 사용 안내서",
+            Locale::De => "KI-Bedienhandbuch",
+            Locale::Es => "Guía de operaciones de IA",
+            Locale::Fr => "Guide de pilotage IA",
+            Locale::PtBr => "Guia de operações da IA",
+        },
+        TextKey::AgentGuideCopy => match locale {
+            Locale::En => "Copy instructions for AI",
+            Locale::ZhCn => "复制给 AI",
+            Locale::ZhTw => "複製給 AI",
+            Locale::Ja => "AI への指示をコピー",
+            Locale::Ko => "AI 지침 복사",
+            Locale::De => "Anweisung für KI kopieren",
+            Locale::Es => "Copiar instrucción para IA",
+            Locale::Fr => "Copier la consigne pour l’IA",
+            Locale::PtBr => "Copiar instrução para IA",
+        },
+        TextKey::AgentGuideReview => match locale {
+            Locale::En => "Review preference proposal",
+            Locale::ZhCn => "审核设置提案",
+            Locale::ZhTw => "審核設定提案",
+            Locale::Ja => "設定変更案を確認",
+            Locale::Ko => "설정 변경안 검토",
+            Locale::De => "Änderungsvorschlag prüfen",
+            Locale::Es => "Revisar cambio propuesto",
+            Locale::Fr => "Vérifier la proposition",
+            Locale::PtBr => "Revisar alteração proposta",
+        },
+        TextKey::AgentGuideApply => match locale {
+            Locale::En => "Apply change",
+            Locale::ZhCn => "应用更改",
+            Locale::ZhTw => "套用變更",
+            Locale::Ja => "変更を適用",
+            Locale::Ko => "변경 적용",
+            Locale::De => "Änderung anwenden",
+            Locale::Es => "Aplicar cambio",
+            Locale::Fr => "Appliquer",
+            Locale::PtBr => "Aplicar alteração",
+        },
+        TextKey::AgentGuideDefaultModelScope => match locale {
+            Locale::En => "Current provider · default for new sessions",
+            Locale::ZhCn => "当前供应商 · 新会话默认模型",
+            Locale::ZhTw => "目前供應商 · 新工作階段預設模型",
+            Locale::Ja => "現在のプロバイダー・新しいセッションの既定モデル",
+            Locale::Ko => "현재 공급자 · 새 세션의 기본 모델",
+            Locale::De => "Aktueller Anbieter · Standard für neue Sitzungen",
+            Locale::Es => "Proveedor actual · modelo predeterminado de sesiones nuevas",
+            Locale::Fr => "Fournisseur actuel · modèle par défaut des nouvelles sessions",
+            Locale::PtBr => "Provedor atual · modelo padrão para novas sessões",
+        },
+        TextKey::AgentGuideScope => match locale {
+            Locale::En => "Application-wide · all sessions",
+            Locale::ZhCn => "应用级 · 所有会话",
+            Locale::ZhTw => "應用程式層級 · 所有工作階段",
+            Locale::Ja => "アプリ全体・すべてのセッション",
+            Locale::Ko => "앱 전체 · 모든 세션",
+            Locale::De => "App-weit · alle Sitzungen",
+            Locale::Es => "Toda la app · todas las sesiones",
+            Locale::Fr => "Toute l’application · toutes les sessions",
+            Locale::PtBr => "Aplicativo inteiro · todas as sessões",
+        },
+        TextKey::AgentGuideHint => match locale {
+            Locale::En => {
+                "Read on demand. Copying exports a reference into this project; nothing is sent to the AI."
+            }
+            Locale::ZhCn => "仅按需阅读。复制时会将手册导出到当前项目，不会向 AI 发送内容。",
+            Locale::ZhTw => "僅按需閱讀。複製時會將手冊匯出至目前專案，不會傳送內容給 AI。",
+            Locale::Ja => {
+                "必要な時のみ参照。コピーすると現在のプロジェクトに保存され、AI には送信されません。"
+            }
+            Locale::Ko => {
+                "필요할 때만 읽습니다. 복사하면 현재 프로젝트에 저장되며 AI에 전송되지 않습니다."
+            }
+            Locale::De => {
+                "Nur bei Bedarf. Kopieren exportiert das Handbuch ins Projekt; nichts wird an die KI gesendet."
+            }
+            Locale::Es => {
+                "Solo bajo demanda. Copiar exporta la guía al proyecto, sin enviarla a la IA."
+            }
+            Locale::Fr => {
+                "À la demande. Copier exporte le guide dans ce projet sans rien envoyer à l’IA."
+            }
+            Locale::PtBr => {
+                "Sob demanda. Copiar exporta o guia para o projeto sem enviar nada à IA."
+            }
+        },
+        TextKey::AgentGuideRead => match locale {
+            Locale::En => {
+                "Use read_file to read the Quench operations guide at this workspace-relative path, then help me with the following request:"
+            }
+            Locale::ZhCn => {
+                "请用 read_file 阅读当前项目中这个相对路径的 Quench 操作手册，然后帮我完成接下来的需求："
+            }
+            Locale::ZhTw => {
+                "請用 read_file 閱讀目前專案中這個相對路徑的 Quench 操作手冊，然後協助處理以下需求："
+            }
+            Locale::Ja => {
+                "read_file で次のプロジェクト相対パスの Quench ガイドを読み、続く依頼を手伝ってください："
+            }
+            Locale::Ko => {
+                "read_file로 다음 프로젝트 상대 경로의 Quench 안내서를 읽고 요청을 도와주세요:"
+            }
+            Locale::De => {
+                "Lies mit read_file dieses Quench-Handbuch im Projekt und hilf mir bei der folgenden Anfrage:"
+            }
+            Locale::Es => {
+                "Lee con read_file la guía de Quench en esta ruta del proyecto y ayúdame con mi petición:"
+            }
+            Locale::Fr => {
+                "Lis avec read_file le guide Quench à ce chemin relatif au projet, puis aide-moi sur la demande suivante :"
+            }
+            Locale::PtBr => {
+                "Use read_file para ler o guia do Quench neste caminho relativo e ajudar com o seguinte pedido:"
+            }
+        },
+        TextKey::GuideCopyPath => match locale {
+            Locale::En => "Copy source path",
+            Locale::ZhCn => "复制来源路径",
+            Locale::ZhTw => "複製來源路徑",
+            Locale::Ja => "ソースのパスをコピー",
+            Locale::Ko => "원본 경로 복사",
+            Locale::De => "Quellpfad kopieren",
+            Locale::Es => "Copiar ruta de origen",
+            Locale::Fr => "Copier le chemin source",
+            Locale::PtBr => "Copiar caminho de origem",
+        },
         TextKey::UpdatesTitle => match locale {
             Locale::En => "Software updates",
             Locale::ZhCn => "软件更新",
@@ -6659,6 +6765,115 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Verificando paquete…",
             Locale::Fr => "Vérification du paquet…",
             Locale::PtBr => "Verificando pacote…",
+        },
+        TextKey::UpdateExitInstall => match locale {
+            Locale::En => "Exit and install",
+            Locale::ZhCn => "退出并安装",
+            Locale::ZhTw => "結束並安裝",
+            Locale::Ja => "終了してインストール",
+            Locale::Ko => "종료 후 설치",
+            Locale::De => "Beenden und installieren",
+            Locale::Es => "Salir e instalar",
+            Locale::Fr => "Quitter et installer",
+            Locale::PtBr => "Sair e instalar",
+        },
+        TextKey::UpdateInstallReady => match locale {
+            Locale::En => {
+                "The update is downloaded and verified. Save any open edits. Setup will open after Quench exits."
+            }
+            Locale::ZhCn => {
+                "更新包已下载并校验。请先保存正在编辑的内容。Quench 退出后才会打开安装程序。"
+            }
+            Locale::ZhTw => {
+                "更新檔已下載並驗證。請先儲存正在編輯的內容。Quench 結束後才會開啟安裝程式。"
+            }
+            Locale::Ja => {
+                "更新をダウンロードして検証しました。編集中の内容を保存してください。Quench の終了後にセットアップを開きます。"
+            }
+            Locale::Ko => {
+                "업데이트를 다운로드하고 확인했습니다. 편집 내용을 저장하세요. Quench가 종료되면 설치 프로그램이 열립니다."
+            }
+            Locale::De => {
+                "Das Update wurde heruntergeladen und geprüft. Speichern Sie Ihre Änderungen. Setup startet nach dem Beenden von Quench."
+            }
+            Locale::Es => {
+                "La actualización se descargó y verificó. Guarda tus cambios. El instalador se abrirá cuando salgas de Quench."
+            }
+            Locale::Fr => {
+                "La mise à jour a été téléchargée et vérifiée. Enregistrez vos modifications. L’installation s’ouvrira après la fermeture de Quench."
+            }
+            Locale::PtBr => {
+                "A atualização foi baixada e verificada. Salve suas alterações. O instalador abrirá após o encerramento do Quench."
+            }
+        },
+        TextKey::UpdateInstallBusy => match locale {
+            Locale::En => {
+                "Tasks or integrated terminals are still open. The verified update is saved. Finish the tasks, close their terminals, then choose “Exit and install” again."
+            }
+            Locale::ZhCn => {
+                "仍有任务在运行或内置终端尚未关闭。已保留更新包；请先完成任务、关闭相关终端，再点「退出并安装」。"
+            }
+            Locale::ZhTw => {
+                "仍有工作執行中，或內建終端機尚未關閉。已保留更新檔；請先完成工作、關閉終端機，再點選「結束並安裝」。"
+            }
+            Locale::Ja => {
+                "タスクを実行中です。検証済みの更新は保存されています。タスクの完了後に「終了してインストール」を選んでください。"
+            }
+            Locale::Ko => {
+                "작업이 실행 중입니다. 확인된 업데이트는 저장되었습니다. 작업이 끝나면 다시 설치하세요."
+            }
+            Locale::De => {
+                "Es laufen noch Aufgaben. Das geprüfte Update bleibt gespeichert. Beenden Sie die Aufgaben und starten Sie die Installation erneut."
+            }
+            Locale::Es => {
+                "Quedan tareas en curso. La actualización verificada está guardada. Finaliza las tareas y vuelve a iniciar la instalación."
+            }
+            Locale::Fr => {
+                "Des tâches sont en cours. La mise à jour vérifiée est conservée. Terminez les tâches, puis relancez l’installation."
+            }
+            Locale::PtBr => {
+                "Ainda há tarefas em andamento. A atualização verificada foi salva. Termine as tarefas e inicie a instalação novamente."
+            }
+        },
+        TextKey::UpdateLater => match locale {
+            Locale::En => "Later",
+            Locale::ZhCn => "稍后",
+            Locale::ZhTw => "稍後",
+            Locale::Ja => "後で",
+            Locale::Ko => "나중에",
+            Locale::De => "Später",
+            Locale::Es => "Más tarde",
+            Locale::Fr => "Plus tard",
+            Locale::PtBr => "Mais tarde",
+        },
+        TextKey::UpdateLaunchFallback => match locale {
+            Locale::En => {
+                "Setup could not start. Reopen Quench and retry in Settings → About. Quench did not install this update."
+            }
+            Locale::ZhCn => {
+                "未能启动安装程序，本次未安装更新。请重新打开 Quench，在「设置 → 信息」重试。"
+            }
+            Locale::ZhTw => {
+                "無法啟動安裝程式，本次未安裝更新。請重新開啟 Quench，在「設定 → 資訊」重試。"
+            }
+            Locale::Ja => {
+                "セットアップを起動できず、更新されませんでした。Quench を開き、設定からもう一度お試しください。"
+            }
+            Locale::Ko => {
+                "설치 프로그램을 시작하지 못했습니다. Quench를 다시 열고 설정에서 재시도하세요."
+            }
+            Locale::De => {
+                "Setup konnte nicht starten. Öffnen Sie Quench erneut und versuchen Sie es in den Einstellungen noch einmal."
+            }
+            Locale::Es => {
+                "El instalador no pudo iniciarse. Abre Quench de nuevo y vuelve a intentarlo en los ajustes."
+            }
+            Locale::Fr => {
+                "Échec du lancement de l’installation. Rouvrez Quench et réessayez depuis les paramètres."
+            }
+            Locale::PtBr => {
+                "Não foi possível iniciar o instalador. Reabra o Quench e tente novamente nos ajustes."
+            }
         },
         TextKey::UpdateOpened => match locale {
             Locale::En => "Verified package opened.",
@@ -6838,11 +7053,6 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhTw => "排程任務入口",
             _ => "Scheduled tasks shortcut",
         },
-        TextKey::SettingsSidebarModulePluginMarket => match locale {
-            Locale::ZhCn => "插件市场入口",
-            Locale::ZhTw => "外掛市集入口",
-            _ => "Plugin Market shortcut",
-        },
         TextKey::SettingsSidebarModulePinned => match locale {
             Locale::ZhCn => "已固定会话",
             Locale::ZhTw => "已釘選對話",
@@ -6887,11 +7097,6 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhCn => "新建子智能体",
             Locale::ZhTw => "新增子代理",
             _ => "New subagent",
-        },
-        TextKey::CatalogMarketplace => match locale {
-            Locale::ZhCn => "市场",
-            Locale::ZhTw => "市集",
-            _ => "Marketplace",
         },
         TextKey::CatalogSearchSkills => match locale {
             Locale::ZhCn => "搜索技能",
@@ -6988,6 +7193,50 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::ZhCn => "上下文用量显示",
             Locale::ZhTw => "上下文用量顯示",
             _ => "Context usage display",
+        },
+        TextKey::DialogueRunningProcess => match locale {
+            Locale::ZhCn => "自动展开运行中的过程",
+            Locale::ZhTw => "自動展開執行中的過程",
+            _ => "Auto-expand running activity",
+        },
+        TextKey::DialogueRunningProcessHelp => match locale {
+            Locale::ZhCn => "助手工作时自动展开过程分组。关闭后仍可手动展开。",
+            Locale::ZhTw => "助手工作時自動展開過程群組。關閉後仍可手動展開。",
+            _ => "Open process groups as the assistant works. You can always expand them yourself.",
+        },
+        TextKey::DialogueToolDurations => match locale {
+            Locale::ZhCn => "显示每次工具调用耗时",
+            Locale::ZhTw => "顯示每次工具呼叫耗時",
+            _ => "Show tool durations",
+        },
+        TextKey::DialogueToolDurationsHelp => match locale {
+            Locale::ZhCn => "在每条工具调用旁显示已记录的耗时。",
+            Locale::ZhTw => "在每筆工具呼叫旁顯示已記錄的耗時。",
+            _ => "Show measured durations beside individual tool calls.",
+        },
+        TextKey::DialogueChangedFiles => match locale {
+            Locale::ZhCn => "显示本轮修改文件摘要",
+            Locale::ZhTw => "顯示本輪修改檔案摘要",
+            _ => "Show changed-file summaries",
+        },
+        TextKey::DialogueChangedFilesHelp => match locale {
+            Locale::ZhCn => "在已完成的工具组下方列出文件链接；隐藏摘要不会删除修改记录。",
+            Locale::ZhTw => "在已完成的工具群組下方列出檔案連結；隱藏摘要不會刪除修改記錄。",
+            _ => {
+                "List file links below a finished tool group. Hiding this list does not remove file history."
+            }
+        },
+        TextKey::DialogueTurnStats => match locale {
+            Locale::ZhCn => "显示回复耗时、Token 与预估费用",
+            Locale::ZhTw => "顯示回覆耗時、Token 與預估費用",
+            _ => "Show reply time, tokens and cost",
+        },
+        TextKey::DialogueTurnStatsHelp => match locale {
+            Locale::ZhCn => "在每次回复下方显示有数据的统计项；上下文详情不受影响。",
+            Locale::ZhTw => "在每次回覆下方顯示有資料的統計項；上下文詳情不受影響。",
+            _ => {
+                "Show available statistics below each reply. The context details panel stays available."
+            }
         },
         TextKey::SettingsTranscriptDisplay => match locale {
             Locale::ZhCn => "过程显示方式",
@@ -7397,39 +7646,6 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Modifier le service",
             Locale::PtBr => "Editar serviço",
         },
-        TextKey::CapabilitiesTitle => match locale {
-            Locale::En => "Capabilities",
-            Locale::ZhCn => "能力",
-            Locale::ZhTw => "能力",
-            Locale::Ja => "対応機能",
-            Locale::Ko => "지원 기능",
-            Locale::De => "Fähigkeiten",
-            Locale::Es => "Capacidades",
-            Locale::Fr => "Capacités",
-            Locale::PtBr => "Capacidades",
-        },
-        TextKey::CapabilityVision => match locale {
-            Locale::En => "Vision",
-            Locale::ZhCn => "图像理解",
-            Locale::ZhTw => "圖像理解",
-            Locale::Ja => "画像理解",
-            Locale::Ko => "이미지 이해",
-            Locale::De => "Bildverständnis",
-            Locale::Es => "Comprensión de imágenes",
-            Locale::Fr => "Vision d'images",
-            Locale::PtBr => "Compreensão de imagens",
-        },
-        TextKey::CapabilityTools => match locale {
-            Locale::En => "Tool calling",
-            Locale::ZhCn => "工具调用",
-            Locale::ZhTw => "工具呼叫",
-            Locale::Ja => "ツール呼び出し",
-            Locale::Ko => "도구 호출",
-            Locale::De => "Tool-Aufrufe",
-            Locale::Es => "Llamada a herramientas",
-            Locale::Fr => "Appel d'outils",
-            Locale::PtBr => "Chamada de ferramentas",
-        },
         TextKey::CapabilityReasoning => match locale {
             Locale::En => "Reasoning",
             Locale::ZhCn => "深度推理",
@@ -7440,149 +7656,6 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Razonamiento",
             Locale::Fr => "Raisonnement",
             Locale::PtBr => "Raciocínio",
-        },
-        TextKey::ModelTuningTitle => match locale {
-            Locale::En => "Model tuning",
-            Locale::ZhCn => "模型调优",
-            Locale::ZhTw => "模型調校",
-            Locale::Ja => "モデル調整",
-            Locale::Ko => "모델 조정",
-            Locale::De => "Modell-Feinabstimmung",
-            Locale::Es => "Ajuste del modelo",
-            Locale::Fr => "Réglage du modèle",
-            Locale::PtBr => "Ajuste do modelo",
-        },
-        TextKey::MaxOutputTokensLabel => match locale {
-            Locale::En => "Max output tokens",
-            Locale::ZhCn => "最大输出 Tokens",
-            Locale::ZhTw => "最大輸出 Tokens",
-            Locale::Ja => "最大出力トークン",
-            Locale::Ko => "최대 출력 토큰",
-            Locale::De => "Max. Ausgabe-Tokens",
-            Locale::Es => "Tokens máximos de salida",
-            Locale::Fr => "Tokens de sortie max",
-            Locale::PtBr => "Tokens máximos de saída",
-        },
-        TextKey::TemperatureLabel => match locale {
-            Locale::En => "Temperature",
-            Locale::ZhCn => "温度",
-            Locale::ZhTw => "溫度",
-            Locale::Ja => "温度",
-            Locale::Ko => "온도",
-            Locale::De => "Temperatur",
-            Locale::Es => "Temperatura",
-            Locale::Fr => "Température",
-            Locale::PtBr => "Temperatura",
-        },
-        TextKey::TlsTitle => match locale {
-            Locale::En => "TLS & client certificates",
-            Locale::ZhCn => "TLS 与客户端证书",
-            Locale::ZhTw => "TLS 與用戶端憑證",
-            Locale::Ja => "TLS とクライアント証明書",
-            Locale::Ko => "TLS 및 클라이언트 인증서",
-            Locale::De => "TLS & Client-Zertifikate",
-            Locale::Es => "TLS y certificados de cliente",
-            Locale::Fr => "TLS et certificats client",
-            Locale::PtBr => "TLS e certificados de cliente",
-        },
-        TextKey::CaCertPathLabel => match locale {
-            Locale::En => "CA certificate path",
-            Locale::ZhCn => "CA 证书路径",
-            Locale::ZhTw => "CA 憑證路徑",
-            Locale::Ja => "CA 証明書パス",
-            Locale::Ko => "CA 인증서 경로",
-            Locale::De => "CA-Zertifikatspfad",
-            Locale::Es => "Ruta del certificado CA",
-            Locale::Fr => "Chemin du certificat CA",
-            Locale::PtBr => "Caminho do certificado CA",
-        },
-        TextKey::ClientIdentityPemLabel => match locale {
-            Locale::En => "Client identity (PEM)",
-            Locale::ZhCn => "客户端身份证书 (PEM)",
-            Locale::ZhTw => "用戶端身分憑證 (PEM)",
-            Locale::Ja => "クライアント証明書 (PEM)",
-            Locale::Ko => "클라이언트 인증서 (PEM)",
-            Locale::De => "Client-Identität (PEM)",
-            Locale::Es => "Identidad de cliente (PEM)",
-            Locale::Fr => "Identité client (PEM)",
-            Locale::PtBr => "Identidade do cliente (PEM)",
-        },
-        TextKey::ClientPfxLabel => match locale {
-            Locale::En => "Client certificate (PFX)",
-            Locale::ZhCn => "客户端证书 (PFX)",
-            Locale::ZhTw => "用戶端憑證 (PFX)",
-            Locale::Ja => "クライアント証明書 (PFX)",
-            Locale::Ko => "클라이언트 인증서 (PFX)",
-            Locale::De => "Client-Zertifikat (PFX)",
-            Locale::Es => "Certificado de cliente (PFX)",
-            Locale::Fr => "Certificat client (PFX)",
-            Locale::PtBr => "Certificado do cliente (PFX)",
-        },
-        TextKey::VendorAccountsTitle => match locale {
-            Locale::En => "Vendor accounts",
-            Locale::ZhCn => "厂商账户",
-            Locale::ZhTw => "廠商帳戶",
-            Locale::Ja => "ベンダーアカウント",
-            Locale::Ko => "공급업체 계정",
-            Locale::De => "Anbieterkonten",
-            Locale::Es => "Cuentas de proveedor",
-            Locale::Fr => "Comptes fournisseurs",
-            Locale::PtBr => "Contas de fornecedor",
-        },
-        TextKey::VendorLabel => match locale {
-            Locale::En => "Vendor",
-            Locale::ZhCn => "厂商",
-            Locale::ZhTw => "廠商",
-            Locale::Ja => "ベンダー",
-            Locale::Ko => "공급업체",
-            Locale::De => "Anbieter",
-            Locale::Es => "Proveedor",
-            Locale::Fr => "Fournisseur",
-            Locale::PtBr => "Fornecedor",
-        },
-        TextKey::VendorTagLabel => match locale {
-            Locale::En => "Account label",
-            Locale::ZhCn => "账户标签",
-            Locale::ZhTw => "帳戶標籤",
-            Locale::Ja => "アカウント名",
-            Locale::Ko => "계정 라벨",
-            Locale::De => "Konto-Bezeichnung",
-            Locale::Es => "Etiqueta de cuenta",
-            Locale::Fr => "Libellé du compte",
-            Locale::PtBr => "Rótulo da conta",
-        },
-        TextKey::AccessTokenLabel => match locale {
-            Locale::En => "Access token",
-            Locale::ZhCn => "访问令牌",
-            Locale::ZhTw => "存取權杖",
-            Locale::Ja => "アクセストークン",
-            Locale::Ko => "액세스 토큰",
-            Locale::De => "Zugriffstoken",
-            Locale::Es => "Token de acceso",
-            Locale::Fr => "Jeton d'accès",
-            Locale::PtBr => "Token de acesso",
-        },
-        TextKey::AddVendorAccount => match locale {
-            Locale::En => "Add vendor account",
-            Locale::ZhCn => "添加厂商账户",
-            Locale::ZhTw => "新增廠商帳戶",
-            Locale::Ja => "ベンダーアカウントを追加",
-            Locale::Ko => "공급업체 계정 추가",
-            Locale::De => "Anbieterkonto hinzufügen",
-            Locale::Es => "Añadir cuenta de proveedor",
-            Locale::Fr => "Ajouter un compte fournisseur",
-            Locale::PtBr => "Adicionar conta de fornecedor",
-        },
-        TextKey::VendorEmptyState => match locale {
-            Locale::En => "No vendor accounts yet",
-            Locale::ZhCn => "暂无厂商账户",
-            Locale::ZhTw => "尚無廠商帳戶",
-            Locale::Ja => "ベンダーアカウントはまだありません",
-            Locale::Ko => "아직 공급업체 계정이 없습니다",
-            Locale::De => "Noch keine Anbieterkonten",
-            Locale::Es => "Aún no hay cuentas de proveedor",
-            Locale::Fr => "Aucun compte fournisseur",
-            Locale::PtBr => "Nenhuma conta de fornecedor ainda",
         },
         TextKey::AvailableModelsSection => match locale {
             Locale::En => "Available models",
@@ -8193,39 +8266,6 @@ pub fn fmt_compacted_pill(locale: Locale, before: usize, after: usize) -> String
         Locale::Es => format!("Contexto compactado · {before} → {after} mensajes"),
         Locale::Fr => format!("Contexte compacté · {before} → {after} messages"),
         Locale::PtBr => format!("Contexto compactado · {before} → {after} mensagens"),
-    }
-}
-
-/// Formats active budget helper line in Settings → Providers.
-pub fn fmt_active_budget(locale: Locale, compact_pct: u32, window_tokens: u32) -> String {
-    match locale {
-        Locale::En => {
-            format!("Active budget: auto-compact at {compact_pct}% of {window_tokens} tokens")
-        }
-        Locale::ZhCn => {
-            format!("当前预算：达到 {window_tokens} tokens 的 {compact_pct}% 时自动压缩")
-        }
-        Locale::ZhTw => {
-            format!("目前預算：達到 {window_tokens} tokens 的 {compact_pct}% 時自動壓縮")
-        }
-        Locale::Ja => {
-            format!("現在の予算：{window_tokens} tokens の {compact_pct}% で自動圧縮")
-        }
-        Locale::Ko => {
-            format!("활성 예산: {window_tokens} tokens의 {compact_pct}% 도달 시 자동 압축")
-        }
-        Locale::De => {
-            format!("Aktives Budget: Auto-Kompakt bei {compact_pct}% von {window_tokens} Token")
-        }
-        Locale::Es => {
-            format!("Presupuesto activo: autocompactar al {compact_pct}% de {window_tokens} tokens")
-        }
-        Locale::Fr => {
-            format!("Budget actif : auto-compactage à {compact_pct}% de {window_tokens} tokens")
-        }
-        Locale::PtBr => format!(
-            "Orçamento ativo: compactar automaticamente em {compact_pct}% de {window_tokens} tokens"
-        ),
     }
 }
 

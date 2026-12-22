@@ -46,7 +46,7 @@ pub mod rewind_modal;
 pub mod search_modal;
 pub mod settings;
 mod settings_controls;
-pub mod settings_market;
+pub mod settings_management;
 pub mod settings_studio;
 mod settings_system;
 pub mod shortcuts_overlay;

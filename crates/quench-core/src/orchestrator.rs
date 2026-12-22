@@ -230,10 +230,10 @@ impl SessionOrchestrator {
                 "worker limit reached ({MAX_ORCHESTRATED_WORKERS}); reuse an existing worker"
             )));
         }
-        let persona = crate::delegation::role(&role, &parent_config.custom_subagents);
+        let persona = crate::delegation::role(&role, Some(&parent_config));
         if role.starts_with("builtin:") && persona.is_none() {
             return Err(CoreError::Agent(format!(
-                "unknown built-in worker role: {role}"
+                "unknown or disabled built-in worker role: {role}"
             )));
         }
         let mut config = (*parent_config).clone();
@@ -245,7 +245,9 @@ impl SessionOrchestrator {
             config.model = model;
         }
         let instructions = persona.as_ref().map_or("", |r| r.instructions);
-        let inspect_only = persona.as_ref().is_some_and(|r| r.inspect_only);
+        let access = persona
+            .as_ref()
+            .map_or(crate::delegation::RoleAccess::General, |r| r.access);
         config.system_prompt = format!(
             "You are a Quench Worker Session (role: {role}) coordinated by parent session {}.\n{instructions}\nComplete only your assigned work within the parent's permissions. Report steps requiring human approval back to the parent.\n\n{}",
             self.parent_session_id.as_str(),
@@ -268,17 +270,15 @@ impl SessionOrchestrator {
 
         let persistence = SessionPersistence::new(session_id.clone(), self.store.clone());
         let conversation = Conversation::new(config.full_system_prompt());
-        let tools = if inspect_only {
-            let mut tools = ToolRegistry::new();
-            for tool in quench_tools::builtin_tools() {
-                if crate::delegation::inspection_tool(&tool.spec().name) {
-                    tools.register(tool);
-                }
-            }
-            tools
-        } else {
-            ToolRegistry::with_builtin()
-        };
+        let mut tools = ToolRegistry::new();
+        for tool in quench_tools::builtin_tools()
+            .into_iter()
+            .filter_map(|t| access.wrap(t))
+        {
+            tools.register(tool);
+        }
+        // Workers have no human approval UI; only explicit per-tool grants may send network data.
+        let tools = crate::network_tools::bind(&tools, &config, true);
 
         let provider = self
             .provider_factory
@@ -987,6 +987,24 @@ mod tests {
                 crate::PermissionMode::Auto,
                 "builtin:reviewer",
                 "unknown tool",
+            ),
+            (
+                crate::AgentMode::Agent,
+                crate::PermissionMode::Auto,
+                "builtin:planner",
+                "unknown tool",
+            ),
+            (
+                crate::AgentMode::Agent,
+                crate::PermissionMode::Auto,
+                "builtin:tester",
+                "outside the role's edit scope",
+            ),
+            (
+                crate::AgentMode::Agent,
+                crate::PermissionMode::Auto,
+                "builtin:documenter",
+                "outside the role's edit scope",
             ),
         ] {
             parent.agent_mode = mode;

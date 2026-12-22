@@ -42,8 +42,9 @@ jobs:
     uses: ./.github/workflows/release-build.yml
     with:
       version_tag: ${{ inputs.version_tag || '' }}
+      # Keep Apple Silicon packages independent of the hosted ARM64 runner queue.
       targets: >-
-        {"include":[{"os":"macos-latest","target":"macos-arm64","rust_target":"aarch64-apple-darwin"}]}
+        {"include":[{"os":"macos-26-intel","target":"macos-arm64","rust_target":"aarch64-apple-darwin"}]}
 
   publish_core:
     name: Publish Windows and Linux

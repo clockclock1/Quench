@@ -51,14 +51,14 @@
   - 顶部 `< 返回应用` + 全局「搜索设置…」实时过滤输入框；
   - 4 大分组导航：
     - **偏好**：常规与外观（主题/语言/字号/关闭到托盘/保持唤醒）、AI 与思考（思考显示/默认推理强度/联网搜索后端/动态工具预算/默认生图模型与尺寸/语音与本地 Whisper）、快捷键
-    - **智能体**：模型配置（默认模型卡 + AI 服务卡片列表 + 双栏添加/编辑服务弹窗 + 厂商账户 + TLS/调优/排序）、指令与自定义模式、技能与市场（已安装 + Skill 市场）、MCP 与市场（已安装 + 单工具开关 + OAuth + MCP 市场）、子代理、扩展与插件市场（已安装 + 插件市场 + 权限确认 + 后台服务）
+    - **智能体**：模型配置（默认模型卡 + AI 服务卡片列表 + 双栏添加/编辑服务弹窗 + 服务排序；高级配置仅在模型行）、指令与自定义模式、技能（本地发现、手动新建和管理）、MCP（本地配置导入、连接测试、单工具开关、OAuth）、子代理
     - **工作区**：项目管理（项目列表 + Git Clone + 默认工作区）、项目记忆与指令、会话导入（自动扫描 Claude/Cursor/Codex/PI-Desktop 会话并导入）
     - **系统**：网络与云同步（HTTP/SOCKS5 代理 + 本地凭证库 + 本地/S3/R2 加密云同步 + 数据目录迁移）、定时任务与远程（修正错误标签 + 5 段 Cron + Run History + LAN WebUI 二维码与已配对设备表 + SSH 远程主机探活与会话）、工具权限与安全（工具权限矩阵 + 回合权限上限 + 工作区外路径授权）、编辑器与更新（外部编辑器 + 版本信息 + 一键检查/下载校验并安装更新）。
 - 彻底打通 `BridgeCommand` / `BridgeEvent` 与 `quench-core` Wave 1–7 全部后端模块，消除上表所有 `0` 引用项。
 
 ### 2.2 Phase 2 验收门禁
 - 全量 `fmt` / `clippy -D warnings` / `cargo test --workspace` 全绿；
-- 静态核查确认 `marketplace`、`plugin_runtime`、`S3SyncConfig`、`relocate_data_directory`、`web_search_backend`、`tool_budget`、`turn_permission_ceiling`、`external_path_grants`、`ImageGenConfig`、`WhisperConfig`、`provider_tls`、`provider_tuning`、`vendor_accounts`、`discover_external_sessions`、`ProjectStore`、`clone_git_repo`、`download_and_verify_release`、`close_to_tray`、`export_session_markdown`、`WebUiQr` 均已真实接入 UI；
+- 静态核查确认 `S3SyncConfig`、`relocate_data_directory`、`web_search_backend`、`tool_budget`、`turn_permission_ceiling`、`external_path_grants`、`ImageGenConfig`、`WhisperConfig`、`discover_external_sessions`、`ProjectStore`、`clone_git_repo`、`download_and_verify_release`、`close_to_tray`、`export_session_markdown`、`WebUiQr` 均已真实接入 UI；
 - CUA 实机逐页截图验收。
 
 ---
@@ -70,7 +70,7 @@
 - 在输入框底栏加入实体 **麦克风录制（Mic）** 按钮（直接联动 `quench-core::voice` 录音与转写）及粘贴/附件缩略图条。
 
 ### 3.2 右侧工作台升级
-- 修复顶栏 Tab 溢出截断问题，确保 `变更 / 文件 / 分支隔离 / 子代理 / 浏览器 / 终端`（含插件 `ui.view`）清晰可切换；
+- 修复顶栏 Tab 溢出截断问题，确保 `变更 / 文件 / 分支隔离 / 子代理 / 浏览器 / 终端`清晰可切换；
 - 「文件」Tab 升级为左文件树 + 右内容查看/内嵌编辑与 Markdown 预览切换（对齐 PI-Desktop `home.webp`）。
 
 ### 3.3 侧边栏与全局入口

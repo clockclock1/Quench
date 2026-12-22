@@ -142,9 +142,6 @@ pub async fn generate_image_with_config(
     if !profile.api_key.trim().is_empty() {
         req = req.bearer_auth(profile.api_key.trim());
     }
-    for (k, v) in profile.header_pairs() {
-        req = req.header(k, v);
-    }
 
     let resp = req
         .send()
@@ -387,9 +384,6 @@ pub async fn transcribe_audio_with_config(
     let mut req = client.post(&url).multipart(form);
     if !profile.api_key.trim().is_empty() {
         req = req.bearer_auth(profile.api_key.trim());
-    }
-    for (k, v) in profile.header_pairs() {
-        req = req.header(k, v);
     }
 
     let resp = req

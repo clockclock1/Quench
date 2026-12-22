@@ -1,5 +1,6 @@
 //! Quench terminal shell: streaming REPL, ANSI diffs, `[y/n]` approvals and `Ctrl+C` cancellation.
 
+mod manage;
 mod render;
 
 use std::io::Write;
@@ -23,6 +24,8 @@ Quench — a minimal terminal coding agent (Milestone 1)
 
 USAGE:
     quench [--workspace <DIR>] [--max-steps <N>]
+    quench --guide | skills roots | skills list
+    quench prefs keys | prefs get KEY | prefs propose KEY VALUE | prefs models | prefs show
 
 OPTIONS:
     -w, --workspace <DIR>   Workspace root every tool call is sandboxed to (default: cwd)
@@ -133,7 +136,11 @@ enum Mode {
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
-    let args = parse_args(std::env::args().skip(1))?;
+    let argv = std::env::args().skip(1).collect::<Vec<_>>();
+    if manage::run(&argv)? {
+        return Ok(());
+    }
+    let args = parse_args(argv.into_iter())?;
     if args.help {
         print!("{HELP}");
         return Ok(());

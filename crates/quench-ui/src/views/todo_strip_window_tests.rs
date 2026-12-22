@@ -144,6 +144,8 @@ impl Render for Fixture {
                 draft_text: "",
                 busy: false,
                 session_preview_pending: false,
+                selections_locked: false,
+                execution_save_pending: false,
                 focused: false,
                 viewport_height: f.height,
                 viewport_width: f.width,

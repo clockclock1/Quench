@@ -1,8 +1,7 @@
-//! Phase 2B Settings Studio panels: Plugin / MCP / Skill Marketplaces, Plugin Consents,
+//! Local settings management:
 //! Projects Manager + Git Clone, External Session Auto-Discovery + Markdown Export,
 //! S3/R2 Cloud Sync + Data Directory Relocation, WebUI QR + Paired Devices, and Update Installer.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use gpui_kit::AnimationExt as _;
@@ -15,21 +14,15 @@ use gpui_kit::{
     img, px,
 };
 use quench_core::{
-    AppSettings, DiscoveredExternalSession, MarketplaceCatalog, McpMarketEntry, PluginConsentScope,
-    PluginMarketEntry, ProjectRecord, ReleaseInfo, SessionMeta, SkillMarketEntry, WebUiStatus,
-    filter_marketplace, pick_platform_asset, render_pairing_badge_svg,
+    DiscoveredExternalSession, ProjectRecord, ReleaseInfo, SessionMeta, WebUiStatus,
+    pick_platform_asset, render_pairing_badge_svg,
 };
 
-use crate::bridge::PluginSummary;
 use crate::i18n::{Locale, TextKey, t};
 use crate::icons::Icons;
-use crate::theme::{
-    CARD_RADIUS, ITEM_RADIUS, PILL_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
-};
+use crate::theme::{ITEM_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens};
 use crate::views::gpui_image_from_mime_bytes;
-use crate::views::settings::{
-    SettingsActions, SettingsInputs, field, settings_card, tool_choice_chip,
-};
+use crate::views::settings::{SettingsActions, SettingsInputs, field, settings_card};
 
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -37,15 +30,6 @@ fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
     if let Some(action) = action {
         action(window, cx);
     }
-}
-
-fn monogram(name: &str) -> String {
-    name.trim()
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().collect::<String>())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "P".to_string())
 }
 
 fn is_zh(locale: Locale) -> bool {
@@ -68,371 +52,6 @@ fn status_banner(
                 tokens.status_error
             }),
     )
-}
-
-/// Renders the PI-Desktop style Plugin Marketplace card grid + Plugin Consent scopes.
-#[allow(clippy::too_many_arguments)]
-pub fn render_plugin_marketplace(
-    locale: Locale,
-    catalog: &MarketplaceCatalog,
-    query: &str,
-    installed: &[PluginSummary],
-    consents: &BTreeMap<String, BTreeSet<PluginConsentScope>>,
-    feedback: Option<&(bool, String)>,
-    actions: &Rc<SettingsActions>,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let filtered = filter_marketplace(catalog, query);
-    let zh = is_zh(locale);
-    let heading = if zh {
-        format!("插件市场 ({})", filtered.plugins.len())
-    } else {
-        format!("Plugin Marketplace ({})", filtered.plugins.len())
-    };
-
-    let mut grid = div().flex().flex_row().flex_wrap().gap(px(10.0)).w_full();
-
-    for (idx, entry) in filtered.plugins.iter().enumerate() {
-        let already_installed = installed.iter().any(|p| {
-            p.name.eq_ignore_ascii_case(&entry.id) || p.name.eq_ignore_ascii_case(&entry.name)
-        });
-        let install_entry: PluginMarketEntry = entry.clone();
-        let uninstall_id = entry.id.clone();
-        let a_inst = actions.clone();
-        let a_uninst = actions.clone();
-
-        let mut cap_pills = div().flex().flex_row().flex_wrap().gap(px(4.0));
-        for (c_idx, cap) in entry.capabilities.iter().take(4).enumerate() {
-            cap_pills = cap_pills.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(PILL_RADIUS))
-                    .bg(tokens.tile)
-                    .child(
-                        Label::new(SharedString::from(cap.clone()))
-                            .id(SharedString::from(format!("pm-cap-{idx}-{c_idx}")))
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.text_muted),
-                    ),
-            );
-        }
-
-        // Plugin permission consent chips (`PluginConsentScope`).
-        let granted_set = consents.get(&entry.id);
-        let mut consent_row = div().flex().flex_row().flex_wrap().gap(px(4.0));
-        for (scope, lbl) in [
-            (PluginConsentScope::Filesystem, "FS"),
-            (PluginConsentScope::Network, "Net"),
-            (PluginConsentScope::Service, "Svc"),
-        ] {
-            let is_granted = granted_set.is_some_and(|s| s.contains(&scope));
-            let pid = entry.id.clone();
-            let a_c = actions.clone();
-            consent_row = consent_row.child(tool_choice_chip(
-                SharedString::from(format!("pm-consent-{idx}-{lbl}")),
-                SharedString::from(lbl),
-                is_granted,
-                tokens,
-                move |window, cx| {
-                    if let Some(cb) = &a_c.set_plugin_consent {
-                        cb(pid.clone(), scope, !is_granted, window, cx);
-                    }
-                },
-            ));
-        }
-
-        grid = grid.child(
-            div()
-                .id(SharedString::from(format!("pm-card-{idx}")))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .gap(px(8.0))
-                .w(px(340.0))
-                .p(px(12.0))
-                .rounded(px(CARD_RADIUS))
-                .bg(tokens.surface_deep)
-                .border_1()
-                .border_color(tokens.border_subtle)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .justify_center()
-                                        .w(px(30.0))
-                                        .h(px(30.0))
-                                        .rounded(px(ITEM_RADIUS))
-                                        .bg(tokens.tile_deep)
-                                        .child(
-                                            Label::new(SharedString::from(monogram(&entry.name)))
-                                                .id(SharedString::from(format!("pm-mono-{idx}")))
-                                                .text_size(px(TEXT_SMALL_PX))
-                                                .text_color(tokens.text_primary),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .min_w(px(0.0))
-                                        .flex_1()
-                                        .child(
-                                            Label::new(SharedString::from(entry.name.clone()))
-                                                .id(SharedString::from(format!("pm-name-{idx}")))
-                                                .whitespace_nowrap()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .text_size(px(TEXT_UI_PX))
-                                                .text_color(tokens.text_primary),
-                                        )
-                                        .child(
-                                            Label::new(SharedString::from(format!(
-                                                "{} · v{} · {}",
-                                                entry.author, entry.version, entry.category
-                                            )))
-                                            .id(SharedString::from(format!("pm-meta-{idx}")))
-                                            .text_size(px(TEXT_MICRO_PX))
-                                            .text_color(tokens.text_muted),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            Label::new(SharedString::from(entry.description.clone()))
-                                .id(SharedString::from(format!("pm-desc-{idx}")))
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(tokens.text_secondary),
-                        )
-                        .child(cap_pills),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .pt(px(4.0))
-                        .child(consent_row)
-                        .child(if already_installed {
-                            Button::new(SharedString::from(format!("pm-uninst-{idx}")))
-                                .label(if zh { "卸载" } else { "Uninstall" })
-                                .xsmall()
-                                .outline()
-                                .on_click(move |_, window, cx| {
-                                    if let Some(cb) = &a_uninst.uninstall_market_plugin {
-                                        cb(uninstall_id.clone(), window, cx);
-                                    }
-                                })
-                        } else {
-                            Button::new(SharedString::from(format!("pm-inst-{idx}")))
-                                .label(if zh { "安装" } else { "Install" })
-                                .xsmall()
-                                .primary()
-                                .on_click(move |_, window, cx| {
-                                    if let Some(cb) = &a_inst.install_market_plugin {
-                                        cb(install_entry.clone(), window, cx);
-                                    }
-                                })
-                        }),
-                ),
-        );
-    }
-
-    settings_card(tokens)
-        .child(
-            Label::new(SharedString::from(heading))
-                .id("pm-market-heading")
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
-        )
-        .children(status_banner("pm-market-fb", feedback, tokens))
-        .child(grid)
-}
-
-/// Renders the MCP Marketplace cards (one-click add into `AppSettings::mcp_servers`).
-pub fn render_mcp_marketplace(
-    locale: Locale,
-    settings: &AppSettings,
-    catalog: &MarketplaceCatalog,
-    query: &str,
-    feedback: Option<&(bool, String)>,
-    actions: &Rc<SettingsActions>,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let filtered = filter_marketplace(catalog, query);
-    let zh = is_zh(locale);
-    let mut rows = div().flex().flex_col().gap(px(8.0)).w_full();
-    for (idx, entry) in filtered.mcp.iter().enumerate() {
-        let installed = settings
-            .mcp_servers
-            .iter()
-            .any(|s| s.name.eq_ignore_ascii_case(&entry.id));
-        let item: McpMarketEntry = entry.clone();
-        let a_inst = actions.clone();
-        rows = rows.child(
-            div()
-                .id(SharedString::from(format!("mcp-mkt-{idx}")))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(ITEM_RADIUS))
-                .bg(tokens.surface_deep)
-                .border_1()
-                .border_color(tokens.border_subtle)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .min_w(px(0.0))
-                        .flex_1()
-                        .child(
-                            Label::new(SharedString::from(format!(
-                                "{} · {}",
-                                entry.name, entry.category
-                            )))
-                            .id(SharedString::from(format!("mcp-mkt-name-{idx}")))
-                            .text_size(px(TEXT_UI_PX))
-                            .text_color(tokens.text_primary),
-                        )
-                        .child(
-                            Label::new(SharedString::from(entry.description.clone()))
-                                .id(SharedString::from(format!("mcp-mkt-desc-{idx}")))
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(tokens.text_muted),
-                        ),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("mcp-mkt-add-{idx}")))
-                        .label(if installed {
-                            if zh { "已添加" } else { "Added" }
-                        } else if zh {
-                            "安装"
-                        } else {
-                            "Install"
-                        })
-                        .xsmall()
-                        .outline()
-                        .on_click(move |_, window, cx| {
-                            if !installed && let Some(cb) = &a_inst.install_market_mcp {
-                                cb(item.clone(), window, cx);
-                            }
-                        }),
-                ),
-        );
-    }
-
-    settings_card(tokens)
-        .child(
-            Label::new(SharedString::from(if zh {
-                format!("MCP 市场 ({})", filtered.mcp.len())
-            } else {
-                format!("MCP Marketplace ({})", filtered.mcp.len())
-            }))
-            .id("mcp-mkt-heading")
-            .text_size(px(TEXT_UI_PX))
-            .text_color(tokens.text_primary),
-        )
-        .children(status_banner("mcp-mkt-fb", feedback, tokens))
-        .child(rows)
-}
-
-/// Renders the Skill Marketplace cards (one-click install into `<workspace>/.quench/skills`).
-pub fn render_skill_marketplace(
-    locale: Locale,
-    catalog: &MarketplaceCatalog,
-    query: &str,
-    feedback: Option<&(bool, String)>,
-    actions: &Rc<SettingsActions>,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let filtered = filter_marketplace(catalog, query);
-    let zh = is_zh(locale);
-    let mut rows = div().flex().flex_col().gap(px(8.0)).w_full();
-    for (idx, entry) in filtered.skills.iter().enumerate() {
-        let item: SkillMarketEntry = entry.clone();
-        let a_inst = actions.clone();
-        rows = rows.child(
-            div()
-                .id(SharedString::from(format!("skill-mkt-{idx}")))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(ITEM_RADIUS))
-                .bg(tokens.surface_deep)
-                .border_1()
-                .border_color(tokens.border_subtle)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .min_w(px(0.0))
-                        .flex_1()
-                        .child(
-                            Label::new(SharedString::from(format!(
-                                "{} · {}",
-                                entry.name, entry.category
-                            )))
-                            .id(SharedString::from(format!("skill-mkt-name-{idx}")))
-                            .text_size(px(TEXT_UI_PX))
-                            .text_color(tokens.text_primary),
-                        )
-                        .child(
-                            Label::new(SharedString::from(entry.description.clone()))
-                                .id(SharedString::from(format!("skill-mkt-desc-{idx}")))
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(tokens.text_muted),
-                        ),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("skill-mkt-add-{idx}")))
-                        .label(if zh { "安装" } else { "Install" })
-                        .xsmall()
-                        .primary()
-                        .on_click(move |_, window, cx| {
-                            if let Some(cb) = &a_inst.install_market_skill {
-                                cb(item.clone(), window, cx);
-                            }
-                        }),
-                ),
-        );
-    }
-
-    settings_card(tokens)
-        .child(
-            Label::new(SharedString::from(if zh {
-                format!("技能市场 ({})", filtered.skills.len())
-            } else {
-                format!("Skill Marketplace ({})", filtered.skills.len())
-            }))
-            .id("skill-mkt-heading")
-            .text_size(px(TEXT_UI_PX))
-            .text_color(tokens.text_primary),
-        )
-        .children(status_banner("skill-mkt-fb", feedback, tokens))
-        .child(rows)
 }
 
 fn project_section(project: &ProjectRecord) -> usize {
@@ -1486,6 +1105,7 @@ pub(super) fn render_update_installer(
     locale: Locale,
     release: Option<&ReleaseInfo>,
     feedback: Option<&(bool, String)>,
+    staged_asset: Option<&quench_core::ReleaseAsset>,
     checking: bool,
     downloading: bool,
     bytes: Option<(u64, u64)>,
@@ -1504,6 +1124,8 @@ pub(super) fn render_update_installer(
         let target = target.clone();
         let key = if downloading {
             TextKey::UpdateDownloading
+        } else if staged_asset == Some(&target) {
+            TextKey::UpdateExitInstall
         } else if feedback.is_some_and(|(ok, _)| !ok) {
             TextKey::UpdateRetry
         } else if cfg!(windows)

@@ -162,6 +162,99 @@ impl From<&str> for SessionId {
     }
 }
 
+/// Reference to exact user-selected mode content, not its prompt, credentials or approval grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedModeRef {
+    pub id: String,
+    pub source: String,
+    pub fingerprint: String,
+}
+impl SavedModeRef {
+    pub fn from_mode(mode: &crate::ModeDefinition) -> Self {
+        use sha2::{Digest, Sha256};
+        // Serialize semantic fields as a tuple rather than rendered Markdown, which is not injective.
+        let doc = serde_json::to_vec(&(
+            &mode.id,
+            &mode.name,
+            &mode.description,
+            &mode.body,
+            mode.read_only,
+            mode.max_steps,
+            mode.permission,
+            &mode.tools,
+            mode.source.as_str(),
+        ))
+        .expect("mode fields are serializable");
+        Self {
+            id: mode.id.clone(),
+            source: mode.source.as_str().into(),
+            fingerprint: format!("{:x}", Sha256::digest(doc)),
+        }
+    }
+    pub fn matches(&self, mode: &crate::ModeDefinition) -> bool {
+        self.id == mode.id && self.source == mode.source.as_str() && *self == Self::from_mode(mode)
+    }
+}
+
+/// Explicit preferences attach to one conversation at one physical workspace. No live tool
+/// approvals, external path grants, auth headers or custom prompt bodies are serialized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionExecution {
+    pub session_id: SessionId,
+    pub workspace: PathBuf,
+    pub canonical_workspace: PathBuf,
+    pub agent_mode: crate::AgentMode,
+    pub permission_mode: crate::PermissionMode,
+    pub custom_mode: Option<SavedModeRef>,
+}
+impl SessionExecution {
+    pub fn bind(meta: &SessionMeta) -> Result<Self, CoreError> {
+        if meta.parent_session_id.is_some() {
+            return Err(CoreError::Session(
+                "Worker execution policy is controlled by its parent.".into(),
+            ));
+        }
+        let canonical_workspace = fs::canonicalize(&meta.workspace).map_err(io_error)?;
+        Ok(Self {
+            session_id: meta.id.clone(),
+            workspace: meta.workspace.clone(),
+            canonical_workspace,
+            agent_mode: crate::AgentMode::Agent,
+            permission_mode: crate::PermissionMode::Ask,
+            custom_mode: None,
+        })
+    }
+    pub fn workspace_is_current(&self) -> bool {
+        fs::canonicalize(&self.workspace).is_ok_and(|p| p == self.canonical_workspace)
+    }
+}
+
+/// A corrupt/unknown *explicit* provider choice must not erase the session list nor silently
+/// fall back to another endpoint. An empty model can never pass SessionModel::available.
+fn read_model_selection<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::session_model::SessionModel>, D::Error> {
+    let value = Value::deserialize(d)?;
+    Ok((!value.is_null()).then(|| {
+        serde_json::from_value(value).unwrap_or_else(|_| crate::session_model::SessionModel {
+            profile_id: String::new(),
+            model: String::new(),
+            thinking_level: crate::ThinkingLevel::Off,
+        })
+    }))
+}
+
+fn read_execution_revision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    Ok(Value::deserialize(d)?.as_u64().unwrap_or(0))
+}
+
+fn read_execution<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<SessionExecution>, D::Error> {
+    // An unsupported future enum/shape must not hide all other conversations in the index.
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
 /// Everything the shell needs to list and reopen a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -179,6 +272,25 @@ pub struct SessionMeta {
     pub worktree_path: Option<PathBuf>,
     /// Branch the worktree was created from.
     pub worktree_base_branch: Option<String>,
+    /// Only the selected profile ID, model and effort; credentials remain in Settings.
+    #[serde(
+        default,
+        deserialize_with = "read_model_selection",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model_selection: Option<crate::session_model::SessionModel>,
+    /// Orders async metadata snapshots independently of title and transcript timestamps.
+    #[serde(default)]
+    pub model_selection_revision: u64,
+    /// Explicit desktop controls for this exact conversation and workspace (missing = Agent + Ask).
+    #[serde(
+        default,
+        deserialize_with = "read_execution",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub execution: Option<SessionExecution>,
+    #[serde(default, deserialize_with = "read_execution_revision")]
+    pub execution_revision: u64,
     /// Model identifier used for the session.
     pub model: String,
     /// Creation time in milliseconds since the Unix epoch.
@@ -223,6 +335,10 @@ impl SessionMeta {
             worktree_path: None,
             worktree_base_branch: None,
             model: model.into(),
+            model_selection: None,
+            model_selection_revision: 0,
+            execution: None,
+            execution_revision: 0,
             created_at_ms: timestamp,
             updated_at_ms: timestamp,
             prompt_tokens: 0,
@@ -233,12 +349,65 @@ impl SessionMeta {
         }
     }
 
+    /// Logical scope for a display snapshot; the store verifies physical scope before returning it.
+    pub fn scoped_execution(&self) -> Option<&SessionExecution> {
+        self.execution.as_ref().filter(|e| {
+            e.session_id == self.id
+                && e.workspace == self.workspace
+                && self.parent_session_id.is_none()
+                && (self.execution_revision > 0
+                    || (e.agent_mode != crate::AgentMode::Goal
+                        && e.permission_mode == crate::PermissionMode::Ask
+                        && e.custom_mode.is_none()))
+        })
+    }
+    pub fn execution_modes(&self) -> (crate::AgentMode, crate::PermissionMode) {
+        self.scoped_execution()
+            .map_or((crate::AgentMode::Agent, crate::PermissionMode::Ask), |e| {
+                (e.agent_mode, e.permission_mode)
+            })
+    }
+    pub fn custom_mode_id(&self) -> Option<&str> {
+        self.scoped_execution()?
+            .custom_mode
+            .as_ref()
+            .map(|m| m.id.as_str())
+    }
+    fn revoke_execution(&mut self) {
+        self.execution = None;
+        self.execution_revision = self.execution_revision.saturating_add(1);
+    }
+    /// Keep a newer picker choice when asynchronous metadata snapshots arrive out of order.
+    pub fn preserve_newer_model(&mut self, current: &Self) {
+        if self.id != current.id {
+            return;
+        }
+        if self.workspace != current.workspace {
+            self.execution = None;
+            self.execution_revision = self.execution_revision.max(current.execution_revision);
+        } else if self.execution_revision < current.execution_revision {
+            self.execution.clone_from(&current.execution);
+            self.execution_revision = current.execution_revision;
+        }
+        if self.model_selection_revision < current.model_selection_revision
+            || (self.model_selection.is_none()
+                && current.model_selection.is_some()
+                && self.model_selection_revision == current.model_selection_revision)
+        {
+            self.model.clone_from(&current.model);
+            self.model_selection.clone_from(&current.model_selection);
+            self.model_selection_revision = current.model_selection_revision;
+        }
+    }
+
     /// A default desktop session that has not been renamed, used, archived
     /// or attached to a worker/worktree. Callers also need to rule out
     /// transcript records and any in-memory drafts before reusing it.
     pub fn is_pristine_desktop_placeholder(&self) -> bool {
         self.title == DEFAULT_SESSION_TITLE
             && self.updated_at_ms == self.created_at_ms
+            && self.execution_revision == 0
+            && self.model_selection_revision == 0
             && self.prompt_tokens == 0
             && self.completion_tokens == 0
             && !self.archived
@@ -650,6 +819,9 @@ fn copy_session_records<S: SessionStore + ?Sized>(
         source.workspace.clone(),
         source.model.clone(),
     );
+    // A fork reuses a transcript, so keep its explicit network destination and effort, even if
+    // currently unavailable. Never copy an approval, agent mode or custom-mode grant.
+    forked.model_selection = source.model_selection.clone();
     forked.primary_workspace = source.primary_workspace.clone();
     forked.worktree_branch = source.worktree_branch.clone();
     forked.worktree_path = source.worktree_path.clone();
@@ -664,6 +836,29 @@ fn copy_session_records<S: SessionStore + ?Sized>(
     Ok(forked)
 }
 
+fn apply_execution(
+    meta: &mut SessionMeta,
+    expected: u64,
+    choice: SessionExecution,
+) -> Result<(), CoreError> {
+    if meta.execution_revision != expected
+        || meta.id != choice.session_id
+        || meta.workspace != choice.workspace
+        || meta.parent_session_id.is_some()
+        || !choice.workspace_is_current()
+    {
+        return Err(CoreError::Session(
+            "Conversation or workspace changed. Reopen it and select the policy again.".into(),
+        ));
+    }
+    meta.execution_revision = meta
+        .execution_revision
+        .checked_add(1)
+        .ok_or_else(|| CoreError::Session("Invalid execution-settings revision".into()))?;
+    meta.execution = Some(choice);
+    Ok(())
+}
+
 /// Durable storage for session metadata and transcripts.
 pub trait SessionStore: Send + Sync {
     /// Lists sessions, most recently updated first.
@@ -674,6 +869,38 @@ pub trait SessionStore: Send + Sync {
 
     /// Inserts or replaces one session's metadata.
     fn save_meta(&self, meta: &SessionMeta) -> Result<(), CoreError>;
+
+    /// Atomic compare-and-swap of one session's execution settings. Never transfer authority
+    /// across concurrent workspace changes, forks or children.
+    fn set_execution(
+        &self,
+        id: &SessionId,
+        expected: u64,
+        choice: SessionExecution,
+    ) -> Result<SessionMeta, CoreError> {
+        let mut meta = self
+            .load_meta(id)?
+            .ok_or_else(|| CoreError::Session("unknown session".into()))?;
+        apply_execution(&mut meta, expected, choice)?;
+        self.save_meta(&meta)?;
+        Ok(meta)
+    }
+
+    /// Patch only model preferences, preserving concurrent transcript/accounting updates.
+    fn set_model_selection(
+        &self,
+        id: &SessionId,
+        choice: crate::session_model::SessionModel,
+    ) -> Result<SessionMeta, CoreError> {
+        let mut meta = self
+            .load_meta(id)?
+            .ok_or_else(|| CoreError::Session(format!("unknown session {id}")))?;
+        meta.model.clone_from(&choice.model);
+        meta.model_selection = Some(choice);
+        meta.model_selection_revision = meta.model_selection_revision.saturating_add(1);
+        self.save_meta(&meta)?;
+        Ok(meta)
+    }
 
     /// Appends one transcript record and refreshes the matching metadata entry.
     fn append_record(&self, id: &SessionId, record: &SessionRecord) -> Result<(), CoreError>;
@@ -1115,6 +1342,27 @@ impl SessionStore for FileSessionStore {
     fn list_sessions(&self) -> Result<Vec<SessionMeta>, CoreError> {
         let _guard = self.guard()?;
         let mut sessions = self.read_index()?;
+        // An index can contain thousands of sessions sharing the same project. Validate each
+        // distinct path once per listing, never cache permissions across requests.
+        let mut revoked = false;
+        let mut physical = HashMap::new();
+        for meta in &mut sessions {
+            if meta.execution.is_some()
+                && !meta.scoped_execution().is_some_and(|e| {
+                    physical
+                        .entry(e.workspace.clone())
+                        .or_insert_with(|| fs::canonicalize(&e.workspace).ok())
+                        .as_ref()
+                        == Some(&e.canonical_workspace)
+                })
+            {
+                meta.revoke_execution();
+                revoked = true;
+            }
+        }
+        if revoked {
+            self.write_index(&sessions)?;
+        }
         sessions.sort_by(|a, b| {
             b.updated_at_ms
                 .cmp(&a.updated_at_ms)
@@ -1126,7 +1374,23 @@ impl SessionStore for FileSessionStore {
     fn load_meta(&self, id: &SessionId) -> Result<Option<SessionMeta>, CoreError> {
         validate_session_id(id.as_str())?;
         let _guard = self.guard()?;
-        Ok(self.read_index()?.into_iter().find(|meta| meta.id == *id))
+        let mut index = self.read_index()?;
+        let Some(meta) = index.iter_mut().find(|m| &m.id == id) else {
+            return Ok(None);
+        };
+        if meta.execution.is_some()
+            && !meta
+                .scoped_execution()
+                .is_some_and(|e| e.workspace_is_current())
+        {
+            // Revoke once and bump the revision: a click from before a moved/missing junction
+            // cannot reauthorize the new physical directory under the same display path.
+            meta.revoke_execution();
+            let copy = meta.clone();
+            self.write_index(&index)?;
+            return Ok(Some(copy));
+        }
+        Ok(Some(meta.clone()))
     }
 
     fn save_meta(&self, meta: &SessionMeta) -> Result<(), CoreError> {
@@ -1134,10 +1398,53 @@ impl SessionStore for FileSessionStore {
         let _guard = self.guard()?;
         let mut sessions = self.read_index()?;
         match sessions.iter_mut().find(|entry| entry.id == meta.id) {
-            Some(entry) => *entry = meta.clone(),
+            Some(entry) => {
+                let mut patched = meta.clone();
+                patched.preserve_newer_model(entry);
+                *entry = patched;
+            }
             None => sessions.push(meta.clone()),
         }
         self.write_index(&sessions)
+    }
+
+    fn set_execution(
+        &self,
+        id: &SessionId,
+        expected: u64,
+        choice: SessionExecution,
+    ) -> Result<SessionMeta, CoreError> {
+        validate_session_id(id.as_str())?;
+        let _guard = self.guard()?;
+        let mut sessions = self.read_index()?;
+        let meta = sessions
+            .iter_mut()
+            .find(|m| &m.id == id)
+            .ok_or_else(|| CoreError::Session("unknown session".into()))?;
+        apply_execution(meta, expected, choice)?;
+        let out = meta.clone();
+        self.write_index(&sessions)?;
+        Ok(out)
+    }
+
+    fn set_model_selection(
+        &self,
+        id: &SessionId,
+        choice: crate::session_model::SessionModel,
+    ) -> Result<SessionMeta, CoreError> {
+        validate_session_id(id.as_str())?;
+        let _guard = self.guard()?;
+        let mut sessions = self.read_index()?;
+        let meta = sessions
+            .iter_mut()
+            .find(|m| &m.id == id)
+            .ok_or_else(|| CoreError::Session(format!("unknown session {id}")))?;
+        meta.model.clone_from(&choice.model);
+        meta.model_selection = Some(choice);
+        meta.model_selection_revision = meta.model_selection_revision.saturating_add(1);
+        let result = meta.clone();
+        self.write_index(&sessions)?;
+        Ok(result)
     }
 
     fn append_record(&self, id: &SessionId, record: &SessionRecord) -> Result<(), CoreError> {
@@ -1418,6 +1725,106 @@ impl SessionStore for FileSessionStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_execution_scope_is_local_durable_and_safe_on_stale_or_invalid_metadata() {
+        use crate::{AgentMode, PermissionMode};
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("project");
+        fs::create_dir(&ws).unwrap();
+        let db = FileSessionStore::open(root.path()).unwrap();
+        let mut a = SessionMeta::new(
+            SessionId::generate(),
+            DEFAULT_SESSION_TITLE,
+            ws.clone(),
+            "same",
+        );
+        let b = SessionMeta::new(SessionId::generate(), "other", ws.clone(), "same");
+        db.save_meta(&a).unwrap();
+        db.save_meta(&b).unwrap();
+        let old = a.clone();
+        let mut e = SessionExecution::bind(&a).unwrap();
+        e.agent_mode = AgentMode::Goal;
+        e.permission_mode = PermissionMode::Auto;
+        a = db.set_execution(&a.id, 0, e.clone()).unwrap();
+        assert!(!a.is_pristine_desktop_placeholder());
+        assert!(db.set_execution(&a.id, 0, e.clone()).is_err());
+        assert!(db.set_execution(&b.id, 0, e.clone()).is_err());
+        db.save_meta(&old).unwrap(); // old title/usage snapshot cannot revert this choice
+        assert_eq!(
+            db.load_meta(&a.id).unwrap().unwrap().execution_modes(),
+            (AgentMode::Goal, PermissionMode::Auto)
+        );
+        let fork = db.fork_session(&a.id, "fork").unwrap();
+        assert_eq!(
+            fork.execution_modes(),
+            (AgentMode::Agent, PermissionMode::Ask)
+        );
+        let worker = a.clone().with_parent(&b.id);
+        assert_eq!(
+            worker.execution_modes(),
+            (AgentMode::Agent, PermissionMode::Ask)
+        );
+        assert!(SessionExecution::bind(&worker).is_err());
+        let mut bad_model = serde_json::to_value(&a).unwrap();
+        bad_model["model_selection"] =
+            serde_json::json!({"profile_id":"old","model":"old","thinking_level":"future"});
+        let parsed: SessionMeta = serde_json::from_value(bad_model).unwrap();
+        assert!(
+            !parsed
+                .model_selection
+                .unwrap()
+                .available(&crate::AppSettings::default())
+        );
+        let mut bad_revision = serde_json::to_value(&a).unwrap();
+        bad_revision["execution_revision"] = "future".into();
+        assert_eq!(
+            serde_json::from_value::<SessionMeta>(bad_revision)
+                .unwrap()
+                .execution_modes(),
+            (AgentMode::Agent, PermissionMode::Ask)
+        );
+        let mut corrupted = serde_json::to_value(&a).unwrap();
+        corrupted["execution"]["agent_mode"] = "future".into();
+        let legacy = serde_json::json!([corrupted, serde_json::to_value(&b).unwrap()]);
+        fs::write(
+            root.path().join(INDEX_FILE),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let reopened = FileSessionStore::open(root.path()).unwrap();
+        assert_eq!(reopened.list_sessions().unwrap().len(), 2);
+        assert_eq!(
+            reopened
+                .load_meta(&a.id)
+                .unwrap()
+                .unwrap()
+                .execution_modes(),
+            (AgentMode::Agent, PermissionMode::Ask)
+        );
+        // Replace with otherwise valid controls bound to a different physical directory.
+        let mut wrong = a.clone();
+        wrong.execution.as_mut().unwrap().canonical_workspace = root.path().to_owned();
+        fs::write(
+            root.path().join(INDEX_FILE),
+            serde_json::to_vec(&vec![wrong]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened
+                .load_meta(&a.id)
+                .unwrap()
+                .unwrap()
+                .execution_modes(),
+            (AgentMode::Agent, PermissionMode::Ask)
+        );
+        let mut moved = a.clone();
+        moved.workspace = root.path().to_owned();
+        assert_eq!(
+            moved.execution_modes(),
+            (AgentMode::Agent, PermissionMode::Ask)
+        );
+    }
+
     use super::*;
 
     fn temp_store() -> (tempfile::TempDir, FileSessionStore) {

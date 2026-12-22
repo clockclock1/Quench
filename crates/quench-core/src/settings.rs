@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    AgentConfig, AgentMode, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_MAX_SUBAGENT_DEPTH, PermissionMode,
-    ProviderKind, ThinkingLevel, ToolPermission, UNLIMITED_MAX_STEPS,
+    AgentConfig, AgentMode, DEFAULT_MAX_SUBAGENT_DEPTH, PermissionMode, ProviderKind,
+    ThinkingLevel, ToolPermission, UNLIMITED_MAX_STEPS,
 };
 use crate::error::{CoreError, LlmError};
 use crate::llm::chat_completions_url;
@@ -95,28 +95,6 @@ pub struct ProviderProfile {
     pub model: String,
     /// API key; empty is allowed for local endpoints such as Ollama.
     pub api_key: String,
-    /// Maximum number of tool-calling round-trips inside one turn.
-    #[serde(default = "default_max_steps")]
-    pub max_steps: usize,
-    /// Assumed context window of the model, in tokens.
-    #[serde(default = "default_context_window_tokens")]
-    pub context_window_tokens: u32,
-    /// Fraction of the context window that triggers auto-compaction.
-    #[serde(default = "default_auto_compact_ratio")]
-    pub auto_compact_ratio: f32,
-    /// Extra HTTP headers sent with every request (for gateways that need routing or
-    /// attribution headers). Never logged; empty by default.
-    #[serde(default)]
-    pub headers: std::collections::BTreeMap<String, String>,
-    /// Whether the endpoint accepts image parts in user messages.
-    #[serde(default = "default_true")]
-    pub supports_vision: bool,
-    /// Whether the endpoint accepts tool definitions and emits tool calls.
-    #[serde(default = "default_true")]
-    pub supports_tools: bool,
-    /// Whether the endpoint streams reasoning content alongside the answer.
-    #[serde(default)]
-    pub supports_reasoning: bool,
     /// Cached model identifiers discovered from `GET /models` or pinned by the user.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_models: Vec<String>,
@@ -124,18 +102,6 @@ pub struct ProviderProfile {
 
 fn default_true() -> bool {
     true
-}
-
-fn default_max_steps() -> usize {
-    UNLIMITED_MAX_STEPS
-}
-
-fn default_context_window_tokens() -> u32 {
-    crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS
-}
-
-fn default_auto_compact_ratio() -> f32 {
-    DEFAULT_AUTO_COMPACT_RATIO
 }
 
 impl fmt::Debug for ProviderProfile {
@@ -146,16 +112,6 @@ impl fmt::Debug for ProviderProfile {
             .field("api_base", &self.api_base)
             .field("model", &self.model)
             .field("api_key", &mask_api_key(&self.api_key))
-            .field("max_steps", &self.max_steps)
-            .field("context_window_tokens", &self.context_window_tokens)
-            .field("auto_compact_ratio", &self.auto_compact_ratio)
-            .field(
-                "headers",
-                &self.headers.keys().map(String::as_str).collect::<Vec<_>>(),
-            )
-            .field("supports_vision", &self.supports_vision)
-            .field("supports_tools", &self.supports_tools)
-            .field("supports_reasoning", &self.supports_reasoning)
             .field("kind", &self.kind)
             .finish()
     }
@@ -168,28 +124,11 @@ impl ProviderProfile {
             .with_api_base(self.api_base.as_str())
             .with_api_key(self.api_key.as_str())
             .with_model(self.model.as_str())
-            .with_context_window_tokens(profile_fallback_window(
-                &self.model,
-                self.context_window_tokens,
-            ))
-            .with_auto_compact_ratio(self.auto_compact_ratio)
-            .with_headers(self.header_pairs())
-            .with_provider_kind(self.kind);
-        if self.max_steps == crate::config::UNLIMITED_MAX_STEPS {
-            config = config.with_unlimited_steps(true);
-        } else {
-            config = config.with_max_steps(self.max_steps);
-        }
+            .with_provider_kind(self.kind)
+            .with_unlimited_steps(true);
+        config.model_request_policy.catalog_api_base = Some(self.api_base.clone());
+        config.context_window_tokens = config.effective_context_window_tokens();
         config
-    }
-
-    /// Returns the header list as `(name, value)` pairs, skipping blank entries.
-    pub fn header_pairs(&self) -> Vec<(String, String)> {
-        self.headers
-            .iter()
-            .filter(|(name, value)| !name.trim().is_empty() && !value.trim().is_empty())
-            .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
-            .collect()
     }
 }
 
@@ -384,79 +323,34 @@ pub struct ProviderModelCatalog {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct ModelRequestPolicy {
-    pub context_ceiling: Option<u32>,
-    pub max_output_tokens: Option<u32>,
-    pub default_thinking: Option<ThinkingLevel>,
     pub advertised: BTreeMap<String, ProviderModelMetadata>,
     /// Endpoint-based identity used for a lazy lookup after a session switches models.
     pub catalog_api_base: Option<String>,
     pub overrides: BTreeMap<String, ProviderModelOverride>,
 }
 
-// A generic family/name match (or the unknown-model baseline) is not a maximum
-// advertised by this provider. Only use that guess when no budget was chosen.
-fn profile_fallback_window(model: &str, profile_window: u32) -> u32 {
-    if profile_window == crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS {
-        crate::models::context_window_or(model, 0).min(profile_window)
-    } else {
-        profile_window
-    }
-    .max(1024)
-}
-
 impl ModelRequestPolicy {
     pub(crate) fn context_window(&self, model: &str, fallback: u32) -> u32 {
-        let Some(profile_ceiling) = self.context_ceiling else {
-            return fallback;
-        };
-        let explicit = self
-            .metadata(model)
+        self.metadata(model)
             .context_window_tokens
-            .filter(|tokens| *tokens >= 1024);
-        let exact_override = self
-            .overrides
-            .get(model)
-            .and_then(|model| model.context_window_tokens)
-            .is_some_and(|tokens| (1024..=16_000_000).contains(&tokens));
-        if let Some(window) = explicit {
-            if exact_override || profile_ceiling == crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS {
-                // The implicit baseline is a fallback, not a ceiling on disclosed capacity.
-                return window;
-            }
-            return window.min(profile_ceiling).max(1024);
-        }
-        profile_fallback_window(model, profile_ceiling)
+            .filter(|n| *n >= 1024)
+            .unwrap_or_else(|| {
+                if self.catalog_api_base.is_some() {
+                    crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS
+                } else {
+                    fallback.max(1024)
+                }
+            })
     }
 
     pub(crate) fn output_limit(&self, model: &str) -> Option<u32> {
-        let limit = self.unbounded_output_limit(model)?;
-        // Leave room for input, even when the fallback is a profile-wide limit.
-        self.context_ceiling.map_or(Some(limit), |fallback| {
-            let available = self.context_window(model, fallback).saturating_sub(1);
-            (available > 0).then_some(limit.min(available))
-        })
-    }
-
-    fn unbounded_output_limit(&self, model: &str) -> Option<u32> {
-        let advertised = self
-            .metadata(model)
-            .max_output_tokens
-            .filter(|tokens| *tokens > 0);
-        if self
-            .overrides
-            .get(model)
-            .and_then(|value| value.max_output_tokens)
-            .is_some_and(|tokens| (1..=16_000_000).contains(&tokens))
-        {
-            return advertised;
-        }
-        let manual = self
-            .max_output_tokens
-            .filter(|tokens| (1..=16_000_000).contains(tokens));
-        match (manual, advertised) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            _ => manual.or(advertised),
-        }
+        let limit = self.metadata(model).max_output_tokens.filter(|n| *n > 0)?;
+        Some(
+            limit.min(
+                self.context_window(model, crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS)
+                    .saturating_sub(1),
+            ),
+        )
     }
 
     fn metadata(&self, model: &str) -> ProviderModelMetadata {
@@ -481,7 +375,6 @@ impl ModelRequestPolicy {
         self.overrides
             .get(model)
             .and_then(|manual| manual.default_thinking_level)
-            .or(self.default_thinking)
     }
 
     pub(crate) fn supports_vision(&self, model: &str) -> Option<bool> {
@@ -509,67 +402,6 @@ impl ModelRequestPolicy {
             return ThinkingLevel::Off;
         }
         requested
-    }
-}
-
-/// Per-provider custom TLS CA & mTLS client certificate paths.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ProviderTlsConfig {
-    /// Optional PEM custom root CA certificate file path.
-    #[serde(default)]
-    pub ca_cert_path: String,
-    /// Optional PEM client certificate+key bundle (mTLS) file path.
-    #[serde(default)]
-    pub client_identity_pem_path: String,
-    /// Optional PKCS#12 (.pfx/.p12) client certificate path.
-    #[serde(default)]
-    pub client_pfx_path: String,
-}
-
-/// Fine-grained per-provider model tuning parameters.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ModelTuningConfig {
-    /// Optional max output tokens ceiling.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u32>,
-    /// Optional sampling temperature (`0.0..=2.0`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f32>,
-    /// Optional default thinking level for this provider.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_thinking: Option<ThinkingLevel>,
-}
-
-/// One OAuth-authenticated vendor account (multi-account support; tokens masked in `Debug`).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VendorAccount {
-    /// Stable account identifier.
-    pub id: String,
-    /// Vendor slug (`openai`, `anthropic`, `github`, `openrouter`, ...).
-    pub vendor: String,
-    /// Display label or email address.
-    pub label: String,
-    /// OAuth access token (or `$VAULT:<id>` / OS Keychain reference).
-    #[serde(default)]
-    pub access_token: String,
-    /// Optional refresh token reference.
-    #[serde(default)]
-    pub refresh_token: String,
-    /// Token expiration epoch milliseconds, if known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_ms: Option<u64>,
-}
-
-impl fmt::Debug for VendorAccount {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VendorAccount")
-            .field("id", &self.id)
-            .field("vendor", &self.vendor)
-            .field("label", &self.label)
-            .field("access_token", &mask_api_key(&self.access_token))
-            .field("refresh_token", &mask_api_key(&self.refresh_token))
-            .field("expires_at_ms", &self.expires_at_ms)
-            .finish()
     }
 }
 
@@ -630,6 +462,26 @@ pub struct SessionDrawerLayout {
     pub width_ratio: f32,
 }
 
+/// How the transcript presents process details. These preferences never alter retained data or agent behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DialogueDisplay {
+    pub expand_running: bool,
+    pub tool_durations: bool,
+    pub changed_files: bool,
+    pub turn_stats: bool,
+}
+impl Default for DialogueDisplay {
+    fn default() -> Self {
+        Self {
+            expand_running: true,
+            tool_durations: true,
+            changed_files: true,
+            turn_stats: true,
+        }
+    }
+}
+
 /// Persisted user settings: provider profiles, UI preferences and agent defaults.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AppSettings {
@@ -683,6 +535,9 @@ pub struct AppSettings {
     /// Default agent operating mode (`agent`, `plan`, `goal`).
     #[serde(default)]
     pub agent_mode: AgentMode,
+    /// Workbench-wide execution step limit. Zero means unlimited; independent of all provider settings.
+    #[serde(default)]
+    pub behavior_max_steps: usize,
     /// Default tool permission policy (`ask`, `accept-edits`, `auto`).
     #[serde(default)]
     pub permission_mode: PermissionMode,
@@ -698,6 +553,9 @@ pub struct AppSettings {
     /// Whether assistant reasoning / thinking blocks are shown in the timeline (`None` = true).
     #[serde(default)]
     pub show_thinking: Option<bool>,
+    /// Detail shown in the transcript, independent of what is recorded in session history.
+    #[serde(default)]
+    pub dialogue_display: DialogueDisplay,
     /// Whether completed reasoning blocks collapse automatically (legacy default: true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_collapse_thinking: Option<bool>,
@@ -740,9 +598,6 @@ pub struct AppSettings {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub sidebar_modules: std::collections::BTreeMap<String, bool>,
-    /// Legacy visibility of the Plugin Market shortcut.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sidebar_plugins: Option<bool>,
     /// Visibility of the Import session footer shortcut (legacy default: true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_import: Option<bool>,
@@ -752,9 +607,6 @@ pub struct AppSettings {
     /// Skill ids explicitly disabled by the user in Settings -> Skills.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_skills: Vec<String>,
-    /// Plugin names explicitly disabled by the user in Settings -> Plugins.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub disabled_plugins: Vec<String>,
     /// Outbound HTTP/HTTPS/SOCKS5 network proxy for LLM requests.
     #[serde(default)]
     pub proxy: crate::config::NetworkProxyConfig,
@@ -785,6 +637,10 @@ pub struct AppSettings {
     /// User-defined subagent personas configurable in Settings -> Subagents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_subagents: Vec<CustomSubagent>,
+    /// Stable IDs of disabled built-in roles. Absence means enabled; built-ins are
+    /// derived from the catalog, never copied into the custom persona collection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_builtin_subagents: Vec<String>,
     /// Configured SSH remote development hosts (Settings -> Automation & Remote).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_hosts: Vec<crate::remote::RemoteHost>,
@@ -812,21 +668,12 @@ pub struct AppSettings {
     /// Speech-to-text & live-voice settings (remote STT model or local whisper.cpp).
     #[serde(default)]
     pub voice: crate::voice::VoiceConfig,
-    /// Per-provider custom CA / mTLS client certificate settings keyed by profile id.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub provider_tls: std::collections::BTreeMap<String, ProviderTlsConfig>,
-    /// Per-provider output limit / temperature / thinking defaults keyed by profile id.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub provider_tuning: std::collections::BTreeMap<String, ModelTuningConfig>,
     /// Exact provider profile ID and model ID to last accepted advertised metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_model_metadata: BTreeMap<String, BTreeMap<String, ProviderModelMetadata>>,
     /// User overrides are separate from advertisements, keyed by exact provider and model IDs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_model_overrides: BTreeMap<String, BTreeMap<String, ProviderModelOverride>>,
-    /// Multi-account OAuth vendor connections.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vendor_accounts: Vec<VendorAccount>,
     /// S3-compatible encrypted cloud sync configuration.
     #[serde(default)]
     pub s3_sync: crate::config_sync::S3SyncConfig,
@@ -873,7 +720,6 @@ impl fmt::Debug for AppSettings {
             .field("thinking_level", &self.thinking_level)
             .field("show_thinking", &self.show_thinking)
             .field("disabled_skills", &self.disabled_skills)
-            .field("disabled_plugins", &self.disabled_plugins)
             .field("proxy_enabled", &self.proxy.enabled)
             .field("use_credential_vault", &self.use_credential_vault)
             .field("sync_path", &self.sync_path)
@@ -892,8 +738,6 @@ impl fmt::Debug for AppSettings {
             .field("turn_permission_ceiling", &self.turn_permission_ceiling)
             .field("image_gen", &self.image_gen)
             .field("voice", &self.voice)
-            .field("provider_tls", &self.provider_tls)
-            .field("vendor_accounts", &self.vendor_accounts)
             .field("s3_sync", &self.s3_sync)
             .field("ui_font_family", &self.ui_font_family)
             .field("close_to_tray", &self.close_to_tray)
@@ -919,6 +763,8 @@ where
     Ok(match raw {
         serde_json::Value::Object(fields) => fields
             .into_iter()
+            // Drop only the retired shortcut; keep unrelated and forward-compatible overrides.
+            .filter(|(key, _)| key != "pluginMarket")
             .filter_map(|(key, value)| value.as_bool().map(|visible| (key, visible)))
             .collect(),
         _ => Default::default(),
@@ -930,7 +776,6 @@ where
 pub enum SidebarModule {
     NewTask,
     Scheduled,
-    PluginMarket,
     Pinned,
     Recent,
     RecentSort,
@@ -941,10 +786,9 @@ pub enum SidebarModule {
     Version,
 }
 impl SidebarModule {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::NewTask,
         Self::Scheduled,
-        Self::PluginMarket,
         Self::Pinned,
         Self::Recent,
         Self::RecentSort,
@@ -965,7 +809,6 @@ impl SidebarModule {
         match self {
             Self::NewTask => "newTask",
             Self::Scheduled => "scheduled",
-            Self::PluginMarket => "pluginMarket",
             Self::Pinned => "pinnedSessions",
             Self::Recent => "sessions",
             Self::RecentSort => "sessionSort",
@@ -979,6 +822,24 @@ impl SidebarModule {
 }
 
 impl AppSettings {
+    /// True for a registered built-in role unless the user explicitly disabled it.
+    pub fn builtin_subagent_enabled(&self, id: &str) -> bool {
+        crate::delegation::BUILTIN_ROLES.iter().any(|r| r.id == id)
+            && !self.disabled_builtin_subagents.iter().any(|s| s == id)
+    }
+
+    /// Toggle one known built-in role, leaving custom personas and unrecognized
+    /// future-version settings untouched. Calling this twice is idempotent.
+    pub fn set_builtin_subagent_enabled(&mut self, id: &str, enabled: bool) {
+        if !crate::delegation::BUILTIN_ROLES.iter().any(|r| r.id == id) {
+            return;
+        }
+        self.disabled_builtin_subagents.retain(|s| s != id);
+        if !enabled {
+            self.disabled_builtin_subagents.push(id.to_string());
+        }
+    }
+
     /// Defaults for new Desktop profiles only; an existing file with these
     /// fields absent keeps its previous display behavior.
     pub fn apply_fresh_desktop_display_defaults(&mut self) {
@@ -990,9 +851,7 @@ impl AppSettings {
         self.sidebar_modules
             .get(module.key())
             .copied()
-            .unwrap_or_else(|| {
-                module != SidebarModule::PluginMarket || self.sidebar_plugins.unwrap_or(true)
-            })
+            .unwrap_or(true)
     }
 
     pub fn sidebar_module_visible(&self, module: SidebarModule) -> bool {
@@ -1010,7 +869,6 @@ impl AppSettings {
         for module in SidebarModule::ALL {
             self.sidebar_modules.remove(module.key());
         }
-        self.sidebar_plugins = None;
         self.sidebar_import = None;
     }
 
@@ -1031,14 +889,9 @@ impl AppSettings {
         &self,
         window: u32,
     ) -> crate::compaction::ContextCompactionPolicy {
-        let configured_ratio = self
-            .active_profile()
-            .map_or(crate::DEFAULT_AUTO_COMPACT_RATIO, |profile| {
-                profile.auto_compact_ratio
-            });
         crate::compaction::ContextCompactionPolicy::from_acp(
             &self.acp_config_for_window(window as usize),
-            crate::config::normalize_auto_compact_ratio(configured_ratio),
+            crate::DEFAULT_AUTO_COMPACT_RATIO,
         )
     }
 
@@ -1067,6 +920,11 @@ impl AppSettings {
             }
             None => AgentConfig::new(workspace),
         };
+        config = if self.behavior_max_steps == UNLIMITED_MAX_STEPS {
+            config.with_unlimited_steps(true)
+        } else {
+            config.with_max_steps(self.behavior_max_steps)
+        };
         let text = self.global_instructions.trim();
         let mut end = text.len().min(crate::instructions::MAX_INSTRUCTION_BYTES);
         while !text.is_char_boundary(end) {
@@ -1080,12 +938,12 @@ impl AppSettings {
         // AgentConfig::with_thinking_level and can intentionally select Off.
         config.thinking_level = self.thinking_level;
         config.custom_subagents = self.custom_subagents.clone();
+        config.disabled_builtin_subagents = self.disabled_builtin_subagents.clone();
         let acp = self.acp_config_for_window(config.effective_context_window_tokens() as usize);
         config
             .with_max_subagent_depth(max_depth)
             .with_tool_permissions(self.tool_permissions.clone())
             .with_disabled_skills(self.disabled_skills.clone())
-            .with_disabled_plugins(self.disabled_plugins.clone())
             .with_proxy(self.proxy.clone())
             .with_external_path_grants(self.external_path_grants.clone())
             .with_tool_budget(self.tool_budget.clone())
@@ -1094,18 +952,9 @@ impl AppSettings {
             .with_acp(acp)
     }
 
-    fn model_request_policy(&self, profile: &ProviderProfile) -> ModelRequestPolicy {
+    pub(crate) fn model_request_policy(&self, profile: &ProviderProfile) -> ModelRequestPolicy {
         ModelRequestPolicy {
-            context_ceiling: Some(profile.context_window_tokens),
-            max_output_tokens: self
-                .provider_tuning
-                .get(&profile.id)
-                .and_then(|t| t.max_output_tokens),
             catalog_api_base: Some(profile.api_base.clone()),
-            default_thinking: self
-                .provider_tuning
-                .get(&profile.id)
-                .and_then(|t| t.default_thinking),
             advertised: self
                 .provider_model_metadata
                 .get(&profile.id)
@@ -1195,11 +1044,11 @@ impl AppSettings {
         )
     }
 
-    /// Resolves an explicit image override or disclosure before the historical profile fallback.
+    /// Apply exact-model disclosure/overrides. An unspecified capability does not prohibit images.
     pub fn resolved_model_supports_vision(&self, profile: &ProviderProfile, model: &str) -> bool {
         self.effective_model_metadata(&profile.id, model)
             .supports_vision
-            .unwrap_or_else(|| profile.supports_vision || crate::models::supports_vision(model))
+            .unwrap_or(true)
     }
 
     /// Effective explicit output limit matching the wire request, including context constraints.
@@ -1214,7 +1063,7 @@ impl AppSettings {
     /// Effective context capacity for this profile's exact model, matching the runtime.
     pub fn resolved_model_context_window(&self, profile: &ProviderProfile, model: &str) -> u32 {
         self.model_request_policy(profile)
-            .context_window(model, profile.context_window_tokens)
+            .context_window(model, crate::DEFAULT_CONTEXT_WINDOW_TOKENS)
     }
 
     /// Returns the active profile when [`Self::active_profile_id`] resolves to one.
@@ -1289,17 +1138,6 @@ impl AppSettings {
             api_base: config.api_base,
             model: config.model,
             api_key: config.api_key,
-            max_steps: if config.unlimited_steps {
-                UNLIMITED_MAX_STEPS
-            } else {
-                config.max_steps
-            },
-            context_window_tokens: config.context_window_tokens,
-            auto_compact_ratio: config.auto_compact_ratio,
-            headers: Default::default(),
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: false,
             available_models: Vec::new(),
         };
         Some(Self {
@@ -1319,13 +1157,6 @@ impl AppSettings {
                 api_base: "https://api.openai.com/v1".to_string(),
                 model: "gpt-4o-mini".to_string(),
                 api_key: String::new(),
-                max_steps: UNLIMITED_MAX_STEPS,
-                context_window_tokens: 128_000,
-                auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
-                headers: Default::default(),
-                supports_vision: true,
-                supports_tools: true,
-                supports_reasoning: false,
                 available_models: Vec::new(),
             },
             ProviderProfile {
@@ -1335,13 +1166,6 @@ impl AppSettings {
                 api_base: "https://api.deepseek.com/v1".to_string(),
                 model: "deepseek-chat".to_string(),
                 api_key: String::new(),
-                max_steps: UNLIMITED_MAX_STEPS,
-                context_window_tokens: 64_000,
-                auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
-                headers: Default::default(),
-                supports_vision: false,
-                supports_tools: true,
-                supports_reasoning: true,
                 available_models: Vec::new(),
             },
             ProviderProfile {
@@ -1351,13 +1175,6 @@ impl AppSettings {
                 api_base: "https://openrouter.ai/api/v1".to_string(),
                 model: "anthropic/claude-sonnet-4".to_string(),
                 api_key: String::new(),
-                max_steps: UNLIMITED_MAX_STEPS,
-                context_window_tokens: 200_000,
-                auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
-                headers: Default::default(),
-                supports_vision: true,
-                supports_tools: true,
-                supports_reasoning: true,
                 available_models: Vec::new(),
             },
             ProviderProfile {
@@ -1367,13 +1184,6 @@ impl AppSettings {
                 api_base: "http://127.0.0.1:11434/v1".to_string(),
                 model: "qwen2.5-coder:14b".to_string(),
                 api_key: "ollama".to_string(),
-                max_steps: UNLIMITED_MAX_STEPS,
-                context_window_tokens: 32_768,
-                auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
-                headers: Default::default(),
-                supports_vision: false,
-                supports_tools: true,
-                supports_reasoning: false,
                 available_models: Vec::new(),
             },
         ]
@@ -1697,11 +1507,6 @@ async fn test_responses_connection(
     if !key.is_empty() {
         req = req.bearer_auth(key);
     }
-    for (name, value) in profile.header_pairs() {
-        if discovery_extra_header(&name) {
-            req = req.header(&name, &value);
-        }
-    }
     let res = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(LlmError::Cancelled),
@@ -1784,11 +1589,6 @@ pub async fn fetch_provider_model_catalog(
                         .header("x-api-key", key)
                         .header("anthropic-version", "2023-06-01");
                 }
-            }
-        }
-        for (name, value) in profile.header_pairs() {
-            if profile.kind != ProviderKind::OpenAiResponses || discovery_extra_header(&name) {
-                request = request.header(&name, &value);
             }
         }
         request.send().await
@@ -2042,13 +1842,6 @@ mod tests {
             api_base: "https://api.example.com/v1".to_string(),
             model: "test-model".to_string(),
             api_key: key.to_string(),
-            max_steps: 5,
-            context_window_tokens: 8_192,
-            auto_compact_ratio: 0.5,
-            headers: Default::default(),
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: false,
             available_models: Vec::new(),
         }
     }
@@ -2071,18 +1864,35 @@ mod tests {
     }
 
     #[test]
+    fn retired_extension_settings_are_inert_and_not_written_back() {
+        let value = serde_json::json!({"disabled_plugins":["legacy"],"plugins":true,"plugin_consents":{"legacy":true},"disabled_skills":["skill:keep"],"mcp_servers":[{"name":"local","command":"unused","disabled":true}]});
+        let settings: AppSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(settings.disabled_skills, ["skill:keep"]);
+        assert_eq!(settings.mcp_servers.len(), 1);
+        let saved = serde_json::to_value(settings).unwrap();
+        for key in ["disabled_plugins", "plugins", "plugin_consents"] {
+            assert!(saved.get(key).is_none());
+        }
+    }
+
+    #[test]
     fn sidebar_module_defaults_migration_and_reset_are_scoped() {
         let mut settings: AppSettings = serde_json::from_str(
-            r#"{"sidebar_plugins":false,"sidebar_running_badge":true,"show_thinking":false,"sidebar_modules":{"futureWidget":false,"sessionSort":"invalid"}}"#,
+            r#"{"sidebar_plugins":false,"sidebar_running_badge":true,"show_thinking":false,"sidebar_modules":{"pluginMarket":true,"futureWidget":false,"sessionSort":"invalid"}}"#,
         ).unwrap();
         assert!(
             SidebarModule::ALL
                 .into_iter()
                 .all(|module| AppSettings::default().sidebar_module_visible(module))
         );
-        assert!(!settings.sidebar_module_visible(SidebarModule::PluginMarket));
+        assert!(!settings.sidebar_modules.contains_key("pluginMarket"));
+        assert!(
+            serde_json::to_value(&settings)
+                .unwrap()
+                .get("sidebar_plugins")
+                .is_none()
+        );
         assert!(settings.sidebar_module_visible(SidebarModule::RecentSort));
-        settings.set_sidebar_module(SidebarModule::PluginMarket, true);
         settings.set_sidebar_module(SidebarModule::RecentSort, false);
         settings.set_sidebar_module(SidebarModule::Recent, false);
         assert!(settings.sidebar_module_enabled(SidebarModule::RecentNew));
@@ -2092,7 +1902,6 @@ mod tests {
         settings.set_sidebar_module(SidebarModule::Recent, true);
         assert!(!settings.sidebar_module_visible(SidebarModule::RecentSort));
         assert!(settings.sidebar_module_visible(SidebarModule::RecentNew));
-        assert!(settings.sidebar_module_visible(SidebarModule::PluginMarket));
         settings.reset_sidebar_modules();
         assert!(
             SidebarModule::ALL
@@ -2259,7 +2068,6 @@ mod tests {
             thinking_level: ThinkingLevel::Medium,
             show_thinking: Some(true),
             disabled_skills: vec!["local/draft".to_string()],
-            disabled_plugins: vec!["unused-plugin".to_string()],
             proxy: crate::config::NetworkProxyConfig {
                 enabled: false,
                 direct: false,
@@ -2279,6 +2087,7 @@ mod tests {
                 "search".to_string(),
                 "ctrl+f".to_string(),
             )]),
+            disabled_builtin_subagents: vec!["builtin:planner".into()],
             custom_subagents: vec![CustomSubagent {
                 id: "reviewer".to_string(),
                 name: "Code Reviewer".to_string(),
@@ -2303,11 +2112,8 @@ mod tests {
             turn_permission_ceiling: crate::config::TurnPermissionCeiling::Full,
             image_gen: crate::media::ImageGenConfig::default(),
             voice: crate::voice::VoiceConfig::default(),
-            provider_tls: std::collections::BTreeMap::new(),
-            provider_tuning: std::collections::BTreeMap::new(),
             provider_model_metadata: BTreeMap::new(),
             provider_model_overrides: BTreeMap::new(),
-            vendor_accounts: Vec::new(),
             s3_sync: crate::config_sync::S3SyncConfig::default(),
             ui_font_family: None,
             reply_font_family: Some("Arial".into()),
@@ -2411,12 +2217,11 @@ mod tests {
             assert!(!preset.name.trim().is_empty());
             assert!(!preset.model.trim().is_empty());
             assert!(preset.api_base.starts_with("http"), "{}", preset.api_base);
-            assert!(preset.context_window_tokens >= 1024);
-            assert!((0.1..=0.98).contains(&preset.auto_compact_ratio));
-            let config = preset.to_agent_config(".");
-            assert_eq!(
-                config.context_window_tokens.max(1024),
-                preset.context_window_tokens.max(1024)
+            assert!(
+                preset
+                    .to_agent_config(".")
+                    .effective_context_window_tokens()
+                    >= 1024
             );
         }
         let ollama = presets
@@ -2424,7 +2229,6 @@ mod tests {
             .find(|p| p.id == "ollama")
             .expect("ollama preset");
         assert!(is_local_endpoint(&ollama.api_base));
-        assert_eq!(ollama.context_window_tokens, 32_768);
         assert_eq!(ollama.api_key, "ollama");
     }
 
@@ -2819,9 +2623,10 @@ mod tests {
         .await;
         let mut profile = profile_with_key("fixture-only");
         profile.api_base = server.base_url.clone();
-        profile
-            .headers
-            .insert("x-mock-routing".into(), "fixture".into());
+        // Stale service header values in an old file must never reach model discovery.
+        let mut old = serde_json::to_value(&profile).unwrap();
+        old["headers"] = serde_json::json!({"x-mock-routing":"fixture"});
+        profile = serde_json::from_value(old).unwrap();
         let found = fetch_provider_model_catalog(&profile, CancellationToken::new())
             .await
             .unwrap();
@@ -2836,7 +2641,7 @@ mod tests {
         assert!(
             requests
                 .iter()
-                .all(|r| r.to_ascii_lowercase().contains("x-mock-routing: fixture"))
+                .all(|r| !r.to_ascii_lowercase().contains("x-mock-routing:"))
         );
         assert!(
             requests[0]
@@ -2859,7 +2664,6 @@ mod tests {
     fn model_discovery_resolved_runtime_uses_active_profile_model_and_manual_ceilings() {
         let mut profile = profile_with_key("");
         profile.model = "large-fixture".into();
-        profile.context_window_tokens = crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS;
         let profile_id = profile.id.clone();
         let mut settings = AppSettings {
             thinking_level: ThinkingLevel::High,
@@ -2910,14 +2714,18 @@ mod tests {
         assert_eq!(config.effective_max_output_tokens(), None);
         assert_eq!(config.effective_thinking_level(), ThinkingLevel::Low);
 
-        settings.profiles[0].context_window_tokens = 32_768;
-        settings.provider_tuning.insert(
-            profile_id,
-            ModelTuningConfig {
-                max_output_tokens: Some(2_048),
-                ..ModelTuningConfig::default()
-            },
-        );
+        settings
+            .provider_model_overrides
+            .entry(profile_id)
+            .or_default()
+            .insert(
+                "large-fixture".into(),
+                ProviderModelOverride {
+                    context_window_tokens: Some(32_768),
+                    max_output_tokens: Some(2_048),
+                    ..Default::default()
+                },
+            );
         let saved = serde_json::to_vec(&settings).unwrap();
         let loaded: AppSettings = serde_json::from_slice(&saved).unwrap();
         let config = loaded.to_agent_config(".");
@@ -2927,7 +2735,6 @@ mod tests {
             loaded.resolved_model_context_window(&loaded.profiles[0], "small-fixture"),
             8_192
         );
-        assert_eq!(loaded.profiles[0].context_window_tokens, 32_768);
         assert!(
             serde_json::from_str::<AppSettings>("{}")
                 .unwrap()
@@ -2941,12 +2748,22 @@ mod tests {
         let mut profile = profile_with_key("");
         profile.api_base = "https://fixture.invalid/v1".into();
         profile.model = "private-large".into();
-        profile.context_window_tokens = 1_050_000;
         let mut settings = AppSettings {
             active_profile_id: Some(profile.id.clone()),
             profiles: vec![profile.clone()],
             ..Default::default()
         };
+        settings
+            .provider_model_overrides
+            .entry(profile.id.clone())
+            .or_default()
+            .insert(
+                "private-large".into(),
+                ProviderModelOverride {
+                    context_window_tokens: Some(1_050_000),
+                    ..Default::default()
+                },
+            );
         settings
             .provider_model_metadata
             .entry(profile.id.clone())
@@ -3079,7 +2896,6 @@ mod tests {
         let mut profile = profile_with_key("");
         profile.api_base = "https://api.openai.com/v1".into();
         profile.model = "gpt-5.2".into();
-        profile.context_window_tokens = crate::config::DEFAULT_CONTEXT_WINDOW_TOKENS;
         let mut settings = AppSettings {
             active_profile_id: Some(profile.id.clone()),
             profiles: vec![profile.clone()],
@@ -3105,15 +2921,19 @@ mod tests {
         let unknown = config.clone().with_model("gpt-5.2-other-not-in-snapshot");
         assert_eq!(unknown.effective_max_output_tokens(), None);
 
-        settings.profiles[0].context_window_tokens = 48_000;
-        settings.provider_tuning.insert(
-            profile.id.clone(),
-            ModelTuningConfig {
-                max_output_tokens: Some(2_400),
-                default_thinking: Some(ThinkingLevel::Low),
-                ..Default::default()
-            },
-        );
+        settings
+            .provider_model_overrides
+            .entry(profile.id.clone())
+            .or_default()
+            .insert(
+                profile.model.clone(),
+                ProviderModelOverride {
+                    context_window_tokens: Some(48_000),
+                    max_output_tokens: Some(2_400),
+                    default_thinking_level: Some(ThinkingLevel::Low),
+                    ..Default::default()
+                },
+            );
         let config = settings.to_agent_config(".");
         assert_eq!(config.effective_context_window_tokens(), 48_000);
         assert_eq!(config.effective_max_output_tokens(), Some(2_400));
@@ -3138,7 +2958,7 @@ mod tests {
             )]),
         );
         let cfg = settings.to_agent_config(".");
-        assert_eq!(cfg.effective_context_window_tokens(), 24_000);
+        assert_eq!(cfg.effective_context_window_tokens(), 48_000);
         assert_eq!(cfg.effective_max_output_tokens(), Some(2_400));
         assert_eq!(cfg.effective_thinking_level(), ThinkingLevel::Off);
         assert_eq!(
@@ -3191,13 +3011,6 @@ mod tests {
             thinking_level: ThinkingLevel::High,
             ..AppSettings::default()
         };
-        settings.provider_tuning.insert(
-            id.clone(),
-            ModelTuningConfig {
-                max_output_tokens: Some(750),
-                ..Default::default()
-            },
-        );
         settings.provider_model_metadata.insert(
             id.clone(),
             BTreeMap::from([(
@@ -3262,8 +3075,11 @@ mod tests {
         );
         assert!(!settings.resolved_model_supports_vision(&settings.profiles[0], "fixture-a"));
         let different_model = cfg.clone().with_model("Fixture-A");
-        assert_eq!(different_model.effective_context_window_tokens(), 8_192);
-        assert_eq!(different_model.effective_max_output_tokens(), Some(750));
+        assert_eq!(
+            different_model.effective_context_window_tokens(),
+            crate::DEFAULT_CONTEXT_WINDOW_TOKENS
+        );
+        assert_eq!(different_model.effective_max_output_tokens(), None);
         assert_eq!(
             different_model.effective_thinking_level(),
             ThinkingLevel::High
@@ -3324,19 +3140,108 @@ mod tests {
     }
 
     #[test]
+    fn dialogue_display_defaults_and_partial_preferences_roundtrip() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        let on = DialogueDisplay {
+            expand_running: true,
+            tool_durations: true,
+            changed_files: true,
+            turn_stats: true,
+        };
+        assert_eq!(old.dialogue_display, on);
+        let saved: AppSettings = serde_json::from_value(
+            serde_json::json!({"dialogue_display":{"expand_running":false,"tool_durations":false}}),
+        )
+        .unwrap();
+        let mixed = DialogueDisplay {
+            expand_running: false,
+            tool_durations: false,
+            ..on
+        };
+        assert_eq!(saved.dialogue_display, mixed);
+        let dir = tempfile::tempdir().unwrap();
+        FileSettingsStore::open(dir.path())
+            .save_settings(&saved)
+            .unwrap();
+        let reloaded = FileSettingsStore::open(dir.path())
+            .load_settings()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.dialogue_display, mixed);
+    }
+
+    #[test]
+    fn retired_service_data_is_ignored_without_migration_or_fallback() {
+        // Deliberately invalid types would fail deserialization if these fields still existed.
+        // The other obsolete values are valid, but must have no effect whatsoever.
+        let stale = serde_json::json!({
+            "active_profile_id":"p",
+            "profiles":[{"id":"p","name":"Proxy","api_base":"https://fixture.invalid/v1","api_key":"fixture","model":"one",
+                "available_models":["one","two"],"max_steps":"broken","context_window_tokens":2048,
+                "auto_compact_ratio":0.1,"headers":{"x-stale":"MUST-NOT-SEND"},
+                "supports_vision":false,"supports_tools":false,"supports_reasoning":"broken"}],
+            "provider_tuning":{"p":{"max_output_tokens":2,"default_thinking":"high","temperature":1.5}},
+            "provider_tls":"malformed","vendor_accounts":"malformed",
+            "provider_model_overrides":{"p":{"one":{"context_window_tokens":1050000,"max_output_tokens":8192,"reasoning_levels":["low","high"],"default_thinking_level":"high","supports_vision":false}}}
+        });
+        let settings: AppSettings = serde_json::from_value(stale).unwrap();
+        let config = settings.to_agent_config(".");
+        assert_eq!(config.effective_step_limit(), None);
+        assert_eq!(config.auto_compact_ratio, crate::DEFAULT_AUTO_COMPACT_RATIO);
+        assert!(config.headers.is_empty());
+        assert_eq!(config.effective_context_window_tokens(), 1_050_000);
+        assert_eq!(config.effective_max_output_tokens(), Some(8192));
+        assert_eq!(config.effective_thinking_level(), ThinkingLevel::High);
+        assert!(!config.allows_model_image_input());
+        let other = config.with_model("two");
+        assert_eq!(
+            other.effective_context_window_tokens(),
+            crate::DEFAULT_CONTEXT_WINDOW_TOKENS
+        );
+        assert_eq!(other.effective_max_output_tokens(), None);
+        assert_eq!(other.effective_thinking_level(), ThinkingLevel::Off);
+        assert!(other.allows_model_image_input());
+        let encoded = serde_json::to_value(&settings).unwrap();
+        for key in ["provider_tls", "provider_tuning", "vendor_accounts"] {
+            assert!(encoded.get(key).is_none(), "{key}");
+        }
+        for key in [
+            "max_steps",
+            "context_window_tokens",
+            "auto_compact_ratio",
+            "headers",
+            "supports_vision",
+            "supports_tools",
+            "supports_reasoning",
+        ] {
+            assert!(encoded["profiles"][0].get(key).is_none(), "{key}");
+        }
+        // Similar model names are not evidence; neither a sibling nor a retired service should impose a ceiling.
+        let unknown = other.with_model("gpt-4-not-a-real-catalog-row");
+        assert_eq!(
+            unknown.effective_context_window_tokens(),
+            crate::DEFAULT_CONTEXT_WINDOW_TOKENS
+        );
+        assert_eq!(unknown.effective_max_output_tokens(), None);
+        let mut global: AppSettings = serde_json::from_value(encoded).unwrap();
+        global.behavior_max_steps = 7;
+        assert_eq!(global.to_agent_config(".").effective_step_limit(), Some(7));
+    }
+
+    #[test]
     fn profiles_default_to_unlimited_steps() {
         let profile: ProviderProfile = serde_json::from_str(
             r#"{"id":"p1","name":"P1","api_base":"https://api.example.com/v1","model":"m","api_key":"k"}"#,
         )
         .unwrap();
-        assert_eq!(profile.max_steps, UNLIMITED_MAX_STEPS);
         let config = profile.to_agent_config(".");
         assert!(config.unlimited_steps);
         assert_eq!(config.effective_step_limit(), None);
 
         for template in AppSettings::preset_templates() {
             assert_eq!(
-                template.max_steps, UNLIMITED_MAX_STEPS,
+                template.to_agent_config(".").effective_step_limit(),
+                None,
                 "preset `{}` should default to unlimited steps",
                 template.id
             );

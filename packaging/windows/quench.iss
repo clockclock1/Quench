@@ -44,6 +44,13 @@ WizardStyle=modern
 ArchitecturesAllowed={#MyAppArch}
 ArchitecturesInstallIn64BitMode={#MyAppArch}
 ChangesEnvironment=yes
+; Preflight the actual destination files. Restart Manager may otherwise close a
+; tray, CLI, or unrelated application without consent during a silent install.
+CloseApplications=no
+RestartApplications=no
+SetupLogging=yes
+; Keep a second setup from racing a validated destination in this Windows session.
+SetupMutex=Quench.Setup.9F4C6E2B-7B4D-4F0D-9B2E-4A8D3A21E701
 LanguageDetectionMethod=uilanguage
 UsePreviousLanguage=no
 ShowLanguageDialog=auto
@@ -81,6 +88,13 @@ portuguese.AddToPath=Adicionar a CLI do Quench (quench.exe) ao PATH
 russian.AddToPath=Добавить Quench CLI (quench.exe) в PATH
 dutch.AddToPath=Quench CLI (quench.exe) toevoegen aan PATH
 
+english.LockedTarget=Setup has not changed any files. Still in use: %1. Finish running tasks, choose Quit in every Quench tray icon (closing a window may only hide it), and close any Quench CLI using this folder. Then retry Setup.
+zhcn.LockedTarget=安装程序尚未修改任何文件。仍被占用：%1。请先完成运行中的任务，从每个 Quench 托盘图标选择“退出”（关窗口可能只是隐藏），并关闭使用此目录的 Quench 命令行，再重试安装。
+zhtw.LockedTarget=安裝程式尚未修改任何檔案。仍被使用：%1。請先完成執行中的工作，從每個 Quench 系統匣圖示選擇「結束」，並關閉使用此目錄的 Quench 命令列，再重試安裝。
+english.TargetAccess=Setup cannot replace %1 (Windows error %2). If Quench is running, finish your work and quit it from the tray. Otherwise check the destination permissions and retry the installer. No files have been changed.
+zhcn.TargetAccess=无法替换 %1（Windows 错误 %2）。如果 Quench 正在运行，请先完成任务并从托盘退出；否则请检查目标目录写入权限，再重试。尚未修改任何文件。
+zhtw.TargetAccess=無法取代 %1（Windows 錯誤 %2）。若 Quench 正在執行，請先完成工作並從系統匣結束；否則請檢查目標資料夾權限再重試。尚未修改任何檔案。
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "addtopath"; Description: "{cm:AddToPath}"
@@ -105,6 +119,66 @@ Filename: "{app}\quench-ui.exe"; Description: "{cm:LaunchProgram,Quench}"; Flags
 const
   EnvKeyUser = 'Environment';
   EnvKeySystem = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+
+// OPEN_EXISTING only: acquire and release the right to update the existing
+// file without writing, renaming, deleting, probing process names or stopping it.
+function OpenUpdateTarget(Name: string; Access, Share: LongWord; Security: THandle;
+  Disposition, Attributes: LongWord; Template: THandle): THandle;
+  external 'CreateFileW@kernel32.dll stdcall';
+function CloseUpdateHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function ProbeUpdateTarget(const Name: string): Integer;
+var
+  H: THandle;
+begin
+  H := OpenUpdateTarget(ExpandConstant('{app}\') + Name, $40010000, 7, 0, 3, 0, 0);
+  if H <> THandle(-1) then begin
+    CloseUpdateHandle(H);
+    Result := 0;
+  end else begin
+    Result := DLLGetLastError;
+    // A fresh installation has nothing to unlock.
+    if (Result = 2) or (Result = 3) then Result := 0;
+  end;
+end;
+
+function IsSharingFailure(Code: Integer): Boolean;
+begin
+  Result := (Code = 32) or (Code = 33) or (Code = 1224);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): string;
+var
+  Files: array[0..5] of string;
+  I, Attempt, Code: Integer;
+begin
+  Files[0] := 'quench-ui.exe';
+  Files[1] := 'quench.exe';
+  Files[2] := 'README.md';
+  Files[3] := 'README.zh-CN.md';
+  Files[4] := 'CHANGELOG.md';
+  Files[5] := 'LICENSE';
+  Result := '';
+  for Attempt := 0 to 6 do begin
+    for I := 0 to 5 do begin
+      Code := ProbeUpdateTarget(Files[I]);
+      if Code <> 0 then Break;
+    end;
+    if Code = 0 then Exit;
+    Log(Format('Quench update preflight: %s error %d (attempt %d)', [Files[I], Code, Attempt + 1]));
+    // Mapped images and short-lived scanners can manifest as ACCESS_DENIED.
+    // Other errors do not improve with retries.
+    if (Attempt = 6) or (not IsSharingFailure(Code) and (Code <> 5)) then begin
+      if IsSharingFailure(Code) then
+        Result := FmtMessage(CustomMessage('LockedTarget'), [Files[I]])
+      else
+        Result := FmtMessage(CustomMessage('TargetAccess'), [Files[I], IntToStr(Code)]);
+      Exit;
+    end;
+    Sleep(125 * (Attempt + 1));
+  end;
+end;
 
 procedure EnvAddPath(Path: string);
 var

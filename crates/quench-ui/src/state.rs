@@ -8,7 +8,7 @@
 //! The only side effect an intent method has is returning the [`UserCommand`] the caller must hand
 //! to [`crate::bridge::TokioAgentBridge::send`]; nothing here talks to the kernel or the disk.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,18 +16,17 @@ use quench_core::session::DEFAULT_SESSION_TITLE;
 
 use quench_core::{
     AgentEvent, AgentMode, AgentState, AppSettings, ApprovalDecision, ApprovalRequest, AskQuestion,
-    BackgroundTaskInfo, DEFAULT_AUTO_COMPACT_RATIO, DEFAULT_CONTEXT_WINDOW_TOKENS,
-    DiscoveredExternalSession, HostEnvironment, ImageGenConfig, MarketplaceCatalog, MergeStrategy,
-    ModeDefinition, ModelTuningConfig, PermissionMode, PluginConsentScope, ProjectRecord,
-    ProviderTlsConfig, ReleaseInfo, RemoteProbeResult, ScheduledTask, SessionId, SessionMeta,
-    SessionRecord, SessionSearchHit, StorageStats, TerminalSessionInfo, ThinkingLevel,
-    ToolBudgetPolicy, TurnId, TurnPermissionCeiling, TurnSnapshot, UserCommand, VendorAccount,
-    VoiceConfig, WebSearchBackend, WebUiStatus, WorktreeDiffSummary, WorktreeMergeOptions,
-    WorktreeMergeResult, WorktreeRecord, builtin_marketplace, parse_ask_questions,
+    BackgroundTaskInfo, DEFAULT_CONTEXT_WINDOW_TOKENS, DiscoveredExternalSession, HostEnvironment,
+    ImageGenConfig, MergeStrategy, ModeDefinition, PermissionMode, ProjectRecord, ReleaseInfo,
+    RemoteProbeResult, ScheduledTask, SessionId, SessionMeta, SessionRecord, SessionSearchHit,
+    StorageStats, TerminalSessionInfo, ThinkingLevel, ToolBudgetPolicy, TurnId,
+    TurnPermissionCeiling, TurnSnapshot, UserCommand, VoiceConfig, WebSearchBackend, WebUiStatus,
+    WorktreeDiffSummary, WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord,
+    parse_ask_questions,
 };
 use serde_json::Value;
 
-use crate::bridge::{BridgeCommand, BridgeEvent, PluginSummary, SkillSummary};
+use crate::bridge::{BridgeCommand, BridgeEvent, SkillSummary};
 use crate::i18n::{LanguageSetting, Locale, TextKey, t};
 use crate::theme::FontScale;
 
@@ -783,8 +782,6 @@ pub struct AppState {
     pub last_prompt_tokens: Option<u32>,
     /// Context window assumed for this session's model.
     pub context_window_tokens: u32,
-    /// Fraction of the context window that triggers auto-compaction.
-    pub auto_compact_ratio: f32,
     /// Characters produced since the last usage report, for the live context gauge.
     pub estimated_context_chars: usize,
     /// Whether the last turn failed; shown as an error badge in the sidebar.
@@ -842,7 +839,6 @@ impl AppState {
             retry_status: None,
             last_prompt_tokens: None,
             context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
-            auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
             estimated_context_chars: 0,
             has_error: false,
             locale: LanguageSetting::Auto.resolve(),
@@ -1052,6 +1048,20 @@ impl AppState {
                     })
                     .or_insert((timestamp, timestamp));
             }
+            // Legacy logs can split narration from tools and may even lack a request row.
+            // Later tool activity disproves a supposed final step, not an explicit stop/failure.
+            if matches!(
+                record,
+                SessionRecord::ToolCallRequested { .. }
+                    | SessionRecord::ApprovalResolved { .. }
+                    | SessionRecord::ToolCallFinished { .. }
+            ) && let Some(turn_id) = record.turn_id()
+                && let Some(p) =
+                    std::sync::Arc::make_mut(&mut state.turn_presentation).get_mut(&turn_id)
+                && p.outcome == Some(TurnOutcome::Completed)
+            {
+                p.outcome = None;
+            }
             match record {
                 SessionRecord::UserMessage {
                     content, images, ..
@@ -1070,8 +1080,18 @@ impl AppState {
                     turn_id,
                     content,
                     reasoning_content,
+                    tool_calls,
                     ..
                 } => {
+                    // The runtime persists the final assistant step immediately before
+                    // returning Completed. Narration that requests tools is not a final answer.
+                    let turns = std::sync::Arc::make_mut(&mut state.turn_presentation);
+                    let presentation = turns.entry(*turn_id).or_default();
+                    if tool_calls.is_empty() {
+                        presentation.outcome = Some(TurnOutcome::Completed);
+                    } else if presentation.outcome == Some(TurnOutcome::Completed) {
+                        presentation.outcome = None;
+                    }
                     let reasoning = reasoning_content.clone().unwrap_or_default();
                     // A provider may persist a reasoning-only step just before a tool.
                     // Keep its own source row so tools and later answer do not move it.
@@ -2593,23 +2613,33 @@ pub fn group_timeline_blocks(items: &(impl TimelineRows + ?Sized)) -> Vec<Timeli
 
 /// Keep the newest suffix rather than the stale beginning of a streaming thought.
 pub fn thinking_excerpt(text: &str, max_chars: usize) -> String {
-    let mut reverse = text
-        .split_whitespace()
-        .rev()
-        .enumerate()
-        .flat_map(|(i, word)| {
-            (i != 0)
-                .then_some(' ')
-                .into_iter()
-                .chain(word.chars().rev())
-        });
-    let result: Vec<_> = reverse.by_ref().take(max_chars).collect();
-    let mut excerpt = String::new();
-    if reverse.next().is_some() {
-        excerpt.push('…');
+    // split_whitespace().rev() scans to the *start* of an unbroken word
+    // before yielding it; long CJK output/URLs made every new token rescan
+    // the entire stream. Only walk enough characters to fill the excerpt.
+    let mut chars = Vec::with_capacity(max_chars.min(320).saturating_add(1));
+    let mut gap = false;
+    for ch in text.chars().rev() {
+        if ch.is_whitespace() {
+            gap = !chars.is_empty();
+            continue;
+        }
+        if gap {
+            chars.push(' ');
+            gap = false;
+        }
+        chars.push(ch);
+        if chars.len() > max_chars {
+            break;
+        }
     }
-    excerpt.extend(result.into_iter().rev());
-    excerpt
+    let truncated = chars.len() > max_chars;
+    chars.truncate(max_chars);
+    let mut out = String::new();
+    if truncated {
+        out.push('\u{2026}');
+    }
+    out.extend(chars.into_iter().rev());
+    out
 }
 
 /// Collects deduplicated files edited or written inside a specific tool-call slice (`TurnChangesCard`).
@@ -2981,7 +3011,6 @@ pub enum SettingsTab {
     Projects,
     Network,
     Info,
-    Plugins,
     Automation,
     Import,
     Editor,
@@ -3039,7 +3068,6 @@ impl SettingsGroup {
             Self::Workspace => &[SettingsTab::Projects],
             Self::System => &[SettingsTab::Network, SettingsTab::Info],
             Self::Extensions => &[
-                SettingsTab::Plugins,
                 SettingsTab::Automation,
                 SettingsTab::Import,
                 SettingsTab::Editor,
@@ -3069,14 +3097,12 @@ impl SettingsTab {
             | Self::Modes => SettingsGroup::Agent,
             Self::Projects => SettingsGroup::Workspace,
             Self::Network | Self::Info => SettingsGroup::System,
-            Self::Plugins | Self::Automation | Self::Import | Self::Editor => {
-                SettingsGroup::Extensions
-            }
+            Self::Automation | Self::Import | Self::Editor => SettingsGroup::Extensions,
         }
     }
 
     /// Every destination, in settings rail order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 17] = [
         Self::Appearance,
         Self::Conversation,
         Self::Shortcuts,
@@ -3091,7 +3117,6 @@ impl SettingsTab {
         Self::Projects,
         Self::Network,
         Self::Info,
-        Self::Plugins,
         Self::Automation,
         Self::Import,
         Self::Editor,
@@ -3134,7 +3159,6 @@ impl SettingsTab {
             Self::Projects => TextKey::ProjectsTab,
             Self::Network => TextKey::SettingsSystem,
             Self::Info => TextKey::SettingsInfo,
-            Self::Plugins => TextKey::PluginsTab,
             Self::Automation => TextKey::SettingsSchedules,
             Self::Import => TextKey::ImportSession,
             Self::Editor => TextKey::TabEditor,
@@ -3155,6 +3179,14 @@ impl SettingsTab {
                 "字号",
             ],
             Self::Conversation => &[
+                "tool durations",
+                "modified files",
+                "turn stats",
+                "running process",
+                "工具耗时",
+                "修改文件",
+                "回复统计",
+                "运行过程",
                 "reasoning",
                 "thinking",
                 "transcript",
@@ -3197,10 +3229,8 @@ impl SettingsTab {
                 "model",
                 "api key",
                 "llm",
-                "tls",
                 "vendor",
                 "供应商",
-                "账户",
                 "密钥",
                 "接口",
                 "模型",
@@ -3263,7 +3293,6 @@ impl SettingsTab {
                 "升级",
                 "更新",
             ],
-            Self::Plugins => &["plugin", "extension", "market", "插件", "扩展"],
             Self::Automation => &[
                 "cron",
                 "schedule",
@@ -4257,8 +4286,6 @@ pub struct WorkbenchState {
     pub connection_test: ConnectionTestState,
     /// Context window applied to sessions created from now on.
     pub active_context_window_tokens: u32,
-    /// Auto-compaction ratio applied to sessions created from now on.
-    pub active_auto_compact_ratio: f32,
     /// Whether the right Worktree & Files drawer is open.
     pub drawer_open: bool,
     /// Active tab inside the right drawer.
@@ -4341,7 +4368,7 @@ pub struct WorkbenchState {
     pub agent_mode: AgentMode,
     /// Active approval permission policy (`Ask`, `AcceptEdits`, or `Auto`).
     pub permission_mode: PermissionMode,
-    session_execution_settings: HashMap<SessionId, (AgentMode, PermissionMode)>,
+    pending_execution_saves: HashMap<SessionId, u64>,
     /// Whether the composer's agent mode picker popover is open.
     pub mode_menu_open: bool,
     /// Whether the composer's permission policy picker popover is open.
@@ -4350,7 +4377,7 @@ pub struct WorkbenchState {
     pub settings_tab: SettingsTab,
     /// Live query in the Settings Studio sidebar search field.
     pub settings_search: String,
-    /// Whether the Provider editor's advanced/tuning form is expanded.
+    /// Whether the service setup dialog is open.
     pub provider_editor_open: bool,
     /// Whether the inline composer profile quick-switcher popover is open.
     pub model_menu_open: bool,
@@ -4419,6 +4446,8 @@ pub struct WorkbenchState {
     pub search_selected: usize,
     /// Active reasoning effort level (`Off` / `Low` / `Medium` / `High`).
     pub thinking_level: ThinkingLevel,
+    /// Cached projection for this session's composer; provider Settings always edits the real defaults.
+    composer_model_settings: Option<AppSettings>,
     /// Whether assistant thinking blocks are shown in the timeline.
     pub show_thinking: bool,
     /// Selected option labels per question index for the active `AskToolCard`.
@@ -4531,12 +4560,11 @@ pub struct WorkbenchState {
     pub project_memory_loaded: String,
     /// Feedback after saving `.quench/MEMORY.md`.
     pub project_memory_feedback: Option<(bool, String)>,
-    /// Discovered user & workspace plugins for Settings -> Plugins.
-    pub discovered_plugins: Vec<PluginSummary>,
     /// Discovered custom modes for Settings -> Modes.
     pub discovered_modes: Vec<ModeDefinition>,
     /// Active custom mode override, if selected.
-    pub active_custom_mode: Option<ModeDefinition>,
+    pub active_custom_mode_id: Option<String>,
+    pub active_custom_mode_matches: bool,
     /// Toggle for the Modes creator form's read-only flag.
     pub new_mode_read_only: bool,
     /// Feedback after saving/deleting a workspace custom mode.
@@ -4563,18 +4591,12 @@ pub struct WorkbenchState {
     pub checking_updates: bool,
     /// Whether the current explicitly requested installer download is active.
     pub downloading_update: bool,
+    /// Verified installer cached during this run; not consent to launch, even on ordinary exit.
+    pub(crate) staged_update: Option<(quench_core::ReleaseAsset, quench_core::DownloadedUpdate)>,
     /// Received and total bytes in the current download, including resumed bytes.
     pub update_download_bytes: Option<(u64, u64)>,
     /// Monotonic deadline for the next background check, based on the last result.
     next_update_check: Option<Instant>,
-    /// Built-in curated MCP, Skill, and Plugin marketplace catalog.
-    pub marketplace_catalog: MarketplaceCatalog,
-    /// Live search query inside the marketplace views.
-    pub market_search: String,
-    /// Latest feedback from installing/uninstalling a marketplace item.
-    pub market_feedback: Option<(bool, String)>,
-    /// Persisted plugin consent grants keyed by plugin id.
-    pub plugin_consents: BTreeMap<String, BTreeSet<PluginConsentScope>>,
     /// Persisted workspace projects from `ProjectStore`.
     pub projects: Vec<ProjectRecord>,
     /// Latest feedback from project save/delete/clone.
@@ -4626,7 +4648,6 @@ impl WorkbenchState {
             editing_profile_id: None,
             connection_test: ConnectionTestState::Idle,
             active_context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
-            active_auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
             drawer_open: false,
             drawer_tab: WorkDrawerTab::default(),
             preview_path: None,
@@ -4658,7 +4679,7 @@ impl WorkbenchState {
             font_scale: FontScale::default(),
             agent_mode: AgentMode::default(),
             permission_mode: PermissionMode::default(),
-            session_execution_settings: HashMap::new(),
+            pending_execution_saves: HashMap::new(),
             mode_menu_open: false,
             settings_search: String::new(),
             provider_editor_open: false,
@@ -4700,6 +4721,7 @@ impl WorkbenchState {
             model_selected: 0,
             search_selected: 0,
             thinking_level: ThinkingLevel::default(),
+            composer_model_settings: None,
             show_thinking: true,
             ask_selections: BTreeMap::new(),
             ask_form_call_id: None,
@@ -4763,9 +4785,9 @@ impl WorkbenchState {
             project_instructions_list: Vec::new(),
             project_memory_loaded: String::new(),
             project_memory_feedback: None,
-            discovered_plugins: Vec::new(),
             discovered_modes: Vec::new(),
-            active_custom_mode: None,
+            active_custom_mode_id: None,
+            active_custom_mode_matches: false,
             new_mode_read_only: false,
             mode_save_feedback: None,
             sync_feedback: None,
@@ -4779,12 +4801,9 @@ impl WorkbenchState {
             update_check_error: None,
             checking_updates: false,
             downloading_update: false,
+            staged_update: None,
             update_download_bytes: None,
             next_update_check: None,
-            marketplace_catalog: builtin_marketplace(),
-            market_search: String::new(),
-            market_feedback: None,
-            plugin_consents: BTreeMap::new(),
             projects: Vec::new(),
             project_feedback: None,
             discovered_external_sessions: Vec::new(),
@@ -4827,29 +4846,31 @@ impl WorkbenchState {
         &mut self,
         asset: quench_core::ReleaseAsset,
     ) -> Option<BridgeCommand> {
-        if self.downloading_update || self.checking_updates || !asset.has_checksum_source() {
-            return None;
-        }
-        let release = self.latest_release.as_ref()?;
-        if !release.has_update
-            || !release.verified_metadata
-            || quench_core::pick_platform_asset(&release.assets, std::env::consts::OS)
-                != Some(&asset)
-        {
+        if self.downloading_update || self.checking_updates || !self.is_current_update(&asset) {
             return None;
         }
         self.downloading_update = true;
+        self.staged_update = None;
         self.update_download_bytes = None;
         self.update_download_feedback = None;
         Some(BridgeCommand::DownloadAndInstallUpdate { asset })
     }
 
+    pub(crate) fn is_current_update(&self, asset: &quench_core::ReleaseAsset) -> bool {
+        asset.has_checksum_source()
+            && self.latest_release.as_ref().is_some_and(|release| {
+                release.has_update
+                    && release.verified_metadata
+                    && quench_core::pick_platform_asset(&release.assets, std::env::consts::OS)
+                        == Some(asset)
+            })
+    }
+
     /// Selects a new reasoning effort level and emits [`BridgeCommand::SetThinkingLevel`].
     pub fn set_thinking_level(&mut self, level: ThinkingLevel) -> Option<BridgeCommand> {
-        self.thinking_level = level;
-        self.settings.thinking_level = level;
-        let session_id = self.active_session_id.clone()?;
-        Some(BridgeCommand::SetThinkingLevel { session_id, level })
+        self.active_session_id
+            .clone()
+            .map(|session_id| BridgeCommand::SetThinkingLevel { session_id, level })
     }
 
     /// Toggles one option inside an interactive `ask` card.
@@ -5266,48 +5287,91 @@ impl WorkbenchState {
         self.settings.computer_use = enabled;
     }
 
-    /// Selects a new agent mode and emits [`BridgeCommand::UpdateSessionModes`] for the active session.
+    /// A selection applies only to the identified chat. Do not project an unconfirmed
+    /// permission into the UI, or copy it into the next runtime configuration.
     pub fn set_agent_mode(&mut self, mode: AgentMode) -> Option<BridgeCommand> {
-        self.agent_mode = mode;
         self.mode_menu_open = false;
-        self.remember_session_execution_settings();
-        self.sync_active_session_modes()
+        self.request_execution_modes(mode, self.permission_mode)
     }
 
-    /// Selects a new permission policy unless locked by [`AgentMode::Goal`].
     pub fn set_permission_mode(&mut self, mode: PermissionMode) -> Option<BridgeCommand> {
         self.permission_menu_open = false;
         if self.agent_mode == AgentMode::Goal {
             return None;
         }
-        self.permission_mode = mode;
-        self.remember_session_execution_settings();
-        self.sync_active_session_modes()
+        self.request_execution_modes(self.agent_mode, mode)
     }
 
-    fn remember_session_execution_settings(&mut self) {
-        if let Some(id) = self.active_session_id.clone() {
-            self.session_execution_settings
-                .insert(id, (self.agent_mode, self.permission_mode));
+    fn request_execution_modes(
+        &mut self,
+        agent_mode: AgentMode,
+        permission_mode: PermissionMode,
+    ) -> Option<BridgeCommand> {
+        if self.active_state().is_some_and(AppState::is_busy) || self.execution_save_pending() {
+            return None;
         }
+        let meta = self.active_meta()?;
+        let (session_id, workspace, revision) = (
+            meta.id.clone(),
+            meta.workspace.clone(),
+            meta.execution_revision,
+        );
+        self.pending_execution_saves
+            .insert(session_id.clone(), revision);
+        Some(BridgeCommand::UpdateSessionModes {
+            session_id,
+            workspace,
+            expected_revision: revision,
+            agent_mode,
+            permission_mode,
+        })
+    }
+
+    pub(crate) fn request_custom_mode(
+        &mut self,
+        mode: Option<ModeDefinition>,
+    ) -> Option<BridgeCommand> {
+        if self.active_state().is_some_and(AppState::is_busy) || self.execution_save_pending() {
+            return None;
+        }
+        let meta = self.active_meta()?;
+        let (session_id, workspace, revision) = (
+            meta.id.clone(),
+            meta.workspace.clone(),
+            meta.execution_revision,
+        );
+        self.pending_execution_saves
+            .insert(session_id.clone(), revision);
+        Some(BridgeCommand::SelectCustomMode {
+            session_id,
+            workspace,
+            expected_revision: revision,
+            mode,
+        })
+    }
+
+    pub(crate) fn execution_save_pending(&self) -> bool {
+        self.active_session_id
+            .as_ref()
+            .is_some_and(|id| self.pending_execution_saves.contains_key(id))
+    }
+
+    pub(crate) fn cancel_execution_save(&mut self, id: &SessionId) {
+        self.pending_execution_saves.remove(id);
     }
 
     fn restore_session_execution_settings(&mut self) {
         (self.agent_mode, self.permission_mode) = self
-            .active_session_id
-            .as_ref()
-            .and_then(|id| self.session_execution_settings.get(id).copied())
-            .unwrap_or((self.settings.agent_mode, self.settings.permission_mode));
-    }
-
-    /// Emits the current UI `agent_mode` and `permission_mode` for the active session.
-    pub fn sync_active_session_modes(&self) -> Option<BridgeCommand> {
-        let session_id = self.active_session_id.clone()?;
-        Some(BridgeCommand::UpdateSessionModes {
-            session_id,
-            agent_mode: self.agent_mode,
-            permission_mode: self.permission_mode,
-        })
+            .active_meta()
+            .map(SessionMeta::execution_modes)
+            .unwrap_or((AgentMode::Agent, PermissionMode::Ask));
+        let saved = self
+            .active_meta()
+            .and_then(SessionMeta::scoped_execution)
+            .and_then(|e| e.custom_mode.as_ref());
+        let matches = saved.is_some_and(|s| self.discovered_modes.iter().any(|m| s.matches(m)));
+        self.active_custom_mode_id = saved.map(|s| s.id.clone());
+        self.active_custom_mode_matches = matches;
     }
 
     /// Returns the workspace directory of the active session (or primary workspace).
@@ -5950,7 +6014,7 @@ impl WorkbenchState {
         self.settings_search = query;
     }
 
-    /// Toggles the provider advanced/editor form.
+    /// Toggles the basic service editor.
     pub fn toggle_provider_editor(&mut self) {
         self.provider_editor_open = !self.provider_editor_open;
     }
@@ -6016,44 +6080,6 @@ impl WorkbenchState {
         self.settings.voice = config;
     }
 
-    /// Inserts or replaces a vendor account keyed by id; returns true when inserted.
-    pub fn upsert_vendor_account(&mut self, account: VendorAccount) -> bool {
-        if let Some(existing) = self
-            .settings
-            .vendor_accounts
-            .iter_mut()
-            .find(|entry| entry.id == account.id)
-        {
-            *existing = account;
-            return false;
-        }
-        self.settings.vendor_accounts.push(account);
-        true
-    }
-
-    /// Removes a vendor account by id; returns whether it existed.
-    pub fn remove_vendor_account(&mut self, account_id: &str) -> bool {
-        let before = self.settings.vendor_accounts.len();
-        self.settings
-            .vendor_accounts
-            .retain(|entry| entry.id != account_id);
-        self.settings.vendor_accounts.len() != before
-    }
-
-    /// Replaces the TLS config for one provider profile.
-    pub fn set_provider_tls(&mut self, profile_id: &str, tls: ProviderTlsConfig) {
-        self.settings
-            .provider_tls
-            .insert(profile_id.to_string(), tls);
-    }
-
-    /// Replaces the tuning config for one provider profile.
-    pub fn set_provider_tuning(&mut self, profile_id: &str, tuning: ModelTuningConfig) {
-        self.settings
-            .provider_tuning
-            .insert(profile_id.to_string(), tuning);
-    }
-
     /// Moves a profile in the ordered provider list; returns whether the order changed.
     pub fn move_profile_order(&mut self, profile_id: &str, delta: isize) -> bool {
         self.settings.move_profile(profile_id, delta)
@@ -6106,7 +6132,12 @@ impl WorkbenchState {
         if self.active_session_id == id {
             return;
         }
+        let old_workspace = self.active_workspace_path();
         self.active_session_id = id;
+        if self.active_workspace_path() != old_workspace {
+            self.discovered_modes.clear();
+        }
+        self.restore_composer_model();
         self.restore_session_execution_settings();
         self.lightbox_image = None;
         self.file_revision = self.file_revision.wrapping_add(1);
@@ -6130,7 +6161,6 @@ impl WorkbenchState {
         self.project_memory_feedback = None;
         self.project_instructions_list.clear();
         self.discovered_modes.clear();
-        self.discovered_plugins.clear();
         self.discovered_skills.clear();
         self.close_plans();
         self.plans.clear();
@@ -6946,35 +6976,44 @@ impl WorkbenchState {
             })
     }
 
-    /// Show why the effective window can be smaller than a configured provider-wide budget.
+    /// Show why the effective window can be smaller than this exact model's requested window.
     pub(crate) fn larger_configured_context_budget(&self) -> Option<u32> {
-        let profile = self.settings.active_profile()?;
+        let profile = self.composer_settings().active_profile()?;
         let model = self
             .active_state()
             .map_or(profile.model.as_str(), |s| s.model.as_str());
         let budget = self
             .settings
             .provider_model_override(&profile.id, model)
-            .and_then(|manual| manual.context_window_tokens)
-            .or_else(|| {
-                (profile.context_window_tokens != DEFAULT_CONTEXT_WINDOW_TOKENS)
-                    .then_some(profile.context_window_tokens)
-            })?;
+            .and_then(|manual| manual.context_window_tokens)?;
         (budget > self.displayed_context_window()).then_some(budget)
     }
 
     /// Historical projection starts without live settings. Bind its exact model at installation,
     /// not while replaying records on the worker, where settings may have since changed.
-    fn hydrate_session_budget(&self, state: &mut AppState) {
+    fn hydrate_session_budget(&self, state: &mut AppState, meta: Option<&SessionMeta>) {
         state.locale = self.locale;
-        if let Some(profile) = self.settings.active_profile() {
+        let choice = meta.and_then(|m| {
+            quench_core::session_model::SessionModel::resolve(
+                &self.settings,
+                m.model_selection.as_ref(),
+                &m.model,
+            )
+        });
+        let profile = choice
+            .as_ref()
+            .and_then(|c| self.settings.profiles.iter().find(|p| p.id == c.profile_id));
+        if let Some(choice) = choice
+            && meta.is_some_and(|m| m.model_selection.is_some())
+        {
+            state.model = choice.model;
+        }
+        if let Some(profile) = profile.or_else(|| self.settings.active_profile()) {
             state.context_window_tokens = self
                 .settings
                 .resolved_model_context_window(profile, &state.model);
-            state.auto_compact_ratio = profile.auto_compact_ratio;
         } else {
             state.context_window_tokens = self.active_context_window_tokens;
-            state.auto_compact_ratio = self.active_auto_compact_ratio;
         }
     }
 
@@ -6984,7 +7023,7 @@ impl WorkbenchState {
             .map_or(0.0, AppState::context_usage_ratio)
     }
 
-    /// Automatic compaction thresholds from the currently selected model profile and ACP setting.
+    /// Automatic compaction thresholds from the current model's effective window and ACP setting.
     pub fn active_context_compaction_policy(
         &self,
     ) -> quench_core::compaction::ContextCompactionPolicy {
@@ -7002,17 +7041,44 @@ impl WorkbenchState {
         self.locale = language_setting.resolve();
         self.font_scale = FontScale::from_setting(self.settings.font_scale.as_deref());
         self.restore_session_execution_settings();
-        self.thinking_level =
-            self.settings
-                .active_profile()
-                .map_or(self.settings.thinking_level, |profile| {
-                    self.settings
-                        .resolved_model_default_thinking(profile, &profile.model)
-                });
+        self.restore_composer_model();
         self.show_thinking = self.settings.show_thinking.unwrap_or(true);
     }
 
-    /// Applies the active profile's model and context budget to every hydrated session.
+    pub(crate) fn needs_session_model_choice(&self) -> bool {
+        self.active_meta()
+            .and_then(|m| m.model_selection.as_ref())
+            .is_some_and(|s| !s.available(&self.settings))
+    }
+
+    pub(crate) fn composer_settings(&self) -> &AppSettings {
+        self.composer_model_settings
+            .as_ref()
+            .unwrap_or(&self.settings)
+    }
+
+    fn restore_composer_model(&mut self) {
+        let choice = self.active_meta().and_then(|meta| {
+            quench_core::session_model::SessionModel::resolve(
+                &self.settings,
+                meta.model_selection.as_ref(),
+                &meta.model,
+            )
+        });
+        self.thinking_level = choice
+            .as_ref()
+            .map(|c| c.thinking_level)
+            .unwrap_or_else(|| {
+                self.settings
+                    .active_profile()
+                    .map_or(self.settings.thinking_level, |p| {
+                        self.settings.resolved_model_default_thinking(p, &p.model)
+                    })
+            });
+        self.composer_model_settings = choice.map(|c| c.project(&self.settings));
+    }
+
+    /// Update global defaults for future chats; recalculate each existing chat independently.
     fn apply_settings_budget(&mut self) {
         let Some(profile) = self.settings.active_profile().cloned() else {
             return;
@@ -7022,15 +7088,30 @@ impl WorkbenchState {
             .settings
             .resolved_model_context_window(&profile, &profile.model);
         self.active_context_window_tokens = context_window;
-        self.active_auto_compact_ratio = profile.auto_compact_ratio;
         for (id, state) in &mut self.states {
             // The bridge keeps an in-flight automation's captured configuration.
             if self.owned_scheduled_sessions.contains(id.as_str()) {
                 continue;
             }
-            state.model = profile.model.clone();
-            state.context_window_tokens = context_window;
-            state.auto_compact_ratio = profile.auto_compact_ratio;
+            let choice = self
+                .sessions
+                .iter()
+                .find(|meta| &meta.id == id)
+                .and_then(|meta| {
+                    quench_core::session_model::SessionModel::resolve(
+                        &self.settings,
+                        meta.model_selection.as_ref(),
+                        &meta.model,
+                    )
+                });
+            let selected = choice
+                .as_ref()
+                .and_then(|c| self.settings.profiles.iter().find(|p| p.id == c.profile_id))
+                .unwrap_or(&profile);
+            state.model = choice.map_or_else(|| selected.model.clone(), |c| c.model);
+            state.context_window_tokens = self
+                .settings
+                .resolved_model_context_window(selected, &state.model);
             state.locale = self.locale;
         }
     }
@@ -7091,14 +7172,17 @@ impl WorkbenchState {
         {
             return Some(state);
         }
-        // First submission from a browsed archive resumes on the currently selected model.
-        if let Some(profile) = self.settings.active_profile() {
-            state.model.clone_from(&profile.model);
+        let meta = self.session_meta(&id);
+        if let Some(choice) = meta.and_then(|m| {
+            quench_core::session_model::SessionModel::resolve(
+                &self.settings,
+                m.model_selection.as_ref(),
+                &m.model,
+            )
+        }) {
+            state.model = choice.model;
         }
-        self.hydrate_session_budget(&mut state);
-        self.session_execution_settings
-            .entry(id.clone())
-            .or_insert((self.settings.agent_mode, self.settings.permission_mode));
+        self.hydrate_session_budget(&mut state, meta);
         self.states.insert(id.clone(), state);
         self.browsed_transcripts.push((id, estimated_bytes));
         None
@@ -7211,8 +7295,15 @@ impl WorkbenchState {
                 }
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::SessionsLoaded { sessions } => {
+            BridgeEvent::SessionsLoaded { mut sessions } => {
+                for m in &mut sessions {
+                    if let Some(current) = self.session_meta(&m.id) {
+                        m.preserve_newer_model(current);
+                    }
+                }
                 self.sessions = sessions;
+                self.restore_session_execution_settings();
+                self.restore_composer_model();
                 if let Some(active) = self.active_session_id.clone()
                     && self.session_meta(&active).is_none()
                 {
@@ -7221,12 +7312,9 @@ impl WorkbenchState {
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::SessionCreated { meta } => {
-                self.session_execution_settings.insert(
-                    meta.id.clone(),
-                    (self.settings.agent_mode, self.settings.permission_mode),
-                );
-                self.activate(Some(meta.id.clone()));
+                let id = meta.id.clone();
                 self.upsert_meta(meta);
+                self.activate(Some(id));
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::SessionPreview { .. } | BridgeEvent::DesktopSessionReused { .. } => {
@@ -7240,7 +7328,7 @@ impl WorkbenchState {
                 {
                     return WorkbenchEffect::NONE;
                 }
-                self.hydrate_session_budget(&mut state);
+                self.hydrate_session_budget(&mut state, self.session_meta(&session_id));
                 let active = self.active_session_id.as_ref() == Some(&session_id);
                 self.states.insert(session_id, *state);
                 if active {
@@ -7249,16 +7337,16 @@ impl WorkbenchState {
                     WorkbenchEffect::REPAINT
                 }
             }
-            BridgeEvent::SessionOpened { meta, records } => {
+            BridgeEvent::SessionOpened { mut meta, records } => {
+                if let Some(current) = self.session_meta(&meta.id) {
+                    meta.preserve_newer_model(current);
+                }
                 self.keep_live_transcript(&meta.id);
                 if self.states.get(&meta.id).is_some_and(AppState::is_busy) {
                     return WorkbenchEffect::REPAINT;
                 }
                 let mut state = AppState::from_meta_and_records(&meta, &records);
-                self.hydrate_session_budget(&mut state);
-                self.session_execution_settings
-                    .entry(meta.id.clone())
-                    .or_insert((self.settings.agent_mode, self.settings.permission_mode));
+                self.hydrate_session_budget(&mut state, Some(&meta));
                 let activate = self
                     .active_session_id
                     .as_ref()
@@ -7267,6 +7355,8 @@ impl WorkbenchState {
                 self.upsert_meta(meta.clone());
                 if activate {
                     self.activate(Some(meta.id));
+                    self.restore_session_execution_settings();
+                    self.restore_composer_model();
                     WorkbenchEffect::RESET
                 } else {
                     WorkbenchEffect::REPAINT
@@ -7281,7 +7371,7 @@ impl WorkbenchState {
             } => {
                 self.keep_live_transcript(&session_id);
                 let mut state = AppState::from_meta_and_records(&meta, &records);
-                self.hydrate_session_budget(&mut state);
+                self.hydrate_session_budget(&mut state, Some(&meta));
                 self.states.insert(session_id.clone(), state);
                 self.upsert_meta(meta);
                 if self
@@ -7293,13 +7383,38 @@ impl WorkbenchState {
                 }
                 if self.active_session_id.as_ref() == Some(&session_id) {
                     self.turn_snapshots = snapshots;
+                    self.restore_session_execution_settings();
+                    self.restore_composer_model();
                     WorkbenchEffect::RESET
                 } else {
                     WorkbenchEffect::REPAINT
                 }
             }
-            BridgeEvent::SessionUpdated { meta } => {
+            BridgeEvent::SessionExecutionSaved { meta } | BridgeEvent::SessionUpdated { meta } => {
+                let changed = self
+                    .session_meta(&meta.id)
+                    .is_none_or(|old| old.model_selection != meta.model_selection);
+                let id = meta.id.clone();
+                if self
+                    .pending_execution_saves
+                    .get(&id)
+                    .is_some_and(|previous| meta.execution_revision > *previous)
+                {
+                    self.cancel_execution_save(&id);
+                }
                 self.upsert_meta(meta);
+                if Some(&id) == self.active_session_id.as_ref() {
+                    self.restore_session_execution_settings();
+                }
+                if changed {
+                    if let Some(mut state) = self.states.remove(&id) {
+                        self.hydrate_session_budget(&mut state, self.session_meta(&id));
+                        self.states.insert(id.clone(), state);
+                    }
+                    if Some(&id) == self.active_session_id.as_ref() {
+                        self.restore_composer_model();
+                    }
+                }
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::SessionDeleted { session_id } => {
@@ -7311,7 +7426,7 @@ impl WorkbenchState {
                 self.dismissed_completions.remove(&session_id);
                 self.queued_prompts.remove(&session_id);
                 self.pinned_sessions.retain(|id| id != &session_id);
-                self.session_execution_settings.remove(&session_id);
+                self.cancel_execution_save(&session_id);
                 self.session_drawer_tabs.remove(&session_id);
                 self.settings
                     .session_drawer_layouts
@@ -7756,14 +7871,13 @@ impl WorkbenchState {
                 workspace,
                 instructions,
                 memory,
-                plugins,
                 modes,
             } => {
                 if workspace == self.active_workspace_path() {
                     self.project_instructions_list = instructions;
                     self.project_memory_loaded = memory;
-                    self.discovered_plugins = plugins;
                     self.discovered_modes = modes;
+                    self.restore_session_execution_settings();
                     WorkbenchEffect::REPAINT
                 } else {
                     WorkbenchEffect::NONE
@@ -7785,12 +7899,10 @@ impl WorkbenchState {
                 session_id,
                 model,
                 context_window_tokens,
-                auto_compact_ratio,
             } => {
                 if let Some(state) = self.states.get_mut(&session_id) {
                     state.model = model.clone();
                     state.context_window_tokens = context_window_tokens;
-                    state.auto_compact_ratio = auto_compact_ratio;
                 }
                 if let Some(meta) = self.sessions.iter_mut().find(|meta| meta.id == session_id) {
                     meta.model = model;
@@ -7904,18 +8016,23 @@ impl WorkbenchState {
                 }
                 WorkbenchEffect::REPAINT
             }
+            BridgeEvent::UpdateInstallerReady { asset, package } => {
+                if !self.downloading_update {
+                    return WorkbenchEffect::REPAINT;
+                }
+                self.downloading_update = false;
+                self.update_download_bytes = None;
+                self.update_download_feedback = None;
+                self.staged_update = (self.is_current_update(&asset)
+                    && package.bytes == asset.size_bytes
+                    && package.file_path.file_name() == Some(std::ffi::OsStr::new(&asset.name)))
+                .then_some((asset, package));
+                WorkbenchEffect::REPAINT
+            }
             BridgeEvent::UpdateDownloadFinished { ok, message } => {
                 self.downloading_update = false;
                 self.update_download_bytes = None;
                 self.update_download_feedback = Some((ok, message));
-                WorkbenchEffect::REPAINT
-            }
-            BridgeEvent::MarketActionFinished { ok, message } => {
-                self.market_feedback = Some((ok, message));
-                WorkbenchEffect::REPAINT
-            }
-            BridgeEvent::PluginConsentsLoaded { consents } => {
-                self.plugin_consents = consents;
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::ProjectsLoaded { projects, feedback }
@@ -8162,6 +8279,9 @@ impl WorkbenchState {
                 session_id,
                 message,
             } => {
+                if let Some(id) = session_id.as_ref() {
+                    self.cancel_execution_save(id);
+                }
                 let target = session_id.or_else(|| self.active_session_id.clone());
                 let active = target.is_some() && target == self.active_session_id;
                 if let Some(id) = target {
@@ -8223,28 +8343,21 @@ impl WorkbenchState {
         text: &str,
         images: Vec<String>,
     ) -> Option<BridgeCommand> {
+        if self.pending_execution_saves.contains_key(&session_id) {
+            return None;
+        }
         let command = self
             .states
             .get_mut(&session_id)?
             .submit_user_message_with_images(text, images)?;
         self.keep_live_transcript(&session_id);
         self.refresh_title(&session_id, text);
-        let (agent_mode, permission_mode) = self
-            .session_execution_settings
-            .get(&session_id)
-            .copied()
-            .unwrap_or((self.settings.agent_mode, self.settings.permission_mode));
+        // The store, not a global profile currently shown in another chat, is the
+        // authoritative source even for a legacy transcript with only a model name.
         Some(BridgeCommand::SendAgentCommand {
             session_id,
             command,
-            resume: Some(crate::bridge::DesktopResumeConfig {
-                agent_mode,
-                permission_mode,
-                model: self
-                    .settings
-                    .active_profile()
-                    .map(|profile| profile.model.clone()),
-            }),
+            resume: Some(crate::bridge::DesktopResumeConfig { model: None }),
         })
     }
 
@@ -8300,13 +8413,16 @@ impl WorkbenchState {
     }
 
     /// Replaces a session's metadata, or inserts it as the newest entry.
-    fn upsert_meta(&mut self, meta: SessionMeta) {
+    fn upsert_meta(&mut self, mut meta: SessionMeta) {
         match self
             .sessions
             .iter_mut()
             .find(|existing| existing.id == meta.id)
         {
-            Some(existing) => *existing = meta,
+            Some(existing) => {
+                meta.preserve_newer_model(existing);
+                *existing = meta;
+            }
             None => self.sessions.insert(0, meta),
         }
     }
@@ -8325,7 +8441,7 @@ impl WorkbenchState {
                 state
             }
         };
-        self.hydrate_session_budget(&mut state);
+        self.hydrate_session_budget(&mut state, self.session_meta(id));
         self.states.insert(id.clone(), state);
     }
 
@@ -8460,6 +8576,41 @@ mod tests {
         );
         assert!(work.begin_update_check(false, Instant::now()).is_some());
         assert!(work.begin_update_download(asset).is_none());
+    }
+
+    #[test]
+    fn update_handoff_ready_requires_an_explicit_current_matching_download() {
+        let mut work = WorkbenchState::new("test", "test");
+        let release = updater_release_fixture(true);
+        let asset = release.assets[0].clone();
+        let package = quench_core::DownloadedUpdate {
+            file_path: std::path::PathBuf::from("cache").join(&asset.name),
+            sha256: "aa".repeat(32),
+            bytes: asset.size_bytes,
+        };
+        let event = BridgeEvent::UpdateInstallerReady {
+            asset: asset.clone(),
+            package: package.clone(),
+        };
+        work.latest_release = Some(release.clone());
+        work.apply_bridge_event(event.clone());
+        assert!(work.staged_update.is_none());
+        assert!(work.begin_update_download(asset.clone()).is_some());
+        work.apply_bridge_event(event.clone());
+        assert_eq!(work.staged_update, Some((asset.clone(), package.clone())));
+        assert!(!work.downloading_update && work.update_download_feedback.is_none());
+        assert!(work.begin_update_download(asset.clone()).is_some());
+        let mut wrong = package.clone();
+        wrong.bytes += 1;
+        work.apply_bridge_event(BridgeEvent::UpdateInstallerReady {
+            asset: asset.clone(),
+            package: wrong,
+        });
+        assert!(work.staged_update.is_none());
+        assert!(work.begin_update_download(asset.clone()).is_some());
+        work.latest_release = None;
+        work.apply_bridge_event(event);
+        assert!(work.staged_update.is_none());
     }
 
     #[test]
@@ -8682,17 +8833,12 @@ mod tests {
             w.install_browsed_transcript(a.id.clone(), prepared(&a), weight)
                 .is_some()
         );
-        let _ = w.set_agent_mode(AgentMode::Plan);
-        let _ = w.set_permission_mode(PermissionMode::Ask);
+        // Browsing and submission do not synthesize execution settings for the bridge.
         w.settings.agent_mode = AgentMode::Agent;
         assert!(matches!(
             w.submit_user_message("start a real turn"),
             Some(BridgeCommand::SendAgentCommand {
-                resume: Some(crate::bridge::DesktopResumeConfig {
-                    agent_mode: AgentMode::Plan,
-                    permission_mode: PermissionMode::Ask,
-                    ..
-                }),
+                resume: Some(_),
                 ..
             }),
         ));
@@ -9934,6 +10080,92 @@ mod workbench_tests {
     }
 
     #[test]
+    fn process_status_replay_uses_terminal_records_not_tool_errors() {
+        let m = meta("process-test", "a");
+        let request = SessionRecord::ToolCallRequested {
+            timestamp_ms: 2,
+            turn_id: 1,
+            call_id: "x".into(),
+            tool_name: "run_command".into(),
+            arguments: serde_json::json!({}),
+        };
+        let failed = SessionRecord::ToolCallFinished {
+            timestamp_ms: 3,
+            turn_id: 1,
+            call_id: "x".into(),
+            tool_name: "run_command".into(),
+            output: "error".into(),
+            is_error: true,
+        };
+        let message = |content: &str, tool_calls: Vec<quench_core::ToolCall>| {
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 4,
+                turn_id: 1,
+                content: content.into(),
+                reasoning_content: None,
+                tool_calls,
+            }
+        };
+        let outcome = |records: &[SessionRecord]| {
+            AppState::from_meta_and_records(&m, records)
+                .turn_presentation
+                .get(&1)
+                .and_then(|p| p.outcome)
+        };
+        let mut records = vec![
+            message(
+                "trying",
+                vec![quench_core::ToolCall::new("x", "run_command", "{}")],
+            ),
+            request.clone(),
+            failed,
+        ];
+        assert_eq!(
+            outcome(&records),
+            None,
+            "completed/failed tool != completed/failed turn"
+        );
+        // An empty final reply still has a terminal assistant step in Quench's log.
+        records.push(message("", vec![]));
+        assert_eq!(outcome(&records), Some(TurnOutcome::Completed));
+        records.push(SessionRecord::Compacted {
+            timestamp_ms: 5,
+            turn_id: Some(1),
+            summary: "checkpoint".into(),
+            kept_messages: Vec::new(),
+            before_messages: 4,
+            after_messages: 1,
+        });
+        assert_eq!(outcome(&records), Some(TurnOutcome::Completed));
+        // Legacy narration can be followed by a separately logged request.
+        assert_eq!(
+            outcome(&[message("working on it", vec![]), request.clone()]),
+            None
+        );
+        assert_eq!(
+            outcome(&[
+                request.clone(),
+                SessionRecord::TurnCancelled {
+                    timestamp_ms: 7,
+                    turn_id: 1
+                }
+            ]),
+            Some(TurnOutcome::Stopped)
+        );
+        assert_eq!(
+            outcome(&[
+                request,
+                SessionRecord::Error {
+                    timestamp_ms: 7,
+                    turn_id: Some(1),
+                    message: "provider failed".into()
+                }
+            ]),
+            Some(TurnOutcome::Failed)
+        );
+    }
+
+    #[test]
     fn usage_updates_mirror_into_the_session_metadata() {
         let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
         let alpha = meta("sess-alpha", "alpha");
@@ -10366,15 +10598,124 @@ mod workbench_tests {
             api_base: "https://api.example.com/v1".to_string(),
             model: model.to_string(),
             api_key: "sk-test-secret".to_string(),
-            max_steps: 10,
-            context_window_tokens: 32_768,
-            auto_compact_ratio: 0.6,
-            headers: Default::default(),
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: false,
             available_models: Vec::new(),
         }
+    }
+
+    #[test]
+    fn session_execution_choices_confirm_once_and_late_metadata_cannot_elevate_other_chats() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = SessionMeta::new(SessionId::generate(), "A", dir.path(), "fixture");
+        let b = SessionMeta::new(SessionId::generate(), "B", dir.path(), "fixture");
+        let mut w = WorkbenchState::new(dir.path(), "fixture");
+        // Old histories get no implicitly elevated mode from a global default.
+        w.settings.agent_mode = AgentMode::Goal;
+        w.settings.permission_mode = PermissionMode::Auto;
+        w.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![a.clone(), b.clone()],
+        });
+        w.select_session(&a.id).unwrap();
+        assert_eq!(
+            (w.agent_mode, w.permission_mode),
+            (AgentMode::Agent, PermissionMode::Ask)
+        );
+        let choice = w.set_permission_mode(PermissionMode::Auto).unwrap();
+        assert!(
+            matches!(choice,BridgeCommand::UpdateSessionModes{ref session_id,ref workspace,expected_revision:0,..} if *session_id==a.id && workspace==dir.path())
+        );
+        assert!(w.execution_save_pending());
+        assert_eq!(w.permission_mode, PermissionMode::Ask);
+        let stale = a.clone();
+        let mut e = quench_core::session::SessionExecution::bind(&a).unwrap();
+        e.permission_mode = PermissionMode::Auto;
+        a.execution = Some(e);
+        a.execution_revision = 1;
+        w.select_session(&b.id).unwrap();
+        w.apply_bridge_event(BridgeEvent::SessionExecutionSaved { meta: a.clone() });
+        assert_eq!(w.permission_mode, PermissionMode::Ask);
+        w.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![stale.clone(), b.clone()],
+        });
+        w.select_session(&a.id).unwrap();
+        assert_eq!(w.permission_mode, PermissionMode::Auto);
+        w.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: stale,
+            records: vec![],
+        });
+        assert_eq!(w.permission_mode, PermissionMode::Auto);
+        assert!(w.set_permission_mode(PermissionMode::Ask).is_some());
+        w.apply_bridge_event(BridgeEvent::Error {
+            session_id: Some(a.id.clone()),
+            message: "simulated save failure".into(),
+        });
+        assert!(!w.execution_save_pending());
+        assert_eq!(w.permission_mode, PermissionMode::Auto);
+        let mut moved = a.clone();
+        moved.workspace = dir.path().join("another");
+        w.apply_bridge_event(BridgeEvent::SessionUpdated { meta: moved });
+        assert_eq!(
+            (w.agent_mode, w.permission_mode),
+            (AgentMode::Agent, PermissionMode::Ask)
+        );
+    }
+
+    #[test]
+    fn composer_selection_restores_on_switch_preview_and_settings_reload() {
+        use quench_core::session_model::SessionModel;
+        let a = profile("local-a", "shared");
+        let mut b = profile("local-b", "shared");
+        b.available_models = vec!["alt".into()];
+        let settings = AppSettings {
+            active_profile_id: Some(a.id.clone()),
+            profiles: vec![a, b],
+            ..Default::default()
+        };
+        let mut w = WorkbenchState::new("fixture", "default");
+        w.apply_bridge_event(BridgeEvent::SettingsLoaded {
+            settings: settings.clone(),
+            needs_onboarding: false,
+        });
+        let mut one = meta("one", "one");
+        let mut two = meta("two", "two");
+        one.model_selection =
+            SessionModel::pick(&settings, "local-b", "alt", Some(ThinkingLevel::High));
+        two.model_selection =
+            SessionModel::pick(&settings, "local-a", "shared", Some(ThinkingLevel::Low));
+        for m in [&one, &two] {
+            w.apply_bridge_event(BridgeEvent::SessionCreated { meta: m.clone() });
+        }
+        assert_eq!(w.thinking_level, ThinkingLevel::Low);
+        w.select_session(&one.id);
+        assert_eq!(
+            w.composer_settings().active_profile().unwrap().id,
+            "local-b"
+        );
+        assert_eq!(w.composer_settings().active_profile().unwrap().model, "alt");
+        assert_eq!(w.thinking_level, ThinkingLevel::High);
+        let archive = AppState::from_meta_and_records(&one, &[]);
+        w.install_browsed_transcript(one.id.clone(), archive, 128);
+        assert_eq!(w.active_state().unwrap().model, "alt");
+        w.apply_bridge_event(BridgeEvent::SettingsSaved {
+            settings: settings.clone(),
+        });
+        assert_eq!(w.thinking_level, ThinkingLevel::High);
+        assert_eq!(w.active_state().unwrap().model, "alt");
+        w.select_session(&two.id);
+        assert_eq!(
+            w.composer_settings().active_profile().unwrap().id,
+            "local-a"
+        );
+        assert_eq!(w.thinking_level, ThinkingLevel::Low);
+        assert_eq!(w.settings, settings);
+        let mut removed = settings;
+        removed.profiles.retain(|p| p.id != "local-b");
+        w.apply_bridge_event(BridgeEvent::SettingsSaved { settings: removed });
+        w.select_session(&one.id);
+        assert_eq!(
+            w.composer_settings().active_profile().unwrap().id,
+            "local-a"
+        );
+        assert_eq!(w.active_state().unwrap().model, "shared");
     }
 
     #[test]
@@ -10634,20 +10975,48 @@ mod workbench_tests {
 
     #[test]
     fn hydrated_context_matches_runtime_and_meter_after_reload_and_switch() {
-        let mut primary = profile("first", "private-large");
-        primary.context_window_tokens = 1_050_000;
+        let primary = profile("first", "private-large");
         let second = profile("second", "other");
         let mut settings = AppSettings {
             active_profile_id: Some(primary.id.clone()),
             profiles: vec![primary.clone(), second],
             ..Default::default()
         };
+        // Set explicit budgets for two models. The third uses only its advertised facts.
+        for (id, model, window) in [
+            ("first", "private-large", 1_050_000),
+            ("second", "other", 32_768),
+        ] {
+            settings
+                .provider_model_overrides
+                .entry(id.into())
+                .or_default()
+                .insert(
+                    model.into(),
+                    quench_core::ProviderModelOverride {
+                        context_window_tokens: Some(window),
+                        ..Default::default()
+                    },
+                );
+        }
         settings
             .provider_model_metadata
             .entry(primary.id.clone())
             .or_default()
             .insert(
                 "server-limited".into(),
+                quench_core::ProviderModelMetadata {
+                    context_window_tokens: Some(65_536),
+                    ..Default::default()
+                },
+            );
+        // The exact 1.05M manual correction wins, even if an earlier discovery said 64K.
+        settings
+            .provider_model_metadata
+            .get_mut(&primary.id)
+            .unwrap()
+            .insert(
+                "private-large".into(),
                 quench_core::ProviderModelMetadata {
                     context_window_tokens: Some(65_536),
                     ..Default::default()
@@ -10667,7 +11036,7 @@ mod workbench_tests {
             records: vec![],
         });
         assert_eq!(w.displayed_context_window(), 65_536);
-        assert_eq!(w.larger_configured_context_budget(), Some(1_050_000));
+        assert_eq!(w.larger_configured_context_budget(), None);
         w.states.get_mut(&saved.id).unwrap().last_prompt_tokens = Some(32_768);
         assert!((w.active_context_usage_ratio() - 0.5).abs() < 1e-6);
 
@@ -10753,6 +11122,17 @@ mod workbench_tests {
 
         settings.active_profile_id = Some("p1".to_string());
         settings.profiles.push(profile("p1", "qwen3-coder"));
+        settings
+            .provider_model_overrides
+            .entry("p1".into())
+            .or_default()
+            .insert(
+                "qwen3-coder".into(),
+                quench_core::ProviderModelOverride {
+                    context_window_tokens: Some(32_768),
+                    ..Default::default()
+                },
+            );
         workbench.apply_bridge_event(BridgeEvent::SettingsLoaded {
             settings,
             needs_onboarding: false,
@@ -10760,7 +11140,6 @@ mod workbench_tests {
         assert!(!workbench.settings_open);
         assert_eq!(workbench.default_model, "qwen3-coder");
         assert_eq!(workbench.active_context_window_tokens, 32_768);
-        assert!((workbench.active_auto_compact_ratio - 0.6).abs() < 1e-6);
 
         workbench.apply_bridge_event(BridgeEvent::SettingsSaved {
             settings: AppSettings::default(),
@@ -10769,83 +11148,39 @@ mod workbench_tests {
     }
 
     #[test]
-    fn context_compaction_policy_tracks_active_profile_and_acp_preference() {
+    fn context_compaction_policy_tracks_acp_and_ignores_obsolete_service_ratio() {
         use quench_core::compaction::ContextCompactionPolicy::{Adaptive, Fixed};
-        let mut workbench = WorkbenchState::new("C:/work", "deepseek-chat");
-        let mut default = profile("default", "qwen3-coder");
-        default.auto_compact_ratio = quench_core::DEFAULT_AUTO_COMPACT_RATIO;
-        let mut custom = profile("custom", "deepseek-chat");
-        custom.auto_compact_ratio = 0.97;
-        workbench.settings.profiles = vec![default, custom];
-
-        assert!(workbench.set_active_profile("default"));
-        assert!(workbench.settings.acp_enabled.is_none());
-        assert_eq!(
-            workbench.active_context_compaction_policy(),
-            Adaptive {
-                high_pressure: 0.75,
-                fallback: 0.92,
-                emergency: 0.95,
-            }
-        );
-        assert!(workbench.set_active_profile("custom"));
-        assert_eq!(
-            workbench.active_context_compaction_policy(),
-            Adaptive {
-                high_pressure: 0.75,
-                fallback: 0.97,
-                emergency: 0.95,
-            }
-        );
-        assert_eq!(
-            workbench.active_context_compaction_policy(),
-            workbench
-                .settings
-                .to_agent_config("C:/work")
-                .context_compaction_policy()
-        );
-
-        workbench.settings.acp_enabled = Some(false);
-        assert_eq!(
-            workbench.active_context_compaction_policy(),
-            Fixed { threshold: 0.97 }
-        );
-        workbench.apply_bridge_event(BridgeEvent::SettingsSaved {
-            settings: workbench.settings.clone(),
-        });
-        assert_eq!(
-            workbench.active_context_compaction_policy(),
-            Fixed { threshold: 0.97 }
-        );
-        assert!(workbench.set_active_profile("default"));
-        assert_eq!(
-            workbench.active_context_compaction_policy(),
-            Fixed {
-                threshold: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
-            }
-        );
-        assert_eq!(
-            workbench.active_context_compaction_policy(),
-            workbench
-                .settings
-                .to_agent_config("C:/work")
-                .context_compaction_policy()
-        );
-
-        let mut reenabled = workbench.settings.clone();
-        reenabled.acp_enabled = Some(true);
-        workbench.apply_bridge_event(BridgeEvent::SettingsLoaded {
-            settings: reenabled,
-            needs_onboarding: false,
-        });
-        assert_eq!(
-            workbench.active_context_compaction_policy(),
-            Adaptive {
-                high_pressure: 0.75,
-                fallback: 0.92,
-                emergency: 0.95
-            }
-        );
+        let mut w = WorkbenchState::new("C:/work", "deepseek-chat");
+        let mut raw = serde_json::to_value(profile("custom", "deepseek-chat")).unwrap();
+        raw["auto_compact_ratio"] = serde_json::json!(0.97);
+        w.settings.profiles = vec![serde_json::from_value(raw).unwrap()];
+        assert!(w.set_active_profile("custom"));
+        let adaptive = Adaptive {
+            high_pressure: 0.75,
+            fallback: 0.92,
+            emergency: 0.95,
+        };
+        for acp in [None, Some(false), Some(true)] {
+            let mut settings = w.settings.clone();
+            settings.acp_enabled = acp;
+            w.apply_bridge_event(BridgeEvent::SettingsSaved { settings });
+            assert_eq!(
+                w.active_context_compaction_policy(),
+                if acp == Some(false) {
+                    Fixed {
+                        threshold: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
+                    }
+                } else {
+                    adaptive
+                }
+            );
+            assert_eq!(
+                w.active_context_compaction_policy(),
+                w.settings
+                    .to_agent_config("C:/work")
+                    .context_compaction_policy()
+            );
+        }
     }
 
     #[test]
@@ -11143,10 +11478,15 @@ mod workbench_tests {
         });
         assert_eq!(wb.agent_mode, AgentMode::Agent);
         assert_eq!(wb.permission_mode, PermissionMode::Ask);
-        let fresh = SessionMeta::new(SessionId::generate(), "Fresh", "workspace", "test");
+        let workspace = tempfile::tempdir().unwrap();
+        let mut fresh = SessionMeta::new(SessionId::generate(), "Fresh", workspace.path(), "test");
+        let mut prefs = quench_core::session::SessionExecution::bind(&fresh).unwrap();
+        prefs.agent_mode = AgentMode::Plan;
+        prefs.permission_mode = PermissionMode::Ask;
+        fresh.execution = Some(prefs); // Captured by creation from the new defaults.
         wb.apply_bridge_event(BridgeEvent::SessionCreated { meta: fresh });
         assert_eq!(wb.agent_mode, AgentMode::Plan);
-        assert_eq!(wb.permission_mode, PermissionMode::AcceptEdits);
+        assert_eq!(wb.permission_mode, PermissionMode::Ask);
         wb.activate(Some(old.id));
         assert_eq!(wb.agent_mode, AgentMode::Agent);
         assert_eq!(wb.permission_mode, PermissionMode::Ask);

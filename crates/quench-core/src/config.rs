@@ -372,9 +372,6 @@ pub struct AgentConfig {
     thinking_level_explicit: bool,
     /// Whether `AGENTS.md` / `CLAUDE.md` / `QUENCH.md` are appended to the system prompt.
     pub project_instructions: bool,
-    /// Whether declarative plugins (`~/.quench/plugins`, `.quench/plugins`) contribute their
-    /// skill catalog to the system prompt and expose the `skill` tool.
-    pub plugins: bool,
     /// Whether the `screenshot` / `click` / `type_text` / `press_key` tools are registered.
     ///
     /// Off by default: these tools drive the real desktop instead of staying inside the
@@ -386,15 +383,15 @@ pub struct AgentConfig {
     pub max_subagent_depth: usize,
     /// Saved optional personas in addition to Quench's built-in roles.
     pub custom_subagents: Vec<crate::settings::CustomSubagent>,
+    /// Built-in delegation roles the user explicitly turned off.
+    pub disabled_builtin_subagents: Vec<String>,
     /// Per-tool approval overrides, keyed by tool name. `Ask` entries are inert.
     pub tool_permissions: std::collections::BTreeMap<String, ToolPermission>,
     pub custom_mode: Option<crate::modes::ModeDefinition>,
     /// Extra `(name, value)` headers attached to every request to this endpoint.
     pub headers: Vec<(String, String)>,
-    /// Skill ids explicitly disabled by the user (filtered out of [`Self::plugin_set`]).
+    /// Skill ids explicitly disabled by the user (filtered out of [`Self::skill_set`]).
     pub disabled_skills: Vec<String>,
-    /// Plugin names explicitly disabled by the user (filtered out of [`Self::plugin_set`]).
-    pub disabled_plugins: Vec<String>,
     /// Optional HTTP/HTTPS/SOCKS5 network proxy for outbound LLM API calls.
     pub proxy: NetworkProxyConfig,
     /// Explicitly user-approved directories outside `workspace` that tools may access.
@@ -429,7 +426,6 @@ impl std::fmt::Debug for AgentConfig {
             .field("permission_mode", &self.permission_mode)
             .field("thinking_level", &self.thinking_level)
             .field("project_instructions", &self.project_instructions)
-            .field("plugins", &self.plugins)
             .field("computer_use", &self.computer_use)
             .field("provider_kind", &self.provider_kind)
             .field("max_subagent_depth", &self.max_subagent_depth)
@@ -439,7 +435,6 @@ impl std::fmt::Debug for AgentConfig {
                 &self.headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
             )
             .field("disabled_skills", &self.disabled_skills)
-            .field("disabled_plugins", &self.disabled_plugins)
             .field("proxy_enabled", &self.proxy.enabled)
             .field("external_path_grants", &self.external_path_grants)
             .field("tool_budget", &self.tool_budget)
@@ -478,16 +473,15 @@ impl AgentConfig {
             thinking_level: ThinkingLevel::default(),
             thinking_level_explicit: false,
             project_instructions: true,
-            plugins: true,
             custom_mode: None,
             computer_use: false,
             provider_kind: ProviderKind::OpenAi,
             max_subagent_depth: DEFAULT_MAX_SUBAGENT_DEPTH,
             custom_subagents: Vec::new(),
+            disabled_builtin_subagents: Vec::new(),
             tool_permissions: std::collections::BTreeMap::new(),
             headers: Vec::new(),
             disabled_skills: Vec::new(),
-            disabled_plugins: Vec::new(),
             proxy: NetworkProxyConfig::default(),
             external_path_grants: Vec::new(),
             tool_budget: crate::tool_budget::ToolBudgetPolicy::default(),
@@ -533,12 +527,6 @@ impl AgentConfig {
     /// Builder helper: configures the `web_search` backend.
     pub fn with_web_search_backend(mut self, backend: quench_tools::WebSearchBackend) -> Self {
         self.web_search_backend = backend;
-        self
-    }
-
-    /// Builder helper: marks plugin names as disabled.
-    pub fn with_disabled_plugins(mut self, disabled: Vec<String>) -> Self {
-        self.disabled_plugins = disabled;
         self
     }
 
@@ -662,9 +650,6 @@ impl AgentConfig {
     /// Builder helper: overrides the context window budget, clamped to at least 1024 tokens.
     pub fn with_context_window_tokens(mut self, tokens: u32) -> Self {
         self.context_window_tokens = tokens.max(1024);
-        if self.model_request_policy.context_ceiling.is_some() {
-            self.model_request_policy.context_ceiling = Some(self.context_window_tokens);
-        }
         self
     }
 
@@ -695,12 +680,6 @@ impl AgentConfig {
     /// Builder helper: enables or disables workspace instruction-file injection.
     pub fn with_project_instructions(mut self, enabled: bool) -> Self {
         self.project_instructions = enabled;
-        self
-    }
-
-    /// Builder helper: enables or disables plugin-contributed skills.
-    pub fn with_plugins(mut self, enabled: bool) -> Self {
-        self.plugins = enabled;
         self
     }
 
@@ -785,10 +764,7 @@ impl AgentConfig {
     ///
     /// Plan mode is read-only by construction; a custom mode can request the same restriction.
     pub fn is_read_only(&self) -> bool {
-        match &self.custom_mode {
-            Some(mode) => mode.read_only,
-            None => self.agent_mode == AgentMode::Plan,
-        }
+        self.agent_mode == AgentMode::Plan || self.custom_mode.as_ref().is_some_and(|m| m.read_only)
     }
 
     /// Effective system prompt sent to the LLM for [`Self::agent_mode`].
@@ -819,17 +795,14 @@ impl AgentConfig {
 
     /// The complete system prompt for one turn: the mode-incremented prompt plus, when
     /// [`Self::project_instructions`] is enabled, every instruction file the workspace ships,
-    /// plus, when [`Self::plugins`] is enabled, the catalog of plugin-contributed skills.
+    /// plus the catalog of enabled standalone skills.
     ///
-    /// Reading instruction files and plugin manifests touches the disk, so callers should
+    /// Reading instruction files and skill metadata touches the disk, so callers should
     /// invoke this **once per turn** rather than once per tool step.
     pub fn full_system_prompt(&self) -> String {
         let mut prompt = self.effective_system_prompt();
         prompt.push_str("\n\n");
         prompt.push_str(&quench_tools::HostEnvironment::detect().render_system_prompt_block());
-        if !self.project_instructions && !self.plugins {
-            return prompt;
-        }
         let Ok(root) = quench_tools::WorkspaceRoot::new(&self.workspace) else {
             return prompt;
         };
@@ -839,27 +812,37 @@ impl AgentConfig {
             prompt.push_str("\n\n");
             prompt.push_str(&block);
         }
-        if self.plugins
-            && let Some(catalog) = self.plugin_set().render_catalog()
-        {
+        if let Some(catalog) = self.skill_set().render_catalog() {
             prompt.push_str("\n\n");
             prompt.push_str(&catalog);
         }
         prompt
     }
 
-    /// Loads the plugin set for this workspace, or an empty set when the path is not a
+    /// Loads standalone skills for this workspace, or an empty set when the path is not a
     /// directory, with [`Self::disabled_skills`] filtered out.
     ///
-    /// Both the system prompt and the tool registry use this, so the catalog and the `skill`
-    /// tool can never disagree about which skills exist.
-    pub fn plugin_set(&self) -> quench_tools::PluginSet {
+    /// Both the built-in registry and the catalog use the same discovery and filtering rules.
+    pub fn skill_set(&self) -> quench_tools::SkillSet {
         let set = match quench_tools::WorkspaceRoot::new(&self.workspace) {
-            Ok(root) => quench_tools::PluginSet::load(Some(&root)),
-            Err(_) => quench_tools::PluginSet::new(),
+            Ok(root) => quench_tools::SkillSet::load(Some(&root)),
+            Err(_) => quench_tools::SkillSet::default(),
         };
-        set.without_plugins(&self.disabled_plugins)
-            .without_skills(&self.disabled_skills)
+        set.without_skills(&self.disabled_skills)
+    }
+
+    /// Default CLI/desktop tools, plus a read-only loader for enabled standalone skills.
+    /// Caller-supplied registries (e.g., role-restricted workers) are never widened.
+    pub fn builtin_registry_with_skills(&self) -> quench_tools::ToolRegistry {
+        let mut tools = quench_tools::builtin_registry();
+        let skills = self.skill_set();
+        if !skills.is_empty() {
+            let root = quench_tools::WorkspaceRoot::new(&self.workspace).ok();
+            tools.register(std::sync::Arc::new(quench_tools::SkillTool::new(
+                &skills, root,
+            )));
+        }
+        tools
     }
 
     /// Returns the API key, or a [`CoreError::Config`] when it is empty.
@@ -876,6 +859,19 @@ impl AgentConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standalone_skill_in_cli_and_desktop_builtin_registry() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(".quench/skills/local-only");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "Local skill body").unwrap();
+        let config = super::AgentConfig::new(temp.path());
+        assert!(config.full_system_prompt().contains("skill:local-only"));
+        assert!(config.builtin_registry_with_skills().get("skill").is_some());
+        let config = config.with_disabled_skills(vec!["skill:local-only".into()]);
+        assert!(!config.full_system_prompt().contains("skill:local-only"));
+        assert!(config.skill_set().skill("skill:local-only").is_none());
+    }
     #[test]
     fn reasoning_tiers_roundtrip_without_collapsing_xhigh_or_max() {
         use super::ThinkingLevel;

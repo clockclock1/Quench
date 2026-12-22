@@ -1,7 +1,7 @@
 //! Modular Settings Studio subviews aligned with PI-Desktop's full-window settings architecture.
 //!
 //! Keeps [`super::settings`] focused on the studio shell and legacy tabs while hosting the
-//! card-based AI Services list, Model Tuning / TLS / Vendor Accounts sections, the dedicated
+//! card-based AI Services list, the dedicated
 //! AI & Capabilities page (`WebSearchBackend`, `ToolBudgetPolicy`, `ImageGenConfig`, `VoiceConfig`),
 //! Safety Ceiling & External Path Grants, and Desktop Tray/Keep-Awake controls.
 
@@ -10,7 +10,6 @@ use std::rc::Rc;
 use super::settings_controls::AnimatedSwitch;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Selectable as _, Sizable as _};
@@ -19,8 +18,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use quench_core::{
-    AgentMode, AppSettings, ProviderProfile, ThinkingLevel, TurnPermissionCeiling,
-    WebSearchBackend, mask_api_key,
+    AgentMode, AppSettings, ProviderProfile, ThinkingLevel, TurnPermissionCeiling, WebSearchBackend,
 };
 
 use crate::i18n::{Locale, TextKey, t};
@@ -205,13 +203,6 @@ pub fn render_providers_studio_header_and_cards(
             api_base: "https://api.anthropic.com".into(),
             model: "claude-sonnet-4-20250514".into(),
             api_key: String::new(),
-            max_steps: quench_core::UNLIMITED_MAX_STEPS,
-            context_window_tokens: 200_000,
-            auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
-            headers: Default::default(),
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: true,
             available_models: Vec::new(),
         },
         ProviderProfile {
@@ -221,13 +212,6 @@ pub fn render_providers_studio_header_and_cards(
             api_base: "https://generativelanguage.googleapis.com/v1beta".into(),
             model: "gemini-2.5-pro".into(),
             api_key: String::new(),
-            max_steps: quench_core::UNLIMITED_MAX_STEPS,
-            context_window_tokens: 1_000_000,
-            auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
-            headers: Default::default(),
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: true,
             available_models: Vec::new(),
         },
         ProviderProfile {
@@ -237,13 +221,6 @@ pub fn render_providers_studio_header_and_cards(
             api_base: "https://api.openai.com/v1".into(),
             model: "gpt-5.2".into(),
             api_key: String::new(),
-            max_steps: quench_core::UNLIMITED_MAX_STEPS,
-            context_window_tokens: 200_000,
-            auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
-            headers: Default::default(),
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: true,
             available_models: Vec::new(),
         },
         ProviderProfile {
@@ -253,13 +230,6 @@ pub fn render_providers_studio_header_and_cards(
             api_base: "http://127.0.0.1:1234/v1".into(),
             model: "local-model".into(),
             api_key: "lm-studio".into(),
-            max_steps: quench_core::UNLIMITED_MAX_STEPS,
-            context_window_tokens: 32_768,
-            auto_compact_ratio: quench_core::DEFAULT_AUTO_COMPACT_RATIO,
-            headers: Default::default(),
-            supports_vision: false,
-            supports_tools: true,
-            supports_reasoning: false,
             available_models: Vec::new(),
         },
     ]);
@@ -571,278 +541,6 @@ fn service_endpoint_host(base: &str) -> Option<&str> {
     (!host.is_empty() && !host.chars().any(char::is_whitespace)).then_some(host)
 }
 
-/// Renders profile capabilities, ModelTuningConfig, ProviderTlsConfig, and VendorAccounts cards.
-pub fn render_provider_advanced_and_accounts(
-    locale: Locale,
-    settings: &AppSettings,
-    editing: Option<&ProviderProfile>,
-    inputs: &SettingsInputs,
-    actions: &Rc<SettingsActions>,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let vision = editing.is_none_or(|p| p.supports_vision);
-    let tools = editing.is_none_or(|p| p.supports_tools);
-    let reasoning = editing.is_some_and(|p| p.supports_reasoning);
-
-    let a_v = actions.clone();
-    let a_t = actions.clone();
-    let a_r = actions.clone();
-    let capabilities_card = settings_card(tokens)
-        .child(
-            Label::new(t(locale, TextKey::CapabilitiesTitle))
-                .id("studio-cap-heading")
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(tool_choice_chip(
-                    SharedString::from("studio-cap-vision"),
-                    SharedString::from(t(locale, TextKey::CapabilityVision)),
-                    vision,
-                    tokens,
-                    move |window, cx| {
-                        if let Some(cb) = &a_v.toggle_profile_capability {
-                            cb("vision".to_string(), !vision, window, cx);
-                        }
-                    },
-                ))
-                .child(tool_choice_chip(
-                    SharedString::from("studio-cap-tools"),
-                    SharedString::from(t(locale, TextKey::CapabilityTools)),
-                    tools,
-                    tokens,
-                    move |window, cx| {
-                        if let Some(cb) = &a_t.toggle_profile_capability {
-                            cb("tools".to_string(), !tools, window, cx);
-                        }
-                    },
-                ))
-                .child(tool_choice_chip(
-                    SharedString::from("studio-cap-reasoning"),
-                    SharedString::from(t(locale, TextKey::CapabilityReasoning)),
-                    reasoning,
-                    tokens,
-                    move |window, cx| {
-                        if let Some(cb) = &a_r.toggle_profile_capability {
-                            cb("reasoning".to_string(), !reasoning, window, cx);
-                        }
-                    },
-                )),
-        );
-
-    let tuning_tls_card = settings_card(tokens)
-        .child(
-            Label::new(t(locale, TextKey::ModelTuningTitle))
-                .id("studio-tuning-heading")
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(field(
-                    "tuning_max_output",
-                    t(locale, TextKey::MaxOutputTokensLabel),
-                    &inputs.tuning_max_output,
-                    tokens,
-                ))
-                .child(field(
-                    "tuning_temperature",
-                    t(locale, TextKey::TemperatureLabel),
-                    &inputs.tuning_temperature,
-                    tokens,
-                )),
-        )
-        .child(
-            Label::new(t(locale, TextKey::TlsTitle))
-                .id("studio-tls-heading")
-                .pt(px(6.0))
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
-        )
-        .child(div().flex().flex_row().w_full().child(field(
-            "tls_ca_cert",
-            t(locale, TextKey::CaCertPathLabel),
-            &inputs.tls_ca_cert,
-            tokens,
-        )))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(field(
-                    "tls_client_pem",
-                    t(locale, TextKey::ClientIdentityPemLabel),
-                    &inputs.tls_client_pem,
-                    tokens,
-                ))
-                .child(field(
-                    "tls_client_pfx",
-                    t(locale, TextKey::ClientPfxLabel),
-                    &inputs.tls_client_pfx,
-                    tokens,
-                )),
-        );
-
-    // Vendor Accounts card (`AppSettings::vendor_accounts`)
-    let mut vendor_card = settings_card(tokens).child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                Label::new(t(locale, TextKey::VendorAccountsTitle))
-                    .id("studio-vendor-heading")
-                    .text_size(px(TEXT_UI_PX))
-                    .text_color(tokens.text_primary),
-            )
-            .child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(PILL_RADIUS))
-                    .bg(tokens.surface_deep)
-                    .child(
-                        Label::new(SharedString::from(
-                            settings.vendor_accounts.len().to_string(),
-                        ))
-                        .id("studio-vendor-count")
-                        .text_size(px(TEXT_MICRO_PX))
-                        .text_color(tokens.text_muted),
-                    ),
-            ),
-    );
-    if settings.vendor_accounts.is_empty() {
-        vendor_card = vendor_card.child(
-            Label::new(t(locale, TextKey::VendorEmptyState))
-                .id("studio-vendor-empty")
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_muted),
-        );
-    } else {
-        for (idx, account) in settings.vendor_accounts.iter().enumerate() {
-            let del_id = account.id.clone();
-            let del_actions = actions.clone();
-            vendor_card = vendor_card.child(
-                div()
-                    .id(SharedString::from(format!("studio-vendor-row-{idx}")))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.surface_deep)
-                    .border_1()
-                    .border_color(tokens.border_subtle)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                Label::new(SharedString::from(format!(
-                                    "{} · {}",
-                                    account.vendor, account.label
-                                )))
-                                .id(SharedString::from(format!("studio-vendor-lbl-{idx}")))
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(tokens.text_primary),
-                            )
-                            .child(
-                                Label::new(SharedString::from(mask_api_key(&account.access_token)))
-                                    .id(SharedString::from(format!("studio-vendor-tok-{idx}")))
-                                    .text_size(px(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted),
-                            ),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("studio-vendor-del-{idx}")))
-                            .icon(Icons::trash(12.0, tokens.status_error))
-                            .xsmall()
-                            .ghost()
-                            .on_click(move |_, window, cx| {
-                                if let Some(cb) = &del_actions.remove_vendor_account {
-                                    cb(del_id.clone(), window, cx);
-                                }
-                            }),
-                    ),
-            );
-        }
-    }
-    let add_vendor_actions = actions.clone();
-    vendor_card = vendor_card
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(field(
-                    "vendor_name",
-                    t(locale, TextKey::VendorLabel),
-                    &inputs.vendor_name,
-                    tokens,
-                ))
-                .child(field(
-                    "vendor_label",
-                    t(locale, TextKey::VendorTagLabel),
-                    &inputs.vendor_label,
-                    tokens,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_end()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(
-                            Label::new(t(locale, TextKey::AccessTokenLabel))
-                                .id("studio-vendor-token-lbl")
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(tokens.text_secondary),
-                        )
-                        .child(Input::new(&inputs.vendor_token).mask_toggle()),
-                )
-                .child(
-                    Button::new("studio-vendor-add-btn")
-                        .label(t(locale, TextKey::AddVendorAccount))
-                        .small()
-                        .outline()
-                        .on_click(move |_, window, cx| {
-                            call(&add_vendor_actions.add_vendor_account, window, cx)
-                        }),
-                ),
-        );
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(14.0))
-        .w_full()
-        .child(capabilities_card)
-        .child(tuning_tls_card)
-        .child(vendor_card)
-}
-
 type BehaviorAction<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
 
 fn behavior_menu<T: Copy + Eq + 'static>(
@@ -970,7 +668,6 @@ pub fn render_ai_tab(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     use super::settings::settings_row;
-    use quench_core::PermissionMode;
 
     let (session_defaults, sessions, quench_defaults) = behavior_section_labels(locale);
     let mode_label = t(locale, TextKey::DefaultAgentModeLabel);
@@ -991,11 +688,7 @@ pub fn render_ai_tab(
             "Maximum tool-calling round-trips allowed in a single turn; Unlimited by default, or set a safety cap."
         }
     };
-    let current_max_steps = settings
-        .active_profile()
-        .or_else(|| settings.profiles.first())
-        .map(|profile| profile.max_steps)
-        .unwrap_or(quench_core::UNLIMITED_MAX_STEPS);
+    let current_max_steps = settings.behavior_max_steps;
     let mut finite_choices: Vec<usize> = vec![20, 40, 60, 100, 200];
     if current_max_steps != quench_core::UNLIMITED_MAX_STEPS
         && !finite_choices.contains(&current_max_steps)
@@ -1030,14 +723,6 @@ pub fn render_ai_tab(
     let modes = [
         (AgentMode::Agent, TextKey::ModeAgent),
         (AgentMode::Plan, TextKey::ModePlan),
-        (AgentMode::Goal, TextKey::ModeGoal),
-    ]
-    .map(|(mode, key)| (mode, SharedString::from(t(locale, key))))
-    .to_vec();
-    let permissions = [
-        (PermissionMode::Ask, TextKey::PermAsk),
-        (PermissionMode::AcceptEdits, TextKey::PermAcceptEdits),
-        (PermissionMode::Auto, TextKey::PermAuto),
     ]
     .map(|(mode, key)| (mode, SharedString::from(t(locale, key))))
     .to_vec();
@@ -1091,7 +776,7 @@ pub fn render_ai_tab(
                 mode_label,
                 None,
                 behavior_mode_control(
-                    settings.agent_mode,
+                    if settings.agent_mode==AgentMode::Plan{AgentMode::Plan}else{AgentMode::Agent},
                     modes,
                     actions.set_default_agent_mode.clone(),
                     tokens,
@@ -1104,18 +789,12 @@ pub fn render_ai_tab(
         .child(actions.focus.mark(
             settings_row(
                 permission_label,
-                Some(SharedString::from(t(
-                    locale,
-                    TextKey::AgentDefaultPermissionHelp,
-                ))),
-                behavior_menu(
-                    "studio-ai-default-permission",
-                    permission_label,
-                    settings.permission_mode,
-                    permissions,
-                    actions.set_default_permission_mode.clone(),
-                    tokens,
-                ),
+                Some(SharedString::from(match locale {
+                    Locale::ZhCn=>"桌面新对话始终先询问。要自动批准或使用目标模式，请在该对话输入栏里选择。",
+                    Locale::ZhTw=>"桌面新對話一律先詢問。若要自動核准或使用目標模式，請在該對話輸入列選擇。",
+                    _=>"New desktop chats start with Ask. Choose automatic approval or Goal in the individual conversation.",
+                })),
+                Label::new(t(locale,TextKey::PermAsk)).text_color(tokens.text_secondary).text_size(px(TEXT_SMALL_PX)),
                 tokens,
             ),
             &[TextKey::PermissionLabel],

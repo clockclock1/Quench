@@ -771,6 +771,41 @@ pub struct ThemeTokens {
     pub border_subtle: Hsla,
 }
 
+/// Lifecycle badges for timeline summaries. Tool outcomes are counted independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessStatus {
+    Stopping,
+    WaitingModel,
+    Thinking,
+    Approval,
+    Running,
+    Failed,
+    Completed,
+    Stopped,
+    Unsettled,
+    Denied,
+}
+
+impl ProcessStatus {
+    /// Keep lifecycle hues stable across custom accent palettes. Each pair is checked
+    /// for contrast against the actual themes, including the tinted hover treatment.
+    pub(crate) const fn summary_ink(self, dark: bool) -> u32 {
+        let (light, night) = match self {
+            Self::Completed => (0x16633B, 0x79DDA0),
+            Self::Running => (0x224F9B, 0x91BFFF),
+            Self::Stopped => (0x844310, 0xFFC074),
+            Self::Failed => (0x962E38, 0xFF9DA6),
+            Self::Unsettled => (0x4B5563, 0xB8C0CC),
+            Self::Thinking => (0x64349B, 0xD1B3FF),
+            Self::WaitingModel => (0x0C5E69, 0x83D8E0),
+            Self::Approval => (0x665000, 0xF6DE84),
+            Self::Stopping => (0x8A415E, 0xF0A7C3),
+            Self::Denied => (0x783E74, 0xE6B3E3),
+        };
+        if dark { night } else { light }
+    }
+}
+
 impl ThemeTokens {
     /// Returns the full semantic token set for `mode`.
     pub fn for_mode(mode: UiThemeMode) -> Self {

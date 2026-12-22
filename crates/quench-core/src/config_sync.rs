@@ -26,7 +26,7 @@ pub enum SyncDomain {
     Providers,
     /// MCP server configurations.
     Mcp,
-    /// Disabled skills & plugin lists.
+    /// Disabled skill IDs.
     Extensions,
     /// Keybindings, theme, language & appearance settings.
     Preferences,

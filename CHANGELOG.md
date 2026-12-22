@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-22
+
+- **Breaking change**: Remove the plugin runtime, permissions, manifest loader, and marketplaces. Old directories remain untouched and inactive. To keep an old app-created skill, review and copy its Markdown to `.quench/skills/<name>/SKILL.md`, then refresh Skills. MCP import and explicit server settings remain independent of skills.
+- Discover standalone skills in project and user directories. Use `quench --guide`, `quench skills` and `quench prefs` to inspect and manage the setup. See the [operations guide](docs/AGENT_OPERATIONS.md).
+- Keep model and reasoning effort choices per session and refine delegation scopes and controls.
+- Improve conversation scrolling, question cards, window placement and Windows update handoff.
+- Cross-compile macOS ARM64 releases on Intel runners and verify the CLI and desktop binary architectures before packaging.
+
 ## [0.10.0] - 2026-12-22
 
 - Align task progress with the composer, show live completion counts and let users expand a scrollable checklist.

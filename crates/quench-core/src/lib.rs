@@ -2,6 +2,7 @@
 //!
 //! This crate is GUI-free by design (see `AGENTS.md`): the desktop shell lives in `quench-ui`.
 pub mod acp;
+pub mod agent_guide;
 pub mod browser;
 pub mod browser_cdp;
 pub mod compaction;
@@ -16,7 +17,6 @@ pub mod import;
 pub mod instructions;
 pub mod keychain;
 pub mod llm;
-pub mod marketplace;
 pub mod mcp;
 pub mod media;
 pub mod metrics;
@@ -27,12 +27,12 @@ mod network_tools;
 pub mod orchestrator;
 pub mod paths;
 pub mod plans;
-pub mod plugin_runtime;
 pub mod projects;
 pub mod remote;
 pub mod runtime;
 pub mod scheduler;
 pub mod session;
+pub mod session_model;
 pub mod settings;
 pub mod snapshots;
 pub mod subagent;
@@ -102,11 +102,6 @@ pub use llm::{
     LlmStreamEvent, OpenAiCompatibleProvider, OpenAiStreamParser, RetryPolicy, build_http_client,
     is_local_endpoint, provider_for,
 };
-pub use marketplace::{
-    MarketKind, MarketplaceCatalog, McpMarketEntry, PluginMarketEntry, SkillMarketEntry,
-    builtin_marketplace, filter_marketplace, install_market_plugin, install_market_skill,
-    uninstall_plugin,
-};
 pub use mcp::{
     McpOAuthGrant, McpOAuthLogin, McpToolSet, parse_server_configs, register_mcp_tools,
     registry_with_mcp, render_server_configs,
@@ -123,8 +118,8 @@ pub use models::{
 };
 pub use modes::{
     DEFAULT_MODES, ModeDefinition, ModeSource, default_modes_dir, delete_workspace_mode,
-    load_mode_file, load_modes, load_modes_in, parse_mode, render_mode_markdown,
-    save_workspace_mode, workspace_modes_dir,
+    load_modes, load_modes_in, parse_mode, render_mode_markdown, save_workspace_mode,
+    workspace_modes_dir,
 };
 pub use orchestrator::{
     COLLECT_WORKER_TOOL, DEFAULT_COLLECT_WAIT_SECS, LIST_WORKERS_TOOL, MAX_COLLECT_WAIT_SECS,
@@ -138,24 +133,18 @@ pub use plans::{
     MAX_PLAN_BYTES, PLAN_EXTENSION, PLANS_SUBDIR, PlanArtifact, plan_document, plan_filename,
     sanitize_segment, save_plan,
 };
-pub use plugin_runtime::{
-    PluginBusMessage, PluginCommandSpec, PluginConsentScope, PluginConsentStore, PluginMessageBus,
-    PluginRuntimeExtensions, PluginServiceManager, PluginServiceSpec, PluginServiceStatus,
-    PluginThemeSpec, PluginWorkPanelViewSpec,
-};
 pub use projects::{ProjectRecord, ProjectStore, clone_git_repository, validate_git_clone_url};
 pub use quench_tools::{
     AskQuestion, BackgroundTaskInfo, BackgroundTaskManager, DetectedShell, DetectedTool,
-    DiffPreview, HostEnvironment, HostOs, LOCAL_SKILLS_PLUGIN, MAX_BG_LOG_BYTES,
-    MAX_CONCURRENT_BG_TASKS, MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS,
-    MAX_TERMINAL_BUFFER_BYTES, MAX_TERMINAL_SESSIONS, McpOAuthMetadata, McpServerConfig,
-    OutputStream, PkcePair, Plugin, PluginSet, PluginSkill, PluginSource, SKILL_TOOL_NAME,
-    ShellKind, SkillTool, TerminalManager, TerminalSessionInfo, TodoItem, TodoStatus, ToolRegistry,
-    WebSearchBackend, WorkspacePreview, WorkspaceRoot, build_mcp_oauth_authorize_url,
-    builtin_registry, builtin_tool_names, computer_tools, default_plugins_dir,
-    delete_workspace_skill, derive_pkce_s256, discover_mcp_oauth_metadata, edit_workspace_skill,
-    load_workspace_skill, parse_ask_questions, read_skill_document, render_todo_list,
-    save_workspace_skill,
+    DiffPreview, HostEnvironment, HostOs, LocalSkill, MAX_BG_LOG_BYTES, MAX_CONCURRENT_BG_TASKS,
+    MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS, MAX_TERMINAL_BUFFER_BYTES,
+    MAX_TERMINAL_SESSIONS, McpOAuthMetadata, McpServerConfig, OutputStream, PkcePair,
+    SKILL_TOOL_NAME, ShellKind, SkillSet, SkillSource, SkillTool, TerminalManager,
+    TerminalSessionInfo, TodoItem, TodoStatus, ToolRegistry, WebSearchBackend, WorkspacePreview,
+    WorkspaceRoot, build_mcp_oauth_authorize_url, builtin_registry, builtin_tool_names,
+    computer_tools, delete_workspace_skill, derive_pkce_s256, discover_mcp_oauth_metadata,
+    edit_workspace_skill, load_workspace_skill, parse_ask_questions, read_skill_document,
+    render_todo_list, save_workspace_skill,
 };
 pub use remote::{
     REMOTE_CMD_TIMEOUT, REMOTE_READ_MAX_BYTES, RemoteCommandOutput, RemoteDirEntry, RemoteHost,
@@ -173,10 +162,9 @@ pub use session::{
 };
 pub use settings::{
     AppSettings, ConnectionTestResult, CustomSubagent, FileSettingsStore, MAX_FETCHED_MODELS,
-    ModelTuningConfig, ProviderModelCatalog, ProviderModelMetadata, ProviderModelOverride,
-    ProviderProfile, ProviderTlsConfig, SessionDrawerLayout, SettingsStore, VendorAccount,
-    fetch_provider_model_catalog, fetch_provider_models, mask_api_key, parse_model_list,
-    parse_provider_model_catalog, test_provider_connection,
+    ProviderModelCatalog, ProviderModelMetadata, ProviderModelOverride, ProviderProfile,
+    SessionDrawerLayout, SettingsStore, fetch_provider_model_catalog, fetch_provider_models,
+    mask_api_key, parse_model_list, parse_provider_model_catalog, test_provider_connection,
 };
 pub use snapshots::{
     FileSnapshotState, FileTurnSnapshot, MAX_SNAPSHOT_TEXT_BYTES, RollbackOutcome, SnapshotStore,

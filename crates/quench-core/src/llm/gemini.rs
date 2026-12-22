@@ -134,17 +134,13 @@ impl From<&AgentConfig> for GeminiProvider {
     fn from(config: &AgentConfig) -> Self {
         Self {
             base: endpoint(&config.api_base),
-            client: build_http_client_builder(
-                Some(&config.proxy),
-                None,
-                Some(Duration::from_secs(300)),
-            )
-            .and_then(|builder| {
-                builder
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(|_| LlmError::Config("failed to build Gemini HTTP client".into()))
-            }),
+            client: build_http_client_builder(Some(&config.proxy), Some(Duration::from_secs(300)))
+                .and_then(|builder| {
+                    builder
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .map_err(|_| LlmError::Config("failed to build Gemini HTTP client".into()))
+                }),
             api_key: config.api_key.clone(),
             headers: config.headers.clone(),
             model_policy: config.model_request_policy.clone(),
@@ -724,7 +720,7 @@ pub(crate) async fn test_connection(
         .push(model);
     let started = std::time::Instant::now();
     let record = discovery_json(
-        authenticate(client.get(url), &profile.api_key, &profile.header_pairs()),
+        authenticate(client.get(url), &profile.api_key, &[]),
         &cancel,
     )
     .await?;
@@ -753,7 +749,6 @@ pub(crate) async fn fetch_models(
     use crate::settings::{MAX_FETCHED_MODELS, ProviderModelCatalog, ProviderModelMetadata};
     let (client, base) = discovery_client(profile)?;
     let url = models_url(&base);
-    let headers = profile.header_pairs();
     let mut parsed = std::collections::BTreeMap::new();
     let mut page_token: Option<String> = None;
     let mut seen_pages = std::collections::HashSet::new();
@@ -764,7 +759,7 @@ pub(crate) async fn fetch_models(
             page_url.query_pairs_mut().append_pair("pageToken", token);
         }
         let payload = discovery_json(
-            authenticate(client.get(page_url), &profile.api_key, &headers),
+            authenticate(client.get(page_url), &profile.api_key, &[]),
             &cancel,
         )
         .await?;

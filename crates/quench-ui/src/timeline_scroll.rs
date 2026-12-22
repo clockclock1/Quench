@@ -110,14 +110,20 @@ impl MessageScrollerState {
     /// into the concrete current top pixel offset in `FollowMode::Normal` and remeasures
     /// with `ScrollAnchorMode::Absolute`.
     pub(crate) fn remeasure_anchored(&mut self, cx: &mut Context<Self>) {
+        self.remeasure_anchored_range(0..self.item_count(), cx);
+    }
+
+    /// A user disclosure changes one virtual block. Preserve the pointer anchor
+    /// without invalidating measured heights in the rest of a long transcript.
+    pub(crate) fn remeasure_anchored_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        if range.is_empty() || range.end > self.item_count() {
+            return;
+        }
         self.wheel.borrow_mut().cancel();
         let offset = self.list.offset();
         self.list.set_follow_mode(FollowMode::Normal);
         self.list.set_offset_from_scrollbar(offset);
-        let count = self.item_count();
-        if count > 0 {
-            self.list.remeasure_items(0..count);
-        }
+        self.list.remeasure_items(range);
         cx.notify();
     }
 
@@ -522,5 +528,88 @@ mod tests {
         assert_eq!(motion.start_packet(20., 400.), 0.);
         assert!((motion.start_packet(-50., 400.) + 11.).abs() < 0.001);
         assert!((motion.remaining + 39.).abs() < 0.001);
+    }
+}
+
+#[cfg(all(test, feature = "ui-test-support"))]
+mod anchor_window_tests {
+    use super::*;
+    use gpui_kit::{AppContext as _, IntoElement, Render, TestAppContext};
+
+    struct Harness {
+        scroller: Entity<MessageScrollerState>,
+        height: Rc<Cell<f32>>,
+    }
+    impl Render for Harness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let height = self.height.clone();
+            div()
+                .debug_selector(|| "anchor-viewport".into())
+                .size_full()
+                .child(super::render(
+                    self.scroller.clone(),
+                    1,
+                    "Jump",
+                    move |i, _, _| {
+                        div()
+                            .debug_selector(move || format!("anchor-real-row-{i}"))
+                            .w_full()
+                            .h(px(if i == 47 { height.get() } else { 64. }))
+                            .into_any_element()
+                    },
+                    window,
+                    cx,
+                ))
+        }
+    }
+    #[gpui_kit::test]
+    fn long_tail_updates_preserve_reading_anchor_and_follow_pinned_tail(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let height = Rc::new(Cell::new(80.));
+        let scroller = cx.update(|cx| cx.new(|cx| MessageScrollerState::new(48, cx)));
+        let list = scroller.clone();
+        let h = height.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|_| Harness {
+                scroller: list.clone(),
+                height: h.clone(),
+            });
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| {
+            scroller.update(cx, |s, cx| s.scroll_to_item(14, cx));
+            window.draw(cx).clear(cx);
+            let old = scroller.read(cx).logical_scroll_top();
+            height.set(640.);
+            scroller.update(cx, |s, cx| s.remeasure_items(47..48, cx));
+            window.draw(cx).clear(cx);
+            let new = scroller.read(cx).logical_scroll_top();
+            assert_eq!(old.item_ix, new.item_ix);
+            assert_eq!(old.offset_in_item, new.offset_in_item);
+            assert!(!scroller.read(cx).is_following_tail());
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            window.draw(cx).clear(cx);
+            height.set(1050.);
+            scroller.update(cx, |s, cx| s.remeasure_items(47..48, cx));
+            window.draw(cx).clear(cx);
+            assert!(scroller.read(cx).is_following_tail());
+        });
+        // A virtual list can have unmeasured offscreen rows; its aggregate
+        // is_scrolled_to_end may therefore be unknown. Check the painted tail.
+        let viewport = cx.debug_bounds("anchor-viewport").expect("list viewport");
+        let tail = cx
+            .debug_bounds("anchor-real-row-47")
+            .expect("last visible row");
+        assert_eq!(
+            tail.size.height,
+            px(1050.),
+            "the longer tail must be painted, not stale geometry"
+        );
+        let gap = f32::from(viewport.bottom() - tail.bottom());
+        assert!(
+            (0.0..=16.0).contains(&gap),
+            "tail is not pinned: bottom gap {gap}"
+        );
     }
 }

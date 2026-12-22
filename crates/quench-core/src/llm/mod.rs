@@ -25,52 +25,19 @@ pub fn build_http_client(
     proxy: Option<&crate::config::NetworkProxyConfig>,
     timeout: Option<std::time::Duration>,
 ) -> Result<reqwest::Client, LlmError> {
-    build_http_client_with_tls(proxy, None, timeout)
-}
-
-/// Builds a `reqwest::Client` applying optional proxy, custom CA certificate PEM, and
-/// mTLS client certificate identity (`ProviderTlsConfig`).
-pub fn build_http_client_with_tls(
-    proxy: Option<&crate::config::NetworkProxyConfig>,
-    tls: Option<&crate::settings::ProviderTlsConfig>,
-    timeout: Option<std::time::Duration>,
-) -> Result<reqwest::Client, LlmError> {
-    build_http_client_builder(proxy, tls, timeout)?
+    build_http_client_builder(proxy, timeout)?
         .build()
         .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))
 }
 
 pub(crate) fn build_http_client_builder(
     proxy: Option<&crate::config::NetworkProxyConfig>,
-    tls: Option<&crate::settings::ProviderTlsConfig>,
     timeout: Option<std::time::Duration>,
 ) -> Result<reqwest::ClientBuilder, LlmError> {
     let mut builder =
         reqwest::Client::builder().user_agent(concat!("quench/", env!("CARGO_PKG_VERSION")));
     if let Some(t) = timeout {
         builder = builder.timeout(t);
-    }
-    if let Some(tls_cfg) = tls {
-        let ca_path = tls_cfg.ca_cert_path.trim();
-        if !ca_path.is_empty() {
-            let pem = std::fs::read(ca_path).map_err(|e| {
-                LlmError::Config(format!("failed to read custom CA cert `{ca_path}`: {e}"))
-            })?;
-            let cert = reqwest::Certificate::from_pem(&pem)
-                .map_err(|e| LlmError::Config(format!("invalid CA PEM `{ca_path}`: {e}")))?;
-            builder = builder.add_root_certificate(cert);
-        }
-        let id_path = tls_cfg.client_identity_pem_path.trim();
-        if !id_path.is_empty() {
-            let pem = std::fs::read(id_path).map_err(|e| {
-                LlmError::Config(format!(
-                    "failed to read mTLS client identity `{id_path}`: {e}"
-                ))
-            })?;
-            let identity = reqwest::Identity::from_pem(&pem)
-                .map_err(|e| LlmError::Config(format!("invalid mTLS PEM `{id_path}`: {e}")))?;
-            builder = builder.identity(identity);
-        }
     }
     if proxy.is_some_and(|config| config.direct) {
         builder = builder.no_proxy();

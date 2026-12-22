@@ -74,7 +74,7 @@ impl OpenAiResponsesProvider {
 impl From<&AgentConfig> for OpenAiResponsesProvider {
     fn from(config: &AgentConfig) -> Self {
         let transport = responses_url(&config.api_base).and_then(|endpoint| {
-            super::build_http_client_builder(Some(&config.proxy), None, None)?
+            super::build_http_client_builder(Some(&config.proxy), None)?
                 .connect_timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

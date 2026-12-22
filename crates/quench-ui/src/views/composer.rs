@@ -242,7 +242,7 @@ pub fn subscribe(
                     // the draft or dispatch a send to a session that is not yet ready.
                     if !submit_destination_ready(
                         this.workbench().settings_onboarding,
-                        this.session_preview_pending(),
+                        this.session_preview_pending() || this.workbench().execution_save_pending(),
                     ) {
                         return;
                     }
@@ -267,6 +267,60 @@ pub fn subscribe(
 type DropHandler = Rc<dyn Fn(Vec<std::path::PathBuf>, &mut App)>;
 type PasteHandler = Rc<dyn Fn(&gpui_kit::ClipboardItem, &mut Window, &mut App) -> bool>;
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// The inspector includes lifetime usage even when the current prompt is tiny.
+/// On a crowded toolbar keep an icon trigger instead of suppressing the inspector.
+pub(super) fn context_inspector_trigger(
+    locale: Locale,
+    ratio: f32,
+    remaining: bool,
+    compact: bool,
+    policy: ContextCompactionPolicy,
+    toggle: Option<Handler>,
+    tokens: &ThemeTokens,
+) -> Button {
+    let ratio = ratio.clamp(0., 1.);
+    let pct = context_percent_label(if remaining { 1. - ratio } else { ratio });
+    let title = t(locale, TextKey::ContextWindowTitle);
+    let suffix = t(
+        locale,
+        if remaining {
+            TextKey::ContextRemainingSuffix
+        } else {
+            TextKey::ContextUsedSuffix
+        },
+    );
+    let color = super::context_popover::pressure_color(policy, ratio, tokens);
+    let icon_only = compact && ratio < 0.01;
+    Button::new("composer-context-chip")
+        .debug_selector(|| "composer-context-chip".into())
+        .small()
+        .ghost()
+        .h(px(26.))
+        .px(px(if icon_only { 4. } else { 7. }))
+        .rounded(px(ITEM_RADIUS))
+        .tab_stop(true)
+        .accessibility_label(format!("{title} · {pct} {suffix}"))
+        .tooltip(title)
+        .on_click(move |_, win, cx| call(&toggle, win, cx))
+        .child(if icon_only {
+            Icons::layers(13., color).into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(div().size(px(5.)).rounded_full().bg(color))
+                .child(
+                    Label::new(SharedString::from(pct))
+                        .id("composer-ctx-pct-label")
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .text_color(tokens.text_secondary),
+                )
+                .into_any_element()
+        })
+}
+
 type SlashHandler = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
 type StringHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type AgentModeHandler = Rc<dyn Fn(AgentMode, &mut Window, &mut App)>;
@@ -340,6 +394,9 @@ pub struct ComposerProps<'a> {
     pub busy: bool,
     /// The selected history is still being resolved; this draft is editable but cannot send.
     pub session_preview_pending: bool,
+    /// Execution choices require a session owner and are immutable during an active turn.
+    pub selections_locked: bool,
+    pub execution_save_pending: bool,
     pub focused: bool,
     /// Available logical height of the workbench window.
     pub viewport_height: f32,
@@ -500,12 +557,7 @@ pub(crate) fn composer_model_choices(
 }
 
 /// Preserve legacy custom-endpoint choices when no specific tiers are advertised.
-pub(crate) const LEGACY_THINKING_LEVELS: [ThinkingLevel; 4] = [
-    ThinkingLevel::Off,
-    ThinkingLevel::Low,
-    ThinkingLevel::Medium,
-    ThinkingLevel::High,
-];
+pub(crate) const LEGACY_THINKING_LEVELS: [ThinkingLevel; 4] = ThinkingLevel::LEGACY;
 
 pub(crate) fn composer_thinking_levels(settings: &AppSettings) -> Vec<ThinkingLevel> {
     // Exact advertised/model override tiers win. Unknown endpoints keep legacy
@@ -513,25 +565,15 @@ pub(crate) fn composer_thinking_levels(settings: &AppSettings) -> Vec<ThinkingLe
     let Some(profile) = settings.active_profile() else {
         return vec![];
     };
-    {
-        let data = settings.effective_model_metadata(&profile.id, &profile.model);
-        if data.supports_reasoning == Some(false) {
-            return vec![ThinkingLevel::Off];
-        }
-        if let Some(levels) = &data.reasoning_levels {
-            return ThinkingLevel::ALL
-                .into_iter()
-                .filter(|level| *level == ThinkingLevel::Off || levels.contains(level))
-                .collect();
-        }
-        if data.supports_reasoning == Some(true) {
-            return LEGACY_THINKING_LEVELS.to_vec();
-        }
-    }
-    if !profile.supports_reasoning
-        && quench_core::lookup(&profile.model).is_some_and(|model| !model.reasoning)
-    {
+    let data = settings.effective_model_metadata(&profile.id, &profile.model);
+    if data.supports_reasoning == Some(false) {
         return vec![ThinkingLevel::Off];
+    }
+    if let Some(levels) = &data.reasoning_levels {
+        return ThinkingLevel::ALL
+            .into_iter()
+            .filter(|level| *level == ThinkingLevel::Off || levels.contains(level))
+            .collect();
     }
     LEGACY_THINKING_LEVELS.to_vec()
 }
@@ -687,6 +729,8 @@ fn render_capsule(
         draft_text,
         busy,
         session_preview_pending,
+        selections_locked,
+        execution_save_pending,
         focused,
         viewport_height,
         viewport_width,
@@ -755,8 +799,9 @@ fn render_capsule(
     };
     let enter_to_send = settings.enter_to_send.unwrap_or(true);
     let has_payload = has_composer_payload(draft_text, attachments, image_count);
-    let can_submit =
-        has_payload && submit_destination_ready(needs_model_setup, session_preview_pending);
+    let can_submit = has_payload
+        && !execution_save_pending
+        && submit_destination_ready(needs_model_setup, session_preview_pending);
     let configure_model = t(locale, TextKey::WelcomeConfigureModel);
     let textarea_h = dynamic_textarea_height(draft_text);
     let model_menu_open = model_menu_open && !needs_model_setup;
@@ -1138,7 +1183,7 @@ fn render_capsule(
     let permission_locked = agent_mode == AgentMode::Goal;
     let picker_width = (viewport_width - 24.).clamp(180., 324.);
     let picker_surface = tokens.surface;
-    let mode_popover = mode_menu_open.then(|| {
+    let mode_popover = (mode_menu_open && !selections_locked).then(|| {
         let mut menu = div()
             .id("composer-mode-popover")
             .w(px(picker_width))
@@ -1178,6 +1223,7 @@ fn render_capsule(
                     .ghost()
                     .tab_stop(true)
                     .track_focus(&mode_row_focus[idx])
+                    .debug_selector(|| format!("composer-choose-mode-{idx}"))
                     .w_full()
                     .h_auto()
                     .min_h(px(52.))
@@ -1225,89 +1271,91 @@ fn render_capsule(
             },
         )
     });
-    let permission_popover = (permission_menu_open && !permission_locked && !busy).then(|| {
-        let options = [
-            PermissionMode::Ask,
-            PermissionMode::AcceptEdits,
-            PermissionMode::Auto,
-        ];
-        let mut menu = div()
-            .id("composer-permission-popover")
-            .occlude()
-            .w(px(picker_width))
-            .max_h(px(menu_height))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .p(px(6.))
-            .rounded(px(CARD_RADIUS))
-            .bg(picker_surface)
-            .border_1()
-            .border_color(tokens.border_subtle)
-            .shadow(tokens.shadow_popover())
-            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation()
-            })
-            .on_click(|_, _, cx| cx.stop_propagation());
-        menu = menu.child(picker_title(
-            "permission-picker-title",
-            t(locale, TextKey::PermissionLabel),
-            tokens,
-        ));
-        for (idx, policy) in options.into_iter().enumerate() {
-            let selected = effective_perm == policy;
-            let actions_ref = actions.clone();
-            let label = permission_mode_label(locale, policy);
-            menu = menu.child(
-                Button::new(SharedString::from(format!("permission-row-{idx}")))
-                    .small()
-                    .ghost()
-                    .tab_stop(true)
-                    .track_focus(&permission_row_focus[idx])
-                    .w_full()
-                    .h_auto()
-                    .min_h(px(52.))
-                    .py(px(8.))
-                    .px(px(9.))
-                    .rounded(px(ITEM_RADIUS))
-                    .selected(selected)
-                    .toggled(selected)
-                    .accessibility_label(label)
-                    .on_click(move |_, window, cx| {
-                        if let Some(callback) = &actions_ref.select_permission_mode {
-                            callback(policy, window, cx);
-                        }
-                    })
-                    .child(picker_option(
-                        ("permission-row-label", idx),
-                        ("permission-row-description", idx),
-                        label,
-                        t(locale, permission_description(policy)),
-                        permission_icon(
-                            policy,
-                            if policy == PermissionMode::Auto {
-                                tokens.status_approval
-                            } else if selected {
-                                tokens.accent
-                            } else {
-                                tokens.text_secondary
-                            },
-                        ),
-                        selected,
-                        tokens,
-                    )),
-            );
-        }
-        menu.with_animation(
-            "composer-permission-popover-in",
-            crate::motion::pop_in(),
-            |el, p| {
-                el.opacity(crate::motion::settle_opacity(p))
-                    .mb(px(crate::motion::slide_up(p, 5.0)))
-            },
-        )
-    });
+    let permission_popover = (permission_menu_open && !permission_locked && !selections_locked)
+        .then(|| {
+            let options = [
+                PermissionMode::Ask,
+                PermissionMode::AcceptEdits,
+                PermissionMode::Auto,
+            ];
+            let mut menu = div()
+                .id("composer-permission-popover")
+                .occlude()
+                .w(px(picker_width))
+                .max_h(px(menu_height))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .p(px(6.))
+                .rounded(px(CARD_RADIUS))
+                .bg(picker_surface)
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .shadow(tokens.shadow_popover())
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation()
+                })
+                .on_click(|_, _, cx| cx.stop_propagation());
+            menu = menu.child(picker_title(
+                "permission-picker-title",
+                t(locale, TextKey::PermissionLabel),
+                tokens,
+            ));
+            for (idx, policy) in options.into_iter().enumerate() {
+                let selected = effective_perm == policy;
+                let actions_ref = actions.clone();
+                let label = permission_mode_label(locale, policy);
+                menu = menu.child(
+                    Button::new(SharedString::from(format!("permission-row-{idx}")))
+                        .small()
+                        .ghost()
+                        .tab_stop(true)
+                        .track_focus(&permission_row_focus[idx])
+                        .debug_selector(|| format!("composer-choose-permission-{idx}"))
+                        .w_full()
+                        .h_auto()
+                        .min_h(px(52.))
+                        .py(px(8.))
+                        .px(px(9.))
+                        .rounded(px(ITEM_RADIUS))
+                        .selected(selected)
+                        .toggled(selected)
+                        .accessibility_label(label)
+                        .on_click(move |_, window, cx| {
+                            if let Some(callback) = &actions_ref.select_permission_mode {
+                                callback(policy, window, cx);
+                            }
+                        })
+                        .child(picker_option(
+                            ("permission-row-label", idx),
+                            ("permission-row-description", idx),
+                            label,
+                            t(locale, permission_description(policy)),
+                            permission_icon(
+                                policy,
+                                if policy == PermissionMode::Auto {
+                                    tokens.status_approval
+                                } else if selected {
+                                    tokens.accent
+                                } else {
+                                    tokens.text_secondary
+                                },
+                            ),
+                            selected,
+                            tokens,
+                        )),
+                );
+            }
+            menu.with_animation(
+                "composer-permission-popover-in",
+                crate::motion::pop_in(),
+                |el, p| {
+                    el.opacity(crate::motion::settle_opacity(p))
+                        .mb(px(crate::motion::slide_up(p, 5.0)))
+                },
+            )
+        });
 
     let display_model_name = settings
         .active_profile()
@@ -1401,6 +1449,7 @@ fn render_capsule(
             let actions_ref = actions.clone();
             list = list.child(
                 Button::new(SharedString::from(format!("quick-model-choice-{idx}")))
+                    .debug_selector(|| format!("composer-choose-model-{idx}"))
                     .small()
                     .ghost()
                     .tab_stop(true)
@@ -1597,6 +1646,7 @@ fn render_capsule(
                     let actions_ref = actions.clone();
                     row = row.child(
                         Button::new(("model-reasoning-supported", index))
+                            .debug_selector(|| format!("composer-choose-effort-{index}"))
                             .small()
                             .ghost()
                             .tab_stop(true)
@@ -1979,57 +2029,16 @@ fn render_capsule(
             )
     });
 
-    // ── Context pill button inline in right toolbar ──────────────────────
-    let remaining = settings.context_usage_remaining.unwrap_or(false);
-    let display_ratio = if remaining {
-        1.0 - context_ratio.clamp(0., 1.)
-    } else {
-        context_ratio
-    };
-    let ctx_pct_text = context_percent_label(display_ratio);
-    let show_inline_context = show_context_pill && (!compact_toolbar || context_ratio >= 0.01);
-    let context_chip = show_inline_context.then(|| {
-        let actions_ref = actions.clone();
-        let dot_color = super::context_popover::pressure_color(
-            context_compaction_policy,
+    let context_chip = show_context_pill.then(|| {
+        context_inspector_trigger(
+            locale,
             context_ratio,
+            settings.context_usage_remaining.unwrap_or(false),
+            compact_toolbar,
+            context_compaction_policy,
+            actions.toggle_context_inspector.clone(),
             tokens,
-        );
-        Button::new("composer-context-chip")
-            .accessibility_label(format!(
-                "{ctx_pct_text} {}",
-                t(
-                    locale,
-                    if remaining {
-                        TextKey::ContextRemainingSuffix
-                    } else {
-                        TextKey::ContextUsedSuffix
-                    }
-                ),
-            ))
-            .small()
-            .ghost()
-            .h(px(26.0))
-            .px(px(7.0))
-            .rounded(px(ITEM_RADIUS))
-            .tab_stop(true)
-            .accessibility_label(t(locale, TextKey::ContextWindowTitle))
-            .tooltip(t(locale, TextKey::ContextWindowTitle))
-            .on_click(move |_, window, cx| call(&actions_ref.toggle_context_inspector, window, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot_color))
-                    .child(
-                        Label::new(SharedString::from(ctx_pct_text))
-                            .id("composer-ctx-pct-label")
-                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                            .text_color(tokens.text_secondary),
-                    ),
-            )
+        )
     });
 
     // ── Main composer capsule ────────────────────────────────────────────
@@ -2224,13 +2233,13 @@ fn render_capsule(
                                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .child(Button::new("composer-mode-picker")
                                     .tab_stop(true)
-                                    .track_focus(&mode_picker_focus)
+                                    .track_focus(&mode_picker_focus).debug_selector(||"composer-mode-trigger".into())
                                     .accessibility_label(SharedString::from(format!(
                                         "{}: {}",
                                         t(locale, TextKey::ModeLabel),
                                         agent_mode_label(locale, agent_mode)
                                     )))
-                                    .selected(mode_menu_open)
+                                    .selected(mode_menu_open).disabled(selections_locked)
                                     .bg(if mode_menu_open { tokens.active } else { tokens.tile })
                                     .border_1()
                                     .border_color(if mode_menu_open {
@@ -2287,10 +2296,10 @@ fn render_capsule(
                                 div().relative().flex_none()
                                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .child(Button::new("composer-permission-picker")
-                                        .tab_stop(true).track_focus(&permission_picker_focus)
+                                        .tab_stop(true).track_focus(&permission_picker_focus).debug_selector(||"composer-permission-trigger".into())
                                         .accessibility_label(SharedString::from(format!("{}: {label}", t(locale, TextKey::PermissionLabel))))
                                         .small().ghost().h(px(26.)).px(px(if compact_toolbar { 5. } else { 7. }))
-                                        .rounded(px(ITEM_RADIUS)).disabled(permission_locked || busy)
+                                        .rounded(px(ITEM_RADIUS)).disabled(permission_locked || selections_locked)
                                         .selected(permission_menu_open)
                                         .bg(if permission_menu_open { tokens.active } else { tokens.tile })
                                         .border_1()
@@ -2337,9 +2346,9 @@ fn render_capsule(
                                     .when(split_toolbar, |el| el.flex_1())
                                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .child(Button::new("composer-model-picker")
-                                        .tab_stop(true).track_focus(&model_picker_focus)
+                                        .tab_stop(true).track_focus(&model_picker_focus).debug_selector(||"composer-model-trigger".into())
                                         .small().ghost().h(px(26.)).px(px(if compact_toolbar { 4. } else { 8. }))
-                                        .rounded(px(ITEM_RADIUS)).disabled(busy).selected(model_menu_open)
+                                        .rounded(px(ITEM_RADIUS)).disabled(busy || (selections_locked && !needs_model_setup)).selected(model_menu_open)
                                         .bg(if model_menu_open { tokens.active } else { tokens.tile })
                                         .border_1()
                                         .border_color(if model_menu_open {
@@ -2487,6 +2496,10 @@ fn popover_height(height: f32) -> f32 {
     (height - 230.).clamp(88., 420.)
 }
 
+#[cfg(all(test, feature = "ui-test-support"))]
+#[path = "composer_session_tests.rs"]
+mod session_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2543,10 +2556,10 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_menu_uses_only_real_quench_levels_for_each_profile() {
+    fn reasoning_menu_ignores_removed_service_capability_flags() {
         let mut settings: AppSettings = serde_json::from_value(serde_json::json!({
             "active_profile_id": "p",
-            "profiles": [{"id":"p","name":"Fixture","model":"gpt-4o","api_base":"http://localhost/v1","api_key":""}]
+            "profiles": [{"id":"p","name":"Fixture","model":"gpt-4o","api_base":"http://localhost/v1","api_key":"","supports_reasoning":true}]
         })).unwrap();
         assert_eq!(composer_thinking_levels(&settings), &[ThinkingLevel::Off]);
         settings.profiles[0].model = "o4-mini".into();
@@ -2554,7 +2567,8 @@ mod tests {
             composer_thinking_levels(&settings),
             &super::LEGACY_THINKING_LEVELS
         );
-        settings.profiles[0].model = "unknown-custom".into();
+        // A private alias with a familiar prefix is not that model.
+        settings.profiles[0].model = "gpt-4o-unlisted-local-alias".into();
         assert_eq!(
             composer_thinking_levels(&settings),
             &super::LEGACY_THINKING_LEVELS

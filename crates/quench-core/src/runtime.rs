@@ -383,6 +383,11 @@ impl TurnRunner {
             }
         };
         let mut all_tool_specs = self.tools.specs();
+        // A JSON Schema enum cannot be empty. When the user turned every built-in
+        // off and has no custom roles, the one-shot delegation entry is unavailable.
+        if crate::delegation::role_ids(Some(&self.config)).is_empty() {
+            all_tool_specs.retain(|spec| spec.name != crate::subagent::TASK_TOOL_NAME);
+        }
         if self.config.acp.enabled {
             for spec in crate::acp::acp_tool_specs(self.config.acp.ccr.enabled) {
                 if !all_tool_specs
@@ -1330,6 +1335,8 @@ pub struct AgentRuntime {
     events: mpsc::UnboundedSender<AgentEvent>,
     active: Option<ActiveTurn>,
     pending_messages: VecDeque<(String, Vec<String>)>,
+    /// Defer shared transcript changes until the active runner has finished.
+    pending_system_prompt: Option<String>,
     next_turn_id: TurnId,
     persistence: Option<SessionPersistence>,
     /// Latest provider-reported `(prompt_tokens, conversation length)` pair, used by the context
@@ -1420,6 +1427,7 @@ impl AgentRuntime {
             events,
             active: None,
             pending_messages: VecDeque::new(),
+            pending_system_prompt: None,
             next_turn_id,
             persistence,
             last_usage: Arc::new(Mutex::new(None)),
@@ -1446,9 +1454,10 @@ impl AgentRuntime {
         let provider = crate::llm::provider_for(&config);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let tools = config.builtin_registry_with_skills();
         let runtime = Self::assemble(
             config,
-            quench_tools::builtin_registry(),
+            tools,
             provider,
             command_rx,
             event_tx,
@@ -1479,9 +1488,10 @@ impl AgentRuntime {
         let provider = crate::llm::provider_for(&config);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let tools = config.builtin_registry_with_skills();
         let runtime = Self::assemble(
             config,
-            quench_tools::builtin_registry(),
+            tools,
             provider,
             command_rx,
             event_tx,
@@ -1718,15 +1728,23 @@ impl AgentRuntime {
         if rebuild_provider {
             self.llm = crate::llm::provider_for(&self.config);
         }
-        {
-            let mut conversation = self.conversation.lock().await;
-            conversation.set_system_prompt(self.config.full_system_prompt());
+        // The current turn shares transcript storage across tool steps. Do not replace its
+        // system message while a captured model is still using the old operating mode.
+        self.pending_system_prompt = Some(self.config.full_system_prompt());
+        if self.active.is_none() {
+            self.apply_pending_system_prompt().await;
         }
         tracing::debug!(
             workspace = %workspace.display(),
             model = %self.config.model,
             "runtime configuration updated"
         );
+    }
+
+    async fn apply_pending_system_prompt(&mut self) {
+        if let Some(prompt) = self.pending_system_prompt.take() {
+            self.conversation.lock().await.set_system_prompt(prompt);
+        }
     }
 
     /// Compacts the conversation on user request while no turn is running.
@@ -1748,6 +1766,7 @@ impl AgentRuntime {
             },
         );
 
+        self.apply_pending_system_prompt().await;
         let messages = { self.conversation.lock().await.snapshot() };
         let cancel = CancellationToken::new();
         let (done_tx, mut done_rx) = mpsc::unbounded_channel();
@@ -1889,6 +1908,9 @@ impl AgentRuntime {
         );
         let base_len = {
             let mut conversation = self.conversation.lock().await;
+            if let Some(prompt) = self.pending_system_prompt.take() {
+                conversation.set_system_prompt(prompt);
+            }
             if images.is_empty() {
                 conversation.push(Message::user(content));
             } else {
@@ -1952,6 +1974,7 @@ impl AgentRuntime {
                 );
             }
         }
+        self.apply_pending_system_prompt().await;
         while let Some((next, next_images)) = self.pending_messages.pop_front() {
             // A queued turn may have been composed before a model change.
             if !self.reject_unsupported_image_turn(&next_images) {

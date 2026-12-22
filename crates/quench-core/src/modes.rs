@@ -59,8 +59,6 @@ pub enum ModeSource {
     User,
     /// `<workspace>/.quench/modes` — shadows the user directory.
     Workspace,
-    /// A mode document contributed by a `.quench/plugins/<name>/plugin.json` manifest.
-    Plugin,
 }
 
 impl ModeSource {
@@ -69,7 +67,6 @@ impl ModeSource {
         match self {
             Self::User => "user",
             Self::Workspace => "workspace",
-            Self::Plugin => "plugin",
         }
     }
 }
@@ -403,28 +400,6 @@ pub fn load_modes_in(dir: &Path, source: ModeSource) -> Vec<ModeDefinition> {
     modes
 }
 
-/// Parses one explicitly named mode document, used for plugin contributions.
-///
-/// Returns `None` when the file is unreadable or the front matter is invalid; the reason is
-/// logged so a broken plugin mode never disables the picker.
-pub fn load_mode_file(path: &Path, source: ModeSource) -> Option<ModeDefinition> {
-    let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
-        warn!(path = %path.display(), "skipping mode document without a file stem");
-        return None;
-    };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        warn!(path = %path.display(), "skipping unreadable mode document");
-        return None;
-    };
-    match parse_mode(id, &raw, source) {
-        Ok(mode) => Some(mode),
-        Err(error) => {
-            warn!(path = %path.display(), %error, "skipping invalid mode document");
-            None
-        }
-    }
-}
-
 /// `<workspace>/.quench/modes`.
 pub fn workspace_modes_dir(workspace: &Path) -> PathBuf {
     workspace.join(".quench").join(MODES_SUBDIR)
@@ -435,21 +410,11 @@ pub fn default_modes_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".quench").join(MODES_SUBDIR))
 }
 
-/// Loads the merged mode set, in ascending precedence: plugin modes, then user modes, then
-/// workspace modes, each shadowing the previous layer by id.
+/// Loads user and workspace modes, with workspace IDs winning collisions.
 ///
 /// The result is sorted by id so the picker has a stable order.
 pub fn load_modes(workspace: Option<&Path>) -> Vec<ModeDefinition> {
     let mut merged: BTreeMap<String, ModeDefinition> = BTreeMap::new();
-    if let Some(workspace) = workspace {
-        if let Ok(root) = quench_tools::WorkspaceRoot::new(workspace) {
-            for path in quench_tools::PluginSet::load(Some(&root)).mode_paths() {
-                if let Some(mode) = load_mode_file(&path, ModeSource::Plugin) {
-                    merged.insert(mode.id.clone(), mode);
-                }
-            }
-        }
-    }
     if let Some(dir) = default_modes_dir() {
         for mode in load_modes_in(&dir, ModeSource::User) {
             merged.insert(mode.id.clone(), mode);

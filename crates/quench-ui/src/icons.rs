@@ -305,11 +305,6 @@ impl Icons {
         Self::build(IconName::MicOff, size, color)
     }
 
-    /// Plugins & extensions puzzle icon.
-    pub fn puzzle(size: f32, color: Hsla) -> Icon {
-        Self::build(IconName::Puzzle, size, color)
-    }
-
     /// Rendered preview eye icon.
     pub fn eye(size: f32, color: Hsla) -> Icon {
         Self::build(IconName::Eye, size, color)

@@ -1418,6 +1418,63 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reported_progress_is_delivered_before_a_paused_loopback_stream_finishes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (resume, gate) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await.unwrap();
+            let frame = |delta| format!("data: {}\n\n", json!({"choices":[{"delta":delta}]}));
+            socket
+                .write_all(frame(json!({"reasoning_content":"fixture progress"})).as_bytes())
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            gate.await.unwrap(); // do not finish or emit a second token until the client asks
+            socket
+                .write_all(frame(json!({"content":"fixture answer"})).as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(b"data: [DONE]\n\n").await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let provider = OpenAiCompatibleProvider::new(format!("http://{address}/v1"), "").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let generation = tokio::spawn(async move {
+            provider
+                .stream(
+                    LlmRequest::new("fixture", vec![Message::user("fixture")], vec![]),
+                    CancellationToken::new(),
+                    tx,
+                )
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap(),
+            Some(LlmStreamEvent::ReasoningDelta("fixture progress".into()))
+        );
+        assert!(!generation.is_finished());
+        assert!(
+            rx.try_recv().is_err(),
+            "no artificial events during a provider pause"
+        );
+        resume.send(()).unwrap();
+        assert_eq!(
+            rx.recv().await,
+            Some(LlmStreamEvent::TextDelta("fixture answer".into()))
+        );
+        assert_eq!(rx.recv().await, Some(LlmStreamEvent::Done));
+        generation.await.unwrap();
+        server.await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_silent_stream_is_aborted_by_the_idle_watchdog() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

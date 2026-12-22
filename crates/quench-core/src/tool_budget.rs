@@ -1,6 +1,6 @@
 //! Lazy per-turn tool activation and prompt tool-budget control.
 //!
-//! When a user attaches many MCP servers or plugins, serializing 40+ tool JSON schemas
+//! When a user attaches many MCP servers, serializing 40+ tool JSON schemas
 //! into every LLM call wastes thousands of prompt tokens and degrades tool selection
 //! accuracy. [`ToolBudgetPolicy`] keeps core built-in tools always active and defers
 //! overflow tools behind a lightweight `activate_tools` meta-tool that unlocks
@@ -214,7 +214,7 @@ fn activate_tools_spec(deferred: &[&ToolSpec]) -> ToolSpec {
     ToolSpec {
         name: ACTIVATE_TOOLS_NAME.to_string(),
         description: format!(
-            "Unlock deferred MCP/plugin/optional tools for this turn before calling them. \
+            "Unlock deferred MCP/optional tools for this turn before calling them. \
              Deferred tools available ({}): {preview_list}{suffix}",
             deferred.len()
         ),

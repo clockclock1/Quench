@@ -5,7 +5,7 @@
 //! thread named [`RUNTIME_THREAD_NAME`] that owns a Tokio runtime; every session gets its own
 //! [`AgentRuntime`] so switching sessions never kills a background turn.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use quench_core::session::DEFAULT_SESSION_TITLE;
+use quench_core::session::{DEFAULT_SESSION_TITLE, SavedModeRef, SessionExecution};
 use quench_core::settings::{
     SettingsStore, fetch_provider_model_catalog, test_provider_connection,
 };
@@ -22,22 +22,20 @@ use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, BackgroundTaskInfo,
     BackgroundTaskManager, CoreError, DEFAULT_RELEASE_REPO, DiscoveredExternalSession,
     FileSessionStore, FileSettingsStore, GeneratedImage, HostEnvironment, McpServerConfig,
-    McpToolSet, ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode, PluginConsentScope,
-    PluginConsentStore, PluginMarketEntry, PluginSet, PluginSource, ProjectInstructions,
+    McpToolSet, ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode, ProjectInstructions,
     ProjectRecord, ProjectStore, ProviderProfile, ReleaseAsset, ReleaseInfo, RemoteHost,
     RemoteProbeResult, RollbackOutcome, S3SyncConfig, ScheduledRunRecord, ScheduledStore,
     ScheduledTask, SessionId, SessionMeta, SessionPersistence, SessionRecord, SessionSearchHit,
-    SessionStore, SkillMarketEntry, SnapshotStore, StorageStats, TerminalManager,
+    SessionStore, SkillSet, SkillSource, SnapshotStore, StorageStats, TerminalManager,
     TerminalSessionInfo, ThinkingLevel, TurnId, TurnSnapshot, UserCommand, WebUiChatSubmission,
     WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo,
     WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, build_generative_preview_html,
-    check_latest_release, clone_git_repository, default_plugins_dir, delete_workspace_mode,
-    delete_workspace_skill, discover_external_sessions, export_session_markdown,
-    import_external_tool_configs, install_market_plugin, install_market_skill,
+    check_latest_release, clone_git_repository, delete_workspace_mode, delete_workspace_skill,
+    discover_external_sessions, export_session_markdown, import_external_tool_configs,
     launch_downloaded_update, load_modes, mask_api_key, now_epoch_ms, probe_remote_host,
     read_project_memory, read_skill_document, rebuild_conversation, relocate_data_directory,
     s3_sync_pull, s3_sync_push, save_project_memory, save_workspace_mode, save_workspace_skill,
-    sync_pull_file, sync_push_file, uninstall_plugin, workspace_fs, worktree,
+    sync_pull_file, sync_push_file, workspace_fs, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch};
@@ -45,6 +43,7 @@ use tokio::task::JoinHandle as TaskHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::state::{AppState, PlanEntry};
+use quench_core::session_model::SessionModel;
 
 /// A pasted config may contain credentials. Never include its contents in a command debug log.
 #[derive(Clone)]
@@ -76,42 +75,21 @@ pub const RUNTIME_THREAD_NAME: &str = "quench-tokio-runtime";
 /// How long we wait for one session runtime to wind down before abandoning its task.
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Discovered plugin metadata surfaced to Settings -> Plugins.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginSummary {
-    /// Plugin directory/manifest name.
-    pub name: String,
-    /// Optional semver string from `plugin.json`.
-    pub version: String,
-    /// One-line description.
-    pub description: String,
-    /// Whether this came from user (`~/.quench/plugins`) or workspace (`.quench/plugins`).
-    pub source: PluginSource,
-    /// Number of skills contributed by this plugin.
-    pub skills_count: usize,
-    /// Number of MCP servers contributed by this plugin.
-    pub mcp_count: usize,
-    /// Number of custom modes contributed by this plugin.
-    pub modes_count: usize,
-}
-
 /// Discovered skill metadata surfaced to the Skills settings tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillSummary {
-    /// Model-facing skill id (`<plugin>/<slug>`).
+    /// Model-facing skill id (`skill:<slug>`).
     pub id: String,
     /// Human-readable name.
     pub name: String,
     /// One-line description shown in the catalog.
     pub description: String,
-    /// Owning plugin name.
-    pub plugin: String,
-    /// Whether this came from user (`~/.quench/plugins`) or workspace (`.quench/plugins`).
-    pub source: PluginSource,
+    /// This is an editable standalone Markdown package in the selected project.
+    pub managed: bool,
+    /// Scope in which this skill was found.
+    pub source: SkillSource,
     /// Absolute path on disk.
     pub path: PathBuf,
-    /// Short preview of the Markdown body.
-    pub preview: String,
 }
 
 /// Operation performed on a completed turn. All three preserve the source transcript.
@@ -379,6 +357,12 @@ pub enum BridgeCommand {
         /// Profile to query.
         profile: ProviderProfile,
     },
+    /// Save an explicit model choice for just this conversation.
+    SetSessionModel {
+        session_id: SessionId,
+        profile_id: String,
+        model: String,
+    },
     /// Hot-switch the reasoning effort level for the active session and persist it.
     SetThinkingLevel {
         /// Session to update.
@@ -436,7 +420,7 @@ pub enum BridgeCommand {
     DeleteWorkspaceSkill {
         /// Active workspace root.
         workspace: PathBuf,
-        /// Skill id (`<plugin>/<slug>`).
+        /// Skill id (`skill:<slug>`).
         skill_id: String,
     },
     /// Read a file or discover standard external MCP configs for preview only.
@@ -524,7 +508,7 @@ pub enum BridgeCommand {
         /// Worker session id.
         session_id: SessionId,
     },
-    /// Scan workspace instructions, `.quench/MEMORY.md`, plugins, and custom modes.
+    /// Scan workspace instructions, `.quench/MEMORY.md`, and custom modes.
     LoadProjectContext {
         /// Active workspace root.
         workspace: PathBuf,
@@ -561,6 +545,9 @@ pub enum BridgeCommand {
     SelectCustomMode {
         /// Target session.
         session_id: SessionId,
+        /// Visible effective workspace at the time of the explicit choice.
+        workspace: PathBuf,
+        expected_revision: u64,
         /// Custom mode definition, or `None`.
         mode: Option<ModeDefinition>,
     },
@@ -638,34 +625,6 @@ pub enum BridgeCommand {
     DownloadAndInstallUpdate {
         /// Selected release asset for this platform.
         asset: ReleaseAsset,
-    },
-    /// Install a marketplace plugin bundle into `~/.quench/plugins`.
-    InstallMarketPlugin {
-        /// Plugin catalog entry.
-        entry: PluginMarketEntry,
-    },
-    /// Uninstall an installed user plugin by id.
-    UninstallMarketPlugin {
-        /// Plugin directory/slug id.
-        plugin_id: String,
-    },
-    /// Install a marketplace skill into `<workspace>/.quench/skills`.
-    InstallMarketSkill {
-        /// Target workspace root.
-        workspace: PathBuf,
-        /// Skill catalog entry.
-        entry: SkillMarketEntry,
-    },
-    /// Load persisted plugin permission consents.
-    LoadPluginConsents,
-    /// Grant or revoke one plugin permission scope.
-    SetPluginConsent {
-        /// Plugin identifier.
-        plugin_id: String,
-        /// Permission scope.
-        scope: PluginConsentScope,
-        /// Whether the scope is granted.
-        granted: bool,
     },
     /// Load persisted workspace projects from `ProjectStore`.
     LoadProjects,
@@ -827,6 +786,9 @@ pub enum BridgeCommand {
     UpdateSessionModes {
         /// Target session.
         session_id: SessionId,
+        /// Visible effective workspace at the time of the explicit choice.
+        workspace: PathBuf,
+        expected_revision: u64,
         /// Desired operating mode.
         agent_mode: AgentMode,
         /// Desired permission policy.
@@ -1062,6 +1024,8 @@ pub enum BridgeEvent {
         /// Fresh metadata.
         meta: SessionMeta,
     },
+    /// Positive acknowledgement of an explicit execution-settings edit; never sent on conflicts.
+    SessionExecutionSaved { meta: SessionMeta },
     /// A session was deleted from disk.
     SessionDeleted {
         /// Deleted session id.
@@ -1196,7 +1160,7 @@ pub enum BridgeEvent {
     SkillsLoaded {
         /// Workspace that was scanned.
         workspace: PathBuf,
-        /// Discovered skills across user and workspace plugins.
+        /// Discovered standalone skills across user and workspace roots.
         skills: Vec<SkillSummary>,
     },
     /// Complete workspace skill body, loaded only on explicit Edit.
@@ -1281,7 +1245,7 @@ pub enum BridgeEvent {
         /// Worker transcript records.
         records: Vec<SessionRecord>,
     },
-    /// Discovered project instructions, memory body, plugins, and custom modes for `workspace`.
+    /// Discovered project instructions, memory body, and custom modes for `workspace`.
     ProjectContextLoaded {
         /// Active workspace root.
         workspace: PathBuf,
@@ -1289,9 +1253,7 @@ pub enum BridgeEvent {
         instructions: Vec<(String, usize)>,
         /// Current `.quench/MEMORY.md` contents.
         memory: String,
-        /// Discovered user & workspace plugins.
-        plugins: Vec<PluginSummary>,
-        /// Discovered user, workspace & plugin custom modes.
+        /// Discovered user and workspace modes.
         modes: Vec<ModeDefinition>,
     },
     /// Result of saving `.quench/MEMORY.md`.
@@ -1320,7 +1282,6 @@ pub enum BridgeEvent {
         session_id: SessionId,
         model: String,
         context_window_tokens: u32,
-        auto_compact_ratio: f32,
     },
     /// Full list of persisted scheduled tasks.
     ScheduledTasksLoaded {
@@ -1417,24 +1378,19 @@ pub enum BridgeEvent {
         /// Expected size of the complete installer, in bytes.
         total: u64,
     },
-    /// Result of downloading, verifying, and launching a release installer.
+    /// A verified Windows installer is cached. Nothing may execute until the user confirms exit.
+    UpdateInstallerReady {
+        /// Original official release asset; a newer check can supersede it.
+        asset: ReleaseAsset,
+        /// Staged file, expected length and digest; verified again at launch.
+        package: quench_core::DownloadedUpdate,
+    },
+    /// Result of downloading, verifying, and opening a release package.
     UpdateDownloadFinished {
         /// `true` on success.
         ok: bool,
         /// Status or error message.
         message: String,
-    },
-    /// Result of installing or uninstalling a marketplace item.
-    MarketActionFinished {
-        /// `true` on success.
-        ok: bool,
-        /// Human-readable status or error message.
-        message: String,
-    },
-    /// Persisted plugin consent scopes keyed by plugin id.
-    PluginConsentsLoaded {
-        /// Map of `plugin_id -> granted scopes`.
-        consents: BTreeMap<String, BTreeSet<PluginConsentScope>>,
     },
     /// Persisted project list from `ProjectStore`.
     ProjectsLoaded {
@@ -1645,8 +1601,6 @@ enum ControlFlow {
 /// Configuration captured from the desktop when it submits a prompt to a saved session.
 #[derive(Clone, Debug)]
 pub struct DesktopResumeConfig {
-    pub(crate) agent_mode: AgentMode,
-    pub(crate) permission_mode: PermissionMode,
     pub(crate) model: Option<String>,
 }
 
@@ -1976,19 +1930,23 @@ fn run_background_thread(
         let mut worker = Worker {
             detached_workers,
             base: base_config,
+            // History or an external prompt can race the initial SettingsLoaded notification.
+            model_settings: settings_store
+                .load_settings()
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
             store,
             settings_store,
             editor_command: None,
             events: event_tx.clone(),
             sessions: HashMap::new(),
-            pending_session_modes: HashMap::new(),
             mcp: McpToolSet::default(),
             mcp_oauth_tx,
             mcp_oauth_seq: 0,
             mcp_oauth_pending: HashMap::new(),
             mcp_oauth_grants: HashMap::new(),
             mcp_configs: Vec::new(),
-            mcp_plugin_configs: Vec::new(),
             connected_mcp: Vec::new(),
             browser: None,
             browser_cdp_tx,
@@ -2081,6 +2039,9 @@ fn run_background_thread(
 struct RunningSession {
     workspace: PathBuf,
     model: String,
+    selection: Option<SessionModel>,
+    execution: Option<SessionExecution>,
+    custom_mode: Option<ModeDefinition>,
     agent_mode: AgentMode,
     permission_mode: PermissionMode,
     cmd_tx: UnboundedSender<UserCommand>,
@@ -2109,13 +2070,12 @@ impl RunningSession {
 struct Worker {
     detached_workers: quench_core::WorkerActivity,
     base: AgentConfig,
+    model_settings: AppSettings,
     store: Arc<dyn SessionStore>,
     settings_store: Arc<dyn SettingsStore>,
     editor_command: Option<String>,
     events: UnboundedSender<BridgeEvent>,
     sessions: HashMap<SessionId, RunningSession>,
-    // A browsed session has no agent yet; retain intentional mode/permission edits for its first command.
-    pending_session_modes: HashMap<SessionId, (AgentMode, PermissionMode)>,
 
     /// MCP tools connected once for the whole app; shared by every session runtime.
     mcp: McpToolSet,
@@ -2125,8 +2085,6 @@ struct Worker {
     mcp_oauth_grants: HashMap<String, Arc<quench_core::McpOAuthGrant>>,
     /// MCP servers declared in the settings file, kept so a reconnect can re-merge them.
     mcp_configs: Vec<McpServerConfig>,
-    /// MCP servers contributed by the plugins visible to the current workspace.
-    mcp_plugin_configs: Vec<McpServerConfig>,
     /// The exact list currently connected, used to skip redundant reconnects.
     connected_mcp: Vec<McpServerConfig>,
     /// The embedded browser host, started on demand and dropped when the app exits.
@@ -2155,40 +2113,10 @@ struct Worker {
     voice_recorder: Option<(SessionId, quench_core::LiveVoiceRecorder)>,
 }
 
-/// Loads the MCP servers contributed by the plugins visible to `workspace`.
-fn plugin_mcp_configs(workspace: &Path) -> Vec<McpServerConfig> {
-    let Ok(root) = WorkspaceRoot::new(workspace) else {
-        return Vec::new();
-    };
-    PluginSet::load(Some(&root))
-        .mcp_servers()
-        .into_iter()
-        .map(|(_, config)| config)
-        .collect()
-}
-
-fn discover_plugin_summaries(workspace: &Path) -> Vec<PluginSummary> {
-    let root = WorkspaceRoot::new(workspace).ok();
-    let set = PluginSet::load(root.as_ref());
-    set.plugins()
-        .iter()
-        .map(|p| PluginSummary {
-            name: p.name.clone(),
-            version: p.version.clone(),
-            description: p.description.clone(),
-            source: p.source,
-            skills_count: p.skills.len(),
-            mcp_count: p.mcp_servers.len(),
-            modes_count: p.modes.len(),
-        })
-        .collect()
-}
-
 #[derive(Default)]
 struct ProjectContextSnapshot {
     instructions: Vec<(String, usize)>,
     memory: String,
-    plugins: Vec<PluginSummary>,
     modes: Vec<ModeDefinition>,
 }
 
@@ -2206,13 +2134,24 @@ fn discover_project_context(workspace: &Path) -> ProjectContextSnapshot {
         }
         Err(_) => (Vec::new(), String::new()),
     };
-    let plugins = discover_plugin_summaries(workspace);
     let modes = load_modes(Some(workspace));
     ProjectContextSnapshot {
         instructions,
         memory,
-        plugins,
         modes,
+    }
+}
+
+/// Media may reuse the base connection identity, never another model's parameters.
+fn media_connection_from_base(base: &AgentConfig) -> ProviderProfile {
+    ProviderProfile {
+        id: "active".into(),
+        name: "Active".into(),
+        kind: base.provider_kind,
+        api_base: base.api_base.clone(),
+        model: base.model.clone(),
+        api_key: base.api_key.clone(),
+        available_models: Vec::new(),
     }
 }
 
@@ -2249,25 +2188,17 @@ fn eligible_for_auto_archive(
 
 fn discover_skill_summaries(workspace: &Path) -> Vec<SkillSummary> {
     let root = WorkspaceRoot::new(workspace).ok();
-    let set = PluginSet::load(root.as_ref());
+    let set = SkillSet::load(root.as_ref());
     let mut out = Vec::new();
-    for plugin in set.plugins() {
-        for skill in &plugin.skills {
-            let preview = read_skill_document(&skill.path, root.as_ref())
-                .unwrap_or_default()
-                .chars()
-                .take(220)
-                .collect::<String>();
-            out.push(SkillSummary {
-                id: skill.id.clone(),
-                name: skill.name.clone(),
-                description: skill.description.clone(),
-                plugin: skill.plugin.clone(),
-                source: plugin.source,
-                path: skill.path.clone(),
-                preview,
-            });
-        }
+    for (source, skill) in set.skill_records() {
+        out.push(SkillSummary {
+            id: skill.id.clone(),
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            managed: skill.managed,
+            source,
+            path: skill.path.clone(),
+        });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
@@ -2587,10 +2518,6 @@ impl Worker {
             } => {
                 // Stop the live runtime first so no stale turn appends race with truncation.
                 if let Some(session) = self.sessions.remove(&session_id) {
-                    self.pending_session_modes.insert(
-                        session_id.clone(),
-                        (session.agent_mode, session.permission_mode),
-                    );
                     session.stop().await;
                 }
                 let id = session_id.clone();
@@ -2640,7 +2567,6 @@ impl Worker {
                             }
                         };
 
-                        self.refresh_plugin_mcp(&meta.primary_workspace).await;
                         if let Err(error) = self.spawn_session(&meta, &kept_records) {
                             self.report(Some(session_id.clone()), error.to_string());
                             return ControlFlow::Continue;
@@ -2859,26 +2785,7 @@ impl Worker {
                     }
                 }
                 .cloned()
-                .unwrap_or_else(|| ProviderProfile {
-                    id: "active".into(),
-                    name: "Active".into(),
-                    kind: self.base.provider_kind,
-                    api_base: self.base.api_base.clone(),
-                    model: self.base.model.clone(),
-                    api_key: self.base.api_key.clone(),
-                    max_steps: if self.base.unlimited_steps {
-                        quench_core::UNLIMITED_MAX_STEPS
-                    } else {
-                        self.base.max_steps
-                    },
-                    context_window_tokens: self.base.context_window_tokens,
-                    auto_compact_ratio: self.base.auto_compact_ratio,
-                    headers: self.base.headers.iter().cloned().collect(),
-                    supports_vision: true,
-                    supports_tools: true,
-                    supports_reasoning: false,
-                    available_models: Vec::new(),
-                });
+                .unwrap_or_else(|| media_connection_from_base(&self.base));
                 let proxy = settings.proxy.clone();
                 let voice_cfg = settings.voice.clone();
                 let events = self.events.clone();
@@ -3022,7 +2929,16 @@ impl Worker {
             BridgeCommand::TestConnection { profile } => self.test_connection(profile),
             BridgeCommand::FetchProviderModels { profile } => self.fetch_provider_models(profile),
             BridgeCommand::SetThinkingLevel { session_id, level } => {
-                self.set_thinking_level(session_id, level).await;
+                self.change_session_model(session_id, None, Some(level))
+                    .await;
+            }
+            BridgeCommand::SetSessionModel {
+                session_id,
+                profile_id,
+                model,
+            } => {
+                self.change_session_model(session_id, Some((profile_id, model)), None)
+                    .await;
             }
             BridgeCommand::LoadWorkspaceGitStatus { workspace } => {
                 let dir = workspace.clone();
@@ -3238,7 +3154,6 @@ impl Worker {
             }
             BridgeCommand::ApplyMcpImport { mut preview } => {
                 // Recheck duplicates against persisted settings at commit, never load defaults on a read error.
-                preview.retain_new(&self.mcp_plugin_configs);
                 let saved = settings_call(self.settings_store.clone(), move |store| {
                     let mut settings = store.load_settings()?.unwrap_or_default();
                     preview.retain_new(&settings.mcp_servers);
@@ -3427,7 +3342,6 @@ impl Worker {
                     workspace,
                     instructions: snap.instructions,
                     memory: snap.memory,
-                    plugins: snap.plugins,
                     modes: snap.modes,
                 });
             }
@@ -3472,7 +3386,6 @@ impl Worker {
                     workspace,
                     instructions: snap.instructions,
                     memory: snap.memory,
-                    plugins: snap.plugins,
                     modes: snap.modes,
                 });
             }
@@ -3499,7 +3412,6 @@ impl Worker {
                     workspace,
                     instructions: snap.instructions,
                     memory: snap.memory,
-                    plugins: snap.plugins,
                     modes: snap.modes,
                 });
             }
@@ -3526,18 +3438,23 @@ impl Worker {
                     workspace,
                     instructions: snap.instructions,
                     memory: snap.memory,
-                    plugins: snap.plugins,
                     modes: snap.modes,
                 });
             }
-            BridgeCommand::SelectCustomMode { session_id, mode } => {
-                self.base.custom_mode = mode;
-                if let Some(session) = self.sessions.get(&session_id) {
-                    let mut config = self.base.clone();
-                    config.workspace = session.workspace.clone();
-                    self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
-                        .await;
-                }
+            BridgeCommand::SelectCustomMode {
+                session_id,
+                workspace,
+                expected_revision,
+                mode,
+            } => {
+                self.change_session_execution(
+                    session_id,
+                    workspace,
+                    expected_revision,
+                    None,
+                    Some(mode),
+                )
+                .await
             }
             BridgeCommand::SyncPush {
                 settings,
@@ -3668,26 +3585,7 @@ impl Worker {
                     .and_then(|pid| settings.profiles.iter().find(|p| p.id == pid))
                     .or_else(|| settings.active_profile())
                     .cloned()
-                    .unwrap_or_else(|| ProviderProfile {
-                        id: "active".into(),
-                        name: "Active".into(),
-                        kind: self.base.provider_kind,
-                        api_base: self.base.api_base.clone(),
-                        model: self.base.model.clone(),
-                        api_key: self.base.api_key.clone(),
-                        max_steps: if self.base.unlimited_steps {
-                            quench_core::UNLIMITED_MAX_STEPS
-                        } else {
-                            self.base.max_steps
-                        },
-                        context_window_tokens: self.base.context_window_tokens,
-                        auto_compact_ratio: self.base.auto_compact_ratio,
-                        headers: self.base.headers.iter().cloned().collect(),
-                        supports_vision: true,
-                        supports_tools: true,
-                        supports_reasoning: false,
-                        available_models: Vec::new(),
-                    });
+                    .unwrap_or_else(|| media_connection_from_base(&self.base));
                 let proxy = settings.proxy.clone();
                 let mut img_cfg = settings.image_gen.clone();
                 if !size.trim().is_empty() {
@@ -3744,26 +3642,7 @@ impl Worker {
                     }
                 }
                 .cloned()
-                .unwrap_or_else(|| ProviderProfile {
-                    id: "active".into(),
-                    name: "Active".into(),
-                    kind: self.base.provider_kind,
-                    api_base: self.base.api_base.clone(),
-                    model: self.base.model.clone(),
-                    api_key: self.base.api_key.clone(),
-                    max_steps: if self.base.unlimited_steps {
-                        quench_core::UNLIMITED_MAX_STEPS
-                    } else {
-                        self.base.max_steps
-                    },
-                    context_window_tokens: self.base.context_window_tokens,
-                    auto_compact_ratio: self.base.auto_compact_ratio,
-                    headers: self.base.headers.iter().cloned().collect(),
-                    supports_vision: true,
-                    supports_tools: true,
-                    supports_reasoning: false,
-                    available_models: Vec::new(),
-                });
+                .unwrap_or_else(|| media_connection_from_base(&self.base));
                 let proxy = settings.proxy.clone();
                 let voice_cfg = settings.voice.clone();
                 let events = self.events.clone();
@@ -3891,11 +3770,25 @@ impl Worker {
                 let sid = session_id.clone();
                 let store = self.store.clone();
                 let acp_root = self.store.acp_data_root();
-                let mut acp_cfg = self.base.acp.clone();
-                acp_cfg.model_context_limit = self.base.effective_context_window_tokens() as usize;
-                let system_prompt = self.base.full_system_prompt();
+                let base = self.base.clone();
+                let settings = self.model_settings.clone();
                 let report = tokio::task::spawn_blocking(move || {
-                    let records = store.load_records(&sid).unwrap_or_default();
+                    let meta = match store.load_meta(&sid) {
+                        Ok(Some(meta)) => meta,
+                        Ok(None) => return "Could not load ACP status: session metadata is missing.".into(),
+                        Err(e) => return format!("Could not load ACP status: {e}"),
+                    };
+                    if meta.model_selection.as_ref().is_some_and(|s| !s.available(&settings)) {
+                        return "Could not load ACP status: the saved provider or model is unavailable.".into();
+                    }
+                    let config = Self::config_for_session(&base, &settings, &meta);
+                    let mut acp_cfg = config.acp.clone();
+                    acp_cfg.model_context_limit = config.effective_context_window_tokens() as usize;
+                    let system_prompt = config.full_system_prompt();
+                    let records = match store.load_records(&sid) {
+                        Ok(records) => records,
+                        Err(e) => return format!("Could not load ACP status: {e}"),
+                    };
                     let conversation = quench_core::rebuild_conversation(&system_prompt, &records);
                     let cores = quench_core::acp::quench_messages_to_core(conversation.messages());
                     let acp_store = acp_root
@@ -4179,7 +4072,7 @@ impl Worker {
                 let events = self.events.clone();
                 tokio::spawn(async move {
                     let cancel = CancellationToken::new();
-                    let outcome: Result<String, String> = async {
+                    let outcome: Result<BridgeEvent, String> = async {
                         let proxy = load_update_proxy(store).await.map_err(|e| e.to_string())?;
                         let cache_dir = quench_core::paths::data_root()
                             .map_err(|err| err.to_string())?
@@ -4211,95 +4104,31 @@ impl Worker {
                         )
                         .await
                         .map_err(|err| err.to_string())?;
+                        if crate::update_handoff::needs_exit(&downloaded.file_path, cfg!(windows)) {
+                            return Ok(BridgeEvent::UpdateInstallerReady {
+                                asset,
+                                package: downloaded,
+                            });
+                        }
                         tokio::task::spawn_blocking(move || {
                             launch_downloaded_update(&downloaded).map_err(|err| err.to_string())?;
-                            Ok(format!(
-                                "Verified SHA-256 ({}...) and opened update: {}",
-                                &downloaded.sha256[..12],
-                                downloaded.file_path.display()
-                            ))
+                            Ok(BridgeEvent::UpdateDownloadFinished {
+                                ok: true,
+                                message: format!(
+                                    "Verified SHA-256 ({}...) and opened update: {}",
+                                    &downloaded.sha256[..12],
+                                    downloaded.file_path.display()
+                                ),
+                            })
                         })
                         .await
                         .map_err(|err| err.to_string())?
                     }
                     .await;
-                    let ok = outcome.is_ok();
-                    let _ = events.send(BridgeEvent::UpdateDownloadFinished {
-                        ok,
-                        message: outcome.unwrap_or_else(|message| message),
-                    });
+                    let _ = events.send(outcome.unwrap_or_else(|message| {
+                        BridgeEvent::UpdateDownloadFinished { ok: false, message }
+                    }));
                 });
-            }
-            BridgeCommand::InstallMarketPlugin { entry } => {
-                let name = entry.name.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    let root = default_plugins_dir().ok_or_else(|| {
-                        CoreError::Config("cannot resolve user plugins directory".into())
-                    })?;
-                    install_market_plugin(&root, &entry)
-                })
-                .await;
-                let (ok, message) = match res {
-                    Ok(Ok(path)) => (true, format!("Installed `{name}` -> {}", path.display())),
-                    Ok(Err(err)) => (false, err.to_string()),
-                    Err(err) => (false, err.to_string()),
-                };
-                self.emit(BridgeEvent::MarketActionFinished { ok, message });
-            }
-            BridgeCommand::UninstallMarketPlugin { plugin_id } => {
-                let id_copy = plugin_id.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    let root = default_plugins_dir().ok_or_else(|| {
-                        CoreError::Config("cannot resolve user plugins directory".into())
-                    })?;
-                    uninstall_plugin(&root, &id_copy)
-                })
-                .await;
-                let (ok, message) = match res {
-                    Ok(Ok(true)) => (true, format!("Uninstalled plugin `{plugin_id}`")),
-                    Ok(Ok(false)) => (false, format!("Plugin `{plugin_id}` not found in user dir")),
-                    Ok(Err(err)) => (false, err.to_string()),
-                    Err(err) => (false, err.to_string()),
-                };
-                self.emit(BridgeEvent::MarketActionFinished { ok, message });
-            }
-            BridgeCommand::InstallMarketSkill { workspace, entry } => {
-                let name = entry.name.clone();
-                let res =
-                    tokio::task::spawn_blocking(move || install_market_skill(&workspace, &entry))
-                        .await;
-                let (ok, message) = match res {
-                    Ok(Ok(id)) => (true, format!("Installed skill `{name}` ({id})")),
-                    Ok(Err(err)) => (false, err.to_string()),
-                    Err(err) => (false, err.to_string()),
-                };
-                self.emit(BridgeEvent::MarketActionFinished { ok, message });
-            }
-            BridgeCommand::LoadPluginConsents => {
-                let consents = tokio::task::spawn_blocking(|| {
-                    PluginConsentStore::default_location()
-                        .and_then(|store| store.load_all())
-                        .unwrap_or_default()
-                })
-                .await
-                .unwrap_or_default();
-                self.emit(BridgeEvent::PluginConsentsLoaded { consents });
-            }
-            BridgeCommand::SetPluginConsent {
-                plugin_id,
-                scope,
-                granted,
-            } => {
-                let consents = tokio::task::spawn_blocking(move || {
-                    let store = PluginConsentStore::default_location()?;
-                    store.set_grant(&plugin_id, scope, granted)?;
-                    store.load_all()
-                })
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
-                self.emit(BridgeEvent::PluginConsentsLoaded { consents });
             }
             BridgeCommand::LoadProjects => {
                 let projects = tokio::task::spawn_blocking(|| {
@@ -4613,20 +4442,19 @@ impl Worker {
             }
             BridgeCommand::UpdateSessionModes {
                 session_id,
+                workspace,
+                expected_revision,
                 agent_mode,
                 permission_mode,
             } => {
-                if let Some(session) = self.sessions.get_mut(&session_id) {
-                    session.agent_mode = agent_mode;
-                    session.permission_mode = permission_mode;
-                    let mut config = self.base.clone();
-                    config.workspace = session.workspace.clone();
-                    self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
-                        .await;
-                } else {
-                    self.pending_session_modes
-                        .insert(session_id, (agent_mode, permission_mode));
-                }
+                self.change_session_execution(
+                    session_id,
+                    workspace,
+                    expected_revision,
+                    Some((agent_mode, permission_mode)),
+                    None,
+                )
+                .await
             }
             BridgeCommand::SearchFiles {
                 workspace,
@@ -4877,7 +4705,17 @@ impl Worker {
     }
 
     /// Saves `meta`, spawns its runtime and announces the session to the shell.
-    async fn attach_new_session(&mut self, meta: SessionMeta, plan: Option<(SessionId, String)>) {
+    async fn attach_new_session(
+        &mut self,
+        mut meta: SessionMeta,
+        plan: Option<(SessionId, String)>,
+    ) {
+        if meta.model_selection.is_none() {
+            meta.model_selection = SessionModel::resolve(&self.model_settings, None, &meta.model);
+            if let Some(choice) = &meta.model_selection {
+                meta.model.clone_from(&choice.model);
+            }
+        }
         let session_id = meta.id.clone();
         let store = self.store.clone();
         let meta_for_store = meta.clone();
@@ -4891,7 +4729,6 @@ impl Worker {
         } else {
             self.emit(BridgeEvent::SessionCreated { meta: meta.clone() });
         }
-        self.refresh_plugin_mcp(&meta.primary_workspace).await;
         if let Err(error) = self.spawn_session(&meta, &[]) {
             self.report(Some(session_id), error.to_string());
             return;
@@ -4970,6 +4807,20 @@ impl Worker {
             }
         }
 
+        // Only a genuinely new user session may inherit a more restrictive default.
+        // An imported/forked/adopted/legacy session never acquires authority from global settings.
+        if self.model_settings.agent_mode == AgentMode::Plan && plan.is_none() {
+            match SessionExecution::bind(&meta) {
+                Ok(mut choice) => {
+                    choice.agent_mode = AgentMode::Plan;
+                    meta.execution = Some(choice);
+                }
+                Err(err) => {
+                    self.report(Some(meta.id), err.to_string());
+                    return;
+                }
+            }
+        }
         self.attach_new_session(meta, plan).await;
     }
 
@@ -4997,11 +4848,15 @@ impl Worker {
             }
         };
 
-        if !self.sessions.contains_key(&session_id) {
-            self.refresh_plugin_mcp(&meta.primary_workspace).await;
+        if !self.sessions.contains_key(&session_id)
+            && !meta
+                .model_selection
+                .as_ref()
+                .is_some_and(|s| !s.available(&self.model_settings))
+        {
             if let Err(error) = self.spawn_session(&meta, &records) {
-                self.report(Some(session_id), error.to_string());
-                return;
+                // Even when a selected mode was removed, history and the recovery picker remain accessible.
+                self.report(Some(session_id.clone()), error.to_string());
             }
         }
         let mut meta = meta;
@@ -5027,6 +4882,32 @@ impl Worker {
         mut command: UserCommand,
         resume: Option<DesktopResumeConfig>,
     ) {
+        // Never send a private transcript to a fallback provider without an explicit choice.
+        let network_request = matches!(
+            &command,
+            UserCommand::SendMessage { .. } | UserCommand::CompactConversation
+        );
+        if network_request && self.sessions.contains_key(&session_id) {
+            let id = session_id.clone();
+            let stored = store_call(self.store.clone(), move |s| s.load_meta(&id)).await;
+            let result = stored
+                .and_then(|m| m.ok_or_else(|| CoreError::Session("Conversation not found".into())))
+                .and_then(|m| self.validate_live_scope(&m));
+            if let Err(e) = result {
+                self.report(Some(session_id), e.to_string());
+                return;
+            }
+        }
+        if network_request
+            && self
+                .sessions
+                .get(&session_id)
+                .and_then(|s| s.selection.as_ref())
+                .is_some_and(|s| !s.available(&self.model_settings))
+        {
+            self.report(Some(session_id),"This conversation's saved provider or model is unavailable. Select a model before continuing.");
+            return;
+        }
         // A running automation keeps the explicit settings captured at dispatch.
         if matches!(&command, UserCommand::UpdateConfig { .. })
             && self
@@ -5059,18 +4940,24 @@ impl Worker {
                     return;
                 }
             };
+            if network_request
+                && meta
+                    .model_selection
+                    .as_ref()
+                    .is_some_and(|s| !s.available(&self.model_settings))
+            {
+                self.report(Some(session_id),"This conversation's saved provider or model is unavailable. Select a model before continuing.");
+                return;
+            }
             let external_prompt =
                 resume.is_none() && matches!(&command, UserCommand::SendMessage { .. });
             if let Some(resume) = resume {
-                self.pending_session_modes.insert(
-                    session_id.clone(),
-                    (resume.agent_mode, resume.permission_mode),
-                );
-                if let Some(model) = resume.model {
+                if meta.model_selection.is_none()
+                    && let Some(model) = resume.model
+                {
                     meta.model = model;
                 }
             }
-            self.refresh_plugin_mcp(&meta.primary_workspace).await;
             if let Err(error) = self.spawn_session(&meta, &records) {
                 self.report(Some(session_id), error.to_string());
                 return;
@@ -5085,16 +4972,37 @@ impl Worker {
             }
         }
 
+        if matches!(&command, UserCommand::UpdateConfig { .. })
+            && self
+                .sessions
+                .get(&session_id)
+                .and_then(|s| s.selection.as_ref())
+                .is_some_and(|s| !s.available(&self.model_settings))
+        {
+            // Keep an already accepted turn on its captured endpoint. No queued work may
+            // be silently moved to a different provider while the picker needs attention.
+            return;
+        }
         let mut updated_model = None;
         let delivered = match self.sessions.get_mut(&session_id) {
             Some(session) => {
                 if let UserCommand::UpdateConfig { config } = &mut command {
+                    if let Some(choice) = SessionModel::resolve(
+                        &self.model_settings,
+                        session.selection.as_ref(),
+                        &session.model,
+                    ) {
+                        *config = choice
+                            .project(&self.model_settings)
+                            .to_agent_config(session.workspace.clone())
+                            .with_thinking_level(choice.thinking_level);
+                    }
+                    config.custom_mode = session.custom_mode.clone();
                     config.agent_mode = session.agent_mode;
                     config.permission_mode = session.permission_mode;
                     updated_model = Some((
                         config.model.clone(),
                         config.effective_context_window_tokens(),
-                        config.auto_compact_ratio,
                     ));
                 }
                 let sent = session.cmd_tx.send(command).is_ok();
@@ -5105,13 +5013,11 @@ impl Worker {
             }
             None => false,
         };
-        if delivered && let Some((model, context_window_tokens, auto_compact_ratio)) = updated_model
-        {
+        if delivered && let Some((model, context_window_tokens)) = updated_model {
             self.emit(BridgeEvent::SessionModelConfigured {
                 session_id: session_id.clone(),
                 model,
                 context_window_tokens,
-                auto_compact_ratio,
             });
         }
         if !delivered {
@@ -5174,7 +5080,6 @@ impl Worker {
             }
         }
 
-        self.pending_session_modes.remove(&session_id);
         if let Some(session) = self.sessions.remove(&session_id) {
             session.stop().await;
         }
@@ -5307,22 +5212,58 @@ impl Worker {
         }
     }
 
-    /// Spawns the agent runtime of one session and starts relaying its events.
+    /// The status panel and the runner must project the same provider/model and workspace.
+    fn config_for_session(
+        base: &AgentConfig,
+        settings: &AppSettings,
+        meta: &SessionMeta,
+    ) -> AgentConfig {
+        let mut config = if let Some(choice) =
+            SessionModel::resolve(settings, meta.model_selection.as_ref(), &meta.model)
+        {
+            choice
+                .project(settings)
+                .to_agent_config(meta.workspace.clone())
+                .with_thinking_level(choice.thinking_level)
+        } else {
+            let mut config = base.clone();
+            config.workspace.clone_from(&meta.workspace);
+            config.model.clone_from(&meta.model);
+            config
+        };
+        (config.agent_mode, config.permission_mode) = meta.execution_modes();
+        config.custom_mode = None;
+        config
+    }
+
+    /// Do not dispatch after a junction is repointed or a mode changes. Another program
+    /// instance may also have revoked an approval policy since this runtime started.
+    fn validate_live_scope(&self, meta: &SessionMeta) -> Result<(), CoreError> {
+        let Some(live) = self.sessions.get(&meta.id) else {
+            return Ok(());
+        };
+        if live.workspace != meta.workspace || live.execution.as_ref() != meta.scoped_execution() {
+            return Err(CoreError::Session("Execution settings or workspace changed. Reselect this conversation’s policy or restart the app before continuing.".into()));
+        }
+        Self::resolve_custom(meta).map(|_| ())
+    }
+    fn resolve_custom(meta: &SessionMeta) -> Result<Option<ModeDefinition>, CoreError> {
+        let Some(wanted) = meta.scoped_execution().and_then(|e| e.custom_mode.as_ref()) else {
+            return Ok(None);
+        };
+        load_modes(Some(&meta.workspace)).into_iter().find(|m|wanted.matches(m)).map(Some)
+            .ok_or_else(||CoreError::Session("This conversation's custom mode changed or is unavailable. Clear it or select it again before continuing.".into()))
+    }
+
+    /// The durable metadata, not the last picker or launch defaults, owns resumed execution.
     fn spawn_session(
         &mut self,
         meta: &SessionMeta,
         records: &[SessionRecord],
     ) -> Result<(), CoreError> {
-        let mut config = self.base.clone();
-        config.workspace = meta.workspace.clone();
-        config.model = meta.model.clone();
-        if let Some(&(agent_mode, permission_mode)) = self.pending_session_modes.get(&meta.id) {
-            config.agent_mode = agent_mode;
-            config.permission_mode = permission_mode;
-        }
-        self.spawn_session_with_config(meta, records, config, None)?;
-        self.pending_session_modes.remove(&meta.id);
-        Ok(())
+        let mut config = Self::config_for_session(&self.base, &self.model_settings, meta);
+        config.custom_mode = Self::resolve_custom(meta)?;
+        self.spawn_session_with_config(meta, records, config, None)
     }
 
     fn spawn_session_with_config(
@@ -5336,19 +5277,8 @@ impl Worker {
         let persistence = SessionPersistence::new(meta.id.clone(), self.store.clone());
         // Every session gets its own registry (the tool set is per-session state) but the MCP
         // tools inside it are shared `Arc`s, so one server process serves all sessions.
-        let mut tools = quench_core::builtin_registry();
+        let mut tools = config.builtin_registry_with_skills();
         self.mcp.extend_registry(&mut tools);
-        // Plugin skills are declarative data: the catalog is already in the system prompt, so
-        // the registry only needs the lazy loader behind the `skill` tool.
-        if config.plugins {
-            let plugins = config.plugin_set();
-            if !plugins.is_empty() {
-                let root = quench_core::WorkspaceRoot::new(&config.workspace).ok();
-                tools.register(std::sync::Arc::new(quench_core::SkillTool::new(
-                    &plugins, root,
-                )));
-            }
-        }
         // Desktop computer use is opt-in per workspace: these tools leave the sandbox and
         // drive the real screen, so they are only registered when explicitly enabled.
         if config.computer_use {
@@ -5413,6 +5343,7 @@ impl Worker {
         let model = config.model.clone();
         let agent_mode = config.agent_mode;
         let permission_mode = config.permission_mode;
+        let custom_mode = config.custom_mode.clone();
         let handle = AgentRuntime::spawn_handle_with_session_and_tools(
             config,
             tools,
@@ -5424,6 +5355,9 @@ impl Worker {
         self.sessions.insert(
             meta.id.clone(),
             RunningSession {
+                selection: meta.model_selection.clone(),
+                execution: meta.scoped_execution().cloned(),
+                custom_mode,
                 workspace: meta.workspace.clone(),
                 model,
                 agent_mode,
@@ -5439,7 +5373,7 @@ impl Worker {
     fn spawn_relay(
         &self,
         session_id: SessionId,
-        mut event_rx: UnboundedReceiver<AgentEvent>,
+        event_rx: UnboundedReceiver<AgentEvent>,
         mut scheduled: Option<ScheduledRunRecord>,
     ) -> TaskHandle<()> {
         let events = self.events.clone();
@@ -5447,62 +5381,56 @@ impl Worker {
         let scheduled_done_tx = self.scheduled_done_tx.clone();
         tokio::spawn(async move {
             let mut turn_error = None;
-            while let Some(event) = event_rx.recv().await {
-                if scheduled.is_some() {
-                    let outcome = match &event {
-                        AgentEvent::TurnCompleted { .. } => Some(("completed", String::new())),
-                        AgentEvent::TurnCancelled { .. } => Some(("cancelled", String::new())),
-                        AgentEvent::Error {
-                            turn_id: Some(_),
-                            message,
-                        } => {
-                            turn_error = Some(message.chars().take(400).collect::<String>());
-                            None
+            relay_agent_events(
+                event_rx,
+                |event| {
+                    if scheduled.is_some() {
+                        let outcome = match &event {
+                            AgentEvent::TurnCompleted { .. } => Some(("completed", String::new())),
+                            AgentEvent::TurnCancelled { .. } => Some(("cancelled", String::new())),
+                            AgentEvent::Error {
+                                turn_id: Some(_),
+                                message,
+                            } => {
+                                turn_error = Some(message.chars().take(400).collect::<String>());
+                                None
+                            }
+                            AgentEvent::StateChanged {
+                                state: quench_core::AgentState::Idle,
+                            } => turn_error.take().map(|message| ("failed", message)),
+                            _ => None,
+                        };
+                        if let Some((status, summary)) = outcome
+                            && let Some(mut run) = scheduled.take()
+                        {
+                            run.status = status.into();
+                            run.summary = summary;
+                            run.duration_ms = now_epoch_ms().saturating_sub(run.started_at_ms);
+                            let _ = scheduled_done_tx.send(run);
                         }
-                        AgentEvent::StateChanged {
-                            state: quench_core::AgentState::Idle,
-                        } => turn_error.take().map(|message| ("failed", message)),
-                        _ => None,
-                    };
-                    if let Some((status, summary)) = outcome
-                        && let Some(mut run) = scheduled.take()
-                    {
-                        run.status = status.into();
-                        run.summary = summary;
-                        run.duration_ms = now_epoch_ms().saturating_sub(run.started_at_ms);
-                        let _ = scheduled_done_tx.send(run);
                     }
-                }
-                let refresh = matches!(
-                    &event,
-                    AgentEvent::UsageUpdated { .. }
-                        | AgentEvent::StateChanged {
-                            state: quench_core::AgentState::Thinking
+                    events
+                        .send(BridgeEvent::Agent {
+                            session_id: session_id.clone(),
+                            event,
+                        })
+                        .is_ok()
+                },
+                || {
+                    let id = session_id.clone();
+                    let store = store.clone();
+                    let sender = events.clone();
+                    async move {
+                        match store_call(store, move |store| store.load_meta(&id)).await {
+                            Ok(Some(meta)) => {
+                                sender.send(BridgeEvent::SessionUpdated { meta }).is_ok()
+                            }
+                            _ => true,
                         }
-                        | AgentEvent::TurnCompleted { .. }
-                        | AgentEvent::TurnCancelled { .. }
-                        | AgentEvent::Error { .. }
-                );
-                if events
-                    .send(BridgeEvent::Agent {
-                        session_id: session_id.clone(),
-                        event,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                if !refresh {
-                    continue;
-                }
-                let id = session_id.clone();
-                if let Ok(Some(meta)) =
-                    store_call(store.clone(), move |store| store.load_meta(&id)).await
-                    && events.send(BridgeEvent::SessionUpdated { meta }).is_err()
-                {
-                    break;
-                }
-            }
+                    }
+                },
+            )
+            .await;
             if let Some(mut run) = scheduled {
                 run.status = "interrupted".into();
                 run.summary = "Agent session closed before this run finished.".into();
@@ -5523,9 +5451,8 @@ impl Worker {
                 AppSettings::default()
             }
         };
-        let plugins = self.mcp_plugin_configs.clone();
-        self.connect_mcp_servers(&settings.mcp_servers, &plugins)
-            .await;
+
+        self.connect_mcp_servers(&settings.mcp_servers).await;
         let needs_onboarding = self.apply_settings_to_base(&settings);
         self.emit(BridgeEvent::SettingsLoaded {
             settings,
@@ -5661,20 +5588,13 @@ impl Worker {
 
     async fn reconnect_mcp_after_oauth(&mut self) {
         let configs = self.mcp_configs.clone();
-        let plugins = self.mcp_plugin_configs.clone();
+
         self.connected_mcp.clear();
-        self.connect_mcp_servers(&configs, &plugins).await;
+        self.connect_mcp_servers(&configs).await;
     }
 
-    /// Reconnects the MCP servers from settings plus plugin contributions.
-    ///
-    /// Settings always win a duplicate server name: a plugin must never shadow a server the
-    /// user configured explicitly. Nothing is torn down when the merged set is unchanged.
-    async fn connect_mcp_servers(
-        &mut self,
-        settings: &[McpServerConfig],
-        plugins: &[McpServerConfig],
-    ) {
+    /// Connect only directly configured servers. Skip a reconnect if the settings have not changed.
+    async fn connect_mcp_servers(&mut self, settings: &[McpServerConfig]) {
         let removed: Vec<_> = self
             .mcp_configs
             .iter()
@@ -5692,16 +5612,7 @@ impl Worker {
             self.forget_mcp_oauth(&name);
         }
         self.mcp_configs = settings.to_vec();
-        self.mcp_plugin_configs = plugins.to_vec();
-        for config in plugins {
-            if settings.iter().any(|known| known.name == config.name) {
-                tracing::debug!(
-                    server = %config.name,
-                    "plugin MCP server shadowed by settings"
-                );
-            }
-        }
-        let merged = self.merged_mcp_configs();
+        let merged = self.mcp_configs.clone();
         if merged == self.connected_mcp {
             return;
         }
@@ -5737,31 +5648,6 @@ impl Worker {
         });
     }
 
-    /// Settings-declared servers first, then every plugin server whose name is still free.
-    fn merged_mcp_configs(&self) -> Vec<McpServerConfig> {
-        let mut merged = self.mcp_configs.clone();
-        for config in &self.mcp_plugin_configs {
-            if merged.iter().any(|known| known.name == config.name) {
-                continue;
-            }
-            merged.push(config.clone());
-        }
-        merged
-    }
-
-    /// Refreshes the plugin-contributed MCP servers visible to `workspace` before a spawn.
-    ///
-    /// A reconnect only happens when the plugin set actually differs from what is loaded, so
-    /// opening another session never restarts healthy server processes.
-    async fn refresh_plugin_mcp(&mut self, workspace: &Path) {
-        let plugin_configs = plugin_mcp_configs(workspace);
-        if plugin_configs == self.mcp_plugin_configs {
-            return;
-        }
-        let settings = self.mcp_configs.clone();
-        self.connect_mcp_servers(&settings, &plugin_configs).await;
-    }
-
     /// Persists an environment seeded default profile when nothing was stored yet.
     async fn seed_settings(&mut self) -> AppSettings {
         let from_env = AppSettings::seed_from_env();
@@ -5781,6 +5667,7 @@ impl Worker {
 
     /// Applies `settings` to the base config and reports whether onboarding is required.
     fn apply_settings_to_base(&mut self, settings: &AppSettings) -> bool {
+        self.model_settings.clone_from(settings);
         self.editor_command = settings
             .editor_command
             .as_deref()
@@ -5838,7 +5725,25 @@ impl Worker {
     }
 
     /// Persists `settings` and hot-switches every running session onto the new profile.
-    async fn save_settings(&mut self, settings: AppSettings) {
+    async fn save_settings(&mut self, mut settings: AppSettings) {
+        // Switching a default is not deleting the previous model. Keep manually configured
+        // models selectable even when the endpoint doesn't advertise a discovery list.
+        for profile in &mut settings.profiles {
+            if let Some(old) = self
+                .model_settings
+                .profiles
+                .iter()
+                .find(|p| p.id == profile.id)
+                && old.api_base == profile.api_base
+                && old.kind == profile.kind
+                && old.model != profile.model
+                && old.available_models == profile.available_models
+                && !old.model.is_empty()
+                && !profile.available_models.contains(&old.model)
+            {
+                profile.available_models.push(old.model.clone());
+            }
+        }
         let store = self.settings_store.clone();
         let to_save = settings.clone();
         match settings_call(store, move |store| store.save_settings(&to_save)).await {
@@ -5858,9 +5763,8 @@ impl Worker {
                 // MCP tools are baked into each session's registry at spawn time, so a settings
                 // change only reaches sessions created afterwards if the shared tool set is
                 // refreshed. The reconnect below is a no-op when the merged set is unchanged.
-                let plugins = self.mcp_plugin_configs.clone();
-                self.connect_mcp_servers(&settings.mcp_servers, &plugins)
-                    .await;
+
+                self.connect_mcp_servers(&settings.mcp_servers).await;
                 self.emit(BridgeEvent::SettingsSaved { settings });
             }
             Err(error) => self.emit(BridgeEvent::SettingsSaveFailed {
@@ -5896,25 +5800,121 @@ impl Worker {
         });
     }
 
-    /// Hot-switches the reasoning effort level for `session_id` and persists it in settings.
-    async fn set_thinking_level(&mut self, session_id: SessionId, level: ThinkingLevel) {
-        self.base.thinking_level = level;
-        let store = self.settings_store.clone();
-        let _ = settings_call(store, move |store| {
-            let mut settings = store.load_settings()?.unwrap_or_default();
-            settings.thinking_level = level;
-            store.save_settings(&settings)
+    async fn change_session_execution(
+        &mut self,
+        session_id: SessionId,
+        workspace: PathBuf,
+        expected_revision: u64,
+        modes: Option<(AgentMode, PermissionMode)>,
+        custom: Option<Option<ModeDefinition>>,
+    ) {
+        let id = session_id.clone();
+        let outcome=store_call(self.store.clone(),move|store|{
+            let meta=store.load_meta(&id)?.ok_or_else(||CoreError::Session("Unknown conversation".into()))?;
+            if meta.workspace!=workspace{return Err(CoreError::Session("The conversation's workspace changed. Reopen it before changing execution settings.".into()))}
+            let mut choice=match meta.scoped_execution(){Some(e)=>e.clone(),None=>SessionExecution::bind(&meta)?};
+            if let Some((agent,permission))=modes{choice.agent_mode=agent;choice.permission_mode=permission;}
+            if let Some(custom)=custom{choice.custom_mode=match custom{
+                None=>None, Some(selected)=>{
+                    if !load_modes(Some(&workspace)).contains(&selected){return Err(CoreError::Session("The selected custom mode no longer matches its workspace definition.".into()))}
+                    Some(SavedModeRef::from_mode(&selected))
+                }
+            };}
+            store.set_execution(&id,expected_revision,choice)
+        }).await;
+        match outcome {
+            Ok(meta) => {
+                // Preserve the current run's captured config. Runner UpdateConfig only changes the next turn.
+                // A changed/missing restrictive mode must never be replaced with "no
+                // restrictions" for already accepted work. Fresh submissions fail preflight.
+                if let Ok(custom_mode) = Self::resolve_custom(&meta)
+                    && let Some(live) = self.sessions.get_mut(&session_id)
+                {
+                    let (agent, permission) = meta.execution_modes();
+                    live.agent_mode = agent;
+                    live.permission_mode = permission;
+                    live.execution = meta.scoped_execution().cloned();
+                    live.custom_mode = custom_mode;
+                    let mut config = self.base.clone();
+                    config.workspace = live.workspace.clone();
+                    self.send_agent_command(
+                        session_id.clone(),
+                        UserCommand::UpdateConfig { config },
+                    )
+                    .await;
+                }
+                self.emit(BridgeEvent::SessionExecutionSaved { meta });
+            }
+            Err(err) => {
+                let id = session_id.clone();
+                if let Ok(Some(meta)) =
+                    store_call(self.store.clone(), move |store| store.load_meta(&id)).await
+                {
+                    self.emit(BridgeEvent::SessionUpdated { meta });
+                }
+                self.report(Some(session_id), err.to_string());
+            }
+        }
+    }
+
+    /// Persist against the named conversation even when it is only being browsed. Never
+    /// start an idle transcript or mutate a profile/default as a side effect of a picker.
+    async fn change_session_model(
+        &mut self,
+        session_id: SessionId,
+        target: Option<(String, String)>,
+        effort: Option<ThinkingLevel>,
+    ) {
+        let store = self.store.clone();
+        let id = session_id.clone();
+        let settings = self.model_settings.clone();
+        let result = store_call(store, move |store| {
+            let meta = store
+                .load_meta(&id)?
+                .ok_or_else(|| CoreError::Session(format!("unknown session {id}")))?;
+            if target.is_none()
+                && meta
+                    .model_selection
+                    .as_ref()
+                    .is_some_and(|s| !s.available(&settings))
+            {
+                return Err(CoreError::Session(
+                    "select a replacement model before choosing a reasoning effort".into(),
+                ));
+            }
+            let old = SessionModel::resolve(&settings, meta.model_selection.as_ref(), &meta.model);
+            let (profile, model) = target
+                .or_else(|| {
+                    old.as_ref()
+                        .map(|s| (s.profile_id.clone(), s.model.clone()))
+                })
+                .ok_or_else(|| CoreError::Session("no model profile is configured".into()))?;
+            let choice = SessionModel::pick(
+                &settings,
+                &profile,
+                &model,
+                effort.or_else(|| old.as_ref().map(|s| s.thinking_level)),
+            )
+            .ok_or_else(|| {
+                CoreError::Session("the selected provider or model is no longer available".into())
+            })?;
+            store.set_model_selection(&id, choice)
         })
         .await;
-        if let Some(workspace) = self
-            .sessions
-            .get(&session_id)
-            .map(|running| running.workspace.clone())
-        {
-            let mut config = self.base.clone().with_thinking_level(level);
-            config.workspace = workspace;
-            self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
-                .await;
+        match result {
+            Ok(meta) => {
+                if let Some(s) = self.sessions.get_mut(&session_id) {
+                    s.selection = meta.model_selection.clone();
+                    let mut config = self.base.clone();
+                    config.workspace = s.workspace.clone();
+                    self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
+                        .await;
+                }
+                self.emit(BridgeEvent::SessionUpdated { meta });
+            }
+            Err(error) => self.emit(BridgeEvent::SettingsSaveFailed {
+                message: error.to_string(),
+            }),
         }
     }
 
@@ -6002,6 +6002,8 @@ impl Worker {
                     updated.worktree_path = None;
                     updated.worktree_base_branch = None;
                     updated.workspace = updated.primary_workspace.clone();
+                    updated.execution = None;
+                    updated.execution_revision = updated.execution_revision.saturating_add(1);
                     let store = self.store.clone();
                     let to_save = updated.clone();
                     if let Err(error) =
@@ -6115,14 +6117,23 @@ impl Worker {
                 }
             }
             Some(quench_core::WebUiAction::SwitchModel { model }) => {
-                self.base.model = model;
-                if let Some(session_id) = target_id
-                    && let Some(session) = self.sessions.get(&session_id)
-                {
-                    let mut config = self.base.clone();
-                    config.workspace = session.workspace.clone();
-                    self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
-                        .await;
+                if let Some(session_id) = target_id {
+                    let profile = self
+                        .sessions
+                        .get(&session_id)
+                        .and_then(|s| {
+                            SessionModel::resolve(
+                                &self.model_settings,
+                                s.selection.as_ref(),
+                                &s.model,
+                            )
+                        })
+                        .map(|s| s.profile_id)
+                        .or_else(|| self.model_settings.active_profile_id.clone());
+                    if let Some(profile) = profile {
+                        self.change_session_model(session_id, Some((profile, model)), None)
+                            .await;
+                    }
                 }
             }
             _ => {
@@ -6184,7 +6195,17 @@ impl Worker {
         else {
             return false;
         };
-        if meta.archived || meta.workspace.as_path() != workspace {
+        if meta.archived
+            || meta.workspace.as_path() != workspace
+            || meta
+                .model_selection
+                .as_ref()
+                .is_some_and(|s| !s.available(&self.model_settings))
+        {
+            return false;
+        }
+        if let Err(error) = self.validate_live_scope(&meta) {
+            self.report(Some(session_id), error.to_string());
             return false;
         }
         if !self.sessions.contains_key(&session_id) {
@@ -6194,7 +6215,6 @@ impl Worker {
             else {
                 return false;
             };
-            self.refresh_plugin_mcp(&meta.primary_workspace).await;
             if let Err(error) = self.spawn_session(&meta, &records) {
                 self.report(Some(session_id), error.to_string());
                 return false;
@@ -6290,7 +6310,6 @@ impl Worker {
                 "Could not record scheduled session.".into(),
             ));
         }
-        self.refresh_plugin_mcp(&meta.primary_workspace).await;
         self.spawn_session_with_config(&meta, &[], config, Some(run))?;
         let session = self
             .sessions
@@ -6360,6 +6379,45 @@ impl Worker {
             session.stop().await;
         }
     }
+}
+
+/// Stream events are lossless and ordered. Sidebar metadata is a separate, coalesced
+/// refresh: slow storage must never hold the next model delta, tool event or cancel.
+async fn relay_agent_events<F: std::future::Future<Output = bool>>(
+    mut source: UnboundedReceiver<AgentEvent>,
+    mut forward: impl FnMut(AgentEvent) -> bool,
+    mut reload: impl FnMut() -> F,
+) {
+    let (dirty, mut pending) = tokio::sync::mpsc::channel(1);
+    let events = async move {
+        while let Some(event) = source.recv().await {
+            let refresh = matches!(
+                &event,
+                AgentEvent::UsageUpdated { .. }
+                    | AgentEvent::StateChanged {
+                        state: quench_core::AgentState::Thinking
+                    }
+                    | AgentEvent::TurnCompleted { .. }
+                    | AgentEvent::TurnCancelled { .. }
+                    | AgentEvent::Error { .. }
+            );
+            if !forward(event) {
+                break;
+            }
+            if refresh {
+                let _ = dirty.try_send(());
+            }
+        }
+    };
+    // Owned by the relay future: cancelling the session drops both branches.
+    let metadata = async move {
+        while pending.recv().await.is_some() {
+            if !reload().await {
+                break;
+            }
+        }
+    };
+    tokio::join!(events, metadata);
 }
 
 /// Runs one store operation on the blocking pool.
@@ -6690,6 +6748,71 @@ async fn open_mcp_oauth_browser(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn reported_progress_relay_never_waits_for_metadata_or_invents_deltas() {
+        use quench_core::{AgentEvent, AgentState};
+        use tokio::sync::{mpsc, watch};
+        let (source, input) = mpsc::unbounded_channel();
+        let (ui, mut output) = mpsc::unbounded_channel();
+        let (started, mut started_rx) = mpsc::unbounded_channel();
+        let (release, stop) = watch::channel(false);
+        let relay = tokio::spawn(super::relay_agent_events(
+            input,
+            move |e| ui.send(e).is_ok(),
+            move || {
+                let mut wait = stop.clone();
+                let started = started.clone();
+                async move {
+                    let _ = started.send(());
+                    let _ = wait.wait_for(|v| *v).await;
+                    true
+                }
+            },
+        ));
+        source
+            .send(AgentEvent::StateChanged {
+                state: AgentState::Thinking,
+            })
+            .unwrap();
+        started_rx.recv().await.unwrap(); // simulate a slow disk lookup already in flight
+        assert!(matches!(
+            output.recv().await,
+            Some(AgentEvent::StateChanged { .. })
+        ));
+        assert!(output.try_recv().is_err(), "a quiet model is still quiet");
+        for i in 0..3000 {
+            source
+                .send(AgentEvent::ReasoningDelta {
+                    turn_id: 1,
+                    delta: i.to_string(),
+                })
+                .unwrap();
+            if i == 1499 {
+                source
+                    .send(AgentEvent::ToolCallRequested {
+                        turn_id: 1,
+                        call_id: "fixture".into(),
+                        tool_name: "mock".into(),
+                        arguments: serde_json::json!({}),
+                    })
+                    .unwrap();
+            }
+        }
+        source
+            .send(AgentEvent::TurnCancelled { turn_id: 1 })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for i in 0..3000 {
+                assert!(matches!(output.recv().await,Some(AgentEvent::ReasoningDelta {turn_id:1,delta}) if delta==i.to_string()));
+                if i == 1499 { assert!(matches!(output.recv().await,Some(AgentEvent::ToolCallRequested {..}))); }
+            }
+            assert!(matches!(output.recv().await,Some(AgentEvent::TurnCancelled {turn_id:1})));
+        }).await.expect("UI must receive the entire stream BEFORE the blocked metadata read is released");
+        drop(source);
+        release.send(true).unwrap();
+        relay.await.unwrap();
+    }
+
     use std::fs;
     use std::time::Instant;
 
@@ -6765,13 +6888,6 @@ mod tests {
                 api_base: "http://127.0.0.1:11434/v1".to_string(),
                 model: "qwen2.5-coder:14b".to_string(),
                 api_key: "ollama".to_string(),
-                max_steps: 12,
-                context_window_tokens: 32_768,
-                auto_compact_ratio: 0.75,
-                headers: Default::default(),
-                supports_vision: true,
-                supports_tools: true,
-                supports_reasoning: false,
                 available_models: Vec::new(),
             }],
             ..AppSettings::default()
@@ -6800,6 +6916,116 @@ mod tests {
                 Err(TryRecvError::Disconnected) => panic!("bridge event stream closed"),
             }
         }
+    }
+
+    #[test]
+    fn retired_manifests_are_ignored_while_standalone_workspace_skills_remain_editable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        let plugin = ws.join(".quench/plugins/existing-pack");
+        let markdown = plugin.join("skills/retain/SKILL.md");
+        let manifest = plugin.join("plugin.json");
+        let standalone = ws.join(".agents/skills/from-project/SKILL.md");
+        for path in [&markdown, &standalone] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let manifest_body = r#"{"schema_version":1,"name":"existing-pack","version":"1.0.0","skills":["skills/retain/SKILL.md"],"modes":["retired-mode.md"],"mcp_servers":[{"name":"pack-local","command":"disabled-fixture","disabled":true}]}"#;
+        fs::write(plugin.join("retired-mode.md"), "Must not be loaded").unwrap();
+        let skill_body =
+            "---\nname: Preserved\ndescription: Local fixture\n---\n\nUser-modified document\n";
+        fs::write(&markdown, skill_body).unwrap();
+        fs::write(&manifest, manifest_body).unwrap();
+        fs::write(&standalone, "# Local standalone documentation").unwrap();
+        let store = Arc::new(FileSessionStore::open(tmp.path().join("sessions")).unwrap());
+        let prefs = Arc::new(FileSettingsStore::open(tmp.path().join("profile")));
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_stores(test_config(&ws), store, prefs).unwrap();
+        bridge
+            .send(BridgeCommand::LoadProjectContext {
+                workspace: ws.clone(),
+            })
+            .unwrap();
+        let e = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::ProjectContextLoaded { .. })
+        });
+        assert!(
+            matches!(e,BridgeEvent::ProjectContextLoaded{modes,..} if !modes.iter().any(|m|m.id=="retired-mode"))
+        );
+        bridge
+            .send(BridgeCommand::SaveWorkspaceSkill {
+                workspace: ws.clone(),
+                existing_id: None,
+                name: "My local skill".into(),
+                description: "Test".into(),
+                body: "Local only.".into(),
+            })
+            .unwrap();
+        let e = wait_for(&mut events, |e| matches!(e, BridgeEvent::SkillSaved { .. }));
+        assert!(
+            matches!(e,BridgeEvent::SkillSaved{skill_id:Some(id),error:None,..} if id=="skill:my-local-skill")
+        );
+        let e = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SkillsLoaded { .. })
+        });
+        let BridgeEvent::SkillsLoaded { skills, .. } = e else {
+            unreachable!()
+        };
+        assert!(
+            !skills
+                .iter()
+                .any(|s| s.path == markdown || s.id == "existing-pack/retain")
+        );
+        for id in ["skill:from-project", "skill:my-local-skill"] {
+            assert!(
+                skills
+                    .iter()
+                    .any(|s| s.id == id && s.source == SkillSource::Workspace),
+                "{id}"
+            );
+        }
+        bridge
+            .send(BridgeCommand::LoadWorkspaceSkillEdit {
+                workspace: ws.clone(),
+                skill_id: "skill:my-local-skill".into(),
+            })
+            .unwrap();
+        let e = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::WorkspaceSkillEditLoaded { .. })
+        });
+        assert!(
+            matches!(e,BridgeEvent::WorkspaceSkillEditLoaded{result:Ok((_,_,body)),..} if body.contains("Local only."))
+        );
+        // A manifest cannot reserve a direct MCP name. Explicit import still persists disabled.
+        let preview = quench_core::preview_external_mcp_json(
+            r#"{"mcpServers":{"pack-local":{"command":"never-launched","args":[]}}}"#,
+        );
+        bridge
+            .send(BridgeCommand::ApplyMcpImport { preview })
+            .unwrap();
+        let saved = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SettingsSaved { .. })
+        });
+        assert!(
+            matches!(saved,BridgeEvent::SettingsSaved{settings} if settings.mcp_servers.len()==1 && settings.mcp_servers[0].disabled && settings.mcp_servers[0].name=="pack-local")
+        );
+        let done = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::McpImportFinished { .. })
+        });
+        assert!(matches!(
+            done,
+            BridgeEvent::McpImportFinished {
+                added: 1,
+                success: true,
+                ..
+            }
+        ));
+        bridge.shutdown();
+        assert_eq!(fs::read_to_string(markdown).unwrap(), skill_body);
+        assert_eq!(fs::read_to_string(manifest).unwrap(), manifest_body);
+        assert_eq!(
+            fs::read_to_string(standalone).unwrap(),
+            "# Local standalone documentation"
+        );
     }
 
     #[test]
@@ -7936,6 +8162,581 @@ mod tests {
     }
 
     #[test]
+    fn saved_custom_mode_is_exact_scoped_and_cannot_bypass_plan_or_changed_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path().join("workspace");
+        let dir = ws.join(".quench/modes");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.md");
+        fs::write(&path, "---\nname: Fixture\n---\nmarker one").unwrap();
+        let choice = load_modes(Some(&ws))
+            .into_iter()
+            .find(|m| m.id == "fixture")
+            .unwrap();
+        let db = Arc::new(FileSessionStore::open(temp.path().join("sessions")).unwrap());
+        let prefs = Arc::new(FileSettingsStore::open(temp.path().join("prefs")));
+        let mut defaults = settings_with_active_profile();
+        defaults.agent_mode = AgentMode::Plan;
+        defaults.permission_mode = PermissionMode::Auto;
+        prefs.save_settings(&defaults).unwrap();
+        let start = || {
+            let (b, mut e) =
+                TokioAgentBridge::start_with_stores(test_config(&ws), db.clone(), prefs.clone())
+                    .unwrap();
+            b.send(BridgeCommand::LoadSettings).unwrap();
+            wait_for(&mut e, |e| matches!(e, BridgeEvent::SettingsLoaded { .. }));
+            (b, e)
+        };
+        let (bridge, mut events) = start();
+        bridge
+            .send(BridgeCommand::CreateSession {
+                workspace: ws.clone(),
+                title: Some("custom".into()),
+                use_worktree: false,
+            })
+            .unwrap();
+        let meta = expect_created(&mut events);
+        assert_eq!(
+            meta.execution_modes(),
+            (AgentMode::Plan, PermissionMode::Ask)
+        );
+        assert_eq!(meta.execution_revision, 0);
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::SessionOpened{meta:m,..} if m.id==meta.id),
+        );
+        bridge
+            .send(BridgeCommand::SelectCustomMode {
+                session_id: meta.id.clone(),
+                workspace: ws.clone(),
+                expected_revision: 0,
+                mode: Some(choice.clone()),
+            })
+            .unwrap();
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::SessionExecutionSaved{meta:m} if m.id==meta.id && m.custom_mode_id()==Some("fixture")),
+        );
+        // A delayed click from the old display cannot restore automatic approval.
+        bridge
+            .send(BridgeCommand::UpdateSessionModes {
+                session_id: meta.id.clone(),
+                workspace: ws.clone(),
+                expected_revision: 0,
+                agent_mode: AgentMode::Goal,
+                permission_mode: PermissionMode::Auto,
+            })
+            .unwrap();
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::Error{session_id:Some(id),..} if id==&meta.id),
+        );
+        let saved = db.load_meta(&meta.id).unwrap().unwrap();
+        assert!(
+            !serde_json::to_string(&saved.execution)
+                .unwrap()
+                .contains("marker one")
+        );
+        let mut config = Worker::config_for_session(&test_config(&ws), &defaults, &saved);
+        config.custom_mode = Worker::resolve_custom(&saved).unwrap();
+        assert!(
+            config.is_read_only(),
+            "a regular template cannot downgrade Plan"
+        );
+        config.agent_mode = AgentMode::Agent;
+        config.custom_mode.as_mut().unwrap().read_only = true;
+        assert!(
+            config.is_read_only(),
+            "a restrictive template is still enforced in Agent"
+        );
+        bridge.shutdown();
+        fs::write(&path, "---\nname: Fixture\n---\nmarker two").unwrap();
+        let (bridge, mut events) = start();
+        bridge
+            .send(BridgeCommand::OpenSession {
+                session_id: meta.id.clone(),
+            })
+            .unwrap();
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::Error{session_id:Some(id),message} if id==&meta.id && message.contains("custom mode changed")),
+        );
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::SessionOpened{meta:m,..} if m.id==meta.id),
+        );
+        bridge
+            .send(BridgeCommand::SendAgentCommand {
+                session_id: meta.id.clone(),
+                resume: None,
+                command: UserCommand::SendMessage {
+                    content: "do not send".into(),
+                    images: vec![],
+                },
+            })
+            .unwrap();
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::Error{session_id:Some(id),message} if id==&meta.id && message.contains("custom mode changed")),
+        );
+        assert!(db.load_records(&meta.id).unwrap().is_empty());
+        bridge
+            .send(BridgeCommand::SelectCustomMode {
+                session_id: meta.id.clone(),
+                workspace: ws.clone(),
+                expected_revision: 1,
+                mode: None,
+            })
+            .unwrap();
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::SessionExecutionSaved{meta:m} if m.id==meta.id && m.custom_mode_id().is_none() && m.execution_modes()==(AgentMode::Plan,PermissionMode::Ask)),
+        );
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn reopened_policy_enforces_ask_or_auto_and_running_turn_keeps_its_snapshot() {
+        use serde_json::json;
+        use std::io::{BufRead, BufReader, Read, Write};
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path().join("workspace");
+        fs::create_dir(&ws).unwrap();
+        let db = Arc::new(FileSessionStore::open(temp.path().join("history")).unwrap());
+        let prefs = Arc::new(FileSettingsStore::open(temp.path().join("prefs")));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut settings = settings_with_active_profile();
+        settings.profiles[0].api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+        // Privileged defaults cannot leak into a legacy, newly created or forked desktop chat.
+        settings.agent_mode = AgentMode::Goal;
+        settings.permission_mode = PermissionMode::Auto;
+        prefs.save_settings(&settings).unwrap();
+        let start = || {
+            let (b, mut e) =
+                TokioAgentBridge::start_with_stores(test_config(&ws), db.clone(), prefs.clone())
+                    .unwrap();
+            b.send(BridgeCommand::LoadSettings).unwrap();
+            wait_for(&mut e, |e| matches!(e, BridgeEvent::SettingsLoaded { .. }));
+            (b, e)
+        };
+        let (bridge, mut events) = start();
+        bridge
+            .send(BridgeCommand::CreateSession {
+                workspace: ws.clone(),
+                title: Some("A".into()),
+                use_worktree: false,
+            })
+            .unwrap();
+        let a = expect_created(&mut events).id;
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::SessionOpened{meta,..} if meta.id==a),
+        );
+        bridge
+            .send(BridgeCommand::UpdateSessionModes {
+                session_id: a.clone(),
+                workspace: ws.clone(),
+                expected_revision: 0,
+                agent_mode: AgentMode::Agent,
+                permission_mode: PermissionMode::Auto,
+            })
+            .unwrap();
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::SessionExecutionSaved{meta} if meta.id==a),
+        );
+        // Real fork has its own ID, default Ask and no copied grants.
+        let b = db.fork_session(&a, "B").unwrap().id;
+        bridge.shutdown();
+        let (first_request, observed) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut system = vec![];
+            for step in 0..4 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                system.push(request["messages"][0]["content"].to_string());
+                if step == 0 {
+                    first_request.send(()).unwrap();
+                    wait_release.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                let choice = if step % 2 == 0 {
+                    let file = if step == 0 {
+                        "automatic.txt"
+                    } else {
+                        "approval.txt"
+                    };
+                    json!({"delta":{"tool_calls":[{"index":0,"id":"write","type":"function","function":{"name":"write_file","arguments":json!({"path":file,"content":"offline fixture"}).to_string()}}]},"finish_reason":"tool_calls"})
+                } else {
+                    json!({"delta":{"content":"Done"},"finish_reason":"stop"})
+                };
+                let payload = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[choice]}));
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",payload.len()).unwrap();
+            }
+            system
+        });
+        let (bridge, mut events) = start();
+        let send = |id: &SessionId| {
+            bridge
+                .send(BridgeCommand::SendAgentCommand {
+                    session_id: id.clone(),
+                    resume: Some(DesktopResumeConfig { model: None }),
+                    command: UserCommand::SendMessage {
+                        content: "offline fixture".into(),
+                        images: vec![],
+                    },
+                })
+                .unwrap();
+        };
+        send(&a);
+        observed.recv_timeout(Duration::from_secs(10)).unwrap();
+        bridge
+            .send(BridgeCommand::UpdateSessionModes {
+                session_id: a.clone(),
+                workspace: ws.clone(),
+                expected_revision: 1,
+                agent_mode: AgentMode::Plan,
+                permission_mode: PermissionMode::Ask,
+            })
+            .unwrap();
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::SessionExecutionSaved{meta} if meta.id==a && meta.execution_revision==2),
+        );
+        release.send(()).unwrap();
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::Agent{session_id,event:AgentEvent::TurnCompleted{..}} if session_id==&a),
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("automatic.txt")).unwrap(),
+            "offline fixture"
+        );
+        send(&b);
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::Agent{session_id,event:AgentEvent::ApprovalPending{..}} if session_id==&b),
+        );
+        assert!(!ws.join("approval.txt").exists());
+        bridge
+            .send(BridgeCommand::SendAgentCommand {
+                session_id: b.clone(),
+                resume: None,
+                command: UserCommand::RespondApproval {
+                    call_id: "write".into(),
+                    decision: quench_core::ApprovalDecision::Reject { reason: None },
+                },
+            })
+            .unwrap();
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::Agent{session_id,event:AgentEvent::TurnCompleted{..}} if session_id==&b),
+        );
+        assert!(!ws.join("approval.txt").exists());
+        assert_eq!(
+            db.load_meta(&a).unwrap().unwrap().execution_modes(),
+            (AgentMode::Plan, PermissionMode::Ask)
+        );
+        assert_eq!(
+            db.load_meta(&b).unwrap().unwrap().execution_modes(),
+            (AgentMode::Agent, PermissionMode::Ask)
+        );
+        let prompts = server.join().unwrap();
+        assert_eq!(
+            prompts[0], prompts[1],
+            "changing modes partway through must not replace the active system message"
+        );
+        assert!(
+            !prompts
+                .iter()
+                .any(|p| p.contains("[Goal Mode") || p.contains("[Plan Mode"))
+        );
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn session_picker_persists_before_send_and_restores_provider_and_effort_on_the_wire() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(FileSessionStore::open(root.path().join("sessions")).unwrap());
+        let prefs = Arc::new(FileSettingsStore::open(root.path().join("prefs")));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut settings = settings_with_active_profile();
+        settings.thinking_level = ThinkingLevel::Low;
+        let mut alpha = settings.profiles[0].clone();
+        alpha.id = "alpha".into();
+        alpha.model = "gpt-5".into();
+        alpha.api_base = format!("http://{addr}/alpha/v1");
+        let mut beta = alpha.clone();
+        beta.id = "beta".into();
+        beta.api_base = format!("http://{addr}/beta/v1");
+        beta.available_models = vec!["gpt-5.1".into()];
+        settings.active_profile_id = Some(alpha.id.clone());
+        settings.profiles = vec![alpha, beta];
+        // The chosen beta model has a local cap; the other model has no configured cap.
+        settings
+            .provider_model_overrides
+            .entry("beta".into())
+            .or_default()
+            .insert(
+                "gpt-5.1".into(),
+                quench_core::ProviderModelOverride {
+                    max_output_tokens: Some(3333),
+                    context_window_tokens: Some(42000),
+                    ..Default::default()
+                },
+            );
+        prefs.save_settings(&settings).unwrap();
+        // Start on an old-format file. Removed knobs are neither migrated nor consulted.
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(prefs.path()).unwrap()).unwrap();
+        for p in legacy["profiles"].as_array_mut().unwrap() {
+            p["headers"] = serde_json::json!({"X-Retired-Test":"must-not-send"});
+            p["supports_reasoning"] = serde_json::json!(false);
+            p["context_window_tokens"] = serde_json::json!(2048);
+            p["auto_compact_ratio"] = serde_json::json!(0.12);
+        }
+        legacy["provider_tuning"] = serde_json::json!({"alpha":{"max_output_tokens":101,"default_thinking":"off"},"beta":{"max_output_tokens":202,"default_thinking":"off"}});
+        fs::write(prefs.path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let start = || {
+            let (bridge, mut events) = TokioAgentBridge::start_with_stores(
+                test_config(root.path()),
+                db.clone(),
+                prefs.clone(),
+            )
+            .unwrap();
+            bridge.send(BridgeCommand::LoadSettings).unwrap();
+            wait_for(&mut events, |e| {
+                matches!(e, BridgeEvent::SettingsLoaded { .. })
+            });
+            (bridge, events)
+        };
+        let (bridge, mut events) = start();
+        let mut ids = vec![];
+        for title in ["one", "two"] {
+            bridge
+                .send(BridgeCommand::CreateSession {
+                    title: Some(title.into()),
+                    workspace: root.path().to_owned(),
+                    use_worktree: false,
+                })
+                .unwrap();
+            let id = expect_created(&mut events).id;
+            wait_for(
+                &mut events,
+                |e| matches!(e,BridgeEvent::SessionOpened{meta,..} if meta.id==id),
+            );
+            ids.push(id);
+        }
+        bridge
+            .send(BridgeCommand::SetSessionModel {
+                session_id: ids[0].clone(),
+                profile_id: "beta".into(),
+                model: "gpt-5.1".into(),
+            })
+            .unwrap();
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::SessionUpdated{meta} if meta.id==ids[0] && meta.model=="gpt-5.1"),
+        );
+        bridge
+            .send(BridgeCommand::SetThinkingLevel {
+                session_id: ids[0].clone(),
+                level: ThinkingLevel::High,
+            })
+            .unwrap();
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::SessionUpdated{meta} if meta.id==ids[0] && meta.model_selection.as_ref().is_some_and(|s|s.thinking_level==ThinkingLevel::High)),
+        );
+        for (i, agent, permission) in [
+            (0, AgentMode::Agent, PermissionMode::Auto),
+            (1, AgentMode::Plan, PermissionMode::Ask),
+        ] {
+            bridge
+                .send(BridgeCommand::UpdateSessionModes {
+                    session_id: ids[i].clone(),
+                    workspace: root.path().to_owned(),
+                    expected_revision: 0,
+                    agent_mode: agent,
+                    permission_mode: permission,
+                })
+                .unwrap();
+            wait_for(
+                &mut events,
+                |e| matches!(e,BridgeEvent::SessionExecutionSaved{meta} if meta.id==ids[i] && meta.execution_modes()==(agent,permission)),
+            );
+        }
+        assert!(db.load_records(&ids[0]).unwrap().is_empty());
+        assert_eq!(prefs.load_settings().unwrap().unwrap(), settings);
+        bridge.shutdown();
+        let server = std::thread::spawn(move || {
+            let mut requests = vec![];
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut r = BufReader::new(&mut socket);
+                let mut request = String::new();
+                r.read_line(&mut request).unwrap();
+                let mut len = 0;
+                let mut leaked_header = false;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(r.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    leaked_header |= line
+                        .split_once(':')
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case("X-Retired-Test"));
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                assert!(
+                    !leaked_header,
+                    "retired provider headers must not reach the network"
+                );
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                requests.push((
+                    request,
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                ));
+                let payload =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",payload.len()).unwrap();
+            }
+            requests
+        });
+        let (bridge, mut events) = start();
+        bridge
+            .send(BridgeCommand::LoadAcpStatus {
+                session_id: ids[0].clone(),
+            })
+            .unwrap();
+        let report = wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::AcpStatusLoaded{session_id,..} if session_id==&ids[0]),
+        );
+        assert!(
+            matches!(report,BridgeEvent::AcpStatusLoaded{report,..} if report.contains(" / 42.0K tokens"))
+        );
+        for id in &ids {
+            // A stale desktop draft captured the default; it must not override a saved choice.
+            bridge
+                .send(BridgeCommand::SendAgentCommand {
+                    session_id: id.clone(),
+                    command: UserCommand::SendMessage {
+                        content: "fixture".into(),
+                        images: vec![],
+                    },
+                    resume: Some(DesktopResumeConfig {
+                        model: Some("stale-model".into()),
+                    }),
+                })
+                .unwrap();
+            wait_for(
+                &mut events,
+                |e| matches!(e,BridgeEvent::Agent{session_id,event:AgentEvent::TurnCompleted{..}} if session_id==id),
+            );
+        }
+        // Deleting a provider must never silently send the old conversation to the remaining one.
+        let mut removed = settings.clone();
+        removed.profiles.retain(|p| p.id != "beta");
+        bridge
+            .send(BridgeCommand::SaveSettings { settings: removed })
+            .unwrap();
+        wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SettingsSaved { .. })
+        });
+        bridge
+            .send(BridgeCommand::SendAgentCommand {
+                session_id: ids[0].clone(),
+                command: UserCommand::SendMessage {
+                    content: "must not leave".into(),
+                    images: vec![],
+                },
+                resume: None,
+            })
+            .unwrap();
+        wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::Error{session_id:Some(id),message} if id==&ids[0] && message.contains("unavailable")),
+        );
+        bridge
+            .send(BridgeCommand::LoadAcpStatus {
+                session_id: ids[0].clone(),
+            })
+            .unwrap();
+        let report = wait_for(
+            &mut events,
+            |e| matches!(e,BridgeEvent::AcpStatusLoaded{session_id,..} if session_id==&ids[0]),
+        );
+        assert!(
+            matches!(report,BridgeEvent::AcpStatusLoaded{report,..} if report.contains("unavailable"))
+        );
+        bridge.shutdown();
+        let requests = server.join().unwrap();
+        assert!(
+            !requests[0].1["messages"][0]["content"]
+                .to_string()
+                .contains("[Plan Mode")
+        );
+        assert!(
+            requests[1].1["messages"][0]["content"]
+                .to_string()
+                .contains("[Plan Mode")
+        );
+        assert!(requests[0].0.starts_with("POST /beta/v1/chat/completions "));
+        assert_eq!(requests[0].1["model"], "gpt-5.1");
+        assert_eq!(requests[0].1["reasoning_effort"], "high");
+        assert_eq!(
+            requests[0]
+                .1
+                .get("max_tokens")
+                .or_else(|| requests[0].1.get("max_completion_tokens"))
+                .and_then(|v| v.as_u64()),
+            Some(3333)
+        );
+        assert!(
+            requests[1].1.get("max_tokens").is_none()
+                && requests[1].1.get("max_completion_tokens").is_none()
+        );
+        assert!(
+            requests[1]
+                .0
+                .starts_with("POST /alpha/v1/chat/completions ")
+        );
+        assert_eq!(requests[1].1["model"], "gpt-5");
+        assert_eq!(requests[1].1["reasoning_effort"], "low");
+    }
+
+    #[test]
     fn settings_load_save_and_hot_switch_preserve_workspace() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workspace = dir.path().join("workspace");
@@ -7984,13 +8785,6 @@ mod tests {
                 api_base: "http://127.0.0.1:11434/v1".to_string(),
                 model: "qwen2.5-coder:14b".to_string(),
                 api_key: "ollama".to_string(),
-                max_steps: 12,
-                context_window_tokens: 32_768,
-                auto_compact_ratio: 0.75,
-                headers: Default::default(),
-                supports_vision: true,
-                supports_tools: true,
-                supports_reasoning: false,
                 available_models: Vec::new(),
             }],
             editor_command: Some("hx {path}:{line}".to_string()),

@@ -663,9 +663,27 @@ async fn download_with_progress(
     .await
 }
 
-fn verify_cached_update(update: &DownloadedUpdate) -> Result<(), CoreError> {
-    let mut file = std::fs::File::open(&update.file_path)
-        .map_err(|err| update_error(format!("failed to reopen verified update: {err}")))?;
+fn verify_cached_update(update: &DownloadedUpdate) -> Result<std::fs::File, CoreError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // The handle is retained through launch. No other handle can replace or
+        // write this installer while we hash and start it.
+        options.share_mode(1); // FILE_SHARE_READ
+    }
+    let mut file = {
+        #[cfg(windows)]
+        {
+            retry_sharing(|| options.open(&update.file_path))
+        }
+        #[cfg(not(windows))]
+        {
+            options.open(&update.file_path)
+        }
+    }
+    .map_err(|err| update_error(format!("failed to reopen verified update: {err}")))?;
     let metadata = file
         .metadata()
         .map_err(|err| update_error(format!("failed inspecting verified update: {err}")))?;
@@ -697,12 +715,73 @@ fn verify_cached_update(update: &DownloadedUpdate) -> Result<(), CoreError> {
             "verified update file no longer matches its SHA-256",
         ));
     }
-    Ok(())
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn retry_sharing<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    // Only retry definite sharing/lock violations before an operation succeeds.
+    // Never retry a started installer, a checksum mismatch, permissions or UAC cancellation.
+    const DELAYS: &[u64] = &[100, 250, 500, 1000];
+    for delay in DELAYS {
+        match operation() {
+            Err(error) if matches!(error.raw_os_error(), Some(32 | 33 | 1224)) => {
+                std::thread::sleep(Duration::from_millis(*delay))
+            }
+            result => return result,
+        }
+    }
+    operation()
+}
+
+#[cfg(windows)]
+fn system_directory() -> Result<PathBuf, CoreError> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buffer = [0u16; 32768];
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(update_error(
+            "failed to locate the Windows system directory",
+        ));
+    }
+    Ok(std::ffi::OsString::from_wide(&buffer[..len]).into())
+}
+
+#[cfg(windows)]
+fn start_setup(path: &Path) -> Result<(), CoreError> {
+    use std::os::windows::ffi::OsStrExt;
+    match retry_sharing(|| std::process::Command::new(path).spawn()) {
+        Ok(_) => Ok(()),
+        // CreateProcess cannot present elevation consent. Let Windows open the
+        // pinned installer interactively once, without shell interpolation.
+        Err(e) if e.raw_os_error() == Some(740) => {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let result = unsafe {
+                windows_sys::Win32::UI::Shell::ShellExecuteW(
+                    std::ptr::null_mut(),
+                    windows_sys::w!("open"),
+                    wide.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                )
+            } as isize;
+            if result > 32 {
+                Ok(())
+            } else {
+                Err(update_error(format!(
+                    "Windows did not start the installer (shell status {result}); elevation may have been cancelled."
+                )))
+            }
+        }
+        Err(error) => Err(update_error(format!("failed to start installer: {error}"))),
+    }
 }
 
 /// Rechecks the staged bytes before launching an installer or revealing an archive.
 pub fn launch_downloaded_update(update: &DownloadedUpdate) -> Result<(), CoreError> {
-    verify_cached_update(update)?;
+    let _verified_file = verify_cached_update(update)?;
     let file_path = &update.file_path;
     #[cfg(windows)]
     {
@@ -712,17 +791,23 @@ pub fn launch_downloaded_update(update: &DownloadedUpdate) -> Result<(), CoreErr
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext == "exe" {
-            std::process::Command::new(file_path)
-                .spawn()
-                .map_err(|e| update_error(format!("failed to start installer: {e}")))?;
+            start_setup(file_path)?;
         } else if ext == "msi" {
-            std::process::Command::new("msiexec.exe")
-                .arg("/i")
-                .arg(file_path)
-                .spawn()
-                .map_err(|e| update_error(format!("failed to start MSI installer: {e}")))?;
+            let msi = system_directory()?.join("msiexec.exe");
+            retry_sharing(|| {
+                std::process::Command::new(&msi)
+                    .arg("/i")
+                    .arg(file_path)
+                    .spawn()
+            })
+            .map_err(|e| update_error(format!("failed to start MSI installer: {e}")))?;
         } else {
-            std::process::Command::new("explorer.exe")
+            let sys = system_directory()?;
+            let explorer = sys
+                .parent()
+                .ok_or_else(|| update_error("invalid Windows system directory"))?
+                .join("explorer.exe");
+            std::process::Command::new(explorer)
                 .arg(format!("/select,{}", file_path.display()))
                 .spawn()
                 .map_err(|e| CoreError::Config(format!("failed to reveal update archive: {e}")))?;
@@ -852,6 +937,106 @@ mod tests {
                 "https://github.com/clockclock1/Quench/releases/download/v0.6.0/{TEST_PACKAGE}"
             )
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_handoff_opens_a_verified_inert_windows_exe_through_the_real_launcher() {
+        // Use rustc (already required to build this test) for a tiny fixture: no
+        // installed Quench, third-party installer, shell or UAC prompt is touched.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("fixture.rs");
+        std::fs::write(
+            &src,
+            r#"#![windows_subsystem = "windows"]
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    std::fs::write(exe.with_extension("started"), b"fixture started").unwrap();
+}"#,
+        )
+        .unwrap();
+        let exe = dir.path().join("quench verified fixture.exe");
+        let status =
+            std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+                .current_dir(dir.path())
+                .arg("--crate-name")
+                .arg("quench_update_fixture")
+                .arg("-Cdebuginfo=0")
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .unwrap();
+        assert!(status.success());
+        let payload = std::fs::read(&exe).unwrap();
+        let package = DownloadedUpdate {
+            file_path: exe.clone(),
+            bytes: payload.len() as u64,
+            sha256: hex::encode(Sha256::digest(payload)),
+        };
+        let marker = exe.with_extension("started");
+        assert!(!marker.exists());
+        launch_downloaded_update(&package).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read(marker).unwrap(), b"fixture started");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_handoff_pins_verified_file_and_does_not_launch_tampered_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("synthetic setup.exe");
+        let bytes = b"this is an inert synthetic fixture";
+        std::fs::write(&file_path, bytes).unwrap();
+        let update = DownloadedUpdate {
+            file_path: file_path.clone(),
+            bytes: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(bytes)),
+        };
+        let guard = verify_cached_update(&update).unwrap();
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file_path)
+                .is_err()
+        );
+        let renamed = dir.path().join("other.exe");
+        assert!(std::fs::rename(&file_path, &renamed).is_err());
+        drop(guard);
+        let mut changed = bytes.to_vec();
+        changed[0] ^= 1;
+        std::fs::write(&file_path, changed).unwrap();
+        let error = launch_downloaded_update(&update).unwrap_err().to_string();
+        assert!(error.contains("SHA-256"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_handoff_retries_transient_locks_but_not_permissions_or_duplicate_launches() {
+        let mut attempts = 0;
+        let result = retry_sharing(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                Ok("started")
+            }
+        });
+        assert_eq!(result.unwrap(), "started");
+        assert_eq!(attempts, 2);
+        for code in [5, 740, 1223] {
+            let mut attempts = 0;
+            let result = retry_sharing(|| {
+                attempts += 1;
+                Err::<(), _>(std::io::Error::from_raw_os_error(code))
+            });
+            assert_eq!(attempts, 1);
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+        }
+        assert!(system_directory().unwrap().join("msiexec.exe").is_file());
     }
 
     #[test]
