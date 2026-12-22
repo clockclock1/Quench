@@ -6,14 +6,16 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+#[cfg(windows)]
+use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{optional_str, optional_u64_or, required_str};
 use crate::error::ToolError;
-use crate::shell_env::{
-    HostEnvironment, build_default_one_shot_command, build_one_shot_command, hide_console_window,
-};
+#[cfg(windows)]
+use crate::shell_env::hide_console_window;
+use crate::shell_env::{HostEnvironment, build_default_one_shot_command, build_one_shot_command};
 use crate::tool::{
     CommandOutputChunk, OutputStream, Tool, ToolContext, ToolOutput, ToolPreparation, ToolSpec,
 };

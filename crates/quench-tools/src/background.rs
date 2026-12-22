@@ -14,14 +14,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
+#[cfg(windows)]
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::ToolError;
 use crate::sandbox::WorkspaceRoot;
-use crate::shell_env::{
-    HostEnvironment, build_default_one_shot_command, build_one_shot_command, hide_console_window,
-};
+#[cfg(windows)]
+use crate::shell_env::hide_console_window;
+use crate::shell_env::{HostEnvironment, build_default_one_shot_command, build_one_shot_command};
 
 /// Maximum log bytes retained in memory per background task.
 pub const MAX_BG_LOG_BYTES: usize = 64 * 1024;
