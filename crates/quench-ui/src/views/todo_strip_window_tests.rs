@@ -1,0 +1,416 @@
+//! Synthetic GPUI scene; no live sessions, providers, tools or desktop capture.
+use super::*;
+use crate::state::{AppState, UiThemeMode};
+use crate::views::composer::{self, ComposerProps};
+use gpui_kit::base::slider::SliderState;
+use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::{AppContext as _, Context, Entity, Render, TestAppContext};
+use quench_core::{AgentEvent, AppSettings};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+#[derive(Clone, Copy)]
+struct Frame {
+    width: f32,
+    height: f32,
+    left: f32,
+    right: f32,
+    reading: f32,
+    mode: UiThemeMode,
+    expanded: bool,
+    done: bool,
+}
+const PANE: Frame = Frame {
+    width: 1280.,
+    height: 640.,
+    left: 180.,
+    right: 335.,
+    reading: 600.,
+    mode: UiThemeMode::PiDark,
+    expanded: false,
+    done: false,
+};
+const PLAIN: Frame = Frame {
+    width: 1120.,
+    left: 0.,
+    right: 0.,
+    reading: 640.,
+    mode: UiThemeMode::PureWhite,
+    ..PANE
+};
+const SMALL: Frame = Frame {
+    width: 380.,
+    height: 490.,
+    left: 0.,
+    right: 0.,
+    expanded: true,
+    mode: UiThemeMode::PureWhite,
+    ..PANE
+};
+const FINISHED: Frame = Frame {
+    width: 910.,
+    left: 0.,
+    right: 315.,
+    done: true,
+    ..PANE
+};
+struct Fixture {
+    frame: Frame,
+    state: AppState,
+    settings: AppSettings,
+    textarea: Entity<TextareaState>,
+    search: Entity<InputState>,
+    slider: Entity<SliderState>,
+}
+fn sample(done: bool) -> Vec<TodoItem> {
+    let labels = [
+        "整理现有清单",
+        "梳理项目文件",
+        "核对断点续传后的文件大小与校验值",
+        "补充窄窗口测试",
+        "复核右侧编辑器的宽度",
+        "对齐任务面板与输入框的左右边缘",
+        concat!(
+            "验证当前任务长描述可以换行，并且即使数据持续更新，右侧工作区也不被遮盖。 ",
+            "Long label: abcdefghijklmnopqrstuvwxyz0123456789012345678901234567890"
+        ),
+        "发布前核对清单",
+        "更新用户说明",
+        "检查已完成项计数",
+        "复查所有条目",
+        "结束本次演示",
+    ];
+    labels
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| TodoItem {
+            content: text.to_owned(),
+            status: if done || i < 2 {
+                TodoStatus::Completed
+            } else if i == 6 {
+                TodoStatus::InProgress
+            } else {
+                TodoStatus::Pending
+            },
+        })
+        .collect()
+}
+impl Fixture {
+    fn new(frame: Frame, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut state = AppState::new("C:/synthetic", "demo-model");
+        state.todos = sample(frame.done);
+        state.todos_expanded = frame.expanded;
+        Self {
+            frame,
+            state,
+            settings: Default::default(),
+            textarea: cx.new(|cx| TextareaState::new(w, cx).placeholder("输入消息…")),
+            search: cx.new(|cx| InputState::new(w, cx)),
+            slider: cx.new(|_| SliderState::new().min(0.).max(3.).step(1.)),
+        }
+    }
+}
+impl Render for Fixture {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let f = self.frame;
+        let layout = crate::motion::Layout::fit(f.width, f.left, f.right);
+        let mut t = ThemeTokens::for_mode(f.mode);
+        t.reading_width = f.reading;
+        t.column_width = layout.column();
+        let view = cx.weak_entity();
+        let card = super::render(
+            TodoStrip {
+                locale: Locale::ZhCn,
+                todos: &self.state.todos,
+                expanded: self.state.todos_expanded,
+                scope: 119,
+                height: f.height,
+            },
+            &t,
+            move |_, cx| {
+                let _ = view.update(cx, |v, cx| {
+                    v.state.todos_expanded = !v.state.todos_expanded;
+                    cx.notify();
+                });
+            },
+            w,
+            cx,
+        );
+        let focus = cx.focus_handle();
+        let capsule = composer::render(
+            ComposerProps {
+                locale: Locale::ZhCn,
+                textarea: self.textarea.clone(),
+                draft_text: "",
+                busy: false,
+                session_preview_pending: false,
+                focused: false,
+                viewport_height: f.height,
+                viewport_width: f.width,
+                model_name: "demo-model",
+                needs_model_setup: false,
+                settings: &self.settings,
+                agent_mode: Default::default(),
+                permission_mode: Default::default(),
+                thinking_level: Default::default(),
+                mode_menu_open: false,
+                permission_menu_open: false,
+                model_menu_open: false,
+                model_search_input: self.search.clone(),
+                model_query: "",
+                model_highlight: None,
+                model_scroll: Default::default(),
+                reasoning_slider: self.slider.clone(),
+                reasoning_preview: 0,
+                reasoning_focus: focus.clone(),
+                model_source: None,
+                model_recents: &[],
+                model_save_pending: false,
+                refreshing_models: false,
+                model_picker_focus: focus.clone(),
+                mode_picker_focus: focus.clone(),
+                mode_row_focus: std::array::from_fn(|_| cx.focus_handle()),
+                permission_picker_focus: focus,
+                permission_row_focus: std::array::from_fn(|_| cx.focus_handle()),
+                image_bytes: 0,
+                image_preview_url: None,
+                attachments: &[],
+                image_count: 0,
+                queued_prompts: &[],
+                mention_query: None,
+                mention_candidates: &[],
+                mention_selected: 0,
+                slash_selected: 0,
+                show_context_pill: false,
+                context_ratio: 0.,
+                context_compaction_policy: self
+                    .settings
+                    .context_compaction_policy_for_window(128000),
+                retrying: None,
+                completion_dismissed: false,
+                compact_toolbar: layout.column() < 700.,
+                voice_enabled: false,
+                voice_recording: false,
+            },
+            Default::default(),
+            &t,
+            w,
+            cx,
+        );
+        let pane = |name: &'static str, caption: &'static str, width: f32| {
+            div()
+                .debug_selector(move || name.into())
+                .flex_none()
+                .w(px(width))
+                .h_full()
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border_subtle)
+                .p(px(12.))
+                .text_size(px(12.))
+                .text_color(t.text_secondary)
+                .child(caption)
+        };
+        div()
+            .w(px(f.width))
+            .h(px(f.height))
+            .bg(t.canvas)
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .when(layout.left > 0. && !layout.overlay, |row| {
+                row.child(pane("test-sidebar", "项目", layout.left))
+            })
+            .child(
+                div()
+                    .debug_selector(|| "test-chat".into())
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .px(px(24.))
+                            .pt(px(18.))
+                            .text_color(t.text_muted)
+                            .text_size(px(12.))
+                            .child("任务进度 · 合成界面测试"),
+                    )
+                    .children(card)
+                    .child(capsule),
+            )
+            .when(layout.right > 0. && !layout.overlay, |row| {
+                row.child(pane("test-right", "右侧工作区", layout.right))
+            })
+    }
+}
+#[gpui_kit::test]
+fn checklist_shares_composer_edges_across_resizes_and_live_updates(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let keep = Rc::new(RefCell::new(None));
+    let retained = keep.clone();
+    let (_, v) = cx.add_window_view(|w, cx| {
+        let fixture = cx.new(|cx| Fixture::new(PANE, w, cx));
+        retained.replace(Some(fixture.clone()));
+        gpui_kit::base::Root::new(fixture, w, cx)
+    });
+    let fixture = keep.borrow_mut().take().unwrap();
+    for frame in [
+        PANE,
+        SMALL,
+        PLAIN,
+        Frame {
+            reading: 500.,
+            right: 420.,
+            ..PANE
+        },
+    ] {
+        fixture.update(v, |f, cx| {
+            f.frame = frame;
+            f.state.todos_expanded = false;
+            cx.notify();
+        });
+        v.simulate_resize(gpui_kit::size(px(frame.width), px(frame.height)));
+        v.run_until_parked();
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let card = v.debug_bounds("todo-card").unwrap();
+        let composer = v.debug_bounds("chat-composer-capsule").unwrap();
+        let lane = v.debug_bounds("test-chat").unwrap();
+        assert!(
+            (card.left() - composer.left()).abs() <= px(1.)
+                && (card.right() - composer.right()).abs() <= px(1.),
+            "card {card:?}; composer {composer:?}"
+        );
+        assert!(
+            card.left() > lane.left()
+                && card.right() < lane.right()
+                && card.size.width <= px(frame.reading + 1.)
+        );
+        assert!(card.bottom() <= composer.top() && card.top() > px(0.));
+        let count = v.debug_bounds("todo-count-2-12").unwrap();
+        assert!(count.left() > card.left() && count.right() <= card.right());
+        if let Some(right) = v.debug_bounds("test-right") {
+            assert!(card.right() < right.left());
+        }
+        let track = v.debug_bounds("todo-progress-track").unwrap();
+        let fill = v.debug_bounds("todo-progress-fill").unwrap();
+        assert!((f32::from(fill.size.width) / f32::from(track.size.width) - 2. / 12.).abs() < 0.01);
+        let more = v.debug_bounds("todo-more").unwrap();
+        v.simulate_click(more.center(), Default::default());
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let list = v.debug_bounds("todo-list").unwrap();
+        assert!(list.size.height <= px((frame.height * 0.25).clamp(68., 220.) + 1.));
+        v.simulate_click(list.center(), Default::default());
+        v.simulate_keystrokes("end");
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let last = v
+            .debug_bounds("todo-row-11")
+            .expect("last row reachable by scrolling");
+        assert!(
+            last.bottom() <= list.bottom() + px(1.) && last.bottom() > list.top(),
+            "{last:?} vs {list:?}"
+        );
+        let header = v.debug_bounds("todo-disclosure").unwrap();
+        v.simulate_click(header.center(), Default::default());
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("todo-row-11").is_none());
+    }
+    fixture.update(v, |f, cx| {
+        let e = f.state.apply_event(AgentEvent::TodosUpdated {
+            turn_id: 1,
+            items: sample(true),
+        });
+        assert!(e.repaint && !e.appended);
+        cx.notify();
+    });
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(v.debug_bounds("todo-count-12-12").is_some());
+    assert!(v.debug_bounds("todo-list").is_none());
+    fixture.update(v, |f, cx| {
+        assert!(
+            !f.state
+                .apply_event(AgentEvent::TodosUpdated {
+                    turn_id: 1,
+                    items: sample(true)
+                })
+                .repaint
+        );
+        f.state.apply_event(AgentEvent::TodosUpdated {
+            turn_id: 1,
+            items: vec![],
+        });
+        cx.notify();
+    });
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(v.debug_bounds("todo-card").is_none());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "writes synthetic PNGs using an actual hidden Windows GPU window"]
+fn capture_native_todo_strip_scenes() {
+    use gpui_kit::{Bounds, WindowBounds, WindowOptions, point, size};
+    let out = std::path::PathBuf::from(
+        std::env::var_os("QUENCH_TODO_CAPTURE").expect("specify screenshot directory"),
+    );
+    std::fs::create_dir_all(&out).unwrap();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let mut scenes = Vec::new();
+            for (name, frame) in [
+                ("right-pane-active", PANE),
+                ("narrow-expanded", SMALL),
+                ("wide-reading-column", PLAIN),
+                ("right-pane-completed", FINISHED),
+            ] {
+                let dimensions = size(px(frame.width), px(frame.height));
+                let handle = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                                origin: point(px(-10000.), px(-10000.)),
+                                size: dimensions,
+                            })),
+                            show: false,
+                            focus: false,
+                            ..Default::default()
+                        },
+                        |w, cx| {
+                            let v = cx.new(|cx| Fixture::new(frame, w, cx));
+                            cx.new(|cx| gpui_kit::base::Root::new(v, w, cx))
+                        },
+                    )
+                    .unwrap();
+                cx.update_window(handle.into(), |_, w, _| w.resize(dimensions))
+                    .unwrap();
+                scenes.push((name, frame, handle));
+            }
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(650))
+                    .await;
+                for (name, f, h) in scenes {
+                    cx.update(|cx| crate::theme::apply_to_gpui(f.mode, cx));
+                    let image = cx
+                        .update_window(h.into(), |_, w, cx| {
+                            for _ in 0..3 {
+                                w.draw(cx).clear(cx);
+                            }
+                            w.render_to_image().unwrap()
+                        })
+                        .unwrap();
+                    assert!(image.width() >= f.width as u32 && image.height() >= f.height as u32);
+                    assert!(image.pixels().any(|p| p != image.get_pixel(0, 0)));
+                    image.save(out.join(format!("{name}.png"))).unwrap();
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+}

@@ -798,6 +798,8 @@ pub struct AppState {
     /// Replaced wholesale on every [`quench_core::AgentEvent::TodosUpdated`]: the tool
     /// never patches, so the newest list is always the truth.
     pub todos: Vec<quench_core::TodoItem>,
+    /// Local disclosure state; switching chats must not open an unrelated task list.
+    pub todos_expanded: bool,
     /// Latest per-turn snapshot summary `(turn_id, files_changed, insertions, deletions)`.
     pub latest_snapshot_summary: Option<(TurnId, usize, usize, usize)>,
     /// Start instant of the currently active turn, used to populate per-turn elapsed time.
@@ -846,6 +848,7 @@ impl AppState {
             locale: LanguageSetting::Auto.resolve(),
             session_approvals: 0,
             todos: Vec::new(),
+            todos_expanded: false,
             latest_snapshot_summary: None,
             turn_started_at: None,
             turn_latest_usage: None,
@@ -856,7 +859,7 @@ impl AppState {
     /// Changes only the selected session's disclosure choice.
     pub fn set_process_disclosure(&mut self, key: ProcessDisclosure, open: bool) {
         self.process_disclosures.insert(key, open);
-        if !open {
+        if !open && !matches!(key, ProcessDisclosure::UserPrompt(_)) {
             self.process_search_reveal = None;
         }
     }
@@ -1957,8 +1960,14 @@ impl AppState {
             }
             AgentEvent::TodosUpdated { items, .. } => {
                 // The tool always submits the complete list, so replace rather than merge.
+                if self.todos == items {
+                    return ReduceEffect::NONE;
+                }
                 self.todos = items;
-                ReduceEffect::NONE
+                if self.todos.is_empty() {
+                    self.todos_expanded = false;
+                }
+                ReduceEffect::REPAINT
             }
             AgentEvent::TurnSnapshotUpdated {
                 turn_id,
@@ -2520,6 +2529,8 @@ impl UiThemeMode {
 /// Scoped UI identities. A manual open/closed state never rewrites event data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProcessDisclosure {
+    /// Expansion of a sent user prompt, scoped to this message in its session.
+    UserPrompt(ItemId),
     Turn(TurnId),
     Activity(ItemId),
     Thinking(ItemId),
@@ -3699,15 +3710,35 @@ pub fn apply_at_mention(draft: &str, path: &str) -> String {
     out
 }
 
+/// Only long messages receive a disclosure control in the conversation.
+pub(crate) fn is_long_prompt(text: &str) -> bool {
+    const LIMIT_CHARS: usize = 1200;
+    const LIMIT_LINES: usize = 12;
+    text.len() > LIMIT_CHARS * 4
+        || text.chars().nth(LIMIT_CHARS).is_some()
+        || text.lines().nth(LIMIT_LINES).is_some()
+}
+
+/// Keep the original indentation and line endings of pasted long prompts.
+/// Short chat messages retain the composer's usual whitespace trimming.
+pub(crate) fn composer_text(text: &str) -> &str {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() && is_long_prompt(text) {
+        text
+    } else {
+        trimmed
+    }
+}
+
 /// Formats a user prompt together with attached relative file paths.
 pub fn format_prompt_with_attachments(text: &str, attachments: &[String]) -> String {
-    let trimmed = text.trim();
+    let text = composer_text(text);
     if attachments.is_empty() {
-        return trimmed.to_string();
+        return text.to_string();
     }
     let mut out = String::new();
-    if !trimmed.is_empty() {
-        out.push_str(trimmed);
+    if !text.is_empty() {
+        out.push_str(text);
         out.push_str("\n\n");
     }
     out.push_str("[Attached files]\n");
@@ -5375,10 +5406,9 @@ impl WorkbenchState {
     }
 
     /// Todo list of the active session, empty when no session is open.
-    pub fn active_todos(&self) -> Vec<quench_core::TodoItem> {
+    pub fn active_todos(&self) -> &[quench_core::TodoItem] {
         self.active_state()
-            .map(|state| state.todos.clone())
-            .unwrap_or_default()
+            .map_or(&[], |state| state.todos.as_slice())
     }
 
     /// Appends a follow-up prompt to the active session's FIFO queue.
@@ -5393,8 +5423,8 @@ impl WorkbenchState {
         images: Vec<String>,
     ) -> Option<u64> {
         let session_id = self.active_session_id.clone()?;
-        let trimmed = text.trim().to_string();
-        if trimmed.is_empty() && attachments.is_empty() && images.is_empty() {
+        let text = composer_text(&text);
+        if text.is_empty() && attachments.is_empty() && images.is_empty() {
             return None;
         }
         let id = self.next_queue_id;
@@ -5404,7 +5434,7 @@ impl WorkbenchState {
             .or_default()
             .push(QueuedPrompt {
                 id,
-                text: trimmed,
+                text: text.to_owned(),
                 attachments,
                 images,
             });
@@ -5512,19 +5542,15 @@ impl WorkbenchState {
 
     /// Records a sent prompt into input history (deduplicating adjacent entries).
     pub fn record_history(&mut self, prompt: &str) {
-        let trimmed = prompt.trim();
+        let prompt = composer_text(prompt);
         self.history_cursor = None;
-        if trimmed.is_empty() {
+        if prompt.is_empty() {
             return;
         }
-        if self
-            .input_history
-            .last()
-            .is_some_and(|last| last == trimmed)
-        {
+        if self.input_history.last().is_some_and(|last| last == prompt) {
             return;
         }
-        self.input_history.push(trimmed.to_string());
+        self.input_history.push(prompt.to_string());
         if self.input_history.len() > 100 {
             let drain = self.input_history.len() - 100;
             self.input_history.drain(..drain);
@@ -11362,6 +11388,39 @@ mod workbench_tests {
 
         let attachments_only = format_prompt_with_attachments("", workbench.active_attachments());
         assert!(attachments_only.starts_with("[Attached files]"));
+    }
+
+    #[test]
+    fn long_prompt_keeps_indentation_through_enter_queue_history_and_file_references() {
+        use crate::views::composer::{ComposerIntent, enter_intent};
+        let mut state = WorkbenchState::new("project", "m");
+        let source = meta("sess-long-draft", "Draft");
+        state.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: source.clone(),
+            records: vec![],
+        });
+        for original in [
+            "    code();\r\n".repeat(13),
+            format!("    {}  ", "字".repeat(1201)),
+        ] {
+            let ComposerIntent::Send(sent) = enter_intent(&original, false, false) else {
+                panic!("nonblank prompt must send");
+            };
+            assert_eq!(sent, original);
+            state.record_history(&sent);
+            assert_eq!(state.history_prev(), Some(original.as_str()));
+            state
+                .enqueue_prompt(sent, vec!["src/main.rs".into()])
+                .unwrap();
+            let queued = state.next_queued_command(&source.id).unwrap();
+            assert!(matches!(queued, BridgeCommand::SendAgentCommand {
+                command: UserCommand::SendMessage { content, .. }, ..
+            } if content == format!("{original}\n\n[Attached files]\n- src/main.rs")));
+            let direct = state.submit_composer(&original, vec![]).unwrap();
+            assert!(matches!(direct, BridgeCommand::SendAgentCommand {
+                command: UserCommand::SendMessage { content, .. }, ..
+            } if content == original));
+        }
     }
 
     #[test]

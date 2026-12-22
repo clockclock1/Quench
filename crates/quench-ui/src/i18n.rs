@@ -361,6 +361,8 @@ pub enum TextKey {
     SuggestionHint,
 
     // Timeline
+    PromptExpand,
+    PromptCollapse,
     Copy,
     Copied,
     ScrollToBottom,
@@ -1009,6 +1011,8 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::MentionFilesHeader,
     TextKey::MentionNoMatches,
     TextKey::SuggestionHint,
+    TextKey::PromptExpand,
+    TextKey::PromptCollapse,
     TextKey::Copy,
     TextKey::Copied,
     TextKey::ScrollToBottom,
@@ -2990,6 +2994,28 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Tab para aceptar · Esc para ignorar",
             Locale::Fr => "Tab pour accepter · Échap pour ignorer",
             Locale::PtBr => "Tab para aceitar · Esc para ignorar",
+        },
+        TextKey::PromptExpand => match locale {
+            Locale::En => "Expand full prompt",
+            Locale::ZhCn => "展开完整输入",
+            Locale::ZhTw => "展開完整輸入",
+            Locale::Ja => "入力をすべて表示",
+            Locale::Ko => "입력 전체 펼치기",
+            Locale::De => "Eingabe ausklappen",
+            Locale::Es => "Mostrar la entrada completa",
+            Locale::Fr => "Afficher le message entier",
+            Locale::PtBr => "Expandir a mensagem",
+        },
+        TextKey::PromptCollapse => match locale {
+            Locale::En => "Collapse prompt",
+            Locale::ZhCn => "收起输入",
+            Locale::ZhTw => "收合輸入",
+            Locale::Ja => "入力を折りたたむ",
+            Locale::Ko => "입력 접기",
+            Locale::De => "Eingabe einklappen",
+            Locale::Es => "Contraer la entrada",
+            Locale::Fr => "Replier le message",
+            Locale::PtBr => "Recolher a mensagem",
         },
         TextKey::Copy => match locale {
             Locale::En => "Copy",
@@ -8528,8 +8554,8 @@ pub fn fmt_todo_summary(locale: Locale, done: usize, total: usize) -> String {
 pub fn fmt_todo_hidden(locale: Locale, hidden: usize) -> String {
     match locale {
         Locale::En => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),
-        Locale::ZhCn => format!("还有 {hidden} 项{}", t(locale, TextKey::TodoHidden)),
-        Locale::ZhTw => format!("還有 {hidden} 項{}", t(locale, TextKey::TodoHidden)),
+        Locale::ZhCn => format!("展开其余 {hidden} 项"),
+        Locale::ZhTw => format!("展開其餘 {hidden} 項"),
         Locale::Ja => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),
         Locale::Ko => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),
         Locale::De => format!("+{hidden} {}", t(locale, TextKey::TodoHidden)),

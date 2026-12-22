@@ -1,0 +1,1215 @@
+//! Fixed provider transports and parsers, independent of any external search-provider package.
+use super::*;
+use reqwest::{RequestBuilder, Url};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Instant, SystemTime},
+};
+
+pub(super) const SOURCE_NAMES: &[&str] = &[
+    "auto",
+    "web",
+    "ddg-html",
+    "ddg-lite",
+    "wiby",
+    "wikipedia",
+    "crossref",
+    "github",
+    "hackernews",
+    "crates",
+    "stackexchange",
+];
+const MAX_RESPONSE: usize = 768 * 1024;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Engine {
+    Ddg,
+    Lite,
+    Wiby,
+    Wiki,
+    Crossref,
+    Github,
+    Hn,
+    Crates,
+    Stack,
+    Searxng,
+    Tavily,
+    Brave,
+}
+impl Engine {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Ddg => "DuckDuckGo HTML",
+            Self::Lite => "DuckDuckGo Lite",
+            Self::Wiby => "Wiby (independent web)",
+            Self::Wiki => "Wikipedia",
+            Self::Crossref => "Crossref (research)",
+            Self::Github => "GitHub (repositories)",
+            Self::Hn => "Hacker News (stories)",
+            Self::Crates => "crates.io (Rust packages)",
+            Self::Stack => "Stack Overflow (questions)",
+            Self::Searxng => "Configured SearXNG",
+            Self::Tavily => "Configured Tavily",
+            Self::Brave => "Configured Brave",
+        }
+    }
+    fn key(self) -> Self {
+        if self == Self::Lite { Self::Ddg } else { self }
+    }
+    fn paid(self) -> bool {
+        matches!(self, Self::Tavily | Self::Brave)
+    }
+}
+#[derive(Default, Debug)]
+pub(super) struct Ledger {
+    until: BTreeMap<Engine, Instant>,
+    pacing: BTreeMap<Engine, Instant>,
+    recent_stack_queries: BTreeMap<u64, Instant>,
+    stack_salt: std::collections::hash_map::RandomState,
+}
+impl Ledger {
+    fn prevent_repeat(&mut self, query: &str) -> Result<(), Problem> {
+        use std::hash::BuildHasher;
+        let now = Instant::now();
+        self.recent_stack_queries.retain(|_, until| *until > now);
+        let k = self.stack_salt.hash_one(query.to_lowercase());
+        if self.recent_stack_queries.len() >= 64 || self.recent_stack_queries.contains_key(&k) {
+            return Err(Problem::Cooling);
+        }
+        self.recent_stack_queries
+            .insert(k, now + Duration::from_secs(60));
+        Ok(())
+    }
+    fn check_cooldown(&self, e: Engine) -> Result<(), Problem> {
+        if self
+            .until
+            .get(&e.key())
+            .is_some_and(|t| *t > Instant::now())
+        {
+            return Err(Problem::Cooling);
+        }
+        Ok(())
+    }
+    fn delay(&mut self, e: Engine) -> Result<Duration, Problem> {
+        self.check_cooldown(e)?;
+        let key = e.key();
+        let now = Instant::now();
+        let spacing = if matches!(
+            e,
+            Engine::Crates | Engine::Stack | Engine::Crossref | Engine::Wiby
+        ) {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(100)
+        };
+        let start = self.pacing.get(&key).copied().unwrap_or(now).max(now);
+        if start.duration_since(now) > Duration::from_secs(3) {
+            return Err(Problem::Cooling);
+        }
+        self.pacing.insert(key, start + spacing);
+        Ok(start.duration_since(now))
+    }
+    fn cool(&mut self, e: Engine, delay: Duration) {
+        // Duration overflow means keep the route disabled for the life of this process, not retry now.
+        let now = Instant::now();
+        let until = now
+            .checked_add(delay)
+            .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86_400));
+        self.until
+            .entry(e.key())
+            .and_modify(|old| *old = (*old).max(until))
+            .or_insert(until);
+    }
+}
+pub(super) struct Request {
+    pub queries: Vec<String>,
+    pub domain: Option<String>,
+    pub locale: Option<String>,
+    pub source: String,
+    pub limit: usize,
+}
+fn invalid(reason: &str) -> ToolError {
+    ToolError::InvalidInput(reason.into())
+}
+pub(super) fn searx_endpoint(raw: &str) -> Option<Url> {
+    let mut url = Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    url.path_segments_mut().ok()?.pop_if_empty().push("search");
+    Some(url)
+}
+fn domain(raw: &str) -> Result<String, ToolError> {
+    let input = raw.trim();
+    let rest = input
+        .strip_prefix("https://")
+        .or_else(|| input.strip_prefix("http://"))
+        .unwrap_or(input)
+        .trim_end_matches('/');
+    if rest.is_empty()
+        || rest.contains(['/', ':', '@', '?', '#', '*', '\\'])
+        || rest.chars().any(char::is_whitespace)
+    {
+        return Err(invalid(
+            "domain must be a public DNS hostname, not a path or pattern",
+        ));
+    }
+    let u = super::super::web_fetch::validate_url(&format!("https://{rest}"))?;
+    let host = u
+        .host_str()
+        .ok_or_else(|| invalid("Invalid domain"))?
+        .trim_end_matches('.');
+    if !host.contains('.')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Err(invalid("Invalid public domain"));
+    }
+    Ok(host.into())
+}
+fn locale(raw: &str) -> Result<String, ToolError> {
+    let parts: Vec<_> = raw.trim().split('-').collect();
+    if parts.len() > 2
+        || !(2..=3).contains(&parts[0].len())
+        || !parts[0].bytes().all(|c| c.is_ascii_alphabetic())
+        || parts
+            .get(1)
+            .is_some_and(|reg| reg.len() != 2 || !reg.bytes().all(|c| c.is_ascii_alphabetic()))
+    {
+        return Err(invalid(
+            "locale must be a language or language-region such as zh-CN",
+        ));
+    }
+    Ok(match parts.get(1) {
+        Some(reg) => format!(
+            "{}-{}",
+            parts[0].to_ascii_lowercase(),
+            reg.to_ascii_uppercase()
+        ),
+        None => parts[0].to_ascii_lowercase(),
+    })
+}
+impl Request {
+    pub(super) fn parse(input: &Value, backend: &WebSearchBackend) -> Result<Self, ToolError> {
+        let obj = input
+            .as_object()
+            .ok_or_else(|| invalid("Expected a search object"))?;
+        if obj.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "query" | "queries" | "source" | "domain" | "locale" | "max_results"
+            )
+        }) {
+            return Err(invalid("Unknown search option"));
+        }
+        if !backend.is_configured() {
+            return Err(invalid("Selected search provider is not configured"));
+        }
+        let domain = optional_str(input, "domain")?.map(domain).transpose()?;
+        let locale = optional_str(input, "locale")?.map(locale).transpose()?;
+        let values = match (input.get("query"), input.get("queries")) {
+            (Some(q), None) => vec![q],
+            (None, Some(Value::Array(a))) if (1..=3).contains(&a.len()) => a.iter().collect(),
+            _ => return Err(invalid("Supply either query or 1–3 queries, not both")),
+        };
+        let mut queries = Vec::new();
+        let mut used = BTreeSet::new();
+        for v in values {
+            let q = v
+                .as_str()
+                .ok_or_else(|| invalid("Each query must be a string"))?;
+            if q.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+                return Err(invalid("Control characters are not accepted"));
+            }
+            let q = q.split_whitespace().collect::<Vec<_>>().join(" ");
+            build_effective_query(&q, domain.as_deref())?;
+            if used.insert(q.to_lowercase()) {
+                queries.push(q);
+            }
+        }
+        let limit =
+            optional_u64(input, "max_results")?.unwrap_or(WEB_SEARCH_DEFAULT_RESULTS as u64);
+        if !(1..=WEB_SEARCH_MAX_RESULTS as u64).contains(&limit) || limit < queries.len() as u64 {
+            return Err(invalid(
+                "max_results must allow one hit per query and be at most 15",
+            ));
+        }
+        let source = optional_str(input, "source")?.unwrap_or("auto");
+        if !SOURCE_NAMES.contains(&source) {
+            return Err(invalid("Unknown native search source"));
+        }
+        if !matches!(backend, WebSearchBackend::DuckDuckGo) && !matches!(source, "auto" | "web") {
+            return Err(invalid(
+                "Other sources are disabled while an explicit private or keyed provider is selected",
+            ));
+        }
+        Ok(Self {
+            queries,
+            domain,
+            locale,
+            source: source.into(),
+            limit: limit as usize,
+        })
+    }
+}
+pub(super) fn routing(
+    backend: &WebSearchBackend,
+    source: &str,
+    q: &str,
+    site: bool,
+) -> Vec<Engine> {
+    use Engine::*;
+    if !matches!(backend, WebSearchBackend::DuckDuckGo) {
+        return vec![backend.engine()];
+    }
+    match source {
+        "auto" if !site => {
+            let tokens: BTreeSet<_> = q
+                .split(|c: char| !c.is_alphanumeric())
+                .map(str::to_ascii_lowercase)
+                .collect();
+            let mut engines = vec![Ddg, Wiby];
+            if [
+                "github",
+                "repository",
+                "repositories",
+                "crate",
+                "library",
+                "rust",
+                "opensource",
+            ]
+            .iter()
+            .any(|s| tokens.contains(*s))
+            {
+                engines.push(Github);
+            }
+            if ["paper", "doi", "research", "journal", "publication"]
+                .iter()
+                .any(|s| tokens.contains(*s))
+            {
+                engines.extend([Crossref, Wiki]);
+            } else {
+                engines.extend([Wiki, Crossref]);
+            }
+            engines
+        }
+        "web" if !site => vec![Ddg, Wiby],
+        "auto" | "web" | "ddg-html" => vec![Ddg],
+        "wiby" => vec![Wiby],
+        "ddg-lite" => vec![Lite],
+        "wikipedia" => vec![Wiki],
+        "crossref" => vec![Crossref],
+        "github" => vec![Github],
+        "hackernews" => vec![Hn],
+        "crates" => vec![Crates],
+        "stackexchange" => vec![Stack],
+        _ => vec![],
+    }
+}
+#[derive(Debug)]
+pub(super) enum Problem {
+    Cooling,
+    Rate(Duration),
+    Denied,
+    Temporary,
+    Status(u16),
+    Size,
+    Invalid,
+    Transport,
+}
+impl Problem {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Cooling => "cooldown in effect".into(),
+            Self::Rate(_) => "rate limited; no immediate retry".into(),
+            Self::Denied => "provider refused access; not bypassed".into(),
+            Self::Temporary => "temporarily unavailable".into(),
+            Self::Status(s) => format!("HTTP {s}"),
+            Self::Size => "response exceeds size limit".into(),
+            Self::Invalid => "unsupported response".into(),
+            Self::Transport => "network or timeout failure".into(),
+        }
+    }
+    fn cooldown(&self) -> Option<Duration> {
+        match self {
+            Self::Rate(d) => Some((*d).max(Duration::from_secs(60))),
+            Self::Denied => Some(Duration::from_secs(600)),
+            Self::Temporary | Self::Transport => Some(Duration::from_secs(20)),
+            _ => None,
+        }
+    }
+}
+fn wiki_lang(locale: Option<&str>) -> &str {
+    locale.unwrap_or("en").split('-').next().unwrap_or("en")
+}
+fn ddg_locale(locale: &str) -> Option<String> {
+    let (lang, reg) = locale.split_once('-')?;
+    Some(format!("{}-{}", reg.to_ascii_lowercase(), lang))
+}
+fn make_request(
+    c: &reqwest::Client,
+    e: Engine,
+    backend: &WebSearchBackend,
+    q: &str,
+    req: &Request,
+    n: usize,
+) -> Result<RequestBuilder, Problem> {
+    let count = n.to_string();
+    let lang = wiki_lang(req.locale.as_deref());
+    let webq = build_effective_query(q, req.domain.as_deref()).map_err(|_| Problem::Invalid)?;
+    let b = match e {
+        Engine::Ddg | Engine::Lite => {
+            let mut b = c
+                .get(if e == Engine::Lite {
+                    "https://lite.duckduckgo.com/lite/"
+                } else {
+                    "https://html.duckduckgo.com/html/"
+                })
+                .query(&[("q", &webq)]);
+            if let Some(kl) = req.locale.as_deref().and_then(ddg_locale) {
+                b = b.query(&[("kl", kl)]);
+            }
+            b
+        }
+        Engine::Wiby => c.get("https://wiby.me/json/").query(&[("q", &webq)]),
+        Engine::Wiki => c
+            .get(format!("https://{lang}.wikipedia.org/w/api.php"))
+            .query(&[
+                ("action", "query"),
+                ("list", "search"),
+                ("format", "json"),
+                ("srsearch", q),
+                ("srlimit", &count),
+                ("srnamespace", "0"),
+                ("srprop", "snippet"),
+            ]),
+        Engine::Crossref => c.get("https://api.crossref.org/works").query(&[
+            ("query.bibliographic", q),
+            ("rows", &count),
+            ("select", "title,URL,publisher,container-title"),
+        ]),
+        Engine::Github => c
+            .get("https://api.github.com/search/repositories")
+            .header("Accept", "application/vnd.github+json")
+            .query(&[("q", q), ("per_page", &count)]),
+        Engine::Hn => c.get("https://hn.algolia.com/api/v1/search").query(&[
+            ("query", q),
+            ("tags", "story"),
+            ("hitsPerPage", &count),
+        ]),
+        Engine::Crates => c
+            .get("https://crates.io/api/v1/crates")
+            .query(&[("q", q), ("per_page", &count)]),
+        Engine::Stack => c.get("https://api.stackexchange.com/2.3/search").query(&[
+            ("intitle", q),
+            ("site", "stackoverflow"),
+            ("sort", "relevance"),
+            ("pagesize", &count),
+        ]),
+        Engine::Searxng => {
+            let WebSearchBackend::Searxng { base_url } = backend else {
+                return Err(Problem::Invalid);
+            };
+            let mut b = c
+                .get(searx_endpoint(base_url).ok_or(Problem::Invalid)?)
+                .query(&[("q", webq.as_str()), ("format", "json")]);
+            if let Some(l) = &req.locale {
+                b = b.query(&[("language", l)]);
+            }
+            b
+        }
+        Engine::Tavily => {
+            let WebSearchBackend::Tavily { api_key } = backend else {
+                return Err(Problem::Invalid);
+            };
+            let mut payload = json!({"query":q,"max_results":n,"search_depth":"basic","include_raw_content":false});
+            if let Some(d) = &req.domain {
+                payload["include_domains"] = json!([d]);
+            }
+            c.post("https://api.tavily.com/search")
+                .bearer_auth(api_key.trim())
+                .json(&payload)
+        }
+        Engine::Brave => {
+            let WebSearchBackend::Brave { api_key } = backend else {
+                return Err(Problem::Invalid);
+            };
+            c.get("https://api.search.brave.com/res/v1/web/search")
+                .header("X-Subscription-Token", api_key.trim())
+                .header("Accept", "application/json")
+                .query(&[("q", &webq), ("count", &count)])
+        }
+    };
+    Ok(if let Some(l) = req.locale.as_deref() {
+        b.header("Accept-Language", l)
+    } else {
+        b
+    })
+}
+
+fn clean_text(raw: &str, cap: usize) -> String {
+    let x = decode_html_entities(&strip_html_tags(raw));
+    x.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(cap)
+        .collect()
+}
+pub(super) fn clean_hit(h: WebSearchHit, domain: Option<&str>) -> Option<WebSearchHit> {
+    if h.url.len() > 2048 {
+        return None;
+    }
+    let mut u = super::super::web_fetch::validate_url(&h.url).ok()?;
+    if !u.username().is_empty() || u.password().is_some() {
+        return None;
+    }
+    let host = u.host_str()?.trim_end_matches('.');
+    if domain.is_some_and(|d| host != d && !host.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
+    {
+        return None;
+    }
+    u.set_fragment(None);
+    if u.query_pairs()
+        .any(|(k, _)| k.starts_with("utm_") || k == "fbclid")
+    {
+        let pairs: Vec<_> = u
+            .query_pairs()
+            .filter(|(k, _)| !k.starts_with("utm_") && k != "fbclid")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        u.set_query(None);
+        if !pairs.is_empty() {
+            u.query_pairs_mut().extend_pairs(pairs);
+        }
+    }
+    let title = clean_text(&h.title, 180);
+    if title.is_empty() {
+        return None;
+    }
+    Some(WebSearchHit {
+        title,
+        url: u.to_string(),
+        snippet: clean_text(&h.snippet, 420),
+    })
+}
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    value
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+        .or_else(|| {
+            httpdate::parse_http_date(value)
+                .ok()
+                .map(|t| t.duration_since(SystemTime::now()).unwrap_or_default())
+        })
+}
+async fn response(mut resp: reqwest::Response) -> Result<String, Problem> {
+    let status = resp.status().as_u16();
+    let encoding = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if let Some(d) = retry_after(resp.headers())
+        && matches!(status, 403 | 429 | 503)
+    {
+        return Err(Problem::Rate(d));
+    }
+    if status == 403
+        && resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            == Some("0")
+    {
+        let delay = resp
+            .headers()
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|v| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(v)))
+            .and_then(|t| t.duration_since(SystemTime::now()).ok())
+            .unwrap_or(Duration::from_secs(3600));
+        return Err(Problem::Rate(delay));
+    }
+    match status {
+        200..=299 => {}
+        429 => return Err(Problem::Rate(Duration::from_secs(60))),
+        401 | 403 => return Err(Problem::Denied),
+        502..=504 => return Err(Problem::Temporary),
+        s => return Err(Problem::Status(s)),
+    }
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_RESPONSE as u64)
+    {
+        return Err(Problem::Size);
+    }
+    let mut buf = Vec::new();
+    while let Some(piece) = resp.chunk().await.map_err(|_| Problem::Transport)? {
+        if piece.len() > MAX_RESPONSE - buf.len() {
+            return Err(Problem::Size);
+        }
+        buf.extend_from_slice(&piece);
+    }
+    decode_body(buf, &encoding)
+}
+fn decode_body(bytes: Vec<u8>, encoding: &str) -> Result<String, Problem> {
+    use std::io::Read;
+    let mut reader: Box<dyn Read> = match encoding {
+        "" | "identity" if !bytes.starts_with(&[0x1f, 0x8b]) => {
+            return String::from_utf8(bytes).map_err(|_| Problem::Invalid);
+        }
+        "gzip" | "x-gzip" | "" | "identity" => {
+            Box::new(flate2::read::MultiGzDecoder::new(bytes.as_slice()))
+        }
+        "deflate" => Box::new(flate2::read::ZlibDecoder::new(bytes.as_slice())),
+        _ => return Err(Problem::Invalid),
+    };
+    let mut out = Vec::new();
+    (&mut reader)
+        .take(MAX_RESPONSE as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|_| Problem::Invalid)?;
+    if out.len() > MAX_RESPONSE {
+        return Err(Problem::Size);
+    }
+    String::from_utf8(out).map_err(|_| Problem::Invalid)
+}
+fn per_engine_backoff(e: Engine, v: &Value) -> Option<Duration> {
+    if e != Engine::Stack {
+        return None;
+    }
+    let wait = v["backoff"].as_u64().unwrap_or(0);
+    let limit = if v["quota_remaining"].as_u64() == Some(0) {
+        86400
+    } else {
+        0
+    };
+    let wait = wait.max(limit);
+    (wait > 0).then_some(Duration::from_secs(wait))
+}
+fn parse(
+    e: Engine,
+    s: &str,
+    locale: Option<&str>,
+    n: usize,
+) -> Result<(Vec<WebSearchHit>, Option<Duration>), Problem> {
+    if matches!(e, Engine::Ddg | Engine::Lite) {
+        let low = s.to_ascii_lowercase();
+        if low.contains("anomaly-modal")
+            || low.contains("challenge-form")
+            || low.contains("verify you are human")
+        {
+            return Err(Problem::Denied);
+        }
+        let hits = if e == Engine::Ddg {
+            parse_duckduckgo_html(s, n)
+        } else {
+            parse_duckduckgo_html(
+                &s.replace("result-link", "result__a")
+                    .replace("result-snippet", "result__snippet"),
+                n,
+            )
+        };
+        if hits.is_empty() && !low.contains("no results") && !low.contains("no-results") {
+            return Err(Problem::Invalid);
+        }
+        return Ok((hits, None));
+    }
+    let v: Value = serde_json::from_str(s).map_err(|_| Problem::Invalid)?;
+    if v.get("error").is_some() || v.get("error_id").is_some() {
+        if let Some(d) = per_engine_backoff(e, &v) {
+            return Err(Problem::Rate(d));
+        }
+        return Err(Problem::Invalid);
+    }
+    let (path, title, url, snippet) = match e {
+        Engine::Wiby => ("", "Title", "URL", "Snippet"),
+        Engine::Wiki => ("/query/search", "title", "", "snippet"),
+        Engine::Crossref => ("/message/items", "title", "URL", "publisher"),
+        Engine::Github => ("/items", "full_name", "html_url", "description"),
+        Engine::Hn => ("/hits", "title", "url", "story_text"),
+        Engine::Crates => ("/crates", "id", "", "description"),
+        Engine::Stack => ("/items", "title", "link", ""),
+        Engine::Searxng | Engine::Tavily => ("/results", "title", "url", "content"),
+        Engine::Brave => ("/web/results", "title", "url", "description"),
+        _ => return Err(Problem::Invalid),
+    };
+    // Brave may omit the web block entirely on an otherwise valid empty search.
+    if e == Engine::Brave && v.get("web").is_none() && v.get("query").is_some() {
+        return Ok((Vec::new(), None));
+    }
+    let items = v
+        .pointer(path)
+        .and_then(Value::as_array)
+        .ok_or(Problem::Invalid)?;
+    let mut hits = Vec::new();
+    for item in items.iter().take(n) {
+        let title = item[title]
+            .as_str()
+            .or_else(|| item[title].as_array()?.first()?.as_str())
+            .unwrap_or("");
+        let mut url = item[url].as_str().unwrap_or("").to_owned();
+        match e {
+            Engine::Wiki => {
+                if let Some(id) = item["pageid"].as_u64() {
+                    url = format!("https://{}.wikipedia.org/?curid={id}", wiki_lang(locale));
+                }
+            }
+            Engine::Hn if url.is_empty() => {
+                if let Some(id) = item["objectID"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    url = format!("https://news.ycombinator.com/item?id={id}");
+                }
+            }
+            Engine::Crates
+                if title
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) =>
+            {
+                url = format!("https://crates.io/crates/{title}");
+            }
+            _ => {}
+        }
+        if !title.trim().is_empty() && !url.is_empty() {
+            hits.push(WebSearchHit {
+                title: title.into(),
+                url,
+                snippet: item[snippet].as_str().unwrap_or("").into(),
+            });
+        }
+    }
+    Ok((hits, per_engine_backoff(e, &v)))
+}
+pub(super) async fn attempt(
+    c: &reqwest::Client,
+    e: Engine,
+    tool: &WebSearchTool,
+    q: &str,
+    req: &Request,
+    n: usize,
+) -> Result<Vec<WebSearchHit>, Problem> {
+    let guard = || {
+        tool.ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let n = n.min(WEB_SEARCH_MAX_RESULTS);
+    if e == Engine::Stack {
+        guard().prevent_repeat(q)?;
+    }
+    for i in 0..2 {
+        let wait = guard().delay(e)?;
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+            // A different turn may have received Retry-After while this one queued.
+            guard().check_cooldown(e)?;
+        }
+        let b = make_request(c, e, &tool.backend, q, req, n)?;
+        let mut_request = b.build().map_err(|_| Problem::Invalid)?;
+        #[cfg(test)]
+        let mut_request = {
+            let mut r = mut_request;
+            if !tool.fixtures.is_empty() {
+                let base = tool.fixtures.get(&e).ok_or(Problem::Invalid)?;
+                let mut url = base.clone();
+                url.set_query(r.url().query());
+                *r.url_mut() = url;
+            }
+            r
+        };
+        let r = match c.execute(mut_request).await {
+            Ok(resp) => response(resp).await,
+            Err(_) => Err(Problem::Transport),
+        };
+        // Some services return a fixed page regardless of the requested count.
+        // Filter and deduplicate that page before applying the per-query hit cap.
+        let result =
+            r.and_then(|body| parse(e, &body, req.locale.as_deref(), WEB_SEARCH_MAX_RESULTS));
+        match result {
+            Ok((hits, backoff)) => {
+                if let Some(d) = backoff {
+                    guard().cool(e, d);
+                }
+                return Ok(hits);
+            }
+            Err(Problem::Temporary) if i == 0 && !e.paid() && e != Engine::Stack => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(err) => {
+                if let Some(d) = err.cooldown() {
+                    guard().cool(e, d);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(Problem::Temporary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::WorkspaceRoot;
+    use crate::tool::Tool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::sync::CancellationToken;
+    fn context(path: &std::path::Path) -> ToolContext {
+        ToolContext {
+            workspace: WorkspaceRoot::new(path).unwrap(),
+            call_id: "search-fixture".into(),
+            cancel: CancellationToken::new(),
+            output_tx: None,
+        }
+    }
+    // Each handler is fixed, loopback-only and receives no real settings or credentials.
+    async fn server(
+        serves: Vec<(&'static str, String)>,
+    ) -> (Url, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/test", listener.local_addr().unwrap())).unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0; 8192];
+                let _ = stream.read(&mut buf).await;
+                let i = seen.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = &serves[i.min(serves.len() - 1)];
+                if status == &"hang" {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                if status.starts_with("chunk") {
+                    let _=stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
+                    let block = vec![b'x'; 8192];
+                    for _ in 0..110 {
+                        if stream.write_all(b"2000\r\n").await.is_err()
+                            || stream.write_all(&block).await.is_err()
+                            || stream.write_all(b"\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = stream.write_all(b"0\r\n\r\n").await;
+                } else {
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                }
+            }
+        });
+        (url, count, task)
+    }
+    fn fixture(backend: WebSearchBackend, routes: &[(Engine, Url)]) -> WebSearchTool {
+        let mut tool =
+            WebSearchTool::with_client_builder(backend, reqwest::Client::builder().no_proxy())
+                .unwrap();
+        tool.ledger = Arc::default();
+        tool.fixtures = routes.iter().cloned().collect();
+        tool
+    }
+    #[test]
+    fn strict_scope_limits_locales_and_credentials() {
+        let key = "not-a-real-key-001";
+        for conf in [
+            WebSearchBackend::Tavily {
+                api_key: key.into(),
+            },
+            WebSearchBackend::Brave {
+                api_key: key.into(),
+            },
+            WebSearchBackend::Searxng {
+                base_url: "http://127.0.0.1:8888/base".into(),
+            },
+        ] {
+            assert!(conf.is_configured());
+            assert!(!format!("{conf:?}").contains(key));
+            assert!(!format!("{:?}", WebSearchTool::with_backend(conf.clone())).contains(key));
+            assert!(Request::parse(&json!({"query":"q","source":"wikipedia"}), &conf).is_err());
+            assert_eq!(routing(&conf, "auto", "rust", false), [conf.engine()]);
+        }
+        assert!(
+            !WebSearchBackend::Searxng {
+                base_url: "https://user:password@example.org/?key=private".into()
+            }
+            .is_configured()
+        );
+        let b = WebSearchBackend::DuckDuckGo;
+        let r = Request::parse(
+            &json!({"queries":["Blue Sky"," BLUE   SKY ","wind"],"locale":"zh-cn","max_results":2}),
+            &b,
+        )
+        .unwrap();
+        assert_eq!(r.queries, ["Blue Sky", "wind"]);
+        assert_eq!(r.locale.as_deref(), Some("zh-CN"));
+        for v in [
+            json!({"query":"q","queries":["a"]}),
+            json!({"queries":["1","2","3","4"]}),
+            json!({"query":"q","locale":"zh.example"}),
+            json!({"query":"q","domain":"docs.rs/path"}),
+            json!({"query":"q","max_results":16}),
+        ] {
+            assert!(Request::parse(&v, &b).is_err());
+        }
+        assert_eq!(routing(&b, "auto", "rust", true), [Engine::Ddg]);
+        assert_eq!(
+            searx_endpoint("http://localhost:8811/root").unwrap().path(),
+            "/root/search"
+        );
+    }
+    #[test]
+    fn rebuilding_registry_keeps_provider_and_operator_origin_timing() {
+        let provider = || WebSearchBackend::Searxng {
+            base_url: "http://127.0.0.1:18816/service".into(),
+        };
+        let a = WebSearchTool::with_backend(provider());
+        a.ledger
+            .lock()
+            .unwrap()
+            .cool(Engine::Searxng, Duration::from_secs(10));
+        let b = WebSearchTool::with_backend(provider());
+        assert!(matches!(
+            b.ledger.lock().unwrap().delay(Engine::Searxng),
+            Err(Problem::Cooling)
+        ));
+        let elsewhere = WebSearchTool::with_backend(WebSearchBackend::Searxng {
+            base_url: "http://127.0.0.1:18817".into(),
+        });
+        assert!(!Arc::ptr_eq(&a.ledger, &elsewhere.ledger));
+        let keyed = || {
+            WebSearchTool::with_backend(WebSearchBackend::Brave {
+                api_key: "test-key".into(),
+            })
+        };
+        assert!(Arc::ptr_eq(&keyed().ledger, &keyed().ledger));
+    }
+    #[test]
+    fn bounded_compressed_responses_and_shared_backoff() {
+        use std::io::Write;
+        for (s, good) in [
+            (b"valid".to_vec(), true),
+            (vec![b'x'; MAX_RESPONSE + 2], false),
+        ] {
+            let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            z.write_all(&s).unwrap();
+            let data = z.finish().unwrap();
+            let got = decode_body(data, "gzip");
+            if good {
+                assert_eq!(got.unwrap(), "valid");
+            } else {
+                assert!(matches!(got, Err(Problem::Size)));
+            }
+        }
+        let mut ledger = Ledger::default();
+        assert!(ledger.prevent_repeat("same").is_ok());
+        assert!(ledger.prevent_repeat("SAME").is_err());
+        assert_eq!(
+            per_engine_backoff(Engine::Stack, &json!({"quota_remaining":0})),
+            Some(Duration::from_secs(86400))
+        );
+    }
+    #[test]
+    fn typed_source_adapters_and_url_scope() {
+        let fixtures = [
+            (
+                Engine::Wiby,
+                r#"[{"Title":"Test", "URL":"https://example.com/", "Snippet":"A snippet", "Description":"A site"}]"#,
+                "https://example.com/",
+            ),
+            (
+                Engine::Lite,
+                r#"<a class='result-link' href='https://example.com/r'>Example</a><td class='result-snippet'>Hi</td>"#,
+                "https://example.com/r",
+            ),
+            (
+                Engine::Wiki,
+                r#"{"query":{"search":[{"title":"星","pageid":123,"snippet":"明亮"}]}}"#,
+                "https://zh.wikipedia.org/?curid=123",
+            ),
+            (
+                Engine::Crossref,
+                r#"{"message":{"items":[{"title":["Ocean"],"URL":"https://doi.org/10.example/1","publisher":"Publisher"}]}}"#,
+                "https://doi.org/10.example/1",
+            ),
+            (
+                Engine::Github,
+                r#"{"items":[{"full_name":"demo/repo","html_url":"https://github.com/demo/repo"}]}"#,
+                "https://github.com/demo/repo",
+            ),
+            (
+                Engine::Hn,
+                r#"{"hits":[{"title":"Discussion","objectID":"42"}]}"#,
+                "https://news.ycombinator.com/item?id=42",
+            ),
+            (
+                Engine::Crates,
+                r#"{"crates":[{"id":"example-crate","description":"A crate"}]}"#,
+                "https://crates.io/crates/example-crate",
+            ),
+            (
+                Engine::Stack,
+                r#"{"items":[{"title":"Question","link":"https://stackoverflow.com/q/5"}],"backoff":7}"#,
+                "https://stackoverflow.com/q/5",
+            ),
+        ];
+        for (e, raw, url) in fixtures {
+            let (h, backoff) = parse(e, raw, Some("zh-CN"), 4).unwrap();
+            assert_eq!(h[0].url, url);
+            if e == Engine::Stack {
+                assert_eq!(backoff, Some(Duration::from_secs(7)));
+            }
+        }
+        for e in [Engine::Ddg, Engine::Lite] {
+            assert!(matches!(
+                parse(e, "<form id='challenge-form'>", None, 6),
+                Err(Problem::Denied)
+            ));
+        }
+        let mk = |u: &str| WebSearchHit {
+            url: u.into(),
+            title: "title".into(),
+            snippet: "x".repeat(600),
+        };
+        let hit = clean_hit(
+            mk("https://sub.example.com/a?p=1&utm_source=x#f"),
+            Some("example.com"),
+        )
+        .unwrap();
+        assert_eq!(hit.url, "https://sub.example.com/a?p=1");
+        assert_eq!(hit.snippet.chars().count(), 420);
+        assert!(clean_hit(mk("https://notexample.com/a"), Some("example.com")).is_none());
+        assert!(clean_hit(mk("file:///x"), None).is_none());
+    }
+    #[tokio::test]
+    async fn approved_search_falls_back_labels_deduplicates_and_stops_at_first_success() {
+        let (u, c1, t1) = server(vec![("403 Forbidden", "blocked".into())]).await;
+        let (v,c2,t2)=server(vec![("200 OK",r#"{"query":{"search":[{"title":"ONE","pageid":1},{"title":"duplicate","pageid":1},{"title":"TWO","pageid":2}]}}"#.into())]).await;
+        let (z, c3, t3) = server(vec![("500 Error", "never needed".into())]).await;
+        let tool = fixture(
+            WebSearchBackend::DuckDuckGo,
+            &[(Engine::Ddg, u), (Engine::Wiki, v), (Engine::Crossref, z)],
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path());
+        let args = json!({"query":"Ocean tides","locale":"en-US"});
+        let approval = tool.prepare(&args, &ctx).await.unwrap();
+        assert!(matches!(
+            approval,
+            ToolPreparation::NeedsExecutionApproval { .. }
+        ));
+        assert_eq!(c1.load(Ordering::SeqCst), 0);
+        let out = tool.execute(args.clone(), approval, &ctx).await.unwrap();
+        assert!(
+            !out.is_error
+                && out.content.contains("Wikipedia")
+                && out.content.contains("refused access")
+        );
+        assert_eq!(out.metadata.unwrap()["count"], 2);
+        assert_eq!(
+            (
+                c1.load(Ordering::SeqCst),
+                c2.load(Ordering::SeqCst),
+                c3.load(Ordering::SeqCst)
+            ),
+            (1, 1, 0)
+        );
+        let approval = tool.prepare(&args, &ctx).await.unwrap();
+        let out = tool.execute(args, approval, &ctx).await.unwrap();
+        assert!(out.content.contains("cooldown"));
+        assert_eq!(c1.load(Ordering::SeqCst), 1);
+        assert_eq!(c3.load(Ordering::SeqCst), 0);
+        for h in [t1, t2, t3] {
+            h.abort();
+        }
+    }
+    #[tokio::test]
+    async fn queued_search_respects_another_turns_cooldown() {
+        let (url, count, task) = server(vec![("429 Too Many Requests", String::new())]).await;
+        let tool = fixture(WebSearchBackend::DuckDuckGo, &[(Engine::Wiby, url)]);
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path());
+        let args = json!({"query":"Ocean tides", "source":"wiby"});
+        let first = tool.prepare(&args, &ctx).await.unwrap();
+        let second = tool.prepare(&args, &ctx).await.unwrap();
+        let (first, second) = tokio::join!(
+            biased;
+            tool.execute(args.clone(), first, &ctx),
+            tool.execute(args, second, &ctx)
+        );
+        assert!(first.unwrap().content.contains("rate limited"));
+        assert!(second.unwrap().content.contains("cooldown"));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+    #[tokio::test]
+    async fn fixed_page_results_are_filtered_before_the_batch_limit() {
+        let (url, count, task) = server(vec![(
+            "200 OK",
+            json!({"results":[
+                {"title":"Outside domain","url":"https://elsewhere.org/a"},
+                {"title":"First","url":"https://example.org/one?utm_medium=link"},
+                {"title":"Duplicate","url":"https://example.org/one#fragment"},
+                {"title":"Second","url":"https://docs.example.org/two"}
+            ]})
+            .to_string(),
+        )])
+        .await;
+        let tool = fixture(
+            WebSearchBackend::Searxng {
+                base_url: url.to_string(),
+            },
+            &[(Engine::Searxng, url)],
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path());
+        let args = json!({"queries":["one","two"],"domain":"example.org","max_results":2});
+        let prep = tool.prepare(&args, &ctx).await.unwrap();
+        let out = tool.execute(args, prep, &ctx).await.unwrap();
+        let groups: Value = serde_json::from_str(out.content.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(groups[0]["results"][0]["title"], "First");
+        assert_eq!(groups[1]["results"][0]["title"], "Second");
+        assert_eq!(out.metadata.unwrap()["count"], 2);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
+    #[tokio::test]
+    async fn independent_web_fallback_is_attributed_before_verticals() {
+        let (u, c1, t1) = server(vec![("403 Forbidden", "no".into())]).await;
+        let (v, c2, t2) = server(vec![(
+            "200 OK",
+            r#"[{"URL":"https://example.com/tides","Title":"Tides","Snippet":"About waves"}]"#
+                .into(),
+        )])
+        .await;
+        let (w, c3, t3) = server(vec![("500 Error", "must not be contacted".into())]).await;
+        let t = fixture(
+            WebSearchBackend::DuckDuckGo,
+            &[(Engine::Ddg, u), (Engine::Wiby, v), (Engine::Wiki, w)],
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path());
+        let args = json!({"query":"Ocean tides","max_results":2});
+        let prep = t.prepare(&args, &ctx).await.unwrap();
+        let out = t.execute(args, prep, &ctx).await.unwrap();
+        assert!(
+            !out.is_error
+                && out.content.contains("Wiby (independent web)")
+                && out.content.contains("https://wiby.me/")
+        );
+        assert_eq!(
+            (
+                c1.load(Ordering::SeqCst),
+                c2.load(Ordering::SeqCst),
+                c3.load(Ordering::SeqCst)
+            ),
+            (1, 1, 0)
+        );
+        for h in [t1, t2, t3] {
+            h.abort();
+        }
+    }
+    #[tokio::test]
+    async fn search_retries_only_transient_free_requests_limits_stream_and_cancels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path());
+        let (u, count, h) = server(vec![
+            ("503 Service Unavailable", "retry".into()),
+            (
+                "200 OK",
+                r#"{"results":[{"title":"Example","url":"https://example.org/"}]}"#.into(),
+            ),
+        ])
+        .await;
+        let b = WebSearchBackend::Searxng {
+            base_url: u.to_string(),
+        };
+        let tool = fixture(b, &[(Engine::Searxng, u)]);
+        let args = json!({"query":"q"});
+        let prep = tool.prepare(&args, &ctx).await.unwrap();
+        let out = tool.execute(args.clone(), prep, &ctx).await.unwrap();
+        assert!(!out.is_error);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        h.abort();
+        for (status, cancel) in [
+            ("chunk-too-large", false),
+            ("hang", true),
+            ("429 Too Many Requests\r\nRetry-After: 120", false),
+            ("503 Unavailable", false),
+        ] {
+            let (u, count, h) = server(vec![(status, String::new())]).await;
+            let key = "dummy-test-key";
+            let tool = fixture(
+                WebSearchBackend::Brave {
+                    api_key: key.into(),
+                },
+                &[(Engine::Brave, u)],
+            );
+            let ctx = context(tmp.path());
+            if cancel {
+                let cancel = ctx.cancel.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    cancel.cancel();
+                });
+            }
+            let prep = tool.prepare(&args, &ctx).await.unwrap();
+            let result = tool.execute(args.clone(), prep, &ctx).await;
+            if cancel {
+                assert!(matches!(result, Err(ToolError::Cancelled)));
+            } else {
+                let out = result.unwrap();
+                assert!(out.is_error && !out.content.contains(key));
+                if status.starts_with("chunk") {
+                    assert!(out.content.contains("size limit"));
+                }
+                if status.starts_with("429") {
+                    let prep = tool.prepare(&args, &ctx).await.unwrap();
+                    let more = tool.execute(args.clone(), prep, &ctx).await.unwrap();
+                    assert!(more.content.contains("cooldown"));
+                }
+            }
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            h.abort();
+        }
+    }
+    #[tokio::test]
+    #[ignore = "manual, benign public search; normal tests never contact real services"]
+    async fn public_live_native_auto_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path());
+        let tool = WebSearchTool::new();
+        let args = json!({"query":"Voyager","max_results":3,"locale":"en-US"});
+        let prep = tool.prepare(&args, &ctx).await.unwrap();
+        let out = tool.execute(args, prep, &ctx).await.unwrap();
+        let block = out.content.split_once('\n').unwrap().1;
+        let v: Value = serde_json::from_str(block).unwrap();
+        println!(
+            "live native route: source={}, refs={}, attempts={}",
+            v[0]["source"],
+            out.metadata.unwrap()["count"],
+            v[0]["attempts"]
+        );
+        assert!(v[0]["results"].as_array().is_some_and(|x| !x.is_empty()));
+    }
+}

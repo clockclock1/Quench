@@ -405,6 +405,9 @@ pub struct AgentConfig {
     pub turn_permission_ceiling: TurnPermissionCeiling,
     /// Backend used by the built-in `web_search` tool.
     pub web_search_backend: quench_tools::WebSearchBackend,
+    /// Optional web-only route (e.g. CLI using saved research preferences without
+    /// changing its independently configured model transport).
+    pub(crate) web_tool_proxy: Option<NetworkProxyConfig>,
     /// Embedded `billion-context` (`acp-kernel`) hierarchical context-compression config.
     pub acp: crate::acp::AcpConfig,
 }
@@ -490,6 +493,7 @@ impl AgentConfig {
             tool_budget: crate::tool_budget::ToolBudgetPolicy::default(),
             turn_permission_ceiling: TurnPermissionCeiling::Full,
             web_search_backend: quench_tools::WebSearchBackend::default(),
+            web_tool_proxy: None,
             acp: crate::acp::AcpConfig {
                 enabled: false,
                 ..crate::acp::AcpConfig::default_for_window(DEFAULT_CONTEXT_WINDOW_TOKENS as usize)

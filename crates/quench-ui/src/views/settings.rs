@@ -931,6 +931,42 @@ impl SettingsInputs {
         }
     }
 
+    /// A change of operator starts with an empty input and a fresh undo history.
+    pub(crate) fn switch_search_backend(
+        &mut self,
+        current: &WebSearchBackend,
+        kind: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<WebSearchBackend> {
+        let next = match kind {
+            "searxng" => WebSearchBackend::Searxng {
+                base_url: String::new(),
+            },
+            "tavily" => WebSearchBackend::Tavily {
+                api_key: String::new(),
+            },
+            "brave" => WebSearchBackend::Brave {
+                api_key: String::new(),
+            },
+            "duckduckgo" => WebSearchBackend::DuckDuckGo,
+            _ => return None,
+        };
+        if std::mem::discriminant(current) == std::mem::discriminant(&next) {
+            return None;
+        }
+        let keyed = matches!(
+            next,
+            WebSearchBackend::Tavily { .. } | WebSearchBackend::Brave { .. }
+        );
+        self.web_search_arg = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(keyed)
+                .placeholder(if keyed { "API key" } else { "https://..." })
+        });
+        Some(next)
+    }
+
     /// Populates the Studio inputs (TLS, tuning, AI capabilities) from `settings` and `profile_id`.
     pub fn load_studio(
         &self,
@@ -982,6 +1018,16 @@ impl SettingsInputs {
             }
         };
         set(&self.web_search_arg, &ws_arg, window, cx);
+        self.web_search_arg.update(cx, |state, cx| {
+            state.set_masked(
+                matches!(
+                    settings.web_search_backend,
+                    WebSearchBackend::Tavily { .. } | WebSearchBackend::Brave { .. }
+                ),
+                window,
+                cx,
+            );
+        });
         set(
             &self.tool_budget_max,
             &settings.tool_budget.max_direct_tools.to_string(),
@@ -10248,6 +10294,41 @@ mod rail_keyboard_integration {
     use super::*;
     use gpui_kit::base::Root;
     use gpui_kit::{Render, TestAppContext};
+
+    #[gpui_kit::test]
+    fn switching_search_services_never_reuses_another_services_key(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.add_empty_window().update(|w, cx| {
+            let mut inputs = SettingsInputs::new(Locale::ZhCn, w, cx);
+            let mut settings = AppSettings {
+                web_search_backend: WebSearchBackend::Brave {
+                    api_key: "fixture-key".into(),
+                },
+                ..AppSettings::default()
+            };
+            inputs.load_studio(&settings, None, w, cx);
+            assert!(inputs.web_search_arg.read(cx).presentation().is_masked());
+            assert!(
+                inputs
+                    .switch_search_backend(&settings.web_search_backend, "brave", w, cx)
+                    .is_none()
+            );
+            assert_eq!(read(&inputs.web_search_arg, cx), "fixture-key");
+            for kind in ["tavily", "searxng", "brave"] {
+                settings.web_search_backend = inputs
+                    .switch_search_backend(&settings.web_search_backend, kind, w, cx)
+                    .unwrap();
+                inputs.apply_ai_studio(&mut settings, cx);
+                assert!(!settings.web_search_backend.is_configured());
+                assert_eq!(
+                    inputs.web_search_arg.read(cx).presentation().is_masked(),
+                    kind != "searxng"
+                );
+                assert!(read(&inputs.web_search_arg, cx).is_empty());
+                set(&inputs.web_search_arg, "previous-field", w, cx);
+            }
+        });
+    }
 
     struct RailHarness {
         inputs: SettingsInputs,

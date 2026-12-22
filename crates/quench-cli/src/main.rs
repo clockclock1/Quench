@@ -148,6 +148,20 @@ async fn main() -> Result<()> {
         None => std::env::current_dir().context("cannot read the current directory")?,
     };
     let mut config = AgentConfig::from_env_in(&workspace);
+    if quench_core::FileSettingsStore::default_location()
+        .and_then(|store| store.apply_cli_web_preferences(&mut config))
+        .is_err()
+    {
+        // Do not treat unreadable/corrupt saved policy as network consent.
+        for name in ["web_search", "web_fetch"] {
+            config
+                .tool_permissions
+                .insert(name.into(), quench_core::ToolPermission::Deny);
+        }
+        eprintln!(
+            "Warning: could not read saved web permissions; web tools are disabled for this session."
+        );
+    }
     if let Some(steps) = args.max_steps {
         config = config.with_max_steps(steps);
     }

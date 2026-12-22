@@ -1408,6 +1408,38 @@ impl FileSettingsStore {
         Ok(Self::open(crate::paths::data_root()?))
     }
 
+    /// Load only the web-tool routing, selected backend and web permission settings for
+    /// the terminal. Does not hydrate credentials for unrelated model profiles, read
+    /// transcripts, change the caller's model transport, or write the settings file.
+    pub fn apply_cli_web_preferences(&self, config: &mut AgentConfig) -> Result<(), CoreError> {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct WebPrefs {
+            web_search_backend: quench_tools::WebSearchBackend,
+            proxy: crate::config::NetworkProxyConfig,
+            tool_permissions: std::collections::BTreeMap<String, ToolPermission>,
+        }
+        let file = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => {
+                return Err(CoreError::Config(
+                    "Could not read saved web tool permissions".into(),
+                ));
+            }
+        };
+        let prefs: WebPrefs = serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|_| CoreError::Config("Could not parse saved web tool permissions".into()))?;
+        config.web_search_backend = prefs.web_search_backend;
+        config.web_tool_proxy = Some(prefs.proxy);
+        for name in ["web_search", "web_fetch"] {
+            if let Some(&p) = prefs.tool_permissions.get(name) {
+                config.tool_permissions.insert(name.into(), p);
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the settings file path.
     pub fn path(&self) -> &std::path::Path {
         &self.path

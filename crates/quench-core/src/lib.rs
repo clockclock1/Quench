@@ -23,6 +23,7 @@ pub mod metrics;
 pub mod model_catalog;
 pub mod models;
 pub mod modes;
+mod network_tools;
 pub mod orchestrator;
 pub mod paths;
 pub mod plans;

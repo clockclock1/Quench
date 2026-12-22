@@ -2510,8 +2510,8 @@ impl QuenchApp {
     }
 
     fn submit_or_queue(&mut self, text: String, cx: &mut Context<Self>) {
-        let text = text.trim().to_string();
-        if let Some(bg_cmd) = text.strip_prefix("/bg ").map(str::trim)
+        let trimmed = text.trim();
+        if let Some(bg_cmd) = trimmed.strip_prefix("/bg ").map(str::trim)
             && !bg_cmd.is_empty()
         {
             let workspace = self.workbench.active_workspace_path();
@@ -2527,7 +2527,7 @@ impl QuenchApp {
             cx.notify();
             return;
         }
-        if let Some(img_prompt) = text.strip_prefix("/imagine ").map(str::trim)
+        if let Some(img_prompt) = trimmed.strip_prefix("/imagine ").map(str::trim)
             && !img_prompt.is_empty()
         {
             let workspace = self.workbench.active_workspace_path();
@@ -2567,7 +2567,8 @@ impl QuenchApp {
             return;
         }
         let images = std::mem::take(&mut self.pending_images);
-        if text.is_empty() && images.is_empty() && self.workbench.active_attachments().is_empty() {
+        if trimmed.is_empty() && images.is_empty() && self.workbench.active_attachments().is_empty()
+        {
             return;
         }
         // A new prompt dismisses any composer popover the user left open, so the conversation is
@@ -9400,23 +9401,18 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |kind: String, window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
-                        let arg = app
-                            .settings_inputs
-                            .web_search_arg
-                            .read(cx)
-                            .value()
-                            .trim()
-                            .to_string();
-                        let backend = match kind.as_str() {
-                            "searxng" => quench_core::WebSearchBackend::Searxng { base_url: arg },
-                            "tavily" => quench_core::WebSearchBackend::Tavily { api_key: arg },
-                            "brave" => quench_core::WebSearchBackend::Brave { api_key: arg },
-                            _ => quench_core::WebSearchBackend::DuckDuckGo,
+                        let Some(backend) = app.settings_inputs.switch_search_backend(
+                            &app.workbench.settings.web_search_backend,
+                            &kind,
+                            window,
+                            cx,
+                        ) else {
+                            return;
                         };
                         app.workbench.set_web_search_backend(backend);
                         let settings = app.workbench.settings.clone();
                         app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
-                        app.load_settings_fields(window, cx);
+                        cx.notify();
                     });
                 }
             })),
@@ -11406,8 +11402,36 @@ impl Render for QuenchApp {
             );
         // The todo strip sits directly above the composer so a long plan never pushes the
         // conversation out of view the way a full timeline card would.
-        let todo_strip =
-            crate::views::todo_strip::render(locale, &self.workbench.active_todos(), &tokens);
+        let todo_strip = {
+            use crate::views::todo_strip::{TodoStrip, render};
+            let owner = self.workbench.active_session_id.clone();
+            let view = weak.clone();
+            render(
+                TodoStrip {
+                    locale,
+                    todos: self.workbench.active_todos(),
+                    expanded: self
+                        .workbench
+                        .active_state()
+                        .is_some_and(|s| s.todos_expanded),
+                    scope: self.session_epoch,
+                    height,
+                },
+                &tokens,
+                move |_, cx| {
+                    let _ = view.update(cx, |app, cx| {
+                        if owner == app.workbench.active_session_id
+                            && let Some(state) = app.workbench.active_state_mut()
+                        {
+                            state.todos_expanded = !state.todos_expanded;
+                            cx.notify();
+                        }
+                    });
+                },
+                window,
+                cx,
+            )
+        };
         if self.composer_reset_model_query {
             self.composer_reset_model_query = false;
             if self.workbench.model_menu_open {

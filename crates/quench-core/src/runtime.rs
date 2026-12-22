@@ -393,7 +393,7 @@ impl TurnRunner {
                 }
             }
         }
-        let effective_system_prompt = if self.config.acp.enabled {
+        let mut effective_system_prompt = if self.config.acp.enabled {
             format!(
                 "{}\n\n{}",
                 self.system_prompt,
@@ -402,6 +402,16 @@ impl TurnRunner {
         } else {
             self.system_prompt.clone()
         };
+        if all_tool_specs
+            .iter()
+            .any(|spec| crate::network_tools::is_web(&spec.name))
+            || self.conversation.lock().await.messages().iter().any(|m| {
+                m.role == Role::Tool && m.name.as_deref().is_some_and(crate::network_tools::is_web)
+            })
+        {
+            effective_system_prompt.push_str("\n\n");
+            effective_system_prompt.push_str(crate::network_tools::WEB_DATA_RULE);
+        }
         let mut lazy_tools =
             crate::tool_budget::LazyToolSelector::new(self.config.tool_budget.clone());
         // Compact before the first request of the turn, so a single oversized prompt never reaches
@@ -465,7 +475,7 @@ impl TurnRunner {
                 if let Some(first) = messages.first_mut()
                     && first.role == Role::System
                 {
-                    first.content = self.system_prompt.clone();
+                    first.content = effective_system_prompt.clone();
                 }
                 messages
             };
@@ -1030,7 +1040,38 @@ impl TurnRunner {
         }
         let forced_allow = self.config.tool_permission(&call.name) == ToolPermission::Allow;
 
+        if crate::network_tools::is_web(&call.name)
+            && !matches!(&preparation, ToolPreparation::NeedsExecutionApproval { .. })
+        {
+            return ToolOutcome::Output(ToolOutput {
+                content: "Network request missing its approval scope; nothing was sent.".into(),
+                is_error: true,
+                metadata: None,
+            });
+        }
+        let grant_key =
+            crate::network_tools::grant_key(&call.name, &input, &self.config, &preparation);
+        let session_granted = self
+            .session_approvals
+            .lock()
+            .is_ok_and(|grants| grants.contains(&grant_key));
         let approval = match &preparation {
+            ToolPreparation::NeedsExecutionApproval { summary, detail }
+                if crate::network_tools::is_web(&call.name) =>
+            {
+                // Canonical, read-only HTTP implementations only. Asking or granting a
+                // scoped web read in Plan mode does not grant shell or file permissions.
+                // Auto/Goal are not consent to send local data to a network destination.
+                if forced_allow || session_granted {
+                    None
+                } else {
+                    Some(ApprovalKind::ToolExecution {
+                        tool_name: call.name.clone(),
+                        summary: summary.clone(),
+                        arguments: detail.clone(),
+                    })
+                }
+            }
             ToolPreparation::Ready => None,
             ToolPreparation::NeedsExecutionApproval { summary, .. } => {
                 if self.config.is_read_only()
@@ -1055,11 +1096,7 @@ impl TurnRunner {
                     && self.config.agent_mode == AgentMode::Goal)
                     || self.config.permission_mode == PermissionMode::Auto
                     || forced_allow
-                    || self
-                        .session_approvals
-                        .lock()
-                        .map(|granted| granted.contains(&call.name))
-                        .unwrap_or(false);
+                    || session_granted;
                 if auto_exec {
                     None
                 } else {
@@ -1146,7 +1183,7 @@ impl TurnRunner {
                         }
                         ApprovalDecision::ApproveForSession => {
                             if let Ok(mut granted) = self.session_approvals.lock() {
-                                granted.insert(call.name.clone());
+                                granted.insert(grant_key);
                             }
                         }
                         ApprovalDecision::Approve => {}
@@ -1365,17 +1402,6 @@ impl AgentRuntime {
             .and_then(|p| p.store.load_records(&p.session_id).ok())
             .and_then(|records| records.iter().filter_map(SessionRecord::turn_id).max())
             .unwrap_or(0);
-        let mut tools = tools;
-        if tools.get("web_search").is_some()
-            && !matches!(
-                config.web_search_backend,
-                quench_tools::WebSearchBackend::DuckDuckGo
-            )
-        {
-            tools.register(Arc::new(quench_tools::WebSearchTool::with_backend(
-                config.web_search_backend.clone(),
-            )));
-        }
         let acp_envelope = persistence
             .as_ref()
             .and_then(|p| {
@@ -1880,7 +1906,7 @@ impl AgentRuntime {
             metrics: Default::default(),
             cancel: cancel.clone(),
             config: Arc::new(self.config.clone()),
-            tools: self.tools.clone(),
+            tools: Arc::new(crate::network_tools::bind(&self.tools, &self.config, false)),
             llm: self.llm.clone(),
             conversation: self.conversation.clone(),
             events: self.events.clone(),

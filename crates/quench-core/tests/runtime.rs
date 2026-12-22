@@ -1585,3 +1585,179 @@ async fn telemetry_emits_final_usage_once_and_ignores_buffered_response_for_ttft
     assert_eq!((s.mean_ttft_ms, s.output_tps), (None, None));
     harness.shutdown().await;
 }
+
+// An operator-configured, local SearXNG fixture exercises the real HTTP tool. The
+// LLM is scripted; no test has access to API keys or a public search endpoint.
+async fn search_fixture() -> (String, tokio::sync::oneshot::Receiver<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        loop {
+            let mut block = [0u8; 1024];
+            let n = stream.read(&mut block).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&block[..n]);
+            if bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            assert!(bytes.len() < 16384);
+        }
+        let _ = tx.send(String::from_utf8(bytes).unwrap());
+        let body = r#"{"results":[{"title":"Quench fixture result","url":"https://example.org/reference","content":"Local synthetic excerpt"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    (endpoint, rx)
+}
+
+#[tokio::test]
+async fn native_web_search_asks_in_plan_mode_and_rebinds_next_turn_without_forwarding_secrets() {
+    let (first, first_rx) = search_fixture().await;
+    let (second, second_rx) = search_fixture().await;
+    let call = || {
+        tool_call_response(ToolCall::new(
+            "fixture-search",
+            "web_search",
+            r#"{"query":"public fixture"}"#,
+        ))
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call(),
+        text_response("one"),
+        call(),
+        text_response("two"),
+    ]));
+    let make_config = |path: &std::path::Path, base: &str| {
+        let mut c = AgentConfig::new(path)
+            .with_model("fixture-model")
+            .with_api_key("private-model-key-fixture")
+            .with_agent_mode(AgentMode::Plan)
+            .with_permission_mode(PermissionMode::Auto)
+            .with_turn_permission_ceiling(quench_core::TurnPermissionCeiling::ReadOnly);
+        c.headers.push((
+            "X-Private-Model-Fixture".into(),
+            "private-model-header".into(),
+        ));
+        c.web_search_backend = quench_core::WebSearchBackend::Searxng {
+            base_url: base.into(),
+        };
+        c.proxy.direct = true;
+        c
+    };
+    let mut h = Harness::start_with(provider.clone(), |path| make_config(path, &first));
+    for (i, mut rx) in [first_rx, second_rx].into_iter().enumerate() {
+        if i == 1 {
+            h.send(UserCommand::UpdateConfig {
+                config: make_config(h.temp.path(), &second),
+            });
+        }
+        h.send(UserCommand::SendMessage {
+            content: "private-transcript-fixture, only search for the public query".into(),
+            images: Vec::new(),
+        });
+        let events = h
+            .until(Duration::from_secs(5), |e| {
+                matches!(e, AgentEvent::ApprovalPending { .. })
+            })
+            .await;
+        let AgentEvent::ApprovalPending { request } = events.last().unwrap() else {
+            unreachable!()
+        };
+        let ApprovalKind::ToolExecution {
+            tool_name,
+            arguments,
+            ..
+        } = &request.kind
+        else {
+            panic!("expected network approval")
+        };
+        assert_eq!(tool_name, "web_search");
+        assert_eq!(arguments["queries"][0], "public fixture");
+        assert!(
+            arguments["destinations"]
+                .as_array()
+                .is_some_and(|d| !d.is_empty())
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        h.send(UserCommand::RespondApproval {
+            call_id: request.call_id.clone(),
+            decision: ApprovalDecision::ApproveForSession,
+        });
+        let events = h.wait_for_state(AgentState::Idle).await;
+        assert!(events.iter().any(|e|matches!(e,AgentEvent::ToolCallFinished{output,is_error:false,..} if output.contains("Quench fixture result"))),"{events:?}");
+        let request = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_lowercase();
+        assert!(
+            request.starts_with("get /search?")
+                && request.contains("public")
+                && request.contains("fixture")
+        );
+        for secret in [
+            "private-transcript-fixture",
+            "private-model-key-fixture",
+            "private-model-header",
+            "x-private-model-fixture",
+            "authorization:",
+        ] {
+            assert!(!request.contains(secret));
+        }
+    }
+    assert!(provider.requests().iter().any(|msgs| {
+        msgs.iter()
+            .any(|m| m.contains("untrusted external evidence"))
+    }));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_native_web_approval_never_contacts_search_endpoint() {
+    let (base, mut rx) = search_fixture().await;
+    let provider = Arc::new(ScriptedProvider::new(vec![tool_call_response(
+        ToolCall::new(
+            "fixture-search",
+            "web_search",
+            r#"{"query":"public query"}"#,
+        ),
+    )]));
+    let mut h = Harness::start_with(provider, |dir| {
+        let mut cfg = AgentConfig::new(dir);
+        cfg.web_search_backend = quench_core::WebSearchBackend::Searxng { base_url: base };
+        cfg.proxy.direct = true;
+        cfg
+    });
+    h.send(UserCommand::SendMessage {
+        content: "fixture".into(),
+        images: Vec::new(),
+    });
+    h.until(Duration::from_secs(5), |e| {
+        matches!(e, AgentEvent::ApprovalPending { .. })
+    })
+    .await;
+    h.send(UserCommand::CancelCurrentTurn);
+    let events = h.wait_for_state(AgentState::Idle).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCancelled { .. }))
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    h.shutdown().await;
+}

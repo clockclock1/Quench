@@ -1205,7 +1205,14 @@ pub fn render_ai_tab(
     };
     let mut backend_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
     for (id, label) in [
-        ("duckduckgo", "DuckDuckGo"),
+        (
+            "duckduckgo",
+            match locale {
+                Locale::ZhCn => "内置免密钥搜索",
+                Locale::ZhTw => "內建免金鑰搜尋",
+                _ => "Built-in keyless search",
+            },
+        ),
         ("searxng", "SearXNG"),
         ("tavily", "Tavily"),
         ("brave", "Brave"),
@@ -1247,6 +1254,11 @@ pub fn render_ai_tab(
                 )
                 .child(backend_chips),
         )
+        .children((current_backend=="duckduckgo").then(|| Label::new(match locale {
+            Locale::ZhCn => "自动模式可能查询多个公开来源，审批时显示本次范围。指定单一来源可限制发送对象。",
+            Locale::ZhTw => "自動模式可能查詢多個公開來源，審批時顯示此次範圍。指定單一來源可限制傳送對象。",
+            _ => "Auto may query several public sources. The approval shows the destinations; select one source to narrow the request.",
+        }).text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_secondary)))
         .children((current_backend != "duckduckgo").then(|| {
             div()
                 .flex()

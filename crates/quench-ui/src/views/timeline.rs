@@ -2630,6 +2630,39 @@ fn render_activity_group(
     }
 }
 
+/// A bounded, plain-text excerpt of a *sent* prompt. The source is immutable and the
+/// preview is never passed to Markdown, tool calls, clipboard, edit, or model input.
+fn long_prompt_preview(source: &str) -> Option<&str> {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    if !crate::state::is_long_prompt(source) {
+        return None;
+    }
+    // Bound grapheme scanning itself: a pasted pathological combining sequence can
+    // be a single enormous grapheme. Discard the last cluster of a sliced prefix
+    // since it may continue across the slice, including a ZWJ or combining mark.
+    let mut bytes = source.len().min(2048);
+    while !source.is_char_boundary(bytes) {
+        bytes -= 1;
+    }
+    let prefix = &source[..bytes];
+    let mut end = 0;
+    let mut lines = 1;
+    for (start, grapheme) in prefix.grapheme_indices(true).take(240) {
+        let next = start + grapheme.len();
+        if next == bytes && bytes < source.len() {
+            break;
+        }
+        if matches!(grapheme, "\n" | "\r\n" | "\r") {
+            if lines == 4 {
+                break;
+            }
+            lines += 1;
+        }
+        end = next;
+    }
+    Some(source[..end].trim_end())
+}
+
 /// Dispatches one non-tool timeline row to its specialised renderer.
 fn render_item(
     item: &TimelineItem,
@@ -2672,6 +2705,7 @@ fn render_item(
                 let open = ctx.open_image.clone();
                 let tile = div()
                     .id(key)
+                    .debug_selector(move || format!("user-image-{id}-{position}"))
                     .max_w_full()
                     .rounded(px(ITEM_RADIUS))
                     .overflow_hidden();
@@ -2699,13 +2733,24 @@ fn render_item(
                 };
                 thumbnails = thumbnails.child(tile);
             }
-            let value = text.clone();
+            let source_row = ctx
+                .snapshot
+                .row_handle(index)
+                .expect("rendered user message")
+                .clone();
             let copy_action = copy.clone();
+            let preview = long_prompt_preview(text);
+            let fold = ProcessDisclosure::UserPrompt(id);
+            let expanded = ctx.disclosure_open(fold, false);
+            let toggle = ctx.toggle_group.clone();
+            let line_height = px(16. * ASSISTANT_LINE_HEIGHT_REMS * ctx.typography.prompt);
             let bubble = div()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
                 .max_w(px(600.0))
+                .min_w_0()
+                .when(preview.is_some(), |el| el.w_full())
                 .px(px(15.0))
                 .py(px(10.0))
                 .rounded(px(USER_BUBBLE_RADIUS))
@@ -2719,13 +2764,64 @@ fn render_item(
                             .child(image_label),
                     )
                 })
-                .when(!text.is_empty(), |el| {
+                .when(preview.is_some(), |el| {
+                    let label = i18n::t(
+                        locale,
+                        if expanded {
+                            TextKey::PromptCollapse
+                        } else {
+                            TextKey::PromptExpand
+                        },
+                    );
+                    let focus = window
+                        .use_keyed_state(
+                            SharedString::from(format!(
+                                "user-prompt-focus-{}-{id}",
+                                ctx.motion_scope
+                            )),
+                            cx,
+                            |_, cx| cx.focus_handle(),
+                        )
+                        .read(cx)
+                        .clone();
+                    el.child(
+                        div().flex().items_center().child(
+                            Button::new(SharedString::from(format!("user-prompt-toggle-{id}")))
+                                .debug_selector(move || format!("user-prompt-toggle-{id}"))
+                                .xsmall()
+                                .ghost()
+                                .track_focus(&focus)
+                                .tab_stop(true)
+                                .aria_expanded(expanded)
+                                .accessibility_label(label)
+                                .label(label)
+                                .on_click(move |_, window, cx| {
+                                    window.focus(&focus, cx);
+                                    toggle(fold, !expanded, cx);
+                                }),
+                        ),
+                    )
+                })
+                .when_some(preview.filter(|_| !expanded), |el, prefix| {
                     el.child(
                         div()
+                            .debug_selector(move || format!("user-prompt-preview-{id}"))
+                            .min_w_0()
+                            .max_w_full()
+                            .line_clamp(4)
+                            .max_h(line_height * 4.)
                             .text_size(px(body_px))
-                            .line_height(px(16.
-                                * ASSISTANT_LINE_HEIGHT_REMS
-                                * ctx.typography.prompt))
+                            .line_height(line_height)
+                            .text_color(tokens.text_primary)
+                            .child(SharedString::from(format!("{prefix}\u{2026}"))),
+                    )
+                })
+                .when(!text.is_empty() && (preview.is_none() || expanded), |el| {
+                    el.child(
+                        div()
+                            .debug_selector(move || format!("user-prompt-full-{id}"))
+                            .text_size(px(body_px))
+                            .line_height(line_height)
                             .text_color(tokens.text_primary)
                             .child(
                                 ctx.route_message_links(
@@ -2740,16 +2836,17 @@ fn render_item(
             let block = div()
                 .flex()
                 .flex_col()
-                .items_end()
+                .items_start()
                 .gap(px(4.0))
-                .w_full()
+                .max_w_full()
+                .when(preview.is_some(), |el| {
+                    el.w_full().min_w_0().max_w(px(600.))
+                })
                 .id(("user-message", index))
                 .group("timeline-message")
                 .child(bubble)
                 .child(
                     message_actions(index, "user-tools", tokens)
-                        .children(turn_button(ctx, index, TurnAction::Edit))
-                        .children(turn_button(ctx, index, TurnAction::Branch))
                         .child({
                             let msg_key = format!("user-msg-{id}");
                             let is_copied = copied_code_key.as_deref() == Some(msg_key.as_str());
@@ -2760,6 +2857,7 @@ fn render_item(
                                 i18n::t(locale, TextKey::Copy)
                             };
                             Button::new(SharedString::from(format!("copy-user-{index}")))
+                                .debug_selector(move || format!("copy-user-{index}"))
                                 .icon(if is_copied {
                                     Icons::check(13.0, tokens.status_ok)
                                 } else {
@@ -2771,10 +2869,16 @@ fn render_item(
                                 .accessibility_label(tip)
                                 .tooltip(tip)
                                 .on_click(move |_, _, cx| {
-                                    copy_action(value.clone(), cx);
+                                    if let TimelineItem::UserMessage { text, .. } =
+                                        source_row.as_ref()
+                                    {
+                                        copy_action(text.clone(), cx);
+                                    }
                                     notify_copy(msg_key.clone(), cx);
                                 })
-                        }),
+                        })
+                        .children(turn_button(ctx, index, TurnAction::Edit))
+                        .children(turn_button(ctx, index, TurnAction::Branch)),
                 );
 
             centered_row(
@@ -2782,7 +2886,7 @@ fn render_item(
                 index,
                 px(MESSAGE_GAP / 2.0),
                 px(MESSAGE_GAP / 2.0),
-                block,
+                div().w_full().flex().flex_col().items_end().child(block),
             )
             .into_any_element()
         }
@@ -4533,6 +4637,31 @@ mod process_window_test {
     use crate::state::{AppState, UiThemeMode};
     use gpui_kit::{Context, Render, TestAppContext, component::ActiveTheme as _};
     use quench_core::{AgentEvent, AgentState};
+
+    #[test]
+    fn long_prompt_preview_counts_lines_and_graphemes_without_parsing_markup() {
+        assert_eq!(long_prompt_preview("short `code`"), None);
+        assert_eq!(long_prompt_preview(&"a".repeat(1200)), None);
+        assert_eq!(long_prompt_preview(&"a".repeat(1201)).unwrap().len(), 240);
+        let code = (1..=14)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert_eq!(
+            long_prompt_preview(&code),
+            Some("line 1\r\nline 2\r\nline 3\r\nline 4")
+        );
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let text = format!("{}{}", "a".repeat(239), family.repeat(350));
+        assert_eq!(
+            long_prompt_preview(&text),
+            Some(format!("{}{family}", "a".repeat(239)).as_str())
+        );
+        let cjk = "\u{5b57}".repeat(2000);
+        assert_eq!(long_prompt_preview(&cjk).unwrap().chars().count(), 240);
+        let pathological = format!("a{}finish", "\u{0301}".repeat(100_000));
+        assert_eq!(long_prompt_preview(&pathological), Some(""));
+    }
 
     struct TimelineHarness {
         state: AppState,

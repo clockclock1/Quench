@@ -22,12 +22,18 @@ base64 = "0.22"
 bytes = "1"
 directories = "6"
 dunce = "1"
+encoding_rs = "0.8"
+flate2 = "1"
 futures-util = "0.3"
 getrandom = "0.3"
 hex = "0.4"
+html5ever = "0.27"
+http = "1"
 httpdate = "1"
+hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system"] }
 gpui-kit = { version = "0.11.0", features = ["syntect"] }
 ignore = "0.4"
+libc = "0.2"
 raw-window-handle = "0.6"
 regex = "1"
 qrcode = { version = "0.14", default-features = false }
@@ -38,6 +44,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 similar = "2"
+system-configuration = "0.8"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = [
@@ -52,6 +59,7 @@ tokio = { version = "1", features = [
     "signal",
 ] }
 tokio-util = { version = "0.7", features = ["rt"] }
+unicode-segmentation = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 windows-sys = "0.61.2"

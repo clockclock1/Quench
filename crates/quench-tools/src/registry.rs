@@ -34,6 +34,11 @@ impl ToolRegistry {
         self
     }
 
+    /// Remove a capability before building a scoped tool list.
+    pub fn remove(&mut self, name: &str) {
+        self.tools.remove(name);
+    }
+
     /// Look a tool up by name.
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.get(name).cloned()

@@ -650,6 +650,34 @@ fn rewind_to_turn_truncates_transcript_recalculates_tokens_and_lists_discarded_t
 }
 
 #[test]
+fn long_prompt_edit_restores_full_verbatim_text_and_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileSessionStore::open(dir.path()).unwrap();
+    let id = SessionId::new("long-prompt-edit-fixture").unwrap();
+    seed_session(&store, dir.path(), &id);
+    let original = format!(
+        "  \r\n{}\r\n~~~rust\r\n    let x = 42;\r\n~~~\r\nend  ",
+        "\u{4e2d}\u{6587}abcdefgh".repeat(900)
+    );
+    let images = vec!["data:image/png;base64,fixture".to_owned()];
+    store
+        .append_record(
+            &id,
+            &SessionRecord::UserMessage {
+                timestamp_ms: 1,
+                turn_id: 1,
+                content: original.clone(),
+                images: images.clone(),
+            },
+        )
+        .unwrap();
+    let result = store.rewind_to_turn(&id, 0).unwrap();
+    assert!(
+        matches!(result.rewound_user_message,SessionRecord::UserMessage{content,images:attachments,..} if content==original && attachments==images)
+    );
+}
+
+#[test]
 fn rewind_to_turn_zero_resets_session_title_to_default() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = FileSessionStore::open(dir.path()).expect("store");

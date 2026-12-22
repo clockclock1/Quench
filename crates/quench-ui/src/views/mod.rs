@@ -20,6 +20,24 @@
 //! [`crate::state::AppState`] / [`crate::state::WorkbenchState`], reporting intents back to
 //! [`crate::QuenchApp`] through closures. No view ever touches files, git, or the LLM directly.
 
+/// The task checklist and the input capsule use the same physical conversation column.
+/// Insets belong inside the flexible parent (never a 100% card plus outside margins).
+pub(crate) fn composer_lane() -> gpui_kit::Div {
+    use gpui_kit::{Styled as _, div, px};
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .px(px(crate::theme::CONTENT_PX))
+}
+
+pub(crate) fn composer_column(tokens: &crate::theme::ThemeTokens) -> gpui_kit::Div {
+    use gpui_kit::{Styled as _, div, px};
+    div().w_full().min_w(px(0.)).max_w(px(tokens.reading_width))
+}
+
 pub mod approval;
 pub mod composer;
 pub mod context_popover;

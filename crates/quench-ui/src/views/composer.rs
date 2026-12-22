@@ -39,7 +39,7 @@ use crate::views::top_bar::context_percent_label;
 /// What the composer asks the app to do after one key or click.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerIntent {
-    /// Send (or queue while busy) the trimmed text.
+    /// Send the composer text or queue it while busy.
     Send(String),
     /// Cancel the running turn.
     Stop,
@@ -58,11 +58,11 @@ pub fn enter_intent(text: &str, secondary: bool, ime_composing: bool) -> Compose
     if ime_composing || secondary {
         return ComposerIntent::None;
     }
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    let text = crate::state::composer_text(text);
+    if text.is_empty() {
         ComposerIntent::None
     } else {
-        ComposerIntent::Send(trimmed.to_string())
+        ComposerIntent::Send(text.to_owned())
     }
 }
 
@@ -2083,7 +2083,7 @@ fn render_capsule(
     let paste_cb = actions.paste_clipboard.clone();
     let capsule =
         div()
-            .id("composer-drop-zone")
+            .id("composer-drop-zone").debug_selector(||"chat-composer-capsule".into())
             .key_context("QuenchComposer")
             .drag_over::<gpui_kit::ExternalPaths>(move |s, _, _, _| {
                 s.border_color(tint).bg(tint.opacity(0.12))
@@ -2387,23 +2387,16 @@ fn render_capsule(
     let floating_popover = slash_popover.or(mention_popover);
     let footer_height = composer_footer_height(f32::from(tokens.ui_text(TEXT_MICRO_PX)));
 
-    div()
+    super::composer_lane()
         .relative()
         .flex_none()
-        .flex()
-        .flex_col()
-        .items_center()
-        .w_full()
         .pt(px(6.0))
         .pb(px(footer_height + 2.0))
-        .px(px(CONTENT_PX))
         .child(
-            div()
+            super::composer_column(tokens)
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .w_full()
-                .max_w(px(tokens.reading_width))
                 .children(retrying.map(|notice| {
                     div()
                         .flex()
