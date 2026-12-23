@@ -1,5 +1,6 @@
 //! Session rail: semantic navigation, grouped scrollable sessions/projects, and a fixed footer.
 
+use super::controls::FocusVisibleButton as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use quench_core::settings::SidebarModule;
 use std::collections::BTreeMap;
@@ -25,8 +26,8 @@ use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::state::{DirtyDeletePrompt, OrphanCleanupPrompt, SidebarStatus, WorkbenchState};
 use crate::theme::{
-    CARD_RADIUS, ITEM_RADIUS, SESSION_ROW_GAP, SIDEBAR_PX, SIDEBAR_ROW_HEIGHT, SIDEBAR_ROW_RADIUS,
-    SIDEBAR_WIDTH, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
+    CARD_RADIUS, ITEM_RADIUS, SESSION_ROW_GAP, SIDEBAR_PX, SIDEBAR_ROW_RADIUS, SIDEBAR_WIDTH,
+    TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
 };
 
 /// Expanded width of the left session rail (re-exported for callers/tests).
@@ -493,6 +494,7 @@ fn workspace_header(
     project: Option<&quench_core::projects::ProjectRecord>,
     expansion: f32,
     folded: bool,
+    compact: bool,
     locale: Locale,
     actions: &SidebarActions,
     tokens: &ThemeTokens,
@@ -528,7 +530,7 @@ fn workspace_header(
         .flex()
         .items_center()
         .gap(px(2.))
-        .min_h(px(30.))
+        .min_h(px(if compact { 36. } else { 42. }))
         .w_full()
         .pr(px(3.))
         .child(
@@ -541,8 +543,8 @@ fn workspace_header(
             .tab_stop(true)
             .flex_1()
             .min_w(px(0.))
-            .h(px(28.))
-            .px(px(5.))
+            .h(px(if compact { 32. } else { 38. }))
+            .px(px(6.))
             .accessibility_label(toggle_label)
             .tooltip(SharedString::from(format!(
                 "{name}\n{}",
@@ -565,8 +567,8 @@ fn workspace_header(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(20.))
-                            .rounded(px(6.))
+                            .size(px(26.))
+                            .rounded(px(8.))
                             .bg(tokens.tile_deep)
                             .child(Icons::folder(12., tokens.text_secondary)),
                     )
@@ -586,7 +588,8 @@ fn workspace_header(
                         row.child(Icons::pin(11., tokens.accent))
                     }),
             )
-            .on_click(move |_, _, cx| toggle(path.clone(), cx)),
+            .on_click(move |_, _, cx| toggle(path.clone(), cx))
+            .keyboard_focus_ring(),
         )
         .when(project.is_some(), |header| {
             header.child({
@@ -608,6 +611,7 @@ fn workspace_header(
                     cx.stop_propagation();
                     menu(target.clone(), window, cx);
                 })
+                .keyboard_focus_ring()
             })
         })
         .child({
@@ -1042,7 +1046,7 @@ fn navigation_button(
         .ghost()
         .tab_stop(true)
         .min_w(px(0.))
-        .h(px(SIDEBAR_ROW_HEIGHT))
+        .h(px(crate::theme::CONTROL_ROOMY_PX))
         .px(px(8.))
         .rounded(px(6.))
         .child(
@@ -1116,6 +1120,7 @@ pub fn render(
             .gap(px(1.));
         for meta in rows {
             let row_view = RowView {
+                row_height: session_row_height(rail_width),
                 active: active.as_ref() == Some(&meta.id),
                 animate_running,
                 show_updated: workbench
@@ -1233,6 +1238,7 @@ pub fn render(
                 group.record,
                 group_motion.fraction,
                 folded,
+                rail_width < 240.,
                 locale,
                 &actions,
                 tokens,
@@ -1274,7 +1280,11 @@ pub fn render(
                 );
                 let place = format!("sidebar-project:{}", group.workspace.display());
                 let mut container = div()
-                    .w_full()
+                    .min_w_0()
+                    .ml(px(if rail_width >= 240. { 15. } else { 5. }))
+                    .border_l_1()
+                    .border_color(tokens.border_subtle)
+                    .pl(px(if rail_width >= 240. { 6. } else { 2. }))
                     .flex()
                     .flex_col()
                     .child(render_rows(&rows[..rows.len().min(limit)], &place));
@@ -1311,7 +1321,7 @@ pub fn render(
                 let add_project = actions.projects.clone();
                 let add_cta =
                     rail_label(locale, "Add local project", "添加本地项目", "新增本地專案");
-                let hover_border = tokens.border_focus.opacity(0.42);
+                let hover_fill = tokens.tile_hover;
                 list = list.child(
                     div()
                         .mx(px(8.0))
@@ -1348,7 +1358,7 @@ pub fn render(
                                 .border_1()
                                 .border_color(tokens.border_subtle)
                                 .bg(tokens.surface)
-                                .hover(move |s| s.border_color(hover_border))
+                                .hover(move |s| s.bg(hover_fill))
                                 .child(
                                     Button::new("sidebar-empty-add-project")
                                         .ghost()
@@ -1358,7 +1368,8 @@ pub fn render(
                                         .rounded_full()
                                         .icon(Icons::folder_plus(12.5, tokens.accent))
                                         .label(add_cta)
-                                        .on_click(move |_, window, cx| add_project(window, cx)),
+                                        .on_click(move |_, window, cx| add_project(window, cx))
+                                        .keyboard_focus_ring(),
                                 ),
                         ),
                 );
@@ -1404,7 +1415,7 @@ pub fn render(
                 .items_center()
                 .gap(px(9.0))
                 .w_full()
-                .h(px(SIDEBAR_ROW_HEIGHT))
+                .h(px(crate::theme::CONTROL_ROOMY_PX))
                 .px(px(10.0))
                 .rounded(px(SIDEBAR_ROW_RADIUS))
                 .cursor_pointer()
@@ -1429,7 +1440,7 @@ pub fn render(
                 .items_center()
                 .justify_between()
                 .w_full()
-                .h(px(SIDEBAR_ROW_HEIGHT))
+                .h(px(crate::theme::CONTROL_ROOMY_PX))
                 .px(px(10.0))
                 .rounded(px(SIDEBAR_ROW_RADIUS))
                 .bg(scheduled_bg)
@@ -1498,7 +1509,8 @@ pub fn render(
                     )
                 }),
         );
-    let filter_focused = filter_input.read(cx).focus_handle(cx).is_focused(window);
+    let filter_focused = window.last_input_was_keyboard()
+        && filter_input.read(cx).focus_handle(cx).is_focused(window);
     let filter_focus_t = gpui_kit::base::motion::transition(
         ("sidebar-filter", "focus"),
         if filter_focused { 1.0_f32 } else { 0.0_f32 },
@@ -1537,7 +1549,7 @@ pub fn render(
                         .flex_row()
                         .items_center()
                         .gap(px(7.0))
-                        .h(px(SIDEBAR_ROW_HEIGHT))
+                        .h(px(crate::theme::CONTROL_ROOMY_PX))
                         .pl(px(10.0))
                         .pr(px(if has_filter_text { 4.0 } else { 10.0 }))
                         .rounded(px(SIDEBAR_ROW_RADIUS))
@@ -1631,7 +1643,8 @@ pub fn render(
                     )
                     .selected(workbench.settings_open)
                     .flex_1()
-                    .on_click(move |_, window, cx| open_settings(window, cx)),
+                    .on_click(move |_, window, cx| open_settings(window, cx))
+                    .keyboard_focus_ring(),
                 )
                 .child(
                     div()
@@ -1663,6 +1676,7 @@ pub fn render(
 }
 
 struct RowView {
+    row_height: f32,
     active: bool,
     animate_running: bool,
     show_updated: bool,
@@ -1672,9 +1686,15 @@ struct RowView {
     dirty: Option<DirtyDeletePrompt>,
 }
 
-const SESSION_ACTION_SIZE: f32 = 22.;
+const SESSION_ACTION_SIZE: f32 = 28.;
 const SESSION_ACTION_INSET: f32 = 11.;
-const SESSION_ROW_HEIGHT: f32 = 32.;
+fn session_row_height(rail_width: f32) -> f32 {
+    if rail_width < 240. {
+        34.
+    } else {
+        crate::theme::CONTROL_ROOMY_PX
+    }
+}
 
 fn session_menu_width(font_scale: f32) -> f32 {
     (164. * font_scale.max(1.)).min(248.)
@@ -1731,6 +1751,7 @@ fn session_row(
     tokens: &ThemeTokens,
 ) -> impl IntoElement + use<> {
     let RowView {
+        row_height,
         active,
         status,
         renaming,
@@ -1798,11 +1819,7 @@ fn session_row(
         .rounded(px(SIDEBAR_ROW_RADIUS))
         .bg(background)
         .border_1()
-        .border_color(if active {
-            tokens.accent.opacity(0.36)
-        } else {
-            tokens.sidebar.opacity(0.)
-        })
+        .border_color(tokens.sidebar.opacity(0.))
         .focusable()
         .tab_stop(true)
         .hover(move |s| s.bg(hover_bg))
@@ -1816,26 +1833,21 @@ fn session_row(
                 select(select_id.clone(), window, cx);
             }
         })
-        .when(active, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .left(px(3.0))
-                    .top(px(8.0))
-                    .w(px(2.0))
-                    .h(px(14.0))
-                    .rounded(px(2.0))
-                    .bg(tokens.accent),
-            )
+        .child(super::nav_motion::RowMark {
+            key: format!("session-mark-{}", meta.id.as_str()).into(),
+            selected: active,
+            color: tokens.accent,
+            center_y: row_height * 0.5,
         });
 
     let mut line = div()
+        .debug_selector(|| format!("rail-session-line-{}", meta.id.as_str()))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .w_full()
-        .h(px(SESSION_ROW_HEIGHT))
+        .h(px(row_height))
         .px(px(10.0))
         .overflow_hidden()
         .children(session_status_badge(
@@ -2046,7 +2058,7 @@ fn session_row(
             div()
                 .absolute()
                 .right(px(SESSION_ACTION_INSET))
-                .top(px((SESSION_ROW_HEIGHT - SESSION_ACTION_SIZE) / 2.))
+                .top(px((row_height - SESSION_ACTION_SIZE) / 2.))
                 .w(px(SESSION_ACTION_SIZE))
                 .h(px(SESSION_ACTION_SIZE))
                 .child(
@@ -2263,10 +2275,7 @@ fn session_row(
                                             meta.id.as_str()
                                         )),
                                         crate::motion::pop_in(),
-                                        |el, p| {
-                                            el.opacity(crate::motion::settle_opacity(p))
-                                                .mt(px(crate::motion::slide_down(p, 4.0)))
-                                        },
+                                        |el, p| el.opacity(crate::motion::settle_opacity(p)),
                                     ),
                             ),
                     )

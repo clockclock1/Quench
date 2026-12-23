@@ -33,6 +33,9 @@ use crate::views::settings::{
 
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 
+use super::settings::settings_section;
+use super::settings_controls::{field_chrome, segment_button, segment_track};
+
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
     if let Some(action) = action {
         action(window, cx);
@@ -70,6 +73,7 @@ pub fn render_providers_studio_header_and_cards(
         None => "—".to_string(),
     };
     let default_card = settings_card(tokens)
+        .border_color(tokens.accent.opacity(0.30))
         .child(
             div()
                 .flex()
@@ -93,6 +97,7 @@ pub fn render_providers_studio_header_and_cards(
                         .child(
                             Label::new(SharedString::from(default_label))
                                 .id("studio-default-model-value")
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
@@ -358,9 +363,9 @@ fn service_overview_row(
     let row_edit = actions.select_profile.clone();
     let row_edit_id = id.clone();
     let fill = if editing {
-        tokens.tile_hover
+        tokens.accent_tint
     } else {
-        tokens.tile
+        tokens.surface
     };
     let more = SharedString::from(format!("{}: {}", t(locale, TextKey::MoreActionsTip), name));
     let menu_actions = actions.clone();
@@ -437,9 +442,15 @@ fn service_overview_row(
         .items_center()
         .gap(px(12.))
         .w_full()
-        .px(px(12.))
-        .py(px(10.))
-        .rounded(px(14.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(if editing {
+            tokens.accent.opacity(0.35)
+        } else {
+            tokens.border_subtle
+        })
         .bg(fill)
         .hover(|this| this.bg(tokens.tile_hover))
         .child(
@@ -465,12 +476,20 @@ fn service_overview_row(
                         div()
                             .flex()
                             .flex_none()
-                            .size(px(28.))
+                            .size(px(30.))
                             .items_center()
                             .justify_center()
-                            .rounded(px(CARD_RADIUS))
-                            .bg(tokens.tile_deep)
-                            .text_color(tokens.text_secondary)
+                            .rounded(px(7.))
+                            .bg(if active {
+                                tokens.accent_tint
+                            } else {
+                                tokens.tile_deep
+                            })
+                            .text_color(if active {
+                                tokens.accent
+                            } else {
+                                tokens.text_secondary
+                            })
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_size(tokens.ui_text(TEXT_SMALL_PX))
                             .child(SharedString::from(provider_monogram(&profile.name))),
@@ -557,16 +576,10 @@ fn behavior_menu<T: Copy + Eq + 'static>(
         .find(|(value, _)| *value == current)
         .map(|(_, label)| label.clone())
         .unwrap_or_else(|| SharedString::from(caption));
-    Button::new(id)
-        .small()
-        .ghost()
+    field_chrome(Button::new(id).small().ghost(), tokens)
         .tab_stop(true)
         .debug_selector(move || id.to_string())
         .accessibility_label(SharedString::from(format!("{caption}: {value}")))
-        .h(px(32.))
-        .px(px(11.))
-        .rounded(px(PILL_RADIUS))
-        .bg(tokens.tile_deep)
         .child(
             div()
                 .flex()
@@ -609,32 +622,24 @@ fn behavior_mode_control(
     action: Option<BehaviorAction<AgentMode>>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let mut track = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .rounded(px(PILL_RADIUS))
-        .bg(tokens.tile_deep)
-        .p(px(1.));
+    let mut track = segment_track(tokens)
+        .h_auto()
+        .min_h(px(tokens.form_control_height()))
+        .flex_wrap();
     for (mode, label) in options {
         let select = action.clone();
         track = track.child(
-            Button::new(SharedString::from(format!(
-                "studio-ai-default-mode-{mode:?}"
-            )))
-            .small()
-            .ghost()
+            segment_button(
+                Button::new(SharedString::from(format!(
+                    "studio-ai-default-mode-{mode:?}"
+                )))
+                .small(),
+                mode == current,
+                tokens,
+            )
             .tab_stop(true)
             .selected(mode == current)
             .label(label)
-            .h(px(30.))
-            .px(px(12.))
-            .rounded(px(PILL_RADIUS))
-            .bg(if mode == current {
-                tokens.hover
-            } else {
-                tokens.tile_deep
-            })
             .on_click(move |_, window, cx| {
                 if let Some(cb) = &select {
                     cb(mode, window, cx);
@@ -652,7 +657,10 @@ fn behavior_heading(
 ) -> impl IntoElement {
     Label::new(title)
         .id(id)
-        .text_size(px(TEXT_UI_PX))
+        .px(px(6.))
+        .py(px(4.))
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_size(tokens.ui_text(TEXT_UI_PX))
         .text_color(tokens.text_primary)
 }
 
@@ -910,7 +918,7 @@ pub fn render_ai_tab(
                 .flex_wrap()
                 .gap(px(6.))
                 .child(
-                    Button::new("model-idle-timeout-save")
+                    super::controls::form_action(Button::new("model-idle-timeout-save"), tokens)
                         .small()
                         .outline()
                         .label(t(locale, TextKey::SaveAndApply))
@@ -932,10 +940,7 @@ pub fn render_ai_tab(
                         }),
                 ),
         );
-    let defaults_card = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
+    let defaults_card = settings_section(tokens)
         .child(behavior_heading(
             "studio-ai-defaults-heading",
             session_defaults,
@@ -1000,10 +1005,7 @@ pub fn render_ai_tab(
         ))
         .child(timeout_row);
 
-    let sessions_card = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
+    let sessions_card = settings_section(tokens)
         .child(behavior_heading(
             "studio-ai-sessions-heading",
             sessions,
@@ -1030,10 +1032,7 @@ pub fn render_ai_tab(
             tokens,
         ));
 
-    let quench_settings_card = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
+    let quench_settings_card = settings_section(tokens)
         .child(behavior_heading(
             "studio-ai-quench-heading",
             quench_defaults,
@@ -1133,7 +1132,7 @@ pub fn render_ai_tab(
                     tokens,
                 ))
                 .child(
-                    Button::new("studio-ws-save")
+                    super::controls::form_action(Button::new("studio-ws-save"), tokens)
                         .label(t(locale, TextKey::SaveAndApply))
                         .small()
                         .outline()
@@ -1301,7 +1300,7 @@ pub fn render_ai_tab(
                     tokens,
                 ))
                 .child(
-                    Button::new("studio-tb-save")
+                    super::controls::form_action(Button::new("studio-tb-save"), tokens)
                         .label(t(locale, TextKey::SaveAndApply))
                         .small()
                         .outline()
@@ -1321,10 +1320,7 @@ pub fn render_ai_tab(
                 .text_color(tokens.text_primary),
         )
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
+            super::settings::settings_form_pair(tokens)
                 .child(field(
                     "image_gen_model",
                     t(locale, TextKey::ImageGenModelLabel),
@@ -1346,7 +1342,7 @@ pub fn render_ai_tab(
         )
         .child(
             div().flex().justify_end().child(
-                Button::new("studio-img-save")
+                super::controls::form_action(Button::new("studio-img-save"), tokens)
                     .label(t(locale, TextKey::SaveAndApply))
                     .small()
                     .outline()
@@ -1412,10 +1408,7 @@ pub fn render_voice(
                 ),
         )
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
+            super::settings::settings_form_pair(tokens)
                 .child(field(
                     "voice_stt_model",
                     t(locale, TextKey::VoiceSttModelLabel),
@@ -1430,10 +1423,7 @@ pub fn render_voice(
                 )),
         )
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
+            super::settings::settings_form_pair(tokens)
                 .child(field(
                     "voice_local_bin",
                     t(locale, TextKey::VoiceLocalBinLabel),
@@ -1449,7 +1439,7 @@ pub fn render_voice(
         )
         .child(
             div().flex().justify_end().child(
-                Button::new("studio-voice-save")
+                super::controls::form_action(Button::new("studio-voice-save"), tokens)
                     .label(t(locale, TextKey::SaveAndApply))
                     .small()
                     .primary()
@@ -1690,7 +1680,7 @@ pub fn render_safety_ceiling_and_grants(
                 tokens,
             ))
             .child(
-                Button::new("studio-grant-add-btn")
+                super::controls::form_action(Button::new("studio-grant-add-btn"), tokens)
                     .icon(Icons::plus(12.0, tokens.text_primary))
                     .label(t(locale, TextKey::AddPathGrantLabel))
                     .small()
@@ -1730,7 +1720,7 @@ pub fn render_import_tab(
         )
         .child(
             div().flex().flex_row().gap(px(8.0)).pt(px(4.0)).child(
-                Button::new("studio-import-open")
+                super::controls::form_action(Button::new("studio-import-open"), tokens)
                     .icon(Icons::download(13.0, tokens.accent_fg))
                     .label(t(locale, TextKey::ImportSession))
                     .small()

@@ -1,7 +1,7 @@
 use super::*;
 use crate::bridge::{BridgeCommand, BridgeEvent};
 use crate::state::{UiThemeMode, WorkbenchState};
-use gpui_kit::{AppContext as _, Render, TestAppContext};
+use gpui_kit::{AppContext as _, Focusable as _, Render, TestAppContext};
 use quench_core::session::{FileSessionStore, SessionExecution, SessionStore};
 use quench_core::{SessionId, SessionMeta};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ struct Fixture {
     search: Entity<InputState>,
     slider: Entity<SliderState>,
     supplements: Vec<BridgeCommand>,
+    preview: Option<(UiThemeMode, gpui_kit::AnyView)>,
 }
 impl Fixture {
     fn restore(root: &Path, id: &SessionId) -> WorkbenchState {
@@ -166,21 +167,35 @@ impl Render for Fixture {
             })),
             ..Default::default()
         };
-        let mut tokens = ThemeTokens::for_mode(UiThemeMode::PureWhite);
-        tokens.column_width = 420.;
+        let mode = self
+            .preview
+            .as_ref()
+            .map_or(UiThemeMode::PureWhite, |p| p.0);
+        let mut tokens = ThemeTokens::for_mode(mode);
+        let width = if self.preview.is_some() {
+            881.
+        } else {
+            f32::from(w.viewport_size().width).clamp(260., 1000.)
+        };
+        tokens.column_width = width;
         let focus = cx.focus_handle();
+        let draft = self.textarea.read(cx).value().to_string();
         let props = ComposerProps {
             locale: Locale::ZhCn,
             textarea: self.textarea.clone(),
-            draft_text: "",
+            draft_text: &draft,
             busy: self.wb.active_state().is_some_and(|s| s.is_busy()),
             session_preview_pending: false,
             selections_locked: self.wb.active_meta().is_none(),
             execution_save_pending: self.wb.execution_save_pending(),
-            focused: false,
+            focused: self.textarea.read(cx).focus_handle(cx).is_focused(w),
             viewport_height: 580.,
-            viewport_width: 420.,
-            model_name: &self.wb.composer_settings().active_profile().unwrap().model,
+            viewport_width: width,
+            model_name: if self.preview.is_some() {
+                "演示模型"
+            } else {
+                &self.wb.composer_settings().active_profile().unwrap().model
+            },
             needs_model_setup: false,
             settings: self.wb.composer_settings(),
             agent_mode: self.wb.agent_mode,
@@ -207,7 +222,7 @@ impl Render for Fixture {
             permission_row_focus: std::array::from_fn(|_| cx.focus_handle()),
             image_bytes: 0,
             image_preview_url: None,
-            attachments: &[],
+            attachments: self.wb.active_attachments(),
             image_count: 0,
             queued_prompts: self.wb.active_queued_prompts(),
             mention_query: self.wb.mention_query.as_deref(),
@@ -219,19 +234,165 @@ impl Render for Fixture {
             context_compaction_policy: self.wb.active_context_compaction_policy(),
             retrying: None,
             completion_dismissed: false,
-            compact_toolbar: true,
+            compact_toolbar: self.preview.is_none(),
             voice_enabled: false,
             voice_recording: false,
         };
         div()
-            .w(px(420.))
+            .when(self.preview.is_some(), |r| {
+                r.bg(tokens.canvas).px(px(20.)).pb(px(18.))
+            })
+            .w(px(if self.preview.is_some() {
+                width + 40.
+            } else {
+                width
+            }))
             .h(px(580.))
             .flex()
             .flex_col()
             .justify_end()
+            .children(self.preview.as_ref().map(|p| p.1.clone()))
             .child(super::render(props, acts, &tokens, w, cx))
     }
 }
+/// Captures a real timeline and composer, using only invented messages and a temporary store.
+#[cfg(windows)]
+#[test]
+#[ignore = "manual offscreen Windows PNG capture"]
+fn capture_design_review_conversation() {
+    use gpui_kit::{Bounds, WindowBounds, WindowOptions, point, size};
+    let output =
+        PathBuf::from(std::env::var_os("QUENCH_DESIGN_PREVIEW").expect("set a preview directory"));
+    std::fs::create_dir_all(&output).unwrap();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            let root = tempfile::tempdir().unwrap();
+            let disk = FileSessionStore::open(root.path()).unwrap();
+            let m = SessionMeta::new(
+                SessionId::generate(),
+                "设计评审",
+                root.path(),
+                "fixture-model",
+            );
+            disk.save_meta(&m).unwrap();
+            let sz = size(px(921.), px(580.));
+            let mut windows = Vec::new();
+            for (mode, name) in [
+                (UiThemeMode::PiLight, "conversation-light"),
+                (UiThemeMode::PiDark, "conversation-dark"),
+            ] {
+                let mut wb = Fixture::restore(root.path(), &m.id);
+                let profile = &mut wb.settings.profiles[0];
+                profile.name = "本地示例".into();
+                profile.model = "演示模型".into();
+                profile.available_models =
+                    vec!["演示模型".into(), "轻量演示".into(), "深度演示".into()];
+                wb.apply_bridge_event(BridgeEvent::SettingsLoaded {
+                    settings: wb.settings.clone(),
+                    needs_onboarding: false,
+                });
+                let path = root.path().to_owned();
+                let keep = Rc::new(std::cell::RefCell::new(None));
+                let captured = keep.clone();
+                let h = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                point(px(0.), px(0.)),
+                                sz,
+                            ))),
+                            focus: false,
+                            show: false,
+                            ..Default::default()
+                        },
+                        move |w, cx| {
+                            let timeline =
+                                crate::views::timeline::process_window_test::preview_thread(
+                                    mode, cx,
+                                );
+                            let f = cx.new(|cx| Fixture {
+                                wb,
+                                root: path,
+                                search: cx.new(|cx| {
+                                    let mut input = InputState::new(w, cx);
+                                    input.set_placeholder("搜索模型", w, cx);
+                                    input
+                                }),
+                                slider: cx.new(|_| SliderState::new().min(0.).max(3.).step(1.)),
+                                textarea: cx.new(|cx| {
+                                    let mut t = TextareaState::new(w, cx);
+                                    t.set_value("补充一下负责人和截止日期。", w, cx);
+                                    t
+                                }),
+                                supplements: vec![],
+                                preview: Some((mode, timeline)),
+                            });
+                            captured.replace(Some(f.clone()));
+                            cx.new(|cx| gpui_kit::base::Root::new(f, w, cx))
+                        },
+                    )
+                    .unwrap();
+                cx.update_window(h.into(), |_, w, _| w.resize(sz)).unwrap();
+                windows.push((mode, name, h, keep.take().unwrap()));
+            }
+            cx.spawn(async move |cx| {
+                for (mode, name, h, form) in windows {
+                    cx.update(|cx| crate::theme::apply_to_gpui(mode, cx));
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(160))
+                        .await;
+                    let image = cx
+                        .update_window(h.into(), |_, w, cx| {
+                            w.refresh();
+                            w.draw(cx).clear(cx);
+                            w.draw(cx).clear(cx);
+                            w.render_to_image().unwrap()
+                        })
+                        .unwrap();
+                    assert!(image.width() >= 921 && image.height() >= 580);
+                    image.save(output.join(format!("{name}.png"))).unwrap();
+                    if mode == UiThemeMode::PiLight {
+                        image.save(output.join("picker-00.png")).unwrap();
+                        cx.update_window(h.into(), |_, _, cx| {
+                            cx.set_reduce_motion(false);
+                            form.update(cx, |f, cx| {
+                                f.wb.model_menu_open = true;
+                                cx.notify();
+                            });
+                        })
+                        .unwrap();
+                        let mut frames = Vec::new();
+                        for i in 1..=8 {
+                            let shot = cx
+                                .update_window(h.into(), |_, w, cx| {
+                                    w.refresh();
+                                    w.draw(cx).clear(cx);
+                                    w.render_to_image().unwrap()
+                                })
+                                .unwrap();
+                            shot.save(output.join(format!("picker-{i:02}.png")))
+                                .unwrap();
+                            frames.push(shot);
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(28))
+                                .await;
+                        }
+                        // The opened sheet must both appear and visibly advance after it mounts.
+                        assert_ne!(frames[0].as_raw(), frames[7].as_raw());
+                        assert_ne!(image.as_raw(), frames[7].as_raw());
+                        cx.update(|cx| cx.set_reduce_motion(true));
+                    }
+                }
+                drop(root);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+}
+
 #[gpui_kit::test]
 fn session_reference_mention_picker_selects_other_same_project_chat_without_switching(
     cx: &mut TestAppContext,
@@ -273,6 +434,7 @@ fn session_reference_mention_picker_selects_other_same_project_chat_without_swit
                 search: cx.new(|cx| InputState::new(w, cx)),
                 slider: cx.new(|_| SliderState::new()),
                 supplements: Vec::new(),
+                preview: None,
             }
         });
         capture.replace(Some(f.clone()));
@@ -292,6 +454,169 @@ fn session_reference_mention_picker_selects_other_same_project_chat_without_swit
         );
         assert!(f.wb.mention_query.is_none());
     });
+}
+
+#[gpui_kit::test]
+fn compact_entry_grows_only_with_content_and_reclaims_the_space(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = FileSessionStore::open(tmp.path()).unwrap();
+    let session = SessionMeta::new(
+        SessionId::generate(),
+        "draft geometry",
+        tmp.path(),
+        "fixture-model",
+    );
+    disk.save_meta(&session).unwrap();
+    for width in [921., 800., 460., 320.] {
+        let hold = Rc::new(std::cell::RefCell::new(None));
+        let stash = hold.clone();
+        let (_, v) = cx.add_window_view(|w, cx| {
+            let f = cx.new(|cx| Fixture {
+                wb: Fixture::restore(tmp.path(), &session.id),
+                root: tmp.path().into(),
+                textarea: cx.new(|cx| TextareaState::new(w, cx)),
+                search: cx.new(|cx| InputState::new(w, cx)),
+                slider: cx.new(|_| SliderState::new()),
+                supplements: vec![],
+                preview: None,
+            });
+            stash.replace(Some(f.clone()));
+            gpui_kit::base::Root::new(f, w, cx)
+        });
+        v.simulate_resize(gpui_kit::size(px(width), px(580.)));
+        let f = hold.take().unwrap();
+        let mut measure = |value: &str| {
+            v.update(|w, cx| {
+                f.update(cx, |f, cx| {
+                    f.textarea
+                        .update(cx, |ta, cx| ta.set_value(value.to_owned(), w, cx));
+                    cx.notify();
+                })
+            });
+            v.run_until_parked();
+            v.update(|w, cx| w.draw(cx).clear(cx));
+            v.update(|w, cx| w.draw(cx).clear(cx));
+            let shell = v.debug_bounds("chat-composer-capsule").unwrap();
+            let field = v.debug_bounds("composer-text-field").unwrap();
+            let bar = v.debug_bounds("composer-command-toolbar").unwrap();
+            let expected_width =
+                (width - 2. * crate::theme::CONTENT_PX).min(crate::theme::COMPOSER_MAX_WIDTH);
+            assert_eq!(shell.size.width, px(expected_width));
+            assert!((f32::from(shell.center().x) - width / 2.).abs() <= 1.);
+            assert!(
+                bar.top() >= field.bottom(),
+                "toolbar beside editor at {width}px"
+            );
+            assert!(
+                field.size.width >= shell.size.width - px(4.),
+                "editor lost its full width"
+            );
+            (f32::from(shell.size.height), f32::from(field.size.height))
+        };
+        let blank = measure("");
+        let one = measure("简短草稿");
+        let multi = measure("甲\n乙\n丙");
+        let wrap = measure(&"界面布局与焦点反馈".repeat(25));
+        let reset = measure("");
+        eprintln!(
+            "width={width} shell/field: blank={blank:?} single={one:?} three={multi:?} wrapped={wrap:?}"
+        );
+        assert_eq!(blank, one);
+        assert_eq!(blank, reset);
+        assert!((41. ..=43.).contains(&blank.1));
+        let shell_range = if width >= 460. {
+            97. ..=99.
+        } else {
+            133. ..=135.
+        };
+        assert!(
+            shell_range.contains(&blank.0),
+            "width={width}: shell={blank:?}"
+        );
+        assert!(multi.1 >= blank.1 + 36. && wrap.1 > blank.1);
+        assert!(wrap.1 <= 180.);
+        f.update(v, |f, cx| {
+            f.wb.attach_files(vec!["synthetic-readme.md".into()]);
+            cx.notify();
+        });
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(f32::from(v.debug_bounds("chat-composer-capsule").unwrap().size.height) > blank.0);
+    }
+}
+
+#[gpui_kit::test]
+fn submit_feedback_animates_the_ink_not_the_target(cx: &mut TestAppContext) {
+    use gpui_kit::MouseButton;
+    use std::time::Duration;
+    cx.update(gpui_kit::init);
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = FileSessionStore::open(tmp.path()).unwrap();
+    let m = SessionMeta::new(
+        SessionId::generate(),
+        "synthetic",
+        tmp.path(),
+        "fixture-model",
+    );
+    disk.save_meta(&m).unwrap();
+    for reduce in [false, true] {
+        let (_, v) = cx.add_window_view(|w, cx| {
+            cx.set_reduce_motion(reduce);
+            let f = cx.new(|cx| Fixture {
+                root: tmp.path().into(),
+                wb: Fixture::restore(tmp.path(), &m.id),
+                textarea: cx.new(|cx| {
+                    let mut t = TextareaState::new(w, cx);
+                    t.set_value("draft", w, cx);
+                    t
+                }),
+                search: cx.new(|cx| InputState::new(w, cx)),
+                slider: cx.new(|_| SliderState::new()),
+                supplements: vec![],
+                preview: None,
+            });
+            gpui_kit::base::Root::new(f, w, cx)
+        });
+        v.simulate_resize(gpui_kit::size(px(420.), px(580.)));
+        v.run_until_parked();
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let hit = v.debug_bounds("composer-submit-hit").unwrap();
+        let orig = v.debug_bounds("composer-submit-ink").unwrap();
+        assert!(hit.size.height >= px(32.));
+        v.simulate_mouse_move(hit.center(), None, Default::default());
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        v.executor().advance_clock(Duration::from_millis(150));
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let hover = v.debug_bounds("composer-submit-ink").unwrap();
+        // Crossing the icon, label and padding inside the same control must not
+        // restart the transition or change its bounds.
+        for x in [hit.left() + px(3.), hit.right() - px(3.), hit.center().x] {
+            v.simulate_mouse_move(gpui_kit::point(x, hit.center().y), None, Default::default());
+            v.update(|w, cx| w.draw(cx).clear(cx));
+            v.executor().advance_clock(Duration::from_millis(150));
+            v.update(|w, cx| w.draw(cx).clear(cx));
+            assert_eq!(hit, v.debug_bounds("composer-submit-hit").unwrap());
+            assert_eq!(
+                hover.origin,
+                v.debug_bounds("composer-submit-ink").unwrap().origin
+            );
+        }
+        v.simulate_mouse_down(hit.center(), MouseButton::Left, Default::default());
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        v.executor().advance_clock(Duration::from_millis(150));
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let press = v.debug_bounds("composer-submit-ink").unwrap();
+        assert_eq!(hit, v.debug_bounds("composer-submit-hit").unwrap());
+        if reduce {
+            assert_eq!(orig.origin, hover.origin);
+            assert_eq!(orig.origin, press.origin);
+        } else {
+            assert!(hover.top() < orig.top(), "{orig:?} {hover:?}");
+            assert!(press.top() > hover.top(), "{hover:?} {press:?}");
+        }
+        let outside = gpui_kit::point(px(1.), px(1.));
+        v.simulate_mouse_up(outside, MouseButton::Left, Default::default());
+    }
 }
 
 #[gpui_kit::test]
@@ -315,6 +640,7 @@ fn narrow_composer_clicks_persist_without_sending_and_restore_after_reopen(
             search: cx.new(|cx| InputState::new(w, cx)),
             slider: cx.new(|_| SliderState::new().min(0.).max(3.).step(1.)),
             supplements: Vec::new(),
+            preview: None,
         });
         keep_view.replace(Some(f.clone()));
         gpui_kit::base::Root::new(f, w, cx)
@@ -400,6 +726,7 @@ fn focused_ctrl_enter_and_queued_send_button_target_the_running_turn(cx: &mut Te
             search: cx.new(|cx| InputState::new(w, cx)),
             slider: cx.new(|_| SliderState::new().min(0.).max(3.).step(1.)),
             supplements: vec![],
+            preview: None,
         });
         keep.replace(Some(f.clone()));
         gpui_kit::base::Root::new(f, w, cx)

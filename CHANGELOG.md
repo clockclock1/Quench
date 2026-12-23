@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-23
+
+### English
+
+- The right sidebar now opens to a tool launcher. Only open tools appear as tabs: reopen a tool to select its existing tab, reorder tabs, or close the last one to return to the launcher. Switching tools preserves the panel width, and opening the launcher no longer starts file or Git scans.
+- The composer keeps the message above its toolbar. At the default desktop scale the empty composer is about 736 × 98 px at its widest; narrower windows fit the available space, and multiline drafts grow without moving the toolbar beside the text.
+- Settings and dialogs share a 38 px baseline for form controls, with more space between labels, fields and actions. The workspace mode editor switches to one column on narrow windows. Approval and question cards, agent details, file rows and terminal panels follow the same spacing rules without enlarging code or diff lines.
+- Moving over settings navigation or across a search result no longer repeatedly changes its hover state. Menus and dialogs fade in without sliding under the pointer. Quench requests display-paced frames while its animations are active and stops requesting them when idle. Streamed Markdown appears as text arrives instead of fading in on a separate 33 ms timer.
+- Validation: 437 desktop UI tests passed. A Windows check observed display callbacks at about 100 Hz; this measures callback cadence, not presented frames or a guaranteed frame rate on other displays.
+
+### 简体中文
+
+- 右侧栏现在从工具选择页打开，只为已打开的工具显示标签。再次打开同一工具会选中已有标签；标签可以调序，关闭最后一个后回到工具选择页。切换工具不会改变侧栏宽度，打开选择页也不会提前扫描文件或 Git 状态。
+- 输入区保留上下结构：文字在上，工具栏在下。默认桌面缩放下，空输入框最宽时约为 736 × 98 像素；窗口变窄时跟随可用宽度，多行草稿向上扩展，不会把工具栏挤到文字旁边。
+- 设置和弹窗的常规表单控件以 38 像素为基准高度，标签、字段和操作之间留出更多空间。工作区模式编辑器在窄窗口自动改为单列。审批卡、问答卡、智能体详情、文件列表和终端面板也统一了间距，代码和差异视图仍保留紧凑行高。
+- 鼠标在设置导航或同一搜索结果内移动时，不再反复切换悬停状态。菜单和弹窗原位渐显，不会在指针下滑动。应用在动画进行时按显示回调请求绘制，静止后停止主动请求；流式 Markdown 收到即显示，不再等待单独的 33 毫秒淡入计时器。
+- 验证：437 项桌面 UI 测试通过。Windows 上观测到约 100 Hz 的显示回调；这是回调频率，不等于实际呈现帧率，也不代表其他显示器上的帧率保证。
+
 ## [0.14.0] - 2026-12-23
 
 - **Auto** permission is now fully automatic: native web search/fetch and regenerated tool proposals run without any approval prompt. Saved per-tool **Deny** policies, Plan mode, turn permission ceilings and the workspace path sandbox still apply.

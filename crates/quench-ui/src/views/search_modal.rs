@@ -4,6 +4,7 @@
 //! (`New chat`, `New isolated Worktree session`, `Toggle left sidebar`, `Toggle Worktree & Files
 //! drawer`, `Compact conversation context`, `Switch theme`, `Open Settings`).
 
+use crate::views::controls::FocusVisibleButton as _;
 use std::rc::Rc;
 
 use crate::i18n::{self, Locale, TextKey, t};
@@ -409,7 +410,8 @@ pub(crate) fn render(
             .ghost()
             .relative()
             .w_full()
-            .h(px(36.))
+            .flex_none()
+            .h(px(tokens.form_control_height()))
             .rounded(px(ITEM_RADIUS))
             .selected(selected)
             .tab_stop(false)
@@ -489,12 +491,20 @@ pub(crate) fn render(
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 activate(target.clone(), window, cx)
-            });
+            })
+            .keyboard_focus_ring();
         let item = div()
             .id(("search-result-hit", index))
+            .debug_selector(move || format!("palette-pointer-row-{index}"))
             .flex_none()
             .when(row.enabled, |el| {
-                el.on_mouse_move(move |_, window, cx| highlight(hover.clone(), window, cx))
+                // Only crossing into a result changes pointer selection. Moving inside it
+                // should not keep updating the workbench or steal a keyboard selection.
+                el.on_hover(move |over, window, cx| {
+                    if *over {
+                        highlight(hover.clone(), window, cx);
+                    }
+                })
             })
             .child(tile);
         body = body.child(item);
@@ -525,7 +535,7 @@ pub(crate) fn render(
                 .flex_col()
                 .w_full()
                 .max_w(px(620.))
-                .p(px(8.))
+                .p(px(12.))
                 .rounded(px(MODAL_RADIUS))
                 .bg(tokens.surface)
                 .shadow(tokens.shadow_dialog())
@@ -539,7 +549,7 @@ pub(crate) fn render(
                         .flex_row()
                         .items_center()
                         .gap(px(10.))
-                        .h(px(44.))
+                        .min_h(px(44.))
                         .px(px(10.))
                         .mb(px(7.))
                         .rounded(px(9.))
@@ -565,7 +575,8 @@ pub(crate) fn render(
                                     if let Some(close) = &close_key {
                                         close(window, cx);
                                     }
-                                }),
+                                })
+                                .keyboard_focus_ring(),
                         ),
                 )
                 .child(body)
@@ -588,11 +599,7 @@ pub(crate) fn render(
                         .child("↵  Enter"),
                 )
                 .with_animation("palette-in", crate::motion::surface_in(), |el, p| {
-                    el.opacity(crate::motion::fade(p))
-                        .mt(px(crate::motion::slide_up(
-                            p,
-                            crate::motion::SURFACE_ENTER_OFFSET,
-                        )))
+                    el.opacity(crate::motion::settle_opacity(p))
                 }),
         )
 }
@@ -611,6 +618,77 @@ fn section_label(key: usize, title: &'static str, tokens: &ThemeTokens) -> impl 
 mod tests {
     use super::*;
     use crate::{bridge::BridgeEvent, state::CommandAction};
+
+    #[cfg(feature = "ui-test-support")]
+    #[gpui_kit::test]
+    fn palette_hover_is_edge_triggered_and_does_not_move_results(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, Context, Render};
+        use std::{cell::Cell, time::Duration};
+
+        struct PaletteScene {
+            input: Entity<InputState>,
+            entered: Rc<Cell<usize>>,
+        }
+
+        impl Render for PaletteScene {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let entered = self.entered.clone();
+                let mut state = WorkbenchState::new("project", "model");
+                state.worktree_available = true;
+                state.toggle_search();
+                div().relative().size_full().child(super::render(
+                    &state,
+                    self.input.clone(),
+                    &ScrollHandle::new(),
+                    SearchModalActions {
+                        close: None,
+                        activate: Rc::new(|_, _, _| {}),
+                        highlight: Rc::new(move |_, _, _| entered.set(entered.get() + 1)),
+                    },
+                    &ThemeTokens::for_mode(crate::state::UiThemeMode::PiDark),
+                    600.,
+                ))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        for reduced in [false, true] {
+            let entered = Rc::new(Cell::new(0));
+            let recorder = entered.clone();
+            let (_, v) = cx.add_window_view(move |w, cx| {
+                cx.set_reduce_motion(reduced);
+                let view = cx.new(|cx| PaletteScene {
+                    input: cx.new(|cx| InputState::new(w, cx)),
+                    entered: recorder,
+                });
+                gpui_kit::base::Root::new(view, w, cx)
+            });
+            v.simulate_resize(gpui_kit::size(px(800.), px(600.)));
+            v.update(|w, cx| w.draw(cx).clear(cx));
+            let row = v.debug_bounds("palette-pointer-row-0").unwrap();
+            v.simulate_mouse_move(row.center(), None, Default::default());
+            assert_eq!(entered.get(), 1);
+            // Sample inside one result at 240 Hz intervals including the entrance.
+            // This verifies hit geometry, not the host monitor's rendered frame rate.
+            for i in 1..=50 {
+                v.executor().advance_clock(Duration::from_micros(4167));
+                let x = if i % 2 == 0 {
+                    row.left() + px(4.)
+                } else {
+                    row.right() - px(4.)
+                };
+                v.simulate_mouse_move(gpui_kit::point(x, row.center().y), None, Default::default());
+                v.update(|w, cx| w.draw(cx).clear(cx));
+                assert_eq!(row, v.debug_bounds("palette-pointer-row-0").unwrap());
+                assert_eq!(entered.get(), 1);
+            }
+            let next = v.debug_bounds("palette-pointer-row-1").unwrap();
+            v.simulate_mouse_move(next.center(), None, Default::default());
+            assert_eq!(entered.get(), 2);
+        }
+    }
 
     #[test]
     fn empty_palette_has_an_ungrouped_new_chat_action_without_a_duplicate() {

@@ -22,6 +22,7 @@ impl Render for Sessions {
                 meta,
                 "fixture",
                 RowView {
+                    row_height: session_row_height(self.width),
                     active,
                     animate_running: !cx.reduce_motion()
                         && self
@@ -158,6 +159,7 @@ fn switching_sessions_restores_saved_pane_geometry_in_a_mounted_window(cx: &mut 
                     meta,
                     "fixture",
                     RowView {
+                        row_height: session_row_height(self.0.width),
                         active: self.0.workbench.active_session_id.as_ref() == Some(&meta.id),
                         animate_running: !cx.reduce_motion()
                             && self
@@ -374,6 +376,8 @@ fn idle_rows_reclaim_badge_space_and_opening_an_unread_session_removes_its_mark(
     for (mode, reduce_motion, width) in [
         (UiThemeMode::PureWhite, true, 180.),
         (UiThemeMode::PiDark, false, 210.),
+        (UiThemeMode::PiDark, true, 300.),
+        (UiThemeMode::PureWhite, false, 300.),
     ] {
         let (_, vcx) = cx.add_window_view(move |w, cx| {
             cx.set_reduce_motion(reduce_motion);
@@ -396,6 +400,8 @@ fn idle_rows_reclaim_badge_space_and_opening_an_unread_session_removes_its_mark(
             gpui_kit::base::Root::new(sessions, w, cx)
         });
         vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let line = vcx.debug_bounds("rail-session-line-idle").unwrap();
+        assert_eq!(line.size.height, px(if width < 240. { 34. } else { 38. }));
         let idle_title = vcx.debug_bounds("session-title-preview-idle").unwrap();
         let live_title = vcx.debug_bounds("session-title-preview-live").unwrap();
         let completed_title = vcx.debug_bounds("session-title-preview-unread").unwrap();

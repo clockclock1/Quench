@@ -7,6 +7,7 @@
 //!   `Merge to Base` (with 2-step confirm + conflict feedback), and `Copy git command`;
 //! - `Files` tab: unique files read/edited/written in the active session with one-click editor jump.
 
+use super::controls::FocusVisibleButton as _;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -42,9 +43,9 @@ use crate::theme::{
 
 const DRAWER_PADDING: f32 = 10.0;
 const FILES_PADDING: f32 = 8.;
-const DRAWER_TAB_HEADER_HEIGHT: f32 = 36.0;
+const DRAWER_TAB_HEADER_HEIGHT: f32 = 38.0;
 const BROWSER_TAB_STRIP_HEIGHT: f32 = 30.0;
-const BROWSER_TOOLBAR_HEIGHT: f32 = 38.0;
+const BROWSER_TOOLBAR_HEIGHT: f32 = 34.0;
 /// Insets of the full-bleed `wry` WebView2 content box within the right dock.
 ///
 /// The drawer uses flush edge-to-edge chrome (`0px` outer padding), so the WebView starts
@@ -188,6 +189,7 @@ pub fn feedback_color(
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 type StrategyHandler = Rc<dyn Fn(MergeStrategy, &mut Window, &mut App)>;
 type TabHandler = Rc<dyn Fn(WorkDrawerTab, &mut Window, &mut App)>;
+type MoveTabHandler = Rc<dyn Fn(WorkDrawerTab, isize, &mut Window, &mut App)>;
 type OpenHandler = Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
 type PreviewHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type BrowserHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
@@ -200,6 +202,9 @@ type SnapshotRollbackHandler = Rc<dyn Fn(TurnId, Option<String>, &mut Window, &m
 
 /// Extra state handed to the drawer for Turn Snapshots (A7) and File Manager CRUD (B5).
 pub struct DrawerExtras<'a> {
+    /// Open workspace tools in the user's tab order (Home is a launcher, not a tool).
+    pub open_tabs: &'a [WorkDrawerTab],
+    pub dock_tabs_scroll: &'a gpui_kit::ScrollHandle,
     /// Message-owned per-turn file snapshots for the active session.
     pub turn_snapshots: &'a [TurnSnapshot],
     /// When `true`, Review tab displays Turn Snapshots instead of Git working tree.
@@ -246,6 +251,8 @@ pub struct DrawerExtras<'a> {
 pub struct WorktreePanelActions {
     pub close: Option<Handler>,
     pub select_tab: Option<TabHandler>,
+    pub close_tab: Option<TabHandler>,
+    pub move_tab: Option<MoveTabHandler>,
     pub refresh: Option<Handler>,
     pub set_strategy: Option<StrategyHandler>,
     pub toggle_auto_commit: Option<Handler>,
@@ -368,134 +375,17 @@ pub fn render(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let actions = Rc::new(actions);
-    let home = active_tab == WorkDrawerTab::Home;
     let panel_surface = tokens.workbench_rail();
     let _ = tab_in_titlebar;
-    let header = (!home).then(|| {
-        let close_drawer = actions.clone();
-        // Keep all 6 IDE tabs identically sized regardless of which tab is selected,
-        // so switching tabs never shifts tab positions or widths.
-        let show_labels = drawer_width >= 350.0;
-        let tab_bar = div()
-            .flex()
-            .flex_row()
-            .items_stretch()
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .overflow_hidden()
-            .children(
-                [
-                    (
-                        WorkDrawerTab::Review,
-                        "drawer-tab-review",
-                        TextKey::DrawerHomeReview,
-                        match locale {
-                            Locale::ZhCn => "审阅",
-                            Locale::ZhTw => "審閱",
-                            _ => "Review",
-                        },
-                    ),
-                    (
-                        WorkDrawerTab::Files,
-                        "drawer-tab-files",
-                        TextKey::DrawerHomeFiles,
-                        match locale {
-                            Locale::ZhCn => "文件",
-                            Locale::ZhTw => "檔案",
-                            _ => "Files",
-                        },
-                    ),
-                    (
-                        WorkDrawerTab::Terminal,
-                        "drawer-tab-terminal",
-                        TextKey::TerminalTab,
-                        match locale {
-                            Locale::ZhCn => "终端",
-                            Locale::ZhTw => "終端",
-                            _ => "Term",
-                        },
-                    ),
-                    (
-                        WorkDrawerTab::Worktree,
-                        "drawer-tab-worktree",
-                        TextKey::WorktreeTab,
-                        match locale {
-                            Locale::ZhCn => "分支",
-                            Locale::ZhTw => "分支",
-                            _ => "Git",
-                        },
-                    ),
-                    (
-                        WorkDrawerTab::Subagents,
-                        "drawer-tab-subagents",
-                        TextKey::SubagentsTab,
-                        match locale {
-                            Locale::ZhCn => "代理",
-                            Locale::ZhTw => "代理",
-                            _ => "Agents",
-                        },
-                    ),
-                    (
-                        WorkDrawerTab::Browser,
-                        "drawer-tab-browser",
-                        TextKey::BrowserTab,
-                        match locale {
-                            Locale::ZhCn => "浏览",
-                            Locale::ZhTw => "瀏覽",
-                            _ => "Web",
-                        },
-                    ),
-                ]
-                .into_iter()
-                .map(|(tab, id, key, short_label)| {
-                    drawer_dock_tab(
-                        tab,
-                        id,
-                        short_label,
-                        i18n::t(locale, key),
-                        tab == active_tab,
-                        show_labels,
-                        &actions,
-                        tokens,
-                    )
-                }),
-            );
-        div()
-            .id("drawer-ide-tab-strip")
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_none()
-            .h(px(DRAWER_TAB_HEADER_HEIGHT))
-            .w_full()
-            .bg(tokens.surface)
-            .border_b_1()
-            .border_color(tokens.border_subtle)
-            .child(tab_bar)
-            .child(
-                div()
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .px(px(4.0))
-                    .border_l_1()
-                    .border_color(tokens.border_subtle.opacity(0.6))
-                    .child(
-                        Button::new("drawer-close")
-                            .icon(Icons::close(12.0, tokens.text_muted))
-                            .xsmall()
-                            .ghost()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .tab_stop(false)
-                            .tooltip(i18n::t(locale, TextKey::CloseDrawer))
-                            .accessibility_label(i18n::t(locale, TextKey::CloseDrawer))
-                            .on_click(move |_, window, cx| call(&close_drawer.close, window, cx)),
-                    ),
-            )
-    });
+    let header = WorkspaceStrip {
+        locale,
+        active: active_tab,
+        tabs: extras.open_tabs.to_vec(),
+        scroll: extras.dock_tabs_scroll.clone(),
+        close_focus: tab_close_focus.clone(),
+        actions: actions.clone(),
+        tokens: tokens.clone(),
+    };
 
     let body = match active_tab {
         WorkDrawerTab::Home => {
@@ -576,7 +466,6 @@ pub fn render(
         .into_any_element(),
     };
 
-    let _ = tab_close_focus;
     let body_padding = match active_tab {
         WorkDrawerTab::Browser => 0.0,
         WorkDrawerTab::Files | WorkDrawerTab::Terminal => FILES_PADDING,
@@ -595,7 +484,7 @@ pub fn render(
         .bg(panel_surface)
         .border_l_1()
         .border_color(tokens.border_subtle)
-        .children(header)
+        .child(header)
         .child({
             let content = div()
                 .flex()
@@ -614,14 +503,89 @@ pub fn render(
                     .with_animation(
                         ElementId::Name(format!("workspace-pane-in:{}", active_tab.label()).into()),
                         crate::motion::pop_in(),
-                        |el, p| {
-                            el.opacity(crate::motion::settle_opacity(p))
-                                .pt(px(crate::motion::slide_up(p, 4.0)))
-                        },
+                        |el, p| el.opacity(crate::motion::settle_opacity(p)),
                     )
                     .into_any_element()
             }
         })
+}
+
+const WORKSPACE_TOOLS: [WorkDrawerTab; 6] = [
+    WorkDrawerTab::Files,
+    WorkDrawerTab::Review,
+    WorkDrawerTab::Terminal,
+    WorkDrawerTab::Worktree,
+    WorkDrawerTab::Subagents,
+    WorkDrawerTab::Browser,
+];
+
+fn dock_copy(locale: Locale, en: &'static str, zh: &'static str, tw: &'static str) -> &'static str {
+    match locale {
+        Locale::ZhCn => zh,
+        Locale::ZhTw => tw,
+        _ => en,
+    }
+}
+
+fn tool_label(locale: Locale, tab: WorkDrawerTab) -> &'static str {
+    match tab {
+        WorkDrawerTab::Home => dock_copy(locale, "Workspace", "工作区", "工作區"),
+        WorkDrawerTab::Files => i18n::t(locale, TextKey::DrawerHomeFiles),
+        WorkDrawerTab::Review => i18n::t(locale, TextKey::DrawerHomeReview),
+        WorkDrawerTab::Terminal => i18n::t(locale, TextKey::TerminalTab),
+        WorkDrawerTab::Worktree => i18n::t(locale, TextKey::WorktreeTab),
+        WorkDrawerTab::Subagents => dock_copy(locale, "Agents", "智能体", "智慧體"),
+        WorkDrawerTab::Browser => i18n::t(locale, TextKey::BrowserTab),
+    }
+}
+
+fn tool_icon(tab: WorkDrawerTab, size: f32, ink: Hsla) -> gpui_kit::component::Icon {
+    match tab {
+        WorkDrawerTab::Home => Icons::panel_right(size, ink),
+        WorkDrawerTab::Files => Icons::folder(size, ink),
+        WorkDrawerTab::Review => Icons::file(size, ink),
+        WorkDrawerTab::Terminal => Icons::square_terminal(size, ink),
+        WorkDrawerTab::Worktree => Icons::branch(size, ink),
+        WorkDrawerTab::Subagents => Icons::bot(size, ink),
+        WorkDrawerTab::Browser => Icons::globe(size, ink),
+    }
+}
+
+fn tool_hint(locale: Locale, tab: WorkDrawerTab) -> &'static str {
+    match tab {
+        WorkDrawerTab::Files => dock_copy(
+            locale,
+            "Browse and preview project files",
+            "浏览与预览项目文件",
+            "瀏覽與預覽專案檔案",
+        ),
+        WorkDrawerTab::Review => dock_copy(
+            locale,
+            "Inspect diffs and snapshots",
+            "查看差异与快照",
+            "檢視差異與快照",
+        ),
+        WorkDrawerTab::Terminal => dock_copy(
+            locale,
+            "Use a workspace shell",
+            "打开工作区终端",
+            "開啟工作區終端",
+        ),
+        WorkDrawerTab::Worktree => dock_copy(
+            locale,
+            "Inspect the branch and merge changes",
+            "查看分支与合并更改",
+            "檢視分支與合併變更",
+        ),
+        WorkDrawerTab::Subagents => dock_copy(
+            locale,
+            "Inspect delegated work",
+            "查看委派任务",
+            "檢視委派任務",
+        ),
+        WorkDrawerTab::Browser => dock_copy(locale, "Preview a page", "预览网页", "預覽網頁"),
+        WorkDrawerTab::Home => "",
+    }
 }
 
 fn drawer_home(
@@ -630,314 +594,479 @@ fn drawer_home(
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let mut primary = div().w_full().max_w(px(268.)).flex().flex_col().gap(px(8.));
-    let cards: [(WorkDrawerTab, &'static str, TextKey, &'static str, _); 4] = [
-        (
-            WorkDrawerTab::Review,
-            "drawer-home-review",
-            TextKey::DrawerHomeReview,
-            match locale {
-                Locale::ZhCn => "查看 Git 变更与按轮次文件快照",
-                Locale::ZhTw => "檢視 Git 變更與按輪次檔案快照",
-                _ => "Inspect Git diffs & per-turn snapshots",
-            },
-            Icons::file(16., tokens.accent),
-        ),
-        (
-            WorkDrawerTab::Files,
-            "drawer-home-files",
-            TextKey::DrawerHomeFiles,
-            match locale {
-                Locale::ZhCn => "浏览工作区文件树与只读代码预览",
-                Locale::ZhTw => "瀏覽工作區檔案樹與唯讀程式碼預覽",
-                _ => "Browse workspace tree & preview files",
-            },
-            Icons::folder(16., tokens.accent),
-        ),
-        (
-            WorkDrawerTab::Terminal,
-            "drawer-home-terminal",
-            TextKey::TerminalTab,
-            match locale {
-                Locale::ZhCn => "内置多 Shell 终端、版本探测与后台进程",
-                Locale::ZhTw => "內建多 Shell 終端機、版本偵測與背景程序",
-                _ => "Built-in multi-shell terminal & background tasks",
-            },
-            Icons::square_terminal(16., tokens.accent),
-        ),
-        (
-            WorkDrawerTab::Browser,
-            "drawer-home-browser",
-            TextKey::BrowserTab,
-            match locale {
-                Locale::ZhCn => "内置预览本地网页、HTML 与开发服务",
-                Locale::ZhTw => "內建預覽本地網頁、HTML 與開發服務",
-                _ => "Preview localhost apps & HTML pages",
-            },
-            Icons::globe(16., tokens.accent),
-        ),
-    ];
-    for (tab, id, label, desc, icon) in cards {
-        let actions = actions.clone();
-        let label = i18n::t(locale, label);
-        let hover_border = tokens.border_focus.opacity(0.45);
-        primary = primary.child(
+    // One ordered launcher rather than four large cards plus two unrelated pills.
+    let mut list = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(px(10.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .bg(tokens.surface);
+    for (i, tab) in WORKSPACE_TOOLS.into_iter().enumerate() {
+        let select = actions.select_tab.clone();
+        let label = tool_label(locale, tab);
+        let row = Button::new(("dock-launch", i))
+            .ghost()
+            .tab_stop(true)
+            .when(i == 0, |b| b.track_focus(launcher_focus))
+            .h(px(46.))
+            .w_full()
+            .px(px(10.))
+            .rounded(px(0.))
+            .accessibility_label(label)
+            .on_click(move |_, w, cx| {
+                if let Some(cb) = &select {
+                    cb(tab, w, cx);
+                }
+            })
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(26.))
+                            .rounded(px(7.))
+                            .bg(tokens.inset_control_surface())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(tool_icon(tab, 14., tokens.text_secondary)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_color(tokens.text_primary)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_color(tokens.text_secondary)
+                                    .child(tool_hint(locale, tab)),
+                            ),
+                    )
+                    .child(Icons::chevron_right(12., tokens.text_muted)),
+            )
+            .keyboard_focus_ring();
+        list = list.child(
             div()
                 .w_full()
-                .rounded(px(12.))
-                .bg(tokens.surface)
-                .border_1()
-                .border_color(tokens.border_subtle)
-                .shadow(tokens.shadow_card())
-                .hover(move |s| s.border_color(hover_border))
-                .child(
-                    Button::new(id)
-                        .ghost()
-                        .tab_stop(true)
-                        .when(tab == WorkDrawerTab::Review, |button| {
-                            button.track_focus(launcher_focus)
-                        })
-                        .h(px(54.))
-                        .w_full()
-                        .px(px(12.))
-                        .rounded(px(11.))
-                        .accessibility_label(label)
-                        .on_click(move |_, window, cx| {
-                            if let Some(select) = &actions.select_tab {
-                                select(tab, window, cx);
-                            }
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .w_full()
-                                .items_center()
-                                .gap(px(11.))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .size(px(30.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(8.))
-                                        .bg(tokens.accent_tint)
-                                        .child(icon),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.))
-                                        .child(
-                                            div()
-                                                .text_size(tokens.ui_text(TEXT_UI_PX))
-                                                .text_color(tokens.text_primary)
-                                                .child(label),
-                                        )
-                                        .child(
-                                            div()
-                                                .whitespace_nowrap()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                                .text_color(tokens.text_muted)
-                                                .child(desc),
-                                        ),
-                                )
-                                .child(Icons::chevron_right(12., tokens.text_muted)),
-                        ),
-                ),
+                .when(i > 0, |r| r.border_t_1().border_color(tokens.border_subtle))
+                .child(row),
         );
     }
     div()
-        .relative()
+        .id("workspace-tool-launcher")
         .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(14.))
-        .px(px(6.))
-        .child(primary)
-        .child(
-            div().flex().justify_center().gap(px(6.)).children(
-                [
-                    (
-                        WorkDrawerTab::Worktree,
-                        "drawer-home-worktree",
-                        TextKey::WorktreeTab,
-                    ),
-                    (
-                        WorkDrawerTab::Subagents,
-                        "drawer-home-subagents",
-                        TextKey::SubagentsTab,
-                    ),
-                ]
-                .into_iter()
-                .map(|(tab, id, label)| {
-                    drawer_tab_button(
-                        tab,
-                        id,
-                        i18n::t(locale, label).to_string(),
-                        false,
-                        true,
-                        actions,
-                        tokens,
-                    )
-                }),
-            ),
-        )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn drawer_dock_tab(
-    tab: WorkDrawerTab,
-    id: &'static str,
-    short_label: &'static str,
-    full_label: &'static str,
-    selected: bool,
-    show_label: bool,
-    actions: &Rc<WorktreePanelActions>,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let actions_ref = actions.clone();
-    let fg = if selected {
-        tokens.text_primary
-    } else {
-        tokens.text_secondary
-    };
-    let icon_fg = if selected {
-        tokens.accent
-    } else {
-        tokens.text_muted
-    };
-    let icon = match tab {
-        WorkDrawerTab::Home => Icons::panel_right(13.0, icon_fg),
-        WorkDrawerTab::Review => Icons::check(13.0, icon_fg),
-        WorkDrawerTab::Worktree => Icons::branch(13.0, icon_fg),
-        WorkDrawerTab::Files => Icons::files(13.0, icon_fg),
-        WorkDrawerTab::Terminal => Icons::square_terminal(13.0, icon_fg),
-        WorkDrawerTab::Subagents => Icons::bot(13.0, icon_fg),
-        WorkDrawerTab::Browser => Icons::globe(13.0, icon_fg),
-    };
-    div()
-        .flex_1()
-        .min_w(px(0.0))
-        .h_full()
-        .relative()
-        .child(
-            Button::new(id)
-                .ghost()
-                .xsmall()
-                .tab_stop(true)
-                .w_full()
-                .min_w(px(0.0))
-                .h_full()
-                .px(px(4.0))
-                .rounded(px(0.0))
-                .bg(if selected {
-                    tokens.accent_tint
-                } else {
-                    tokens.sidebar.opacity(0.0)
-                })
-                .accessibility_label(full_label)
-                .tooltip(full_label)
-                .on_click(move |_, window, cx| {
-                    if !selected && let Some(cb) = &actions_ref.select_tab {
-                        cb(tab, window, cx);
-                    }
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .min_w(px(0.0))
-                        .gap(px(5.0))
-                        .text_color(fg)
-                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .child(div().flex_none().child(icon))
-                        .when(show_label, |el| {
-                            el.child(
-                                div()
-                                    .min_w(px(0.0))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(short_label),
-                            )
-                        }),
-                ),
-        )
-        .when(selected, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left(px(8.0))
-                    .right(px(8.0))
-                    .h(px(2.0))
-                    .rounded_t(px(2.0))
-                    .bg(tokens.accent),
-            )
-        })
-}
-
-fn drawer_tab_button(
-    tab: WorkDrawerTab,
-    id: &'static str,
-    label: String,
-    selected: bool,
-    show_icon: bool,
-    actions: &Rc<WorktreePanelActions>,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let actions_ref = actions.clone();
-    let fg = if selected {
-        tokens.text_primary
-    } else {
-        tokens.text_secondary
-    };
-    let label = SharedString::from(label);
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .tab_stop(true)
-        .selected(selected)
-        .h(px(26.))
-        .px(px(5.))
-        .rounded(px(6.))
-        .bg(if selected { tokens.active } else { tokens.tile })
-        .accessibility_label(label.clone())
-        .tooltip(label.clone())
-        .on_click(move |_, window, cx| {
-            if !selected && let Some(cb) = &actions_ref.select_tab {
-                cb(tab, window, cx);
-            }
-        })
+        .overflow_y_scroll()
         .child(
             div()
+                .p(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(9.))
+                .child(
+                    div()
+                        .px(px(3.))
+                        .text_size(tokens.ui_text(TEXT_UI_PX))
+                        .text_color(tokens.text_primary)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(dock_copy(locale, "Open a tool", "打开工具", "開啟工具")),
+                )
+                .child(list),
+        )
+}
+
+#[derive(Clone)]
+struct DraggedDockTab(WorkDrawerTab);
+
+struct DockDragLabel(&'static str, Hsla, Hsla);
+impl gpui_kit::Render for DockDragLabel {
+    fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(9.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .text_color(self.1)
+            .bg(self.2)
+            .child(self.0)
+    }
+}
+
+#[derive(IntoElement)]
+struct WorkspaceStrip {
+    locale: Locale,
+    active: WorkDrawerTab,
+    tabs: Vec<WorkDrawerTab>,
+    scroll: gpui_kit::ScrollHandle,
+    close_focus: gpui_kit::FocusHandle,
+    actions: Rc<WorktreePanelActions>,
+    tokens: ThemeTokens,
+}
+
+fn next_dock_tab(key: &str, idx: usize, n: usize) -> Option<usize> {
+    if n == 0 || idx >= n {
+        return None;
+    }
+    match key {
+        "left" => Some((idx + n - 1) % n),
+        "right" => Some((idx + 1) % n),
+        "home" => Some(0),
+        "end" => Some(n - 1),
+        _ => None,
+    }
+}
+
+impl gpui_kit::RenderOnce for WorkspaceStrip {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::component::menu::DropdownMenu as _;
+        let Self {
+            locale,
+            active,
+            tabs,
+            scroll,
+            close_focus,
+            actions,
+            tokens,
+        } = self;
+        let add_label = dock_copy(locale, "Open a tool", "打开工具", "開啟工具");
+        let menu_label = dock_copy(locale, "Panel tabs", "面板标签", "面板分頁");
+        let close_label = dock_copy(locale, "Close tab", "关闭标签", "關閉分頁");
+        let index = tabs.iter().position(|t| *t == active);
+        let reveal = (active, index);
+        let last = window.use_keyed_state("workspace-last-revealed-tab", cx, |_, _| {
+            std::cell::Cell::new(None)
+        });
+        if last.read(cx).replace(Some(reveal)) != Some(reveal)
+            && let Some(i) = index
+        {
+            scroll.scroll_to_item(i);
+        }
+        let focuses: Vec<_> = tabs
+            .iter()
+            .map(|t| {
+                window
+                    .use_keyed_state(
+                        ElementId::Name(format!("dock-tab-focus-{}", t.label()).into()),
+                        cx,
+                        |_, cx| cx.focus_handle(),
+                    )
+                    .read(cx)
+                    .clone()
+            })
+            .collect();
+        let mut strip = div()
+            .id("dock-horizontal-strip")
+            .role(gpui_kit::Role::TabList)
+            .aria_label(menu_label)
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .overflow_x_scroll()
+            .track_scroll(&scroll);
+        for (i, tab) in tabs.iter().copied().enumerate() {
+            let selected = tab == active;
+            let label = tool_label(locale, tab);
+            let (fg, bg) = (tokens.text_primary, tokens.surface);
+            let select = actions.select_tab.clone();
+            let key_sel = actions.select_tab.clone();
+            let key_close = actions.close_tab.clone();
+            let close = actions.close_tab.clone();
+            let middle_close = actions.close_tab.clone();
+            let shift = actions.move_tab.clone();
+            let reorder = actions.move_tab.clone();
+            let tab_snapshot = tabs.clone();
+            let order = tabs.clone();
+            let handles = focuses.clone();
+            let hovered = tokens.tile_hover;
+            let tint = if selected {
+                tokens.accent
+            } else {
+                tokens.text_muted
+            };
+            let opener = div()
+                .id(("dock-tab-hit", tab as usize))
+                .debug_selector(move || format!("dock-hit-{}", tab.label()))
+                .role(gpui_kit::Role::Tab)
+                .aria_selected(selected)
+                .aria_label(label)
+                .track_focus(&focuses[i])
+                .tab_stop(selected || (index.is_none() && i == 0))
+                .cursor_pointer()
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .text_color(fg)
-                .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                .whitespace_nowrap()
-                .children(show_icon.then(|| match tab {
-                    WorkDrawerTab::Home => Icons::panel_right(11., fg),
-                    WorkDrawerTab::Review => Icons::check(11., fg),
-                    WorkDrawerTab::Worktree => Icons::branch(11., fg),
-                    WorkDrawerTab::Files => Icons::files(11., fg),
-                    WorkDrawerTab::Terminal => Icons::square_terminal(11., fg),
-                    WorkDrawerTab::Subagents => Icons::bot(11., fg),
-                    WorkDrawerTab::Browser => Icons::globe(11., fg),
-                }))
-                .child(label),
-        )
+                .h_full()
+                .px(px(6.))
+                .gap(px(5.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(tokens.border.opacity(0.))
+                .focus_visible(move |s| s.border_color(tint))
+                .on_click(move |_, w, cx| {
+                    if !selected && let Some(cb) = &select {
+                        cb(tab, w, cx)
+                    }
+                })
+                .on_key_down(move |ev, w, cx| {
+                    let key = ev.keystroke.key.as_str();
+                    if matches!(key, "enter" | "space") {
+                        if let Some(cb) = &key_sel {
+                            cb(tab, w, cx);
+                        }
+                        cx.stop_propagation();
+                    } else if key == "delete" {
+                        if let Some(cb) = &key_close {
+                            cb(tab, w, cx);
+                        }
+                        cx.stop_propagation();
+                    } else if let Some(n) = next_dock_tab(key, i, order.len()) {
+                        if ev.keystroke.modifiers.shift && matches!(key, "left" | "right") {
+                            let delta = if key == "left" { -1 } else { 1 };
+                            if let Some(cb) = &shift {
+                                cb(tab, delta, w, cx);
+                            }
+                        } else {
+                            if let Some(cb) = &key_sel {
+                                cb(order[n], w, cx);
+                            }
+                            w.focus(&handles[n], cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                })
+                .child(tool_icon(tab, 13., tint))
+                .child(
+                    div()
+                        .max_w(px(116.))
+                        .min_w(px(0.))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(if selected { fg } else { tokens.text_secondary })
+                        .child(label),
+                );
+            let close_text = SharedString::from(format!("{close_label}: {label}"));
+            let closer = Button::new(("dock-tab-close", tab as usize))
+                .debug_selector(move || format!("dock-close-{}", tab.label()))
+                .ghost()
+                .xsmall()
+                .tab_stop(selected)
+                .when(selected, |b| b.track_focus(&close_focus))
+                .size(px(20.))
+                .rounded(px(4.))
+                .icon(Icons::close(10., tokens.text_muted))
+                .tooltip(close_text.clone())
+                .accessibility_label(close_text)
+                .on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    if let Some(cb) = &close {
+                        cb(tab, w, cx);
+                    }
+                })
+                .keyboard_focus_ring();
+            let tab_actions = actions.clone();
+            let others = tabs.clone();
+            let tab_control = div()
+                .id(("dock-tab-shell", tab as usize))
+                .flex_none()
+                .flex()
+                .items_center()
+                .relative()
+                .h(px(29.))
+                .pr(px(2.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if selected {
+                    tokens.border_subtle
+                } else {
+                    tokens.border.opacity(0.)
+                })
+                .bg(if selected { bg } else { bg.opacity(0.) })
+                .hover(move |s| if selected { s } else { s.bg(hovered) })
+                .on_mouse_down(gpui_kit::MouseButton::Middle, move |_, w, cx| {
+                    cx.stop_propagation();
+                    if let Some(cb) = &middle_close {
+                        cb(tab, w, cx);
+                    }
+                })
+                .on_drag(DraggedDockTab(tab), move |_, _, _, cx| {
+                    cx.new(|_| DockDragLabel(label, fg, bg))
+                })
+                .on_drop(move |drag: &DraggedDockTab, w, cx| {
+                    if let Some(source) = tab_snapshot.iter().position(|x| *x == drag.0)
+                        && source != i
+                        && let Some(cb) = &reorder
+                    {
+                        cb(drag.0, i as isize - source as isize, w, cx);
+                    }
+                })
+                .child(opener)
+                .child(closer)
+                .context_menu(move |menu, _, _| {
+                    let c = tab_actions.close_tab.clone();
+                    let co = tab_actions.close_tab.clone();
+                    let other = others.clone();
+                    let ml = tab_actions.move_tab.clone();
+                    let mr = tab_actions.move_tab.clone();
+                    menu.item(PopupMenuItem::new(close_label).on_click(move |_, w, cx| {
+                        if let Some(cb) = &c {
+                            cb(tab, w, cx);
+                        }
+                    }))
+                    .item(
+                        PopupMenuItem::new(dock_copy(
+                            locale,
+                            "Close other tabs",
+                            "关闭其他标签",
+                            "關閉其他分頁",
+                        ))
+                        .disabled(other.len() < 2)
+                        .on_click(move |_, w, cx| {
+                            if let Some(cb) = &co {
+                                for t in other.iter().copied().filter(|t| *t != tab) {
+                                    cb(t, w, cx);
+                                }
+                            }
+                        }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(dock_copy(locale, "Move left", "向左移动", "向左移動"))
+                            .disabled(i == 0)
+                            .on_click(move |_, w, cx| {
+                                if let Some(cb) = &ml {
+                                    cb(tab, -1, w, cx);
+                                }
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(dock_copy(locale, "Move right", "向右移动", "向右移動"))
+                            .disabled(i + 1 == others.len())
+                            .on_click(move |_, w, cx| {
+                                if let Some(cb) = &mr {
+                                    cb(tab, 1, w, cx);
+                                }
+                            }),
+                    )
+                });
+            strip = strip.child(tab_control);
+        }
+        let add = actions.select_tab.clone();
+        let collapse = actions.close.clone();
+        let menu_select = actions.select_tab.clone();
+        let hide = i18n::t(locale, TextKey::CloseDrawer);
+        div()
+            .id("drawer-ide-tab-strip")
+            .h(px(DRAWER_TAB_HEADER_HEIGHT))
+            .flex_none()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(4.))
+            .bg(tokens.workbench_rail())
+            .border_b_1()
+            .border_color(tokens.border_subtle)
+            .when(tabs.is_empty(), |row| {
+                row.child(
+                    div()
+                        .pl(px(6.))
+                        .flex_none()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary)
+                        .child(tool_label(locale, WorkDrawerTab::Home)),
+                )
+            })
+            .child(strip)
+            .child(
+                Button::new("dock-new-tab")
+                    .debug_selector(|| "dock-add".into())
+                    .ghost()
+                    .xsmall()
+                    .size(px(26.))
+                    .tab_stop(true)
+                    .icon(Icons::plus(15., tokens.text_secondary))
+                    .tooltip(add_label)
+                    .accessibility_label(add_label)
+                    .on_click(move |_, w, cx| {
+                        if let Some(cb) = &add {
+                            cb(WorkDrawerTab::Home, w, cx);
+                        }
+                    })
+                    .keyboard_focus_ring(),
+            )
+            .when(!tabs.is_empty(), |row| {
+                row.child(
+                    Button::new("dock-tabs-menu")
+                        .ghost()
+                        .xsmall()
+                        .size(px(24.))
+                        .tab_stop(true)
+                        .icon(Icons::chevron_down(12., tokens.text_muted))
+                        .accessibility_label(menu_label)
+                        .tooltip(menu_label)
+                        .dropdown_menu_with_anchor(
+                            gpui_kit::Anchor::TopRight,
+                            move |mut menu, _, _| {
+                                for tab in tabs.iter().copied() {
+                                    let act = menu_select.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(tool_label(locale, tab))
+                                            .checked(tab == active)
+                                            .on_click(move |_, w, cx| {
+                                                if let Some(cb) = &act {
+                                                    cb(tab, w, cx);
+                                                }
+                                            }),
+                                    );
+                                }
+                                menu
+                            },
+                        ),
+                )
+            })
+            .child(div().w(px(1.)).h(px(16.)).bg(tokens.border_subtle))
+            .child(
+                Button::new("drawer-close")
+                    .debug_selector(|| "dock-hide".into())
+                    .ghost()
+                    .xsmall()
+                    .size(px(26.))
+                    .tab_stop(true)
+                    .icon(Icons::panel_right(14., tokens.text_secondary))
+                    .tooltip(hide)
+                    .accessibility_label(hide)
+                    .on_click(move |_, w, cx| call(&collapse, w, cx))
+                    .keyboard_focus_ring(),
+            )
+    }
 }
 
 /// Only the genuine pending branch mounts this indicator; finished/error
@@ -1015,7 +1144,7 @@ fn render_browser_tab(
         .pr(px(4.0))
         .flex()
         .flex_row()
-        .items_end()
+        .items_center()
         .gap(px(2.0))
         .bg(tokens.surface_deep)
         .border_b_1()
@@ -1030,7 +1159,7 @@ fn render_browser_tab(
                 .track_scroll(browser_tabs_scroll)
                 .flex()
                 .flex_row()
-                .items_end()
+                .items_center()
                 .gap(px(2.0))
                 .children(browser_tabs.iter().map(|tab| {
                     let tab_id = tab.id;
@@ -1075,24 +1204,16 @@ fn render_browser_tab(
                         .min_w(px(74.0))
                         .max_w(px(164.0))
                         .px(px(7.0))
-                        .rounded_t(px(6.0))
+                        .rounded(px(6.0))
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(5.0))
                         .cursor_pointer()
                         .bg(if active {
-                            tokens.sidebar
+                            tokens.surface
                         } else {
                             tokens.surface_deep
-                        })
-                        .border_t_1()
-                        .border_l_1()
-                        .border_r_1()
-                        .border_color(if active {
-                            tokens.border_subtle
-                        } else {
-                            gpui_kit::gpui::transparent_black()
                         })
                         .when(!active, |el| el.hover(|s| s.bg(tokens.hover.opacity(0.55))))
                         .on_mouse_down(gpui_kit::gpui::MouseButton::Middle, move |_, window, cx| {
@@ -1304,14 +1425,10 @@ fn render_browser_tab(
         .gap(px(4.0))
         .pl(px(if show_status_icon { 5.0 } else { 8.0 }))
         .pr(px(3.0))
-        .rounded(px(7.0))
+        .rounded(px(5.))
         .bg(tokens.surface_deep)
         .border_1()
-        .border_color(if browser_loading {
-            tokens.accent.opacity(0.55)
-        } else {
-            tokens.border_subtle
-        })
+        .border_color(tokens.border_subtle)
         .when(show_status_icon, |el| {
             el.child(
                 Button::new("drawer-browser-status-icon")
@@ -1499,15 +1616,17 @@ fn render_no_worktree_state(
     div()
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .p(px(14.0))
-        .rounded(px(CARD_RADIUS))
+        .gap(px(7.))
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(px(8.))
         .bg(tokens.surface)
         .border_1()
-        .border_color(tokens.border)
+        .border_color(tokens.border_subtle)
         .child(
             Label::new(i18n::t(locale, TextKey::PrimaryWorkspaceSession))
-                .text_size(px(TEXT_UI_PX))
+                .text_size(tokens.ui_text(TEXT_UI_PX))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(tokens.text_primary),
         )
         .child(
@@ -2366,7 +2485,8 @@ fn render_snapshots_review(
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .h(px(26.0))
+                    .flex_none()
+                    .h(px(crate::theme::CONTROL_COMPACT_PX))
                     .px(px(6.0))
                     .rounded(px(ITEM_RADIUS))
                     .bg(if is_sel {
@@ -2635,25 +2755,21 @@ fn render_files_tab(
         .id("files-empty-document")
         .flex()
         .flex_col()
-        .items_center()
+        .items_start()
         .justify_center()
-        .gap(px(9.))
+        .gap(px(5.))
         .size_full()
         .px(px(14.))
-        .rounded(px(10.))
-        .bg(tokens.surface_deep)
-        .border_1()
-        .border_color(tokens.border_subtle)
-        .text_center()
+        .bg(tokens.canvas)
         .child(
             div()
-                .size(px(36.))
-                .rounded(px(10.))
+                .size(px(26.))
+                .rounded(px(6.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .bg(tokens.accent_tint)
-                .child(Icons::file(18., tokens.accent)),
+                .child(Icons::file(14., tokens.accent)),
         )
         .child(
             Label::new(empty_document_title)
@@ -3001,7 +3117,8 @@ fn render_manageable_file_tree(
                         .flex_row()
                         .items_center()
                         .gap(px(5.0))
-                        .h(px(26.0))
+                        .flex_none()
+                        .h(px(crate::theme::CONTROL_COMPACT_PX))
                         .pl(px(8.0 + indent))
                         .pr(px(8.0))
                         .rounded(px(ITEM_RADIUS))
@@ -3124,7 +3241,7 @@ fn render_manageable_file_tree(
                     .gap(px(2.))
                     .pl(px(indent))
                     .pr(px(4.))
-                    .h(px(26.))
+                    .h(px(crate::theme::CONTROL_COMPACT_PX))
                     .rounded(px(ITEM_RADIUS))
                     .hover(move |s| s.bg(hover_bg))
                     .child(
@@ -3134,7 +3251,7 @@ fn render_manageable_file_tree(
                             .tab_stop(true)
                             .flex_1()
                             .min_w(px(0.))
-                            .h(px(24.))
+                            .h(px(crate::theme::CONTROL_COMPACT_PX))
                             .accessibility_label(file_label.clone())
                             .tooltip(file_label)
                             .on_click(move |_, window, cx| {
@@ -3362,7 +3479,10 @@ fn preview_tabs_strip(
         .flex_none()
         .w_full()
         .min_w(px(0.))
-        .gap(px(4.))
+        .h(px(30.))
+        .items_center()
+        .gap(px(2.))
+        .bg(tokens.surface_deep)
         .overflow_x_scroll()
         .track_scroll(scroll)
         .children(tabs.iter().map(|tab| {
@@ -3383,17 +3503,12 @@ fn preview_tabs_strip(
                 .items_center()
                 .gap(px(2.))
                 .pr(px(3.))
-                .rounded(px(ITEM_RADIUS))
-                .border_1()
-                .border_color(if selected {
-                    tokens.accent.opacity(0.32)
-                } else {
-                    tokens.border_subtle
-                })
+                .h(px(26.))
+                .rounded(px(5.))
                 .bg(if selected {
-                    tokens.surface
+                    tokens.accent_tint
                 } else {
-                    tokens.tile
+                    tokens.surface_deep
                 })
                 .child(
                     Button::new(SharedString::from(format!("select-preview-tab-{tab}")))
@@ -3431,7 +3546,8 @@ fn preview_tabs_strip(
                             if let Some(cb) = &close {
                                 cb(close_path.clone(), window, cx);
                             }
-                        }),
+                        })
+                        .keyboard_focus_ring(),
                 )
         }))
 }
@@ -4164,10 +4280,7 @@ fn render_preview_pane(
         .with_animation(
             SharedString::from(format!("preview-pane-in-{path}")),
             crate::motion::pop_in(),
-            |el, p| {
-                el.opacity(crate::motion::settle_opacity(p))
-                    .pt(px(crate::motion::slide_up(p, 4.0)))
-            },
+            |el, p| el.opacity(crate::motion::settle_opacity(p)),
         )
 }
 
@@ -4586,6 +4699,91 @@ fn render_worktree_tab(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dock_keyboard_navigation_follows_visible_tab_order() {
+        assert_eq!(next_dock_tab("left", 0, 3), Some(2));
+        assert_eq!(next_dock_tab("right", 2, 3), Some(0));
+        assert_eq!(next_dock_tab("home", 2, 3), Some(0));
+        assert_eq!(next_dock_tab("end", 0, 3), Some(2));
+        assert_eq!(next_dock_tab("delete", 0, 3), None);
+        assert_eq!(next_dock_tab("right", 0, 0), None);
+    }
+
+    #[cfg(feature = "ui-test-support")]
+    #[gpui_kit::test]
+    fn dock_strip_mounts_only_open_tabs_and_separates_close_add_and_collapse(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, Context, Render};
+        type Events = Rc<std::cell::RefCell<Vec<(&'static str, WorkDrawerTab)>>>;
+        struct Harness {
+            events: Events,
+            focus: gpui_kit::FocusHandle,
+            scroll: gpui_kit::ScrollHandle,
+        }
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let select = self.events.clone();
+                let close = self.events.clone();
+                let hide = self.events.clone();
+                div().w(px(360.)).child(WorkspaceStrip {
+                    locale: Locale::En,
+                    active: WorkDrawerTab::Files,
+                    tabs: vec![WorkDrawerTab::Files, WorkDrawerTab::Review],
+                    scroll: self.scroll.clone(),
+                    close_focus: self.focus.clone(),
+                    actions: Rc::new(WorktreePanelActions {
+                        select_tab: Some(Rc::new(move |t, _, _| {
+                            select.borrow_mut().push(("select", t))
+                        })),
+                        close_tab: Some(Rc::new(move |t, _, _| {
+                            close.borrow_mut().push(("close", t))
+                        })),
+                        close: Some(Rc::new(move |_, _| {
+                            hide.borrow_mut().push(("hide", WorkDrawerTab::Home))
+                        })),
+                        ..Default::default()
+                    }),
+                    tokens: ThemeTokens::for_mode(UiThemeMode::PureWhite),
+                })
+            }
+        }
+        cx.update(gpui_kit::init);
+        let events: Events = Default::default();
+        let out = events.clone();
+        let (_, v) = cx.add_window_view(|w, cx| {
+            let h = cx.new(|cx| Harness {
+                events: out,
+                focus: cx.focus_handle(),
+                scroll: gpui_kit::ScrollHandle::new(),
+            });
+            gpui_kit::base::Root::new(h, w, cx)
+        });
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("dock-hit-Browser").is_none());
+        for key in [
+            "dock-hit-Review",
+            "dock-close-Review",
+            "dock-add",
+            "dock-hide",
+        ] {
+            let hit = v
+                .debug_bounds(key)
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .center();
+            v.simulate_click(hit, Default::default());
+        }
+        assert_eq!(
+            &*events.borrow(),
+            &[
+                ("select", WorkDrawerTab::Review),
+                ("close", WorkDrawerTab::Review),
+                ("select", WorkDrawerTab::Home),
+                ("hide", WorkDrawerTab::Home)
+            ]
+        );
+    }
+
     #[test]
     fn files_split_leaves_readable_document_space_at_reference_and_min_width() {
         for width in [280., 300., 351., 359.] {

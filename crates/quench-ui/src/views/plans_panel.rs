@@ -15,7 +15,6 @@
 use std::rc::Rc;
 
 use gpui_kit::AnimationExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::{
@@ -116,10 +115,10 @@ pub fn render(
                 .id(SharedString::from(format!("plan-row-{index}")))
                 .flex()
                 .flex_col()
-                .gap(px(1.0))
+                .gap(px(4.0))
                 .w_full()
-                .px(px(8.0))
-                .py(px(6.0))
+                .px(px(10.0))
+                .py(px(8.0))
                 .rounded(px(ITEM_RADIUS))
                 .bg(if selected {
                     tokens.active
@@ -179,12 +178,12 @@ pub fn render(
                         .flex()
                         .flex_row()
                         .items_center()
+                        .flex_wrap()
                         .gap(px(8.0))
                         .child(
-                            Button::new("plan-reopen")
+                            super::controls::form_action(Button::new("plan-reopen"), tokens)
                                 .label(t(locale, TextKey::PlansReopen))
                                 .icon(Icons::pencil(13.0, tokens.accent_fg))
-                                .small()
                                 .primary()
                                 .on_click(move |_, window, cx| {
                                     if let Some(reopen) = &reopen {
@@ -193,10 +192,9 @@ pub fn render(
                                 }),
                         )
                         .child(
-                            Button::new("plan-execute")
+                            super::controls::form_action(Button::new("plan-execute"), tokens)
                                 .label(t(locale, TextKey::PlansExecute))
                                 .icon(Icons::send(12.0, tokens.text_primary))
-                                .small()
                                 .secondary()
                                 .on_click(move |_, window, cx| {
                                     if let Some(execute) = &execute {
@@ -211,7 +209,7 @@ pub fn render(
                         .w_full()
                         .max_h(px(PREVIEW_MAX_HEIGHT))
                         .overflow_y_scroll()
-                        .p(px(10.0))
+                        .p(px(crate::theme::FORM_ROW_GAP))
                         .rounded(px(ITEM_RADIUS))
                         .bg(tokens.canvas)
                         .border_1()
@@ -256,7 +254,9 @@ pub fn render(
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(72.0))
+        .pt(px(48.0))
+        .pb(px(16.0))
+        .px(px(16.0))
         .bg(tokens.scrim)
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             if let Some(close) = &close_scrim {
@@ -268,9 +268,12 @@ pub fn render(
                 .id("plans-sheet")
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
-                .w(px(PANEL_WIDTH))
-                .p(px(14.0))
+                .gap(px(crate::theme::FORM_ROW_GAP))
+                .w_full()
+                .max_w(px(PANEL_WIDTH))
+                .max_h_full()
+                .overflow_y_scroll()
+                .p(px(crate::theme::FORM_CARD_PADDING))
                 .rounded(px(MODAL_RADIUS))
                 .bg(tokens.surface)
                 .border_1()
@@ -298,8 +301,9 @@ pub fn render(
                         )
                         .child(
                             Button::new("plans-close")
+                                .w(px(crate::theme::CONTROL_COMPACT_PX))
+                                .h(px(crate::theme::CONTROL_COMPACT_PX))
                                 .icon(Icons::close(13.0, tokens.text_secondary))
-                                .small()
                                 .ghost()
                                 .rounded(px(CARD_RADIUS))
                                 .tooltip(t(locale, TextKey::CloseTip))
@@ -321,11 +325,7 @@ pub fn render(
                         .child(preview),
                 )
                 .with_animation("plans-sheet-in", crate::motion::surface_in(), |el, p| {
-                    el.opacity(crate::motion::fade(p))
-                        .mt(px(crate::motion::slide_up(
-                            p,
-                            crate::motion::SURFACE_ENTER_OFFSET,
-                        )))
+                    el.opacity(crate::motion::settle_opacity(p))
                 }),
         )
 }

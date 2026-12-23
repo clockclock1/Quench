@@ -1,6 +1,7 @@
 //! Session- and call-keyed question form; its inputs never share state with the composer.
 use super::*;
 use crate::state::ActiveAskForm;
+use crate::views::controls::FocusVisibleButton as _;
 use gpui_kit::component::input::Input;
 
 type Presentation = Rc<dyn Fn(&App) -> (Locale, ThemeTokens)>;
@@ -13,6 +14,7 @@ pub(super) struct AskChoiceDock {
     fields: Vec<Entity<InputState>>,
     choices: Vec<Vec<String>>,
     _changes: Vec<Subscription>,
+    expanded: bool,
     sent: bool,
     failed: bool,
 }
@@ -52,6 +54,7 @@ impl AskChoiceDock {
             fields,
             choices,
             _changes: changes,
+            expanded: true,
             sent: false,
             failed: false,
         }
@@ -113,14 +116,37 @@ impl Render for AskChoiceDock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (locale, tokens) = (self.presentation)(cx);
         let cap = (f32::from(window.viewport_size().height) * 0.46).clamp(96., 540.);
+        let reduced = cx.reduce_motion();
+        let answered = self
+            .choices
+            .iter()
+            .zip(&self.fields)
+            .filter(|(p, f)| !p.is_empty() || !f.read(cx).value().trim().is_empty())
+            .count();
+        let total = self.form.questions.len();
+        let expanded = self.expanded;
+        let openness = if reduced {
+            f32::from(expanded)
+        } else {
+            gpui_kit::base::motion::transition(
+                "ask-header-angle",
+                f32::from(expanded),
+                crate::motion::focus_transition(),
+                window,
+                cx,
+            )
+        };
         let mut body = div()
             .id("ask-questions")
+            .debug_selector(|| "ask-questions".into())
             .w_full()
             .max_h(px(cap))
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(14.));
+            .px(px(14.))
+            .py(px(8.))
+            .gap(px(16.));
         for (i, q) in self.form.questions.iter().enumerate() {
             let mut section = div()
                 .flex_none()
@@ -132,6 +158,7 @@ impl Render for AskChoiceDock {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_start()
                         .gap(px(8.))
                         .w_full()
@@ -153,31 +180,50 @@ impl Render for AskChoiceDock {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(128.))
                                 .whitespace_normal()
-                                .text_size(px(crate::theme::TEXT_UI_PX))
+                                .text_size(tokens.ui_text(crate::theme::TEXT_UI_PX))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(tokens.text_primary)
                                 .child(q.question.clone()),
-                        ),
+                        )
+                        .when(!q.options.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .max_w_full()
+                                    .whitespace_normal()
+                                    .rounded(px(8.))
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .bg(tokens.tile_deep)
+                                    .text_size(tokens.ui_text(crate::theme::TEXT_MICRO_PX))
+                                    .text_color(tokens.text_secondary)
+                                    .child(t(
+                                        locale,
+                                        if q.multi_select {
+                                            TextKey::AskMultiple
+                                        } else {
+                                            TextKey::AskSingle
+                                        },
+                                    )),
+                            )
+                        }),
                 );
-            if !q.options.is_empty() {
-                section = section.child(
-                    div()
-                        .text_size(px(crate::theme::TEXT_MICRO_PX))
-                        .text_color(tokens.text_muted)
-                        .child(t(
-                            locale,
-                            if q.multi_select {
-                                TextKey::AskMultiple
-                            } else {
-                                TextKey::AskSingle
-                            },
-                        )),
-                );
-            }
             for (j, label) in q.options.iter().enumerate() {
                 let selected = self.choices[i].contains(label);
+                let check_progress = if reduced {
+                    f32::from(selected)
+                } else {
+                    gpui_kit::base::motion::transition(
+                        SharedString::from(format!("ask-mark-{i}-{j}")),
+                        f32::from(selected),
+                        gpui_kit::base::motion::Transition::new(Duration::from_millis(
+                            crate::motion::CONTROL_FEEDBACK_MS,
+                        )),
+                        window,
+                        cx,
+                    )
+                };
                 let hover = tokens.tile_hover;
                 let focus = tokens.border_focus;
                 let key = cx.weak_entity();
@@ -201,23 +247,23 @@ impl Render for AskChoiceDock {
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(px(9.))
-                        .px(px(10.))
+                        .min_h(px(44.))
+                        .gap(px(12.))
+                        .px(px(12.))
                         .py(px(7.))
                         .bg(if selected {
                             tokens.accent_tint
                         } else {
                             tokens.tile
                         })
-                        .rounded(px(8.))
+                        .rounded(px(10.))
                         .border_1()
-                        .border_color(if selected {
-                            tokens.accent
-                        } else {
-                            tokens.border_subtle
-                        })
+                        // Reserve the pixel so Tab focus never moves the row. Pointer
+                        // selection is already communicated by its fill and check mark.
+                        .border_color(tokens.surface.opacity(0.))
                         .cursor_pointer()
                         .hover(move |s| if selected { s } else { s.bg(hover) })
+                        .active(move |s| s.bg(tokens.accent_tint))
                         .focusable()
                         .tab_stop(true)
                         .focus_visible(move |s| s.border_color(focus))
@@ -233,10 +279,10 @@ impl Render for AskChoiceDock {
                         .child(
                             div()
                                 .flex_none()
-                                .size(px(15.))
-                                .rounded(px(if q.multi_select { 3. } else { 8. }))
+                                .size(px(18.))
+                                .rounded(px(if q.multi_select { 5. } else { 9. }))
                                 .border_1()
-                                .when(selected, |el| el.bg(tokens.accent))
+                                .bg(tokens.accent.opacity(check_progress))
                                 .border_color(if selected {
                                     tokens.accent
                                 } else {
@@ -245,14 +291,14 @@ impl Render for AskChoiceDock {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .when(selected, |el| el.child(Icons::check(11., tokens.accent_fg))),
+                                .child(Icons::check(12., tokens.accent_fg.opacity(check_progress))),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .whitespace_normal()
-                                .text_size(px(TEXT_SMALL_PX))
+                                .text_size(tokens.ui_text(crate::theme::TEXT_UI_PX))
                                 .text_color(tokens.text_primary)
                                 .child(label.clone()),
                         ),
@@ -271,18 +317,22 @@ impl Render for AskChoiceDock {
                         .id(SharedString::from(format!("ask-field-{i}")))
                         .debug_selector(move || format!("ask-custom-{i}"))
                         .w_full()
-                        .child(Input::new(&self.fields[i]).small().aria_label(format!(
-                            "{}: {}",
-                            q.question,
-                            t(locale, TextKey::AskCustomPlaceholder)
-                        ))),
+                        .child(
+                            Input::new(&self.fields[i])
+                                .h(px(tokens.form_control_height()))
+                                .aria_label(format!(
+                                    "{}: {}",
+                                    q.question,
+                                    t(locale, TextKey::AskCustomPlaceholder)
+                                )),
+                        ),
                 );
             body = body.child(section);
         }
         let disabled = self.sent || self.answer(cx).is_none();
-        let button = Button::new("ask-submit-btn")
+        let button = crate::views::controls::form_action(Button::new("ask-submit-btn"), &tokens)
             .debug_selector(|| "ask-submit".into())
-            .small()
+            .flex_none()
             .primary()
             .tab_stop(true)
             .label(t(locale, TextKey::AskSubmit))
@@ -296,7 +346,8 @@ impl Render for AskChoiceDock {
                     dock.failed = !dock.sent;
                     cx.notify();
                 }
-            }));
+            }))
+            .keyboard_focus_ring();
         let surface = div()
             .id("ask-dock-surface")
             .w_full()
@@ -314,60 +365,115 @@ impl Render for AskChoiceDock {
                     .max_w(px(tokens.reading_width))
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
-                    .p(px(12.))
+                    .overflow_hidden()
                     .rounded(px(crate::theme::CARD_RADIUS))
                     .bg(tokens.surface)
                     .border_1()
-                    .border_color(tokens.border_subtle)
+                    .border_color(tokens.border)
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
+                        Button::new("ask-disclosure")
+                            .debug_selector(|| "ask-disclosure".into())
+                            .ghost()
+                            .tab_stop(true)
+                            .aria_expanded(expanded)
+                            .accessibility_label(self.form.header.clone())
+                            .w_full()
+                            .h(px(46.))
+                            .px(px(12.))
+                            .rounded(px(0.))
+                            .on_click(cx.listener(|d, _, _, cx| {
+                                d.expanded = !d.expanded;
+                                cx.notify();
+                            }))
                             .child(
                                 div()
-                                    .flex_none()
-                                    .size(px(27.))
-                                    .rounded(px(8.))
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .bg(tokens.accent_tint)
-                                    .child(Icons::sparkles(15., tokens.accent)),
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(30.))
+                                            .rounded(px(9.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(tokens.accent_tint)
+                                            .child(Icons::sparkles(17., tokens.accent)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_size(tokens.ui_text(15.))
+                                            .text_color(tokens.text_primary)
+                                            .child(self.form.header.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(tokens.ui_text(crate::theme::TEXT_SMALL_PX))
+                                            .text_color(tokens.text_secondary)
+                                            .child(format!("{answered} / {total}")),
+                                    )
+                                    .child(
+                                        Icons::chevron_right(14., tokens.text_secondary).rotate(
+                                            gpui_kit::radians(
+                                                std::f32::consts::FRAC_PI_2 * openness,
+                                            ),
+                                        ),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .text_color(tokens.text_primary)
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child(self.form.header.clone()),
-                            ),
+                            .keyboard_focus_ring(),
                     )
-                    .child(body)
                     .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .border_t_1()
-                            .border_color(tokens.border_subtle)
-                            .pt(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(crate::theme::TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted)
-                                    .child(if self.failed {
-                                        t(locale, TextKey::AskRetry)
-                                    } else {
-                                        ""
-                                    }),
-                            )
-                            .child(button),
-                    ),
+                        div().h(px(2.)).w_full().bg(tokens.tile_deep).child(
+                            div()
+                                .h_full()
+                                .w(gpui_kit::relative(answered as f32 / total.max(1) as f32))
+                                .bg(tokens.accent),
+                        ),
+                    )
+                    .when(expanded, |card| {
+                        card.child(crate::motion::enter_in_place(
+                            body,
+                            "ask-questions-in",
+                            reduced,
+                        ))
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .border_t_1()
+                                .border_color(tokens.border_subtle)
+                                .bg(tokens.tile)
+                                .px(px(14.))
+                                .py(px(9.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_size(px(crate::theme::TEXT_MICRO_PX))
+                                        .text_color(tokens.text_muted)
+                                        .child(if self.failed {
+                                            t(locale, TextKey::AskRetry)
+                                        } else {
+                                            ""
+                                        }),
+                                )
+                                .child(button),
+                        )
+                    }),
             );
         crate::motion::enter_in_place(surface, "ask-presentation-in", cx.reduce_motion())
     }

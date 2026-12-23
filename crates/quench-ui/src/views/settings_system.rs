@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use quench_core::{AppSettings, StorageStats};
 
-use super::settings::{SettingsActions, settings_row};
+use super::settings::{SettingsActions, settings_row, settings_section};
 use super::settings_controls::AnimatedSwitch;
 use crate::i18n::{Locale, TextKey, t};
 use crate::theme::{TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens};
@@ -23,7 +23,10 @@ pub(super) fn heading(label: &'static str, tokens: &ThemeTokens) -> gpui_kit::Di
     // These static headings share a parent on the System page; avoid the
     // component Label's default element ID (and duplicate accessibility IDs).
     div()
-        .text_size(px(TEXT_UI_PX))
+        .px(px(6.))
+        .py(px(7.))
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_size(tokens.ui_text(TEXT_UI_PX))
         .text_color(tokens.text_primary)
         .child(label)
 }
@@ -61,9 +64,9 @@ pub(super) fn power_and_close(
 ) -> impl IntoElement {
     let zh = zh(locale);
     let section = |value| heading(value, tokens);
-    let mut root = div().flex().flex_col().gap(px(8.)).w_full();
+    let mut root = div().w_full();
     if cfg!(windows) {
-        root = root
+        let groups = settings_section(tokens)
             .child(section(if zh { "电源" } else { "Power" }))
             .child(toggle(
                 "studio-app-awake",
@@ -105,7 +108,7 @@ pub(super) fn power_and_close(
                 actions.set_keep_awake.clone(),
                 tokens,
             ))
-            .child(div().h(px(16.)))
+            .child(div().h(px(7.)))
             .child(section(if zh {
                 "窗口关闭行为"
             } else {
@@ -119,6 +122,7 @@ pub(super) fn power_and_close(
                 actions.set_close_to_tray.clone(),
                 tokens,
             ));
+        root = root.child(groups);
     }
     root
 }
@@ -129,10 +133,7 @@ pub(super) fn storage_header(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let zh = zh(locale);
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
+    settings_section(tokens)
         .child(heading(if zh { "存储" } else { "Storage" }, tokens))
         .children(stats.map(|stats| {
             settings_row(
@@ -157,11 +158,16 @@ pub(super) fn about_hero(locale: Locale, tokens: &ThemeTokens) -> impl IntoEleme
         os => os,
     };
     div()
+        .w_full()
         .flex()
         .items_center()
-        .min_w(px(0.))
+        .min_w_0()
         .gap(px(12.))
-        .py(px(5.))
+        .p(px(14.))
+        .rounded(px(crate::theme::CARD_RADIUS))
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .bg(tokens.surface)
         .child(
             div()
                 .flex()
@@ -188,13 +194,17 @@ pub(super) fn about_hero(locale: Locale, tokens: &ThemeTokens) -> impl IntoEleme
                         .child(
                             Label::new("Quench")
                                 .id("about-product-name")
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_size(px(23.))
                                 .text_color(tokens.text_primary),
                         )
                         .child(
                             Label::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                                 .id("about-build-version")
-                                .text_size(tokens.ui_text(TEXT_UI_PX))
+                                .px(px(6.))
+                                .rounded(px(5.))
+                                .bg(tokens.accent_tint)
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                 .text_color(tokens.text_secondary),
                         ),
                 )
@@ -226,7 +236,7 @@ pub(super) fn about_links(
     let zh = zh(locale);
     let link = |id: &'static str, label: &'static str, url: &'static str| {
         let open = actions.open_release_url.clone();
-        Button::new(id)
+        super::controls::form_action(Button::new(id), tokens)
             .label(label)
             .small()
             .outline()
@@ -236,11 +246,7 @@ pub(super) fn about_links(
                 }
             })
     };
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .w_full()
+    settings_section(tokens)
         .child(settings_row(
             if zh { "发布记录" } else { "Release notes" },
             Some(SharedString::from(if zh {

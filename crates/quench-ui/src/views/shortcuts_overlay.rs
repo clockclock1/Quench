@@ -4,6 +4,7 @@
 //! checks against the live `KeyBinding` list in `app.rs`, so the sheet can only
 //! ever describe shortcuts the workbench really binds.
 
+use crate::views::controls::FocusVisibleButton as _;
 use std::rc::Rc;
 
 use gpui_kit::AnimationExt as _;
@@ -78,7 +79,8 @@ pub fn render(
                     .items_center()
                     .gap(px(10.0))
                     .px(px(10.0))
-                    .py(px(5.0))
+                    .min_h(px(crate::theme::CONTROL_COMPACT_PX))
+                    .py(px(6.0))
                     .rounded(px(ITEM_RADIUS))
                     .hover(move |s| s.bg(hover_bg))
                     .child(
@@ -159,12 +161,12 @@ pub fn render(
                 .id("shortcuts-sheet")
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(crate::theme::FORM_ROW_GAP))
                 .w_full()
                 .max_w(px(520.0))
                 .max_h_full()
                 .overflow_hidden()
-                .p(px(14.0))
+                .p(px(crate::theme::FORM_CARD_PADDING))
                 .rounded(px(MODAL_RADIUS))
                 .bg(tokens.surface)
                 .border_1()
@@ -201,7 +203,8 @@ pub fn render(
                                     if let Some(cb) = &close_btn {
                                         cb(window, cx);
                                     }
-                                }),
+                                })
+                                .keyboard_focus_ring(),
                         ),
                 )
                 .child(sections)
@@ -221,13 +224,7 @@ pub fn render(
                 .with_animation(
                     "shortcuts-sheet-in",
                     crate::motion::surface_in(),
-                    |el, p| {
-                        el.opacity(crate::motion::fade(p))
-                            .mt(px(crate::motion::slide_up(
-                                p,
-                                crate::motion::SURFACE_ENTER_OFFSET,
-                            )))
-                    },
+                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
                 ),
         )
 }

@@ -966,7 +966,6 @@ impl TurnRunner {
                         let single_denied = !repairing
                             && !reported_hidden_tool
                             && tool_calls
-                                .as_slice()
                                 .first()
                                 .filter(|_| tool_calls.len() == 1)
                                 .is_some_and(|call| {
@@ -1301,9 +1300,9 @@ impl TurnRunner {
                 let lane = self.read_lane(&call);
                 let same_lane =
                     |c: &ToolCall| self.is_parallel_read(c) && self.read_lane(c) == lane;
-                if self.is_parallel_read(&call) && calls.peek().is_some_and(&same_lane) {
+                if self.is_parallel_read(&call) && calls.peek().is_some_and(same_lane) {
                     let mut batch = vec![call];
-                    while batch.len() < lane.window() && calls.peek().is_some_and(&same_lane) {
+                    while batch.len() < lane.window() && calls.peek().is_some_and(same_lane) {
                         batch.push(calls.next().expect("peeked read"));
                     }
                     if !self

@@ -21,6 +21,19 @@ use gpui_kit::*;
 
 /// Duration of hover / press / control feedback transitions.
 pub const FAST_MS: u64 = 150;
+/// Short tactile state transitions on already-mounted controls.
+pub const CONTROL_FEEDBACK_MS: u64 = 110;
+/// Sheet entrance: a clear, one-shot movement rather than an ongoing pulse.
+pub const PICKER_ENTER_MS: u64 = 180;
+
+pub fn control_feedback() -> gpui_kit::base::motion::Transition {
+    gpui_kit::base::motion::Transition::new(Duration::from_millis(CONTROL_FEEDBACK_MS))
+        .ease(ease_out())
+}
+
+pub fn picker_entrance() -> Animation {
+    enter(PICKER_ENTER_MS)
+}
 /// Delay the neutral cold-history indicator so brief reads never flash it.
 pub const SESSION_PREVIEW_INDICATOR_DELAY: Duration = Duration::from_millis(180);
 /// Duration of a surface entering or leaving.

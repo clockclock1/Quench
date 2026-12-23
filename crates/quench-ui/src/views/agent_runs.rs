@@ -1,9 +1,10 @@
 //! Parent-session delegation inspector. A row identifies one run, not a role or a reusable child.
+use crate::views::controls::FocusVisibleButton as _;
 use crate::{
     i18n::Locale,
     icons::Icons,
     state::AppState,
-    theme::{CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens},
+    theme::{CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, ThemeTokens},
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -389,53 +390,83 @@ fn row(
         WorkPhase::Cancelled => Icons::stop(11., color),
         WorkPhase::Unconfirmed => Icons::clock(11., color),
     };
-    let mut body = div()
-        .w_full()
-        .min_w(px(0.))
+    let has_preview = brief.is_some();
+    let metadata = if subtitle.is_empty() {
+        format!("{} {turn}", w[21])
+    } else {
+        subtitle.clone()
+    };
+    let mut lines = div()
+        .flex_1()
+        .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(3.))
+        .gap(px(2.))
         .child(
             div()
                 .w_full()
-                .min_w(px(0.))
+                .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(5.))
-                .child(badge)
-                .child(clipped(j.title.clone(), t.text_primary, TEXT_SMALL_PX).flex_1())
-                .child(Icons::chevron_right(12., t.text_muted)),
+                .gap(px(6.))
+                .child(
+                    clipped(j.title.clone(), t.text_primary, TEXT_SMALL_PX)
+                        .flex_1()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(color.opacity(0.12))
+                        .child(
+                            clipped(trail.clone(), color, TEXT_MICRO_PX)
+                                .debug_selector(move || ph.clone()),
+                        ),
+                ),
         )
         .child(
-            clipped(
-                if subtitle.is_empty() {
-                    format!("{} {turn}", w[21])
-                } else {
-                    subtitle.clone()
-                },
-                t.text_secondary,
-                TEXT_MICRO_PX,
-            )
-            .debug_selector(move || format!("agent-model-{model_key}")),
-        )
-        .child(clipped(trail.clone(), color, TEXT_MICRO_PX).debug_selector(move || ph.clone()));
-    let expanded_row = brief.is_some();
+            clipped(metadata, t.text_secondary, TEXT_MICRO_PX)
+                .debug_selector(move || format!("agent-model-{model_key}")),
+        );
     if let Some(preview) = brief {
         let preview_id = j.id.clone();
-        body = body.child(
+        lines = lines.child(
             clipped(preview, t.text_muted, TEXT_MICRO_PX)
                 .debug_selector(move || format!("agent-preview-{}", preview_id.as_str())),
         );
     }
+    let body = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .size(px(24.))
+                .flex_none()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(color.opacity(0.18))
+                .bg(color.opacity(0.08))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(badge),
+        )
+        .child(lines)
+        .child(Icons::chevron_right(11., t.text_muted));
     Button::new(SharedString::from(format!("agent-run:{key}")))
         .debug_selector(move || format!("agent-run-{sel}"))
         .ghost()
         .tab_stop(true)
         .w_full()
-        .h(px(if expanded_row { 84. } else { 67. }))
-        .px(px(9.))
-        .rounded(px(ITEM_RADIUS))
-        .bg(t.surface)
+        .h(px(if has_preview { 66. } else { 48. }))
+        .px(px(8.))
+        .rounded(px(6.))
         .accessibility_label(format!("{} · {} · {}", j.title, subtitle, trail))
         .tooltip(j.title.clone())
         .child(body)
@@ -444,6 +475,7 @@ fn row(
                 f(Some(id.clone()), w, c)
             }
         })
+        .keyboard_focus_ring()
         .into_any_element()
 }
 
@@ -469,34 +501,103 @@ fn detail(
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(8.));
+        .gap(px(12.));
     let mut summary = div()
         .w_full()
         .flex_none()
-        .p(px(10.))
+        .px(px(12.))
+        .py(px(crate::theme::FORM_ROW_GAP))
         .rounded(px(CARD_RADIUS))
+        .border_1()
+        .border_color(t.border_subtle)
         .bg(t.surface)
         .flex()
         .flex_col()
         .gap(px(5.))
-        .child(heading(j.title.clone(), t.text_primary))
-        .child(heading(
-            format!(
-                "{} {turn} · {label}{}",
-                w[21],
-                duration(j, now).map_or(String::new(), |s| format!(" · {s}"))
-            ),
-            color,
-        ));
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(Icons::bot(15., t.accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(t.ui_text(15.))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .child(j.title.clone()),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_none()
+                        .rounded_full()
+                        .px(px(7.))
+                        .py(px(1.))
+                        .bg(color.opacity(0.12))
+                        .text_color(color)
+                        .text_size(t.ui_text(TEXT_MICRO_PX))
+                        .child(label),
+                )
+                .child(clipped(
+                    format!("{} {turn}", w[21]),
+                    t.text_secondary,
+                    TEXT_SMALL_PX,
+                ))
+                .children(duration(j, now).map(|elapsed| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(Icons::clock(11., t.text_muted))
+                        .child(clipped(elapsed, t.text_secondary, TEXT_MICRO_PX))
+                })),
+        );
     let metadata = meta(j);
     if !metadata.is_empty() {
         summary = summary.child(heading(metadata, t.text_secondary));
     }
     if d.started_at_ms.is_some() || !d.trace.is_empty() {
-        summary = summary.child(heading(
-            format!("{} {}  ·  {} {}", d.steps, w[9], d.tool_calls, w[10]),
-            t.text_muted,
-        ));
+        let metric = |v: u32, name: &str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .text_color(t.text_primary)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(v.to_string()),
+                )
+                .child(div().text_color(t.text_secondary).child(name.to_owned()))
+        };
+        summary = summary.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.))
+                .pt(px(4.))
+                .border_t_1()
+                .border_color(t.border_subtle)
+                .text_size(t.ui_text(TEXT_SMALL_PX))
+                .child(metric(d.steps, w[9]))
+                .child(metric(d.tool_calls, w[10])),
+        );
     }
     let rel_labels = run_index::labels(locale);
     body = body.child(summary);
@@ -508,7 +609,7 @@ fn detail(
                 .flex_none()
                 .w_full()
                 .min_w(px(0.))
-                .p(px(9.))
+                .p(px(12.))
                 .rounded(px(ITEM_RADIUS))
                 .bg(t.surface)
                 .text_size(px(TEXT_SMALL_PX))
@@ -569,11 +670,13 @@ fn detail(
                         if let Some(f) = &jump {
                             f(Some(id.clone()), window, cx)
                         }
-                    }),
+                    })
+                    .keyboard_focus_ring(),
             );
         }
     }
-    body = body.child(heading(w[7].into(), t.text_primary));
+    body = body
+        .child(heading(w[7].into(), t.text_primary).font_weight(gpui_kit::FontWeight::SEMIBOLD));
     if d.dropped > 0 {
         body = body.child(heading(format!("{}: {}", w[20], d.dropped), t.text_muted));
     }
@@ -640,7 +743,8 @@ fn detail(
                         if let Some(f) = &select {
                             f(None, w, c)
                         }
-                    }),
+                    })
+                    .keyboard_focus_ring(),
             ),
         )
         .child(body)
@@ -700,11 +804,6 @@ pub(crate) fn render_with_legacy(
             .collect::<Vec<_>>();
         (title, selector, jobs)
     });
-    let counts = buckets
-        .iter()
-        .filter(|(_, _, g)| !g.is_empty())
-        .map(|(title, _, g)| format!("{title} {}", g.len()))
-        .collect::<Vec<_>>();
     let mut list = div()
         .id("agent-runs-scroll")
         .size_full()
@@ -712,14 +811,30 @@ pub(crate) fn render_with_legacy(
         .flex()
         .flex_col()
         .overflow_y_scroll()
-        .gap(px(6.));
+        .gap(px(4.));
     if all.is_empty() && legacy.is_none() {
         list = list.child(
-            heading(w[4].into(), t.text_muted)
+            div()
                 .debug_selector(|| "agent-runs-empty".into())
-                .p(px(10.))
-                .rounded(px(ITEM_RADIUS))
-                .bg(t.surface),
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .px(px(6.))
+                .py(px(14.))
+                .child(
+                    div()
+                        .size(px(26.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .bg(t.accent_tint)
+                        .child(Icons::bot(15., t.accent)),
+                )
+                .child(heading(w[4].into(), t.text_secondary)),
         );
     }
     for (title, selector, group) in buckets {
@@ -727,9 +842,32 @@ pub(crate) fn render_with_legacy(
             continue;
         }
         list = list.child(
-            heading(format!("{title} · {}", group.len()), t.text_secondary)
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .pt(px(5.))
                 .debug_selector(move || selector.into())
-                .pt(px(4.)),
+                .child(
+                    clipped(title.to_owned(), t.text_secondary, TEXT_SMALL_PX)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .rounded(px(5.))
+                        .px(px(5.))
+                        .bg(t.tile_deep)
+                        .child(clipped(
+                            group.len().to_string(),
+                            t.text_secondary,
+                            TEXT_MICRO_PX,
+                        )),
+                )
+                .child(div().flex_1().h(px(1.)).bg(t.border_subtle)),
         );
         for (turn, j) in group {
             list = list.child(row(locale, &w, turn, j, now, actions.select.clone(), t));
@@ -747,45 +885,41 @@ pub(crate) fn render_with_legacy(
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(5.))
         .child(
             div()
+                .flex_none()
                 .w_full()
-                .flex_none()
+                .h(px(32.))
                 .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(Icons::bot(16., t.accent))
-                        .child(clipped(w[0].into(), t.text_primary, TEXT_UI_PX)),
-                )
-                .children((!counts.is_empty()).then(|| heading(counts.join(" · "), t.text_muted))),
-        )
-        .child(list.flex_1())
-        .child(
-            div()
-                .flex_none()
-                .border_t_1()
+                .items_center()
+                .gap(px(6.))
+                .border_b_1()
                 .border_color(t.border_subtle)
-                .pt(px(5.))
+                .child(
+                    clipped(w[0].into(), t.text_primary, TEXT_SMALL_PX)
+                        .flex_1()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                )
                 .child(
                     Button::new("agent-roles-settings")
                         .small()
                         .ghost()
                         .tab_stop(true)
-                        .icon(Icons::settings(12., t.text_muted))
-                        .label(w[5])
-                        .on_click(move |_, w, c| {
+                        .h(px(26.))
+                        .w(px(26.))
+                        .icon(Icons::settings(13., t.text_secondary))
+                        .tooltip(w[5])
+                        .accessibility_label(w[5])
+                        .on_click(move |_, window, cx| {
                             if let Some(f) = &manage {
-                                f(w, c)
+                                f(window, cx);
                             }
-                        }),
+                        })
+                        .keyboard_focus_ring(),
                 ),
         )
+        .child(list.flex_1())
         .into_any_element()
 }
 

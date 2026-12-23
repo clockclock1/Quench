@@ -4,13 +4,14 @@
 //! - Above capsule: queued follow-up prompts strip (Move-Up / Edit / Remove) + anchored popovers
 //!   (`/` slash commands, `@` workspace file mentions, Agent Mode, Permission Policy, Model);
 //! - Inside upper shell: removable attached-file pills + transparent auto-growing [`Textarea`]
-//!   (`44..=180` px) with native IME guard;
-//! - Lower 32px toolbar:
+//!   (`42..=180` px) with native IME guard;
+//! - Full-width editor above a compact command toolbar at every window width:
 //!   - Left: `[+]` attach files + Mode chip (`Agent` / `Plan` / `Goal`) + Permission chip
 //!     (`Ask` / `Accept Edits` / `Auto`);
 //!   - Right: inline Context `%` inspector pill + Model chip + `Send` /
 //!     `Queue` (`↑`) and `Stop` (`■`) buttons.
 
+use super::controls::FocusVisibleButton as _;
 use std::rc::Rc;
 
 use gpui_kit::AnimationExt as _;
@@ -89,12 +90,14 @@ pub fn primary_label(busy: bool) -> &'static str {
     if busy { "Stop" } else { "Send" }
 }
 
-/// Computes the multiline composer textarea height clamped to `[44.0, 180.0]` px.
+/// One line plus a caret gutter. Additional display lines grow up to 180 px.
 pub fn dynamic_textarea_height(text: &str) -> f32 {
-    let lines = text.lines().count().max(1);
-    let extra_newline = usize::from(text.ends_with('\n'));
-    let total_lines = (lines + extra_newline).max(2);
-    ((total_lines as f32) * 22.0).clamp(44.0, 180.0)
+    field_height(text.split('\n').take(9).count(), 1.)
+}
+
+fn field_height(display_rows: usize, font_scale: f32) -> f32 {
+    let line = 21. * font_scale.clamp(0.75, 2.);
+    (21. + line * display_rows.clamp(1, 9) as f32).min(180.)
 }
 
 /// The input may still edit the draft while its destination cannot send.
@@ -117,7 +120,7 @@ fn queue_rows_max_height(viewport_height: f32) -> f32 {
 
 /// A split command bar keeps every control reachable beside the work drawer.
 fn split_composer_toolbar(toolbar_width: f32, voice_visible: bool) -> bool {
-    toolbar_width < if voice_visible { 704. } else { 675. }
+    toolbar_width < if voice_visible { 430. } else { 360. }
 }
 
 fn composer_submit_label(locale: Locale, busy: bool) -> &'static str {
@@ -617,8 +620,53 @@ pub(crate) fn composer_thinking_levels(settings: &AppSettings) -> Vec<ThinkingLe
 /// A configured source remains a real filter even when it is the only profile.
 fn composer_model_picker_layout(viewport_width: f32, has_profiles: bool) -> (bool, f32) {
     let show_rail = has_profiles && viewport_width >= 360.;
-    let width: f32 = if show_rail { 420. } else { 320. };
+    let width: f32 = if show_rail { 464. } else { 340. };
     (show_rail, width.min(viewport_width - 24.).max(100.))
+}
+
+fn completion_heading(
+    id: &'static str,
+    key: &'static str,
+    title: &'static str,
+    count: usize,
+    t: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(7.))
+        .py(px(6.))
+        .mb(px(3.))
+        .border_b_1()
+        .border_color(t.border_subtle)
+        .child(
+            div()
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .bg(t.accent_tint)
+                .text_color(t.accent)
+                .text_size(t.ui_text(TEXT_MONO_PX))
+                .child(key),
+        )
+        .child(
+            Label::new(title)
+                .id(id)
+                .flex_1()
+                .text_color(t.text_primary)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_size(t.ui_text(TEXT_SMALL_PX)),
+        )
+        .child(
+            div()
+                .text_color(t.text_muted)
+                .text_size(t.ui_text(TEXT_MICRO_PX))
+                .child(count.to_string()),
+        )
 }
 
 fn picker_title(id: &'static str, label: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
@@ -843,10 +891,22 @@ fn render_capsule(
         voice_recording,
     } = props;
 
+    let keyboard_controls = window.last_input_was_keyboard();
     let actions = Rc::new(actions);
-    let toolbar_width = (tokens.column_width - 2. * CONTENT_PX).min(tokens.reading_width) - 22.;
+    let toolbar_width = (tokens.column_width - 2. * CONTENT_PX)
+        .min(tokens.reading_width.min(crate::theme::COMPOSER_MAX_WIDTH))
+        - 22.;
     let split_toolbar = split_composer_toolbar(toolbar_width, voice_enabled || voice_recording);
-    let show_action_label = toolbar_width >= 300.;
+    let reduced_motion = cx.reduce_motion();
+    let compact_surface = toolbar_width < 500. || viewport_height < 440.;
+    // Keep the editor above its controls at every width. Extra type scale gets
+    // more hit area without making a default one-line draft needlessly tall.
+    let control_height = (32. * tokens.ui_font_scale).clamp(32., COMPOSER_TOOLBAR_HEIGHT);
+    let action_height = control_height.min(SEND_BUTTON_SIZE);
+    let row_height = control_height;
+    // The native editor supplies its own text inset; avoid doubling the outer margin.
+    let composer_inset = if compact_surface { 3. } else { 4. };
+    let show_action_label = split_toolbar || toolbar_width >= 460.;
     let show_left_chevrons = if split_toolbar {
         toolbar_width >= 390.
     } else {
@@ -859,6 +919,8 @@ fn render_capsule(
     };
     let model_label_width = if split_toolbar {
         composer_model_label_max_width(tokens.column_width, compact_toolbar)
+    } else if toolbar_width < 510. {
+        72.
     } else {
         106.
     };
@@ -868,7 +930,16 @@ fn render_capsule(
         && !execution_save_pending
         && submit_destination_ready(needs_model_setup, session_preview_pending);
     let configure_model = t(locale, TextKey::WelcomeConfigureModel);
-    let textarea_h = dynamic_textarea_height(draft_text);
+    // Native display rows include soft wraps and composition; reading the
+    // existing editor map does not re-shape text or move the IME caret.
+    let hard_rows = draft_text.split('\n').take(9).count();
+    let measured_rows = if draft_text.is_empty() {
+        1
+    } else {
+        textarea.read(cx).display_map().wrap_row_count()
+    };
+    let textarea_h = field_height(hard_rows.max(measured_rows), tokens.ui_font_scale)
+        .min((viewport_height * 0.36).clamp(64., 180.));
     let model_menu_open = model_menu_open && !needs_model_setup;
     let any_picker_open = model_menu_open || mode_menu_open || permission_menu_open;
     let slash_matches: Vec<SlashCommand> = if !busy && !any_picker_open && !completion_dismissed {
@@ -988,99 +1059,114 @@ fn render_capsule(
                             .items_center()
                             .gap(px(2.0))
                             .children((idx > 0).then(|| {
-                                Button::new(SharedString::from(format!("queued-up-{item_id}")))
-                                    .icon(Icons::arrow_up(11.0, tokens.text_secondary))
-                                    .xsmall()
-                                    .ghost()
-                                    .tab_stop(true)
-                                    .accessibility_label(t(locale, TextKey::MoveQueuedUpTip))
-                                    .tooltip(t(locale, TextKey::MoveQueuedUpTip))
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &promote_ref.promote_queued {
-                                            cb(item_id, window, cx);
-                                        }
-                                    })
+                                super::controls::action_button(
+                                    keyboard_controls,
+                                    SharedString::from(format!("queued-up-{item_id}")),
+                                )
+                                .icon(Icons::arrow_up(11.0, tokens.text_secondary))
+                                .xsmall()
+                                .ghost()
+                                .tab_stop(true)
+                                .accessibility_label(t(locale, TextKey::MoveQueuedUpTip))
+                                .tooltip(t(locale, TextKey::MoveQueuedUpTip))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &promote_ref.promote_queued {
+                                        cb(item_id, window, cx);
+                                    }
+                                })
                             }))
                             .children((idx + 1 < queued_prompts.len()).then(|| {
-                                Button::new(SharedString::from(format!("queued-down-{item_id}")))
-                                    .icon(Icons::arrow_down(11.0, tokens.text_secondary))
-                                    .xsmall()
-                                    .ghost()
-                                    .tab_stop(true)
-                                    .accessibility_label(t(locale, TextKey::MoveQueuedDownTip))
-                                    .tooltip(t(locale, TextKey::MoveQueuedDownTip))
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &demote_ref.demote_queued {
-                                            cb(item_id, window, cx);
-                                        }
-                                    })
+                                super::controls::action_button(
+                                    keyboard_controls,
+                                    SharedString::from(format!("queued-down-{item_id}")),
+                                )
+                                .icon(Icons::arrow_down(11.0, tokens.text_secondary))
+                                .xsmall()
+                                .ghost()
+                                .tab_stop(true)
+                                .accessibility_label(t(locale, TextKey::MoveQueuedDownTip))
+                                .tooltip(t(locale, TextKey::MoveQueuedDownTip))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &demote_ref.demote_queued {
+                                        cb(item_id, window, cx);
+                                    }
+                                })
                             }))
                             .child(
-                                Button::new(SharedString::from(format!("queued-send-{item_id}")))
-                                    .debug_selector(move || format!("queued-send-{item_id}"))
-                                    .disabled(pending)
-                                    .icon(Icons::send(11.0, tokens.accent))
-                                    .xsmall()
-                                    .ghost()
-                                    .tab_stop(true)
-                                    .accessibility_label(t(
-                                        locale,
-                                        if busy {
-                                            TextKey::SendSupplementTip
-                                        } else {
-                                            TextKey::SendQueuedNowTip
-                                        },
-                                    ))
-                                    .tooltip(t(
-                                        locale,
-                                        if busy {
-                                            TextKey::SendSupplementTip
-                                        } else {
-                                            TextKey::SendQueuedNowTip
-                                        },
-                                    ))
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &send_ref.send_queued_now {
-                                            cb(item_id, window, cx);
-                                        }
-                                    }),
+                                super::controls::action_button(
+                                    keyboard_controls,
+                                    SharedString::from(format!("queued-send-{item_id}")),
+                                )
+                                .debug_selector(move || format!("queued-send-{item_id}"))
+                                .disabled(pending)
+                                .icon(Icons::send(11.0, tokens.accent))
+                                .xsmall()
+                                .ghost()
+                                .tab_stop(true)
+                                .accessibility_label(t(
+                                    locale,
+                                    if busy {
+                                        TextKey::SendSupplementTip
+                                    } else {
+                                        TextKey::SendQueuedNowTip
+                                    },
+                                ))
+                                .tooltip(t(
+                                    locale,
+                                    if busy {
+                                        TextKey::SendSupplementTip
+                                    } else {
+                                        TextKey::SendQueuedNowTip
+                                    },
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &send_ref.send_queued_now {
+                                        cb(item_id, window, cx);
+                                    }
+                                }),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("queued-edit-{item_id}")))
-                                    .icon(Icons::pencil(11.0, tokens.text_secondary))
-                                    .xsmall()
-                                    .ghost()
-                                    .tab_stop(!has_payload && !pending)
-                                    .disabled(has_payload || pending)
-                                    .accessibility_label(t(locale, TextKey::EditQueuedTip))
-                                    .tooltip(t(
-                                        locale,
-                                        if has_payload {
-                                            TextKey::EditQueuedDraftNotEmpty
-                                        } else {
-                                            TextKey::EditQueuedTip
-                                        },
-                                    ))
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &edit_ref.edit_queued {
-                                            cb(item_id, window, cx);
-                                        }
-                                    }),
+                                super::controls::action_button(
+                                    keyboard_controls,
+                                    SharedString::from(format!("queued-edit-{item_id}")),
+                                )
+                                .icon(Icons::pencil(11.0, tokens.text_secondary))
+                                .xsmall()
+                                .ghost()
+                                .tab_stop(!has_payload && !pending)
+                                .disabled(has_payload || pending)
+                                .accessibility_label(t(locale, TextKey::EditQueuedTip))
+                                .tooltip(t(
+                                    locale,
+                                    if has_payload {
+                                        TextKey::EditQueuedDraftNotEmpty
+                                    } else {
+                                        TextKey::EditQueuedTip
+                                    },
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &edit_ref.edit_queued {
+                                        cb(item_id, window, cx);
+                                    }
+                                }),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("queued-del-{item_id}")))
-                                    .disabled(pending)
-                                    .icon(Icons::close(11.0, tokens.text_muted))
-                                    .xsmall()
-                                    .ghost()
-                                    .tab_stop(true)
-                                    .accessibility_label(t(locale, TextKey::RemoveQueuedTip))
-                                    .tooltip(t(locale, TextKey::RemoveQueuedTip))
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &remove_ref.remove_queued {
-                                            cb(item_id, window, cx);
-                                        }
-                                    }),
+                                super::controls::action_button(
+                                    keyboard_controls,
+                                    SharedString::from(format!("queued-del-{item_id}")),
+                                )
+                                .disabled(pending)
+                                .icon(Icons::close(11.0, tokens.text_muted))
+                                .xsmall()
+                                .ghost()
+                                .tab_stop(true)
+                                .accessibility_label(t(locale, TextKey::RemoveQueuedTip))
+                                .tooltip(t(locale, TextKey::RemoveQueuedTip))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &remove_ref.remove_queued {
+                                        cb(item_id, window, cx);
+                                    }
+                                }),
                             ),
                     ),
             );
@@ -1107,7 +1193,14 @@ fn render_capsule(
             .bg(tokens.surface)
             .border_1()
             .border_color(tokens.border_subtle)
-            .shadow(tokens.shadow_popover());
+            .shadow(tokens.shadow_popover())
+            .child(completion_heading(
+                "slash-heading",
+                "/",
+                t(locale, TextKey::CommandsSection),
+                rows,
+                tokens,
+            ));
 
         for (idx, cmd) in slash_matches.into_iter().enumerate() {
             let actions_ref = actions.clone();
@@ -1122,8 +1215,8 @@ fn render_capsule(
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
-                .h(px(30.0))
-                .px(px(8.0))
+                .h(px(control_height))
+                .px(px(10.0))
                 .rounded(px(ITEM_RADIUS))
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
@@ -1162,25 +1255,21 @@ fn render_capsule(
             .flex_row()
             .justify_start()
             .w_full()
-            .child(menu.with_animation(
+            .child(crate::motion::enter_in_place(
+                menu,
                 "composer-slash-popover-in",
-                crate::motion::pop_in(),
-                |el, p| {
-                    el.opacity(crate::motion::settle_opacity(p))
-                        .mb(px(crate::motion::slide_up(p, 5.0)))
-                },
+                reduced_motion,
             ))
     });
 
     let mention_popover = show_mention_popover.then(|| {
-        let query_label = mention_query.unwrap_or_default();
         let mut menu = div()
             .id("composer-mention-popover")
             .flex()
             .flex_col()
             .gap(px(2.0))
             .w_full()
-            .max_h(px(menu_height.min(230.0)))
+            .max_h(px(menu_height.min(286.0)))
             .overflow_y_scroll()
             .p(px(6.0))
             .rounded(px(CARD_RADIUS))
@@ -1188,18 +1277,13 @@ fn render_capsule(
             .border_1()
             .border_color(tokens.border_subtle)
             .shadow(tokens.shadow_popover())
-            .child(
-                div().px(px(8.0)).py(px(4.0)).child(
-                    Label::new(SharedString::from(format!(
-                        "{} @{}",
-                        t(locale, TextKey::MentionFilesHeader),
-                        query_label
-                    )))
-                    .id("mention-header-label")
-                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                    .text_color(tokens.text_muted),
-                ),
-            );
+            .child(completion_heading(
+                "mention-header-label",
+                "@",
+                t(locale, TextKey::MentionFilesHeader),
+                mention_candidates.len().min(12),
+                tokens,
+            ));
 
         if mention_candidates.is_empty() {
             menu = menu.child(
@@ -1234,7 +1318,7 @@ fn render_capsule(
                     }
                 };
                 let selected = idx == highlighted;
-                let row = Button::new(("mention-row", idx))
+                let row = super::controls::action_button(keyboard_controls, ("mention-row", idx))
                     .debug_selector(move || format!("mention-row-{idx}"))
                     .ghost()
                     .small()
@@ -1251,8 +1335,8 @@ fn render_capsule(
                     .items_center()
                     .justify_start()
                     .gap(px(8.))
-                    .h(px(28.))
-                    .px(px(8.))
+                    .h(px(control_height + 2.))
+                    .px(px(10.))
                     .rounded(px(ITEM_RADIUS))
                     .when(selected, |row| row.bg(tokens.active))
                     .on_click(move |_, window, cx| {
@@ -1292,13 +1376,10 @@ fn render_capsule(
             .flex_row()
             .justify_start()
             .w_full()
-            .child(menu.with_animation(
+            .child(crate::motion::enter_in_place(
+                menu,
                 "composer-mention-popover-in",
-                crate::motion::pop_in(),
-                |el, p| {
-                    el.opacity(crate::motion::settle_opacity(p))
-                        .mb(px(crate::motion::slide_up(p, 5.0)))
-                },
+                reduced_motion,
             ))
     });
 
@@ -1340,7 +1421,7 @@ fn render_capsule(
             let label = agent_mode_label(locale, mode);
             let actions_ref = actions.clone();
             menu = menu.child(
-                Button::new(("mode-opt", idx))
+                super::controls::action_button(keyboard_controls, ("mode-opt", idx))
                     .small()
                     .ghost()
                     .tab_stop(true)
@@ -1384,14 +1465,7 @@ fn render_capsule(
                     )),
             );
         }
-        menu.with_animation(
-            "composer-mode-popover-in",
-            crate::motion::pop_in(),
-            |el, p| {
-                el.opacity(crate::motion::settle_opacity(p))
-                    .mb(px(crate::motion::slide_up(p, 5.0)))
-            },
-        )
+        crate::motion::enter_in_place(menu, "composer-mode-popover-in", reduced_motion)
     });
     let permission_popover = (permission_menu_open && !permission_locked && !selections_locked)
         .then(|| {
@@ -1429,54 +1503,50 @@ fn render_capsule(
                 let actions_ref = actions.clone();
                 let label = permission_mode_label(locale, policy);
                 menu = menu.child(
-                    Button::new(SharedString::from(format!("permission-row-{idx}")))
-                        .small()
-                        .ghost()
-                        .tab_stop(true)
-                        .track_focus(&permission_row_focus[idx])
-                        .debug_selector(|| format!("composer-choose-permission-{idx}"))
-                        .w_full()
-                        .h_auto()
-                        .min_h(px(52.))
-                        .py(px(8.))
-                        .px(px(9.))
-                        .rounded(px(ITEM_RADIUS))
-                        .selected(selected)
-                        .toggled(selected)
-                        .accessibility_label(label)
-                        .on_click(move |_, window, cx| {
-                            if let Some(callback) = &actions_ref.select_permission_mode {
-                                callback(policy, window, cx);
-                            }
-                        })
-                        .child(picker_option(
-                            ("permission-row-label", idx),
-                            ("permission-row-description", idx),
-                            label,
-                            t(locale, permission_description(policy)),
-                            permission_icon(
-                                policy,
-                                if policy == PermissionMode::Auto {
-                                    tokens.status_approval
-                                } else if selected {
-                                    tokens.accent
-                                } else {
-                                    tokens.text_secondary
-                                },
-                            ),
-                            selected,
-                            tokens,
-                        )),
+                    super::controls::action_button(
+                        keyboard_controls,
+                        SharedString::from(format!("permission-row-{idx}")),
+                    )
+                    .small()
+                    .ghost()
+                    .tab_stop(true)
+                    .track_focus(&permission_row_focus[idx])
+                    .debug_selector(|| format!("composer-choose-permission-{idx}"))
+                    .w_full()
+                    .h_auto()
+                    .min_h(px(52.))
+                    .py(px(8.))
+                    .px(px(9.))
+                    .rounded(px(ITEM_RADIUS))
+                    .selected(selected)
+                    .toggled(selected)
+                    .accessibility_label(label)
+                    .on_click(move |_, window, cx| {
+                        if let Some(callback) = &actions_ref.select_permission_mode {
+                            callback(policy, window, cx);
+                        }
+                    })
+                    .child(picker_option(
+                        ("permission-row-label", idx),
+                        ("permission-row-description", idx),
+                        label,
+                        t(locale, permission_description(policy)),
+                        permission_icon(
+                            policy,
+                            if policy == PermissionMode::Auto {
+                                tokens.status_approval
+                            } else if selected {
+                                tokens.accent
+                            } else {
+                                tokens.text_secondary
+                            },
+                        ),
+                        selected,
+                        tokens,
+                    )),
                 );
             }
-            menu.with_animation(
-                "composer-permission-popover-in",
-                crate::motion::pop_in(),
-                |el, p| {
-                    el.opacity(crate::motion::settle_opacity(p))
-                        .mb(px(crate::motion::slide_up(p, 5.0)))
-                },
-            )
+            crate::motion::enter_in_place(menu, "composer-permission-popover-in", reduced_motion)
         });
 
     let display_model_name = settings
@@ -1496,14 +1566,15 @@ fn render_capsule(
         let settings_actions = actions.clone();
         let mut menu = div()
             .id("composer-model-popover")
+            .debug_selector(|| "composer-model-sheet".into())
             .max_h(px(menu_height.max(126.)))
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(4.))
             .w(px(popup_width))
-            .p(px(6.))
-            .rounded(px(CARD_RADIUS))
+            .p(px(9.))
+            .rounded(px(18.))
             .bg(picker_surface)
             .border_1()
             .border_color(tokens.border_subtle)
@@ -1511,6 +1582,43 @@ fn render_capsule(
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation()
             })
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .px(px(4.))
+                    .py(px(5.))
+                    .child(
+                        div()
+                            .size(px(30.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(10.))
+                            .bg(tokens.accent_tint)
+                            .child(Icons::bot(17., tokens.accent)),
+                    )
+                    .child(
+                        Label::new(t(locale, TextKey::SettingsModels))
+                            .flex_1()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_size(tokens.ui_text(crate::theme::TEXT_BODY_PX))
+                            .text_color(tokens.text_primary),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(PILL_RADIUS))
+                            .px(px(8.))
+                            .py(px(2.))
+                            .bg(tokens.tile)
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tokens.text_secondary)
+                            .child(choices.len().to_string()),
+                    ),
+            )
             .child(
                 div()
                     .w_full()
@@ -1524,7 +1632,7 @@ fn render_capsule(
                             .child(Input::new(&model_search_input).small().w_full()),
                     )
                     .child(
-                        Button::new("quick-open-settings")
+                        super::controls::action_button(keyboard_controls, "quick-open-settings")
                             .small()
                             .ghost()
                             .w(px(28.))
@@ -1569,56 +1677,73 @@ fn render_capsule(
                 format!("{} · {}", choice.model, choice.profile_name)
             });
             let actions_ref = actions.clone();
+            let emphasized = selected || model_highlight == Some(idx);
+            let tone = gpui_kit::base::motion::transition(
+                SharedString::from(format!(
+                    "composer-model-highlight-{}:{}",
+                    choice.profile_id, choice.model
+                )),
+                if emphasized { 1.0_f32 } else { 0.0 },
+                crate::motion::control_feedback(),
+                window,
+                cx,
+            );
             list = list.child(
-                Button::new(SharedString::from(format!("quick-model-choice-{idx}")))
-                    .debug_selector(|| format!("composer-choose-model-{idx}"))
-                    .small()
-                    .ghost()
-                    .tab_stop(true)
-                    .w_full()
-                    .h(px(27.))
-                    .px(px(7.))
-                    .rounded(px(ITEM_RADIUS))
-                    .disabled(model_save_pending)
-                    .selected(selected || model_highlight == Some(idx))
-                    .toggled(selected)
-                    .accessibility_label(aria)
-                    .on_click(move |_, window, cx| {
-                        if let Some(callback) = &actions_ref.select_model {
-                            callback(choice.clone(), window, cx);
-                        }
-                    })
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                div().flex_1().min_w(px(0.)).overflow_hidden().child(
-                                    Label::new(model_label)
-                                        .id(SharedString::from(format!("quick-model-label-{idx}")))
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                        .text_color(tokens.text_primary),
-                                ),
+                super::controls::action_button(
+                    keyboard_controls,
+                    SharedString::from(format!("quick-model-choice-{idx}")),
+                )
+                .debug_selector(|| format!("composer-choose-model-{idx}"))
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .w_full()
+                .h(px(control_height + 3.))
+                .px(px(9.))
+                .bg(gpui_kit::base::animation::Lerp::lerp(
+                    &tokens.surface,
+                    &tokens.active,
+                    tone,
+                ))
+                .rounded(px(ITEM_RADIUS))
+                .disabled(model_save_pending)
+                .selected(selected || model_highlight == Some(idx))
+                .toggled(selected)
+                .accessibility_label(aria)
+                .on_click(move |_, window, cx| {
+                    if let Some(callback) = &actions_ref.select_model {
+                        callback(choice.clone(), window, cx);
+                    }
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                                Label::new(model_label)
+                                    .id(SharedString::from(format!("quick-model-label-{idx}")))
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                    .text_color(tokens.text_primary),
+                            ),
+                        )
+                        .children(show_rail.then(|| {
+                            div().max_w(px(104.)).min_w(px(0.)).overflow_hidden().child(
+                                Label::new(profile_label)
+                                    .id(SharedString::from(format!("quick-model-profile-{idx}")))
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_secondary),
                             )
-                            .children(show_rail.then(|| {
-                                div().max_w(px(104.)).min_w(px(0.)).overflow_hidden().child(
-                                    Label::new(profile_label)
-                                        .id(SharedString::from(format!(
-                                            "quick-model-profile-{idx}"
-                                        )))
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                        .text_color(tokens.text_secondary),
-                                )
-                            }))
-                            .children(selected.then(|| Icons::check(13., tokens.accent))),
-                    ),
+                        }))
+                        .children(selected.then(|| Icons::check(13., tokens.accent))),
+                ),
             );
         }
         if empty {
@@ -1683,46 +1808,49 @@ fn render_capsule(
                 let actions_ref = actions.clone();
                 let aria = SharedString::from(format!("{name} ({count})"));
                 rail = rail.child(
-                    Button::new(SharedString::from(format!("quick-model-source-{idx}")))
-                        .small()
-                        .ghost()
-                        .tab_stop(true)
-                        .w_full()
-                        .h(px(26.))
-                        .px(px(4.))
-                        .selected(selected)
-                        .toggled(selected)
-                        .disabled(!model_query.trim().is_empty())
-                        .accessibility_label(aria)
-                        .on_click(move |_, window, cx| {
-                            if let Some(callback) = &actions_ref.select_model_source {
-                                callback(source.clone(), window, cx);
-                            }
-                        })
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(4.))
-                                .child(
-                                    Label::new(SharedString::from(name))
-                                        .id(SharedString::from(format!("quick-source-label-{idx}")))
-                                        .min_w(px(0.))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                        .text_color(tokens.text_secondary),
-                                )
-                                .child(
-                                    Label::new(SharedString::from(count.to_string()))
-                                        .id(SharedString::from(format!("quick-source-count-{idx}")))
-                                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                        .text_color(tokens.text_muted),
-                                ),
-                        ),
+                    super::controls::action_button(
+                        keyboard_controls,
+                        SharedString::from(format!("quick-model-source-{idx}")),
+                    )
+                    .small()
+                    .ghost()
+                    .tab_stop(true)
+                    .w_full()
+                    .h(px(26.))
+                    .px(px(4.))
+                    .selected(selected)
+                    .toggled(selected)
+                    .disabled(!model_query.trim().is_empty())
+                    .accessibility_label(aria)
+                    .on_click(move |_, window, cx| {
+                        if let Some(callback) = &actions_ref.select_model_source {
+                            callback(source.clone(), window, cx);
+                        }
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.))
+                            .child(
+                                Label::new(SharedString::from(name))
+                                    .id(SharedString::from(format!("quick-source-label-{idx}")))
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_secondary),
+                            )
+                            .child(
+                                Label::new(SharedString::from(count.to_string()))
+                                    .id(SharedString::from(format!("quick-source-count-{idx}")))
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted),
+                            ),
+                    ),
                 );
             }
             menu = menu.child(
@@ -1743,11 +1871,11 @@ fn render_capsule(
                 div()
                     .flex_1()
                     .child(
-                        Button::new("model-reasoning-clear")
+                        super::controls::action_button(keyboard_controls, "model-reasoning-clear")
                             .small()
                             .ghost()
                             .w_full()
-                            .h(px(24.))
+                            .h(px(crate::theme::CONTROL_COMPACT_PX))
                             .tab_stop(true)
                             .disabled(model_save_pending)
                             .label(thinking_level_label(locale, ThinkingLevel::Off))
@@ -1767,22 +1895,25 @@ fn render_capsule(
                 for (index, level) in levels.iter().copied().enumerate() {
                     let actions_ref = actions.clone();
                     row = row.child(
-                        Button::new(("model-reasoning-supported", index))
-                            .debug_selector(|| format!("composer-choose-effort-{index}"))
-                            .small()
-                            .ghost()
-                            .tab_stop(true)
-                            .selected(level == thinking_level)
-                            .toggled(level == thinking_level)
-                            .disabled(model_save_pending)
-                            .tooltip(level.as_str())
-                            .label(thinking_level_label(locale, level))
-                            .accessibility_label(thinking_level_accessibility(locale, level))
-                            .on_click(move |_, window, cx| {
-                                if let Some(callback) = &actions_ref.select_thinking_level {
-                                    callback(level, window, cx);
-                                }
-                            }),
+                        super::controls::action_button(
+                            keyboard_controls,
+                            ("model-reasoning-supported", index),
+                        )
+                        .debug_selector(|| format!("composer-choose-effort-{index}"))
+                        .small()
+                        .ghost()
+                        .tab_stop(true)
+                        .selected(level == thinking_level)
+                        .toggled(level == thinking_level)
+                        .disabled(model_save_pending)
+                        .tooltip(level.as_str())
+                        .label(thinking_level_label(locale, level))
+                        .accessibility_label(thinking_level_accessibility(locale, level))
+                        .on_click(move |_, window, cx| {
+                            if let Some(callback) = &actions_ref.select_thinking_level {
+                                callback(level, window, cx);
+                            }
+                        }),
                     );
                 }
                 row.into_any_element()
@@ -1820,7 +1951,7 @@ fn render_capsule(
                     .disabled(model_save_pending)
                     .relative()
                     .w_full()
-                    .h(px(24.))
+                    .h(px(crate::theme::CONTROL_COMPACT_PX))
                     .rounded(px(6.))
                     .bg(tokens.hover)
                     .child(
@@ -1924,7 +2055,7 @@ fn render_capsule(
                     .border_t_1()
                     .border_color(tokens.border_subtle)
                     .child(
-                        Button::new("composer-model-refresh")
+                        super::controls::action_button(keyboard_controls, "composer-model-refresh")
                             .xsmall()
                             .ghost()
                             .tab_stop(true)
@@ -1937,7 +2068,7 @@ fn render_capsule(
                             }),
                     )
                     .child(
-                        Button::new("composer-model-manage")
+                        super::controls::action_button(keyboard_controls, "composer-model-manage")
                             .xsmall()
                             .ghost()
                             .tab_stop(true)
@@ -1950,14 +2081,7 @@ fn render_capsule(
                     ),
             );
         }
-        menu.with_animation(
-            "composer-model-popover-in",
-            crate::motion::pop_in(),
-            |el, p| {
-                el.opacity(crate::motion::settle_opacity(p))
-                    .mb(px(crate::motion::slide_up(p, 5.0)))
-            },
-        )
+        crate::motion::enter_in_place(menu, "composer-model-popover-in", reduced_motion)
     });
 
     let submit = {
@@ -1975,47 +2099,117 @@ fn render_capsule(
         } else {
             tokens.text_muted
         };
-        Button::new(if busy { "queue-prompt" } else { "send" })
-            .small()
-            .primary()
-            .disabled(!can_submit)
-            .rounded(px(crate::theme::PILL_RADIUS))
-            .h(px(SEND_BUTTON_SIZE))
-            .min_w(px(SEND_BUTTON_SIZE))
-            .px(px(if show_action_label { 9. } else { 5. }))
-            .tooltip(tip.clone())
-            .tab_stop(can_submit)
-            .accessibility_label(tip)
-            .on_click(move |_, window, cx| call(&actions_ref.primary, window, cx))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    // A queue uses its own glyph, so a follow-up is not mistaken for an interrupt.
-                    .child(if busy {
-                        Icons::layers(13., tint)
-                    } else {
-                        Icons::send(13., tint)
-                    })
-                    .children(show_action_label.then(|| {
-                        Label::new(composer_submit_label(locale, busy))
-                            .id("composer-submit-label")
-                            .whitespace_nowrap()
-                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                            .text_color(tint)
-                    })),
+        // Animate only the ink. The control's hit rectangle and tab target stay still.
+        let feedback = window.use_keyed_state("submit-pointer-feedback", cx, |_, _| (false, false));
+        let (over, pressed) = *feedback.read(cx);
+        let tween = |id: &'static str, target: bool, w: &mut Window, cx: &mut App| {
+            if cx.reduce_motion() {
+                return 0.0;
+            }
+            gpui_kit::base::motion::transition(
+                id,
+                if target && can_submit { 1.0_f32 } else { 0.0 },
+                crate::motion::control_feedback(),
+                w,
+                cx,
             )
+        };
+        let over_t = tween("composer-send-hover", over, window, cx);
+        let press_t = tween("composer-send-press", pressed, window, cx);
+        let hovered = feedback.clone();
+        let down = feedback.clone();
+        let up = feedback.clone();
+        let button = super::controls::action_button(
+            keyboard_controls,
+            if busy { "queue-prompt" } else { "send" },
+        )
+        .small()
+        .primary()
+        .disabled(!can_submit)
+        .rounded(px(crate::theme::PILL_RADIUS))
+        .h(px(action_height))
+        .min_w(px(action_height))
+        .px(px(if show_action_label { 13. } else { 7. }))
+        .tooltip(tip.clone())
+        .tab_stop(can_submit)
+        .accessibility_label(tip)
+        .on_click(move |_, window, cx| call(&actions_ref.primary, window, cx))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                // A queue uses its own glyph, so a follow-up is not mistaken for an interrupt.
+                .child(
+                    div().size(px(19.)).relative().flex_none().child(
+                        div()
+                            .absolute()
+                            .debug_selector(|| "composer-submit-ink".into())
+                            .left(px(1. + 1.8 * over_t))
+                            .top(px(2. - 2. * over_t + 2.6 * press_t))
+                            .child(if busy {
+                                Icons::layers(16. - 1.5 * press_t, tint)
+                            } else {
+                                Icons::send(16. - 1.5 * press_t, tint)
+                            }),
+                    ),
+                )
+                .children(show_action_label.then(|| {
+                    Label::new(composer_submit_label(locale, busy))
+                        .id("composer-submit-label")
+                        .whitespace_nowrap()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tint)
+                })),
+        );
+        div()
+            .id("composer-submit-feedback")
+            .debug_selector(|| "composer-submit-hit".into())
+            .on_hover(move |value, _, cx| {
+                hovered.update(cx, |s, cx| {
+                    let next = (*value, *value && s.1);
+                    if *s != next {
+                        *s = next;
+                        cx.notify();
+                    }
+                })
+            })
+            .flex_none()
+            .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
+                down.update(cx, |s, cx| {
+                    if !s.1 {
+                        s.1 = true;
+                        cx.notify()
+                    }
+                })
+            })
+            .on_mouse_up(gpui_kit::MouseButton::Left, move |_, _, cx| {
+                up.update(cx, |s, cx| {
+                    if s.1 {
+                        s.1 = false;
+                        cx.notify()
+                    }
+                })
+            })
+            .on_mouse_up_out(gpui_kit::MouseButton::Left, move |_, _, cx| {
+                feedback.update(cx, |s, cx| {
+                    if s.1 {
+                        s.1 = false;
+                        cx.notify()
+                    }
+                })
+            })
+            .child(button)
     };
     let stop = busy.then(|| {
         let stop_actions = actions.clone();
-        Button::new("stop")
+        super::controls::action_button(keyboard_controls, "stop")
             .secondary()
             .outline()
             .icon(Icons::stop(11.0, tokens.stop_fg))
             .rounded(px(ITEM_RADIUS))
-            .w(px(SEND_BUTTON_SIZE))
-            .h(px(SEND_BUTTON_SIZE))
+            .w(px(action_height))
+            .h(px(action_height))
             .tooltip(t(locale, TextKey::StopTip))
             .tab_stop(true)
             .accessibility_label(t(locale, TextKey::StopTip))
@@ -2075,15 +2269,18 @@ fn render_capsule(
                             .text_color(tokens.text_primary),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("att-remove-{idx}")))
-                            .icon(Icons::close(10.0, tokens.text_muted))
-                            .xsmall()
-                            .ghost()
-                            .on_click(move |_, window, cx| {
-                                if let Some(cb) = &actions_ref.remove_attachment {
-                                    cb(path_owned.clone(), window, cx);
-                                }
-                            }),
+                        super::controls::action_button(
+                            keyboard_controls,
+                            SharedString::from(format!("att-remove-{idx}")),
+                        )
+                        .icon(Icons::close(10.0, tokens.text_muted))
+                        .xsmall()
+                        .ghost()
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &actions_ref.remove_attachment {
+                                cb(path_owned.clone(), window, cx);
+                            }
+                        }),
                     ),
             );
         }
@@ -2106,7 +2303,7 @@ fn render_capsule(
             .items_center()
             .gap(px(4.0))
             .child(
-                Button::new("composer-image-preview")
+                super::controls::action_button(keyboard_controls, "composer-image-preview")
                     .small()
                     .ghost()
                     .h(px(24.0))
@@ -2144,7 +2341,7 @@ fn render_capsule(
                     ),
             )
             .child(
-                Button::new("composer-image-clear")
+                super::controls::action_button(keyboard_controls, "composer-image-clear")
                     .icon(Icons::close(11.0, tokens.text_muted))
                     .xsmall()
                     .ghost()
@@ -2163,6 +2360,7 @@ fn render_capsule(
             actions.toggle_context_inspector.clone(),
             tokens,
         )
+        .keyboard_focus_ring()
     });
 
     // ── Main composer capsule ────────────────────────────────────────────
@@ -2206,7 +2404,7 @@ fn render_capsule(
     );
 
     let capsule_border =
-        gpui_kit::base::animation::Lerp::lerp(&tokens.border, &tokens.border_focus, focus_t);
+        gpui_kit::base::animation::Lerp::lerp(&tokens.border, &tokens.border_focus, 0.58 * focus_t);
 
     let dropped = actions.drop_paths.clone();
     let tint = tokens.accent;
@@ -2226,9 +2424,9 @@ fn render_capsule(
             })
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(2.0))
             .w_full()
-            .pt(px(12.0))
+            .pt(px(10.))
             .rounded(px(crate::theme::COMPOSER_RADIUS))
             .bg(tokens.surface)
             .border_1()
@@ -2239,11 +2437,15 @@ fn render_capsule(
             })
             .children(attachment_strip)
             .children(image_chip)
+            .child(div().debug_selector(|| "composer-command-dock".into())
+                .w_full().flex().flex_col().gap(px(4.))
             .child(
-                div().w_full().px(px(12.)).child(
+                div().debug_selector(||"composer-text-field".into()).min_w(px(0.))
+                    .w_full().px(px(composer_inset))
+                    .child(
                     Textarea::new(&textarea)
                         .text_size(tokens.ui_text(crate::theme::TEXT_BODY_PX))
-                        .h(px(textarea_h.max(52.0)))
+                        .h(px(textarea_h))
                         .appearance(false)
                         .bordered(false)
                         .when_some(paste_cb, |ta, cb| {
@@ -2258,12 +2460,8 @@ fn render_capsule(
                     .items_center()
                     .justify_between()
                     .gap(px(4.0))
-                    .w_full()
-                    .px(px(10.)).py(px(7.))
-                    .rounded_b(px(crate::theme::COMPOSER_RADIUS - 1.))
-                    .bg(tokens.inset_control_surface())
-                    .border_t_1()
-                    .border_color(tokens.border_subtle)
+                    .debug_selector(|| "composer-command-toolbar".into())
+                    .w_full().px(px(9.)).py(px(4.))
                     .when(split_toolbar, |bar| bar.flex_col())
                     .child(
                         div()
@@ -2272,17 +2470,17 @@ fn render_capsule(
                             .items_center()
                             .gap(px(4.0))
                             .min_w(px(0.0))
-                            .h(px(COMPOSER_TOOLBAR_HEIGHT))
+                            .h(px(row_height))
                             .when(split_toolbar, |bar| bar.w_full())
                             .when(!split_toolbar, |bar| bar.flex_1())
                             .child({
                                 let actions_ref = actions.clone();
-                                Button::new("composer-attach-files")
+                                super::controls::action_button(keyboard_controls, "composer-attach-files")
                                     .tab_stop(true)
                                     .small()
                                     .ghost()
-                                    .w(px(26.0))
-                                    .h(px(26.0))
+                                    .w(px(control_height))
+                                    .h(px(control_height))
                                     .rounded(px(ITEM_RADIUS))
                                     .icon(Icons::paperclip(14.0, tokens.text_secondary))
                                     .accessibility_label(t(locale, TextKey::AttachFilesTip))
@@ -2294,12 +2492,12 @@ fn render_capsule(
                             .when(voice_enabled || voice_recording, |bar| {
                                 bar.child({
                                     let actions_ref = actions.clone();
-                                    let mut mic_btn = Button::new("composer-voice-mic")
+                                    let mut mic_btn = super::controls::action_button(keyboard_controls, "composer-voice-mic")
                                         .tab_stop(true)
                                         .small()
                                         .ghost()
-                                        .w(px(26.0))
-                                        .h(px(26.0))
+                                        .w(px(control_height))
+                                        .h(px(control_height))
                                         .rounded(px(ITEM_RADIUS))
                                         .tooltip(t(
                                             locale,
@@ -2347,12 +2545,12 @@ fn render_capsule(
                             })
                             .child({
                                 let pill_px = if compact_toolbar { 5.0 } else { 7.0 };
-                                let show_chip_text = tokens.column_width >= 320.;
+                                let show_chip_text = split_toolbar || toolbar_width >= 500.;
                                 let show_chip_chevron = show_left_chevrons;
                                 let actions_ref = actions.clone();
                                 div().relative().flex_none()
                                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .child(Button::new("composer-mode-picker")
+                                    .child(super::controls::action_button(keyboard_controls, "composer-mode-picker")
                                     .tab_stop(true)
                                     .track_focus(&mode_picker_focus).debug_selector(||"composer-mode-trigger".into())
                                     .accessibility_label(SharedString::from(format!(
@@ -2361,16 +2559,10 @@ fn render_capsule(
                                         agent_mode_label(locale, agent_mode)
                                     )))
                                     .selected(mode_menu_open).disabled(selections_locked)
-                                    .bg(if mode_menu_open { tokens.active } else { tokens.tile })
-                                    .border_1()
-                                    .border_color(if mode_menu_open {
-                                        tokens.border_focus.opacity(0.55)
-                                    } else {
-                                        tokens.border_subtle
-                                    })
+                                    .bg(if mode_menu_open { tokens.active } else { tokens.surface.opacity(0.) })
                                     .small()
                                     .ghost()
-                                    .h(px(26.0))
+                                    .h(px(control_height))
                                     .px(px(pill_px))
                                     .rounded(px(ITEM_RADIUS))
                                     .tooltip(SharedString::from(format!(
@@ -2409,19 +2601,13 @@ fn render_capsule(
                                 let (label, tooltip) = permission_chip_copy(locale, agent_mode, permission_mode);
                                 div().relative().flex_none()
                                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .child(Button::new("composer-permission-picker")
+                                    .child(super::controls::action_button(keyboard_controls, "composer-permission-picker")
                                         .tab_stop(true).track_focus(&permission_picker_focus).debug_selector(||"composer-permission-trigger".into())
                                         .accessibility_label(SharedString::from(format!("{}: {label}", t(locale, TextKey::PermissionLabel))))
-                                        .small().ghost().h(px(26.)).px(px(if compact_toolbar { 5. } else { 7. }))
+                                        .small().ghost().h(px(control_height)).px(px(if compact_toolbar { 5. } else { 7. }))
                                         .rounded(px(ITEM_RADIUS)).disabled(permission_locked || selections_locked)
                                         .selected(permission_menu_open)
-                                        .bg(if permission_menu_open { tokens.active } else { tokens.tile })
-                                        .border_1()
-                                        .border_color(if permission_menu_open {
-                                            tokens.border_focus.opacity(0.55)
-                                        } else {
-                                            tokens.border_subtle
-                                        })
+                                        .bg(if permission_menu_open { tokens.active } else { tokens.surface.opacity(0.) })
                                         .tooltip(tooltip)
                                         .on_click(move |_, window, cx| call(&actions_ref.toggle_permission_menu, window, cx))
                                         .child(div().flex().items_center().gap(px(if compact_toolbar { 4. } else { 6. }))
@@ -2445,7 +2631,7 @@ fn render_capsule(
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
-                            .h(px(COMPOSER_TOOLBAR_HEIGHT))
+                            .h(px(row_height))
                             .when(split_toolbar, |bar| bar.w_full())
                             .children(context_chip)
                             .child({
@@ -2457,17 +2643,16 @@ fn render_capsule(
                                     SharedString::from(format!("{model_name} · {}: {label}", t(locale, TextKey::CapabilityReasoning)))
                                 };
                                 div().relative().min_w(px(0.))
-                                    .when(split_toolbar, |el| el.flex_1())
+                                    // Keep the model label a chip, not a full-width faux text field.
+                                    .when(split_toolbar, |el| el.flex_1().flex().flex_col().items_start())
                                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .child(Button::new("composer-model-picker")
+                                    .child(super::controls::action_button(keyboard_controls, "composer-model-picker")
                                         .tab_stop(true).track_focus(&model_picker_focus).debug_selector(||"composer-model-trigger".into())
-                                        .small().ghost().h(px(26.)).px(px(if compact_toolbar { 4. } else { 8. }))
+                                        .small().ghost().h(px(control_height)).px(px(if compact_toolbar { 4. } else { 8. }))
                                         .rounded(px(ITEM_RADIUS)).disabled(busy || (selections_locked && !needs_model_setup)).selected(model_menu_open)
-                                        .bg(if model_menu_open { tokens.active } else { tokens.tile })
+                                        .bg(if model_menu_open { tokens.active } else { tokens.surface })
                                         .border_1()
-                                        .border_color(if model_menu_open {
-                                            tokens.border_focus.opacity(0.55)
-                                        } else if needs_model_setup {
+                                        .border_color(if needs_model_setup {
                                             tokens.accent.opacity(0.32)
                                         } else {
                                             tokens.border_subtle
@@ -2505,7 +2690,7 @@ fn render_capsule(
                                     .child(right_actions),
                             ),
                     ),
-            );
+            ));
 
     let floating_popover = slash_popover.or(mention_popover);
     let footer_height = composer_footer_height(f32::from(tokens.ui_text(TEXT_MICRO_PX)));
@@ -2549,34 +2734,22 @@ fn render_capsule(
                         )
                 }))
                 .children(queued_strip)
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(px(0.0))
-                        .children(floating_popover.map(|menu| {
-                            gpui_kit::deferred(
-                                div()
-                                    .absolute()
-                                    .bottom(px(8.0))
-                                    .left_0()
-                                    .right_0()
-                                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .child(menu)
-                                    .with_animation(
-                                        "composer-menu-in",
-                                        crate::motion::surface_in(),
-                                        |el, p| {
-                                            el.opacity(p)
-                                                .bottom(px(8. - crate::motion::slide_up(p, 4.)))
-                                        },
-                                    ),
-                            )
-                            .with_priority(2)
-                        })),
-                )
+                .children(floating_popover.map(|menu| {
+                    div().relative().w_full().h(px(0.0)).child(
+                        gpui_kit::deferred(
+                            div()
+                                .absolute()
+                                .bottom(px(8.0))
+                                .left_0()
+                                .right_0()
+                                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .child(menu),
+                        )
+                        .with_priority(2),
+                    )
+                }))
                 .child(capsule),
         )
         // A keyboard hint belongs in the existing footer gutter. Mounting it in
@@ -2652,12 +2825,12 @@ mod tests {
         for viewport in [800., 1160.] {
             assert_eq!(
                 super::composer_model_picker_layout(viewport, true),
-                (true, 420.)
+                (true, 464.)
             );
         }
         assert_eq!(
             super::composer_model_picker_layout(800., false),
-            (false, 320.)
+            (false, 340.)
         );
         assert_eq!(
             super::composer_model_picker_layout(360., true),
@@ -2822,9 +2995,9 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_height_grows_within_44_to_180_bounds() {
-        assert_eq!(dynamic_textarea_height(""), 44.0);
-        assert_eq!(dynamic_textarea_height("one line"), 44.0);
+    fn one_line_editor_is_42px_and_grows_within_180px() {
+        assert_eq!(dynamic_textarea_height(""), 42.0);
+        assert_eq!(dynamic_textarea_height("one line"), 42.0);
         assert!(dynamic_textarea_height("a\nb\nc\nd\ne") > 44.0);
         assert_eq!(dynamic_textarea_height(&"line\n".repeat(20)), 180.0);
     }

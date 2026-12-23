@@ -3,6 +3,7 @@
 //! The destination is the primary preview for browser navigation. Unknown
 //! tool inputs and other actions keep their inspectable argument or diff view.
 
+use crate::views::controls::FocusVisibleButton as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
@@ -507,64 +508,74 @@ pub(crate) fn render(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .min_h(px(44.0))
-                        .px(px(14.0))
+                        .min_h(px(58.))
+                        .px(px(14.))
+                        .py(px(8.))
                         .border_b_1()
                         .border_color(tokens.border_subtle)
                         .child(
                             div()
+                                .flex_none()
+                                .size(px(34.))
+                                .rounded(px(10.))
+                                .bg(tokens.status_approval.opacity(0.13))
                                 .flex()
-                                .flex_row()
                                 .items_center()
-                                .gap(px(8.0))
+                                .justify_center()
+                                .child(Icons::shield(19., tokens.status_approval)),
+                        )
+                        .child(
+                            div()
                                 .flex_1()
-                                .min_w(px(0.0))
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
                                 .child(
                                     div()
-                                        .flex_none()
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded(px(6.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .bg(tokens.status_approval.opacity(0.12))
-                                        .child(Icons::shield(13., tokens.status_approval))
-                                        .child(
-                                            Label::new(action_kind_label)
-                                                .text_size(px(TEXT_SMALL_PX))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(tokens.text_primary),
-                                        ),
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_size(tokens.ui_text(15.))
+                                        .text_color(tokens.text_primary)
+                                        .child(action_kind_label),
                                 )
-                                .child(
-                                    div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                                        Label::new(SharedString::from(header_detail))
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .text_size(px(TEXT_MONO_PX))
-                                            .text_color(tokens.text_primary),
-                                    ),
-                                )
-                                .children(counts_badge.map(|(added, removed)| {
-                                    div()
-                                        .flex_none()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Label::new(SharedString::from(format!("+{added}")))
-                                                .text_size(px(TEXT_SMALL_PX))
-                                                .text_color(tokens.diff_add_fg),
-                                        )
-                                        .child(
-                                            Label::new(SharedString::from(format!("-{removed}")))
-                                                .text_size(px(TEXT_SMALL_PX))
-                                                .text_color(tokens.diff_del_fg),
-                                        )
-                                })),
+                                .when(!header_detail.is_empty() || counts_badge.is_some(), |el| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                                    .text_color(tokens.text_secondary)
+                                                    .child(header_detail),
+                                            )
+                                            .children(counts_badge.map(|(added, removed)| {
+                                                div()
+                                                    .flex_none()
+                                                    .flex()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .text_color(tokens.diff_add_fg)
+                                                            .child(format!("+{added}")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(tokens.diff_del_fg)
+                                                            .child(format!("-{removed}")),
+                                                    )
+                                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                            })),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -578,12 +589,14 @@ pub(crate) fn render(
                                         .disabled(!interactive)
                                         .tab_stop(interactive)
                                         .icon(Icons::external_link(12.0, tokens.text_secondary))
-                                        .label(i18n::t(locale, TextKey::OpenInEditor))
+                                        .accessibility_label(i18n::t(locale, TextKey::OpenInEditor))
+                                        .tooltip(i18n::t(locale, TextKey::OpenInEditor))
                                         .small()
                                         .ghost()
                                         .on_click(move |_, window, cx| {
                                             on_open_editor(path.clone(), None, window, cx)
                                         })
+                                        .keyboard_focus_ring()
                                 }))
                                 .child(
                                     Button::new("cancel-turn")
@@ -594,32 +607,43 @@ pub(crate) fn render(
                                         .ghost()
                                         .accessibility_label(i18n::t(locale, TextKey::StopTurnTip))
                                         .tooltip(i18n::t(locale, TextKey::StopTurnTip))
-                                        .on_click(move |_, window, cx| on_cancel(window, cx)),
+                                        .on_click(move |_, window, cx| on_cancel(window, cx))
+                                        .keyboard_focus_ring(),
                                 ),
                         ),
                 )
-                .child(div().px(px(14.0)).py(px(7.)).child(body))
+                .child(
+                    div()
+                        .px(px(crate::theme::FORM_CARD_PADDING))
+                        .py(px(crate::theme::FORM_ROW_GAP))
+                        .child(body),
+                )
                 .child(
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
+                        .flex_col()
+                        .items_start()
                         .gap_2()
                         .w_full()
                         .min_h(px(48.0))
+                        .bg(tokens.tile)
                         .border_t_1()
                         .border_color(tokens.border_subtle)
-                        .flex_wrap()
-                        .py(px(7.0))
-                        .px(px(14.0))
+                        .py(px(12.0))
+                        .px(px(crate::theme::FORM_CARD_PADDING))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(136.0))
-                                .px(px(8.0))
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .min_h(px(tokens.form_control_height()))
+                                .px(px(10.0))
                                 .py(px(2.0))
                                 .rounded(px(ITEM_RADIUS))
                                 .bg(tokens.canvas)
+                                .border_1()
+                                .border_color(tokens.border_subtle)
                                 .child(
                                     Input::new(&reason_input)
                                         .disabled(!interactive)
@@ -639,13 +663,13 @@ pub(crate) fn render(
                                 .ml_auto()
                                 .min_w(px(0.))
                                 .child(
-                                    Button::new("reject")
+                                    super::controls::form_action(Button::new("reject"), tokens)
                                         .disabled(!interactive)
                                         .tab_stop(interactive)
                                         .label(i18n::t(locale, TextKey::Deny))
-                                        .small()
                                         .outline()
-                                        .on_click(move |_, window, cx| on_reject(window, cx)),
+                                        .on_click(move |_, window, cx| on_reject(window, cx))
+                                        .keyboard_focus_ring(),
                                 )
                                 .when(
                                     !matches!(
@@ -654,28 +678,31 @@ pub(crate) fn render(
                                     ),
                                     |el| {
                                         el.child(
-                                            Button::new("approve-session")
-                                                .debug_selector(|| "approval-session".into())
-                                                .disabled(!interactive)
-                                                .tab_stop(interactive)
-                                                .label(i18n::t(locale, TextKey::AllowForSession))
-                                                .small()
-                                                .outline()
-                                                .on_click(move |_, window, cx| {
-                                                    on_approve_for_session(window, cx)
-                                                }),
+                                            super::controls::form_action(
+                                                Button::new("approve-session"),
+                                                tokens,
+                                            )
+                                            .debug_selector(|| "approval-session".into())
+                                            .disabled(!interactive)
+                                            .tab_stop(interactive)
+                                            .label(i18n::t(locale, TextKey::AllowForSession))
+                                            .outline()
+                                            .on_click(move |_, window, cx| {
+                                                on_approve_for_session(window, cx)
+                                            })
+                                            .keyboard_focus_ring(),
                                         )
                                     },
                                 )
                                 .child(
-                                    Button::new("approve")
+                                    super::controls::form_action(Button::new("approve"), tokens)
                                         .debug_selector(|| "approval-once".into())
                                         .disabled(!interactive)
                                         .tab_stop(interactive)
                                         .label(i18n::t(locale, TextKey::Allow))
-                                        .small()
                                         .primary()
-                                        .on_click(move |_, window, cx| on_approve(window, cx)),
+                                        .on_click(move |_, window, cx| on_approve(window, cx))
+                                        .keyboard_focus_ring(),
                                 ),
                         ),
                 ),
@@ -738,6 +765,8 @@ mod recovered_batch_window_tests {
     use std::rc::Rc;
 
     struct Scene {
+        width: f32,
+        mode: crate::state::UiThemeMode,
         input: Entity<InputState>,
         once: Rc<Cell<usize>>,
     }
@@ -757,7 +786,7 @@ mod recovered_batch_window_tests {
                 .unwrap();
             let once = self.once.clone();
             let theme = cx.theme().clone();
-            div().w(px(650.)).child(super::render(
+            div().w(px(self.width)).child(super::render(
                 Locale::ZhCn,
                 &req,
                 self.input.clone(),
@@ -767,7 +796,7 @@ mod recovered_batch_window_tests {
                 |_, _| panic!("unexpected session grant"),
                 |_, _| {},
                 |_, _, _, _| {},
-                &crate::theme::ThemeTokens::for_mode(crate::state::UiThemeMode::PureWhite),
+                &crate::theme::ThemeTokens::for_mode(self.mode),
                 &theme,
             ))
         }
@@ -775,19 +804,32 @@ mod recovered_batch_window_tests {
     #[gpui_kit::test]
     fn recovered_tool_batch_requires_one_time_approval(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let clicks = Rc::new(Cell::new(0));
-        let once = clicks.clone();
-        let (_, cx) = cx.add_window_view(move |w, cx| {
-            let input = cx.new(|cx| InputState::new(w, cx));
-            let v = cx.new(|_| Scene { input, once });
-            gpui_kit::base::Root::new(v, w, cx)
-        });
-        cx.update(|w, cx| w.draw(cx).clear(cx));
-        assert!(cx.debug_bounds("recover-proposals").is_some());
-        assert!(cx.debug_bounds("approval-session").is_none());
-        let button = cx.debug_bounds("approval-once").unwrap().center();
-        cx.simulate_click(button, Default::default());
-        assert_eq!(clicks.get(), 1);
+        for (width, mode) in [
+            (360., crate::state::UiThemeMode::PiDark),
+            (650., crate::state::UiThemeMode::PureWhite),
+        ] {
+            let clicks = Rc::new(Cell::new(0));
+            let once = clicks.clone();
+            let (_, cx) = cx.add_window_view(move |w, cx| {
+                let input = cx.new(|cx| InputState::new(w, cx));
+                let v = cx.new(|_| Scene {
+                    input,
+                    once,
+                    width,
+                    mode,
+                });
+                gpui_kit::base::Root::new(v, w, cx)
+            });
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+            assert!(cx.debug_bounds("recover-proposals").is_some());
+            assert!(cx.debug_bounds("approval-session").is_none());
+            let bounds = cx.debug_bounds("approval-once").unwrap();
+            assert!(bounds.size.height >= px(crate::theme::FORM_CONTROL_HEIGHT));
+            assert!(bounds.origin.x >= px(0.) && bounds.origin.x + bounds.size.width <= px(width));
+            let button = bounds.center();
+            cx.simulate_click(button, Default::default());
+            assert_eq!(clicks.get(), 1);
+        }
         let mut state = crate::state::AppState::new("fixture", "test");
         state.pending_approval = Some(ApprovalRequest {
             turn_id: 1,

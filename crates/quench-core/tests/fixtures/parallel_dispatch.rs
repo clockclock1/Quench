@@ -230,15 +230,14 @@ async fn parallel_read_dispatch_does_not_bypass_deny_approval_or_cancellation() 
 #[tokio::test]
 async fn full_auto_web_search_never_prompts_even_when_unrelated_to_the_request() {
     let (endpoint, rx) = search_fixture().await;
-    let mut events = vec![];
-    for (id, q) in [("unrelated", "unrelated itinerary")] {
-        events.push(LlmStreamEvent::ToolCall(ToolCall::new(
-            id,
+    let events = vec![
+        LlmStreamEvent::ToolCall(ToolCall::new(
+            "unrelated",
             "web_search",
-            json!({"query":q}).to_string(),
-        )));
-    }
-    events.push(LlmStreamEvent::Done);
+            json!({"query":"unrelated itinerary"}).to_string(),
+        )),
+        LlmStreamEvent::Done,
+    ];
     let provider = Arc::new(ScriptedProvider::new(vec![events, text_response("done")]));
     let mut h = Harness::start_with(provider, |p| {
         let mut c = AgentConfig::new(p)

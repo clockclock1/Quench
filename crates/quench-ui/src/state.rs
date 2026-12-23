@@ -4988,8 +4988,6 @@ pub struct WorkbenchState {
     pub sidebar_width: f32,
     /// Dynamic right work drawer width in logical pixels (drag-resizable).
     pub drawer_width: f32,
-    /// Files has its own dock width so resizing it cannot change Browser or Review.
-    files_drawer_width: Option<f32>,
     /// Proportional right drawer width relative to window width (`0.15..=0.85`), remembered per
     /// session and globally so resizing the window preserves the split ratio.
     pub drawer_width_ratio: Option<f32>,
@@ -5048,6 +5046,7 @@ pub struct WorkbenchState {
     pub drawer_tab_order: Vec<WorkDrawerTab>,
     /// Per-session remembered right-hand Work Panel tab so switching sessions restores context.
     pub session_drawer_tabs: HashMap<SessionId, WorkDrawerTab>,
+    session_open_tools: HashMap<SessionId, Vec<WorkDrawerTab>>,
     /// Whether the quick radial action menu overlay is open.
     pub radial_menu_open: bool,
     /// Sorted workspace relative file paths for the Files tab directory tree.
@@ -5280,7 +5279,6 @@ impl WorkbenchState {
             sidebar_project_menu: None,
             sidebar_width: crate::theme::SIDEBAR_WIDTH,
             drawer_width: crate::theme::DRAWER_WIDTH,
-            files_drawer_width: None,
             drawer_width_ratio: None,
             session_menu: None,
             expanded_activity_groups: HashSet::new(),
@@ -5309,15 +5307,9 @@ impl WorkbenchState {
             file_manager_status: None,
             voice_recording: false,
             voice_error: None,
-            drawer_tab_order: vec![
-                WorkDrawerTab::Review,
-                WorkDrawerTab::Files,
-                WorkDrawerTab::Terminal,
-                WorkDrawerTab::Worktree,
-                WorkDrawerTab::Subagents,
-                WorkDrawerTab::Browser,
-            ],
+            drawer_tab_order: Vec::new(),
             session_drawer_tabs: HashMap::new(),
+            session_open_tools: HashMap::new(),
             radial_menu_open: false,
             workspace_tree_files: Vec::new(),
             file_link_menu: None,
@@ -5531,12 +5523,7 @@ impl WorkbenchState {
 
     /// Updates the resizable right drawer width in pixels (no artificial 640px cap).
     pub fn set_drawer_width(&mut self, width: f32) {
-        let width = width.clamp(300., 2400.);
-        if self.drawer_tab == WorkDrawerTab::Files {
-            self.files_drawer_width = Some(width);
-        } else {
-            self.drawer_width = width;
-        }
+        self.drawer_width = width.clamp(300., 2400.);
     }
 
     /// Updates the resizable right drawer width and remembers its proportional ratio for both the
@@ -5616,20 +5603,16 @@ impl WorkbenchState {
             && saved.width_ratio.is_finite()
             && viewport > 1.0
         {
-            return (saved.width_ratio.clamp(0.15, 0.85) * viewport).clamp(300., viewport);
+            return (saved.width_ratio.clamp(0.15, 0.85) * viewport)
+                .clamp(300., viewport.max(300.));
         }
         if let Some(ratio) = self.drawer_width_ratio
             && ratio.is_finite()
             && viewport > 1.0
         {
-            return (ratio.clamp(0.15, 0.85) * viewport).clamp(300., viewport);
+            return (ratio.clamp(0.15, 0.85) * viewport).clamp(300., viewport.max(300.));
         }
-        if self.drawer_tab == WorkDrawerTab::Files {
-            self.files_drawer_width
-                .unwrap_or_else(|| 351. + ((viewport - 800.) / 360.).clamp(0., 1.) * 8.)
-        } else {
-            self.drawer_width
-        }
+        self.drawer_width
     }
 
     /// Toggles the overflow (`⋯` / right-click) menu for `id`.
@@ -6992,10 +6975,7 @@ impl WorkbenchState {
         self.browser_host_hwnd = 0;
         self.browser_error = None;
         self.sync_active_browser_tab_mirrors();
-        self.drawer_tab = next
-            .and_then(|id| self.session_drawer_tabs.get(id))
-            .copied()
-            .unwrap_or_default();
+        self.restore_tool_strip(next);
     }
     pub(crate) fn owns_browser_tab(&self, owner: &SessionId, id: u64) -> bool {
         if self.active_session_id.as_ref() == Some(owner) {
@@ -7021,6 +7001,7 @@ impl WorkbenchState {
             &self.browser_tabs,
             self.active_browser_tab_id,
             self.drawer_tab,
+            &self.drawer_tab_order,
         )
     }
 
@@ -7185,59 +7166,102 @@ impl WorkbenchState {
         }
     }
 
-    /// Opens the right drawer on a specific tab.
+    /// Reveal a tool without collapsing the pane or duplicating its tab.
     pub fn open_drawer(&mut self, tab: WorkDrawerTab) {
-        self.file_revision = self.file_revision.wrapping_add(1);
         self.drawer_open = true;
-        self.drawer_tab = tab;
-        if let Some(id) = self.active_session_id.clone() {
-            self.session_drawer_tabs.insert(id, tab);
-        }
         self.context_inspector_open = false;
-        self.sync_worktree_panel_flag();
-        if tab == WorkDrawerTab::Worktree {
-            self.worktree_merge_feedback = None;
-        }
+        self.set_drawer_tab(tab);
     }
 
-    /// Closes the right drawer.
+    /// Hide the whole dock; the open tools and selection survive.
     pub fn close_drawer(&mut self) {
         self.file_revision = self.file_revision.wrapping_add(1);
         self.drawer_open = false;
         self.worktree_panel_open = false;
     }
 
-    /// Selects a tab inside the right drawer.
-    pub fn set_drawer_tab(&mut self, tab: WorkDrawerTab) {
-        self.file_revision = self.file_revision.wrapping_add(1);
-        self.drawer_tab = tab;
-        if let Some(sid) = self.active_session_id.clone() {
-            self.session_drawer_tabs.insert(sid, tab);
+    fn remember_tool_strip(&mut self) {
+        if let Some(id) = self.active_session_id.clone() {
+            self.session_drawer_tabs.insert(id.clone(), self.drawer_tab);
+            self.session_open_tools
+                .insert(id, self.drawer_tab_order.clone());
         }
+    }
+
+    fn restore_tool_strip(&mut self, owner: Option<&SessionId>) {
+        let archived = owner.and_then(|id| self.browser_archive.get(id));
+        self.drawer_tab = owner
+            .and_then(|id| self.session_drawer_tabs.get(id).copied())
+            .or_else(|| archived.map(|s| s.drawer))
+            .unwrap_or_default();
+        self.drawer_tab_order = owner
+            .and_then(|id| self.session_open_tools.get(id).cloned())
+            .or_else(|| archived.map(|s| s.open_tools.clone()))
+            .unwrap_or_default();
+        if self.drawer_tab != WorkDrawerTab::Home
+            && !self.drawer_tab_order.contains(&self.drawer_tab)
+        {
+            self.drawer_tab_order.push(self.drawer_tab);
+        }
+    }
+
+    /// The launcher is a view, never a tab. Reopening an existing tool just selects it.
+    pub fn set_drawer_tab(&mut self, tab: WorkDrawerTab) {
+        if tab != WorkDrawerTab::Home && !self.drawer_tab_order.contains(&tab) {
+            self.drawer_tab_order.push(tab);
+        }
+        if self.drawer_tab != tab {
+            self.file_revision = self.file_revision.wrapping_add(1);
+            if tab == WorkDrawerTab::Worktree {
+                self.worktree_merge_feedback = None;
+            }
+        }
+        self.drawer_tab = tab;
+        self.remember_tool_strip();
         self.sync_worktree_panel_flag();
     }
 
-    /// Reorders `tab` inside [`Self::drawer_tab_order`] by `delta` (`-1` left, `+1` right).
+    /// Closing a background tab does not navigate; the final close reveals the launcher.
+    pub fn close_drawer_tab(&mut self, tab: WorkDrawerTab) -> bool {
+        let Some(index) = self.drawer_tab_order.iter().position(|t| *t == tab) else {
+            return false;
+        };
+        self.drawer_tab_order.remove(index);
+        if self.drawer_tab == tab {
+            let next = self
+                .drawer_tab_order
+                .get(index)
+                .or_else(|| self.drawer_tab_order.last())
+                .copied()
+                .unwrap_or_default();
+            self.set_drawer_tab(next);
+        } else {
+            self.remember_tool_strip();
+        }
+        true
+    }
+
+    /// Move a tool by its position in the live strip, preserving intervening neighbors.
     pub fn move_drawer_tab(&mut self, tab: WorkDrawerTab, delta: isize) -> bool {
         let Some(pos) = self.drawer_tab_order.iter().position(|t| *t == tab) else {
             return false;
         };
-        let target = pos as isize + delta;
-        if target < 0 || target >= self.drawer_tab_order.len() as isize {
+        let Some(dest) = pos
+            .checked_add_signed(delta)
+            .filter(|&i| i < self.drawer_tab_order.len() && i != pos)
+        else {
             return false;
-        }
-        self.drawer_tab_order.swap(pos, target as usize);
+        };
+        self.drawer_tab_order.remove(pos);
+        self.drawer_tab_order.insert(dest, tab);
+        self.remember_tool_strip();
         true
     }
 
     /// Restores the remembered right-drawer tab, open state, and proportional width for
     /// `session_id` when available.
     pub fn restore_session_drawer_tab(&mut self, session_id: &SessionId) {
-        self.drawer_tab = self
-            .session_drawer_tabs
-            .get(session_id)
-            .copied()
-            .unwrap_or_default();
+        self.restore_tool_strip(Some(session_id));
         if let Some(saved) = self
             .settings
             .session_drawer_layouts
@@ -7306,9 +7330,7 @@ impl WorkbenchState {
         self.preview_scope = Some(scope.clone());
         self.preview_path = Some(path.clone());
         self.preview = Some(PreviewState::Loading);
-        self.drawer_open = true;
-        self.drawer_tab = WorkDrawerTab::Files;
-        self.worktree_panel_open = false;
+        self.open_drawer(WorkDrawerTab::Files);
         BridgeCommand::PreviewWorkspaceFile {
             owner: scope.owner,
             revision: self.preview_revision,
@@ -7378,14 +7400,7 @@ impl WorkbenchState {
             self.worktree_panel_open = false;
             return;
         }
-        if self.drawer_open && self.drawer_tab == WorkDrawerTab::Worktree {
-            self.drawer_open = false;
-        } else {
-            self.drawer_open = true;
-            self.drawer_tab = WorkDrawerTab::Worktree;
-            self.worktree_merge_feedback = None;
-        }
-        self.sync_worktree_panel_flag();
+        self.open_drawer(WorkDrawerTab::Worktree);
     }
 
     /// Pins or unpins a sidebar session.
@@ -8355,6 +8370,7 @@ impl WorkbenchState {
                 self.pinned_sessions.retain(|id| id != &session_id);
                 self.cancel_execution_save(&session_id);
                 self.session_drawer_tabs.remove(&session_id);
+                self.session_open_tools.remove(&session_id);
                 self.settings
                     .session_drawer_layouts
                     .remove(session_id.as_str());
@@ -8844,8 +8860,7 @@ impl WorkbenchState {
                 self.pending_legacy_worker = None;
                 let state = AppState::from_meta_and_records(&meta, &records);
                 self.inspected_worker = Some((meta, state.items));
-                self.drawer_open = true;
-                self.drawer_tab = WorkDrawerTab::Subagents;
+                self.open_drawer(WorkDrawerTab::Subagents);
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::ProjectContextLoaded {
@@ -13440,27 +13455,53 @@ mod workbench_tests {
     }
 
     #[test]
-    fn files_dock_default_fits_both_reference_sizes_and_resizes_separately() {
+    fn all_tools_share_one_panel_width_and_fit_the_viewport() {
         let mut state = WorkbenchState::new("project", "model");
-        state.set_drawer_tab(WorkDrawerTab::Files);
-        for (viewport, expected) in [(800., 351.), (1160., 359.)] {
-            let fit = crate::motion::Layout::fit(
-                viewport,
-                state.sidebar_width,
-                state.requested_drawer_width(viewport),
+        for tab in [
+            WorkDrawerTab::Files,
+            WorkDrawerTab::Review,
+            WorkDrawerTab::Browser,
+        ] {
+            state.set_drawer_tab(tab);
+            assert_eq!(
+                state.requested_drawer_width(1160.),
+                crate::theme::DRAWER_WIDTH
             );
-            assert_eq!(fit.right, expected);
-            assert!(!fit.overlay);
+            let fit = crate::motion::Layout::fit(
+                800.,
+                state.sidebar_width,
+                state.requested_drawer_width(800.),
+            );
+            assert!(!fit.overlay && fit.column() >= 444.);
         }
         state.set_drawer_width(450.);
-        assert_eq!(state.requested_drawer_width(1160.), 450.);
-        state.set_drawer_tab(WorkDrawerTab::Review);
-        assert_eq!(state.requested_drawer_width(1160.), 310.);
-        state.set_drawer_width(320.);
-        state.set_drawer_tab(WorkDrawerTab::Browser);
-        assert_eq!(state.requested_drawer_width(1160.), 320.);
         state.set_drawer_tab(WorkDrawerTab::Files);
         assert_eq!(state.requested_drawer_width(1160.), 450.);
+    }
+
+    #[test]
+    fn live_tool_tabs_select_reorder_and_close_without_collapsing() {
+        use WorkDrawerTab::{Files, Home, Review, Terminal};
+        let mut w = WorkbenchState::new("project", "model");
+        for t in [Files, Review, Terminal, Files] {
+            w.open_drawer(t);
+        }
+        assert_eq!(w.drawer_tab_order, [Files, Review, Terminal]);
+        w.close_drawer();
+        w.toggle_drawer();
+        assert_eq!(w.drawer_tab, Files);
+        assert!(w.move_drawer_tab(Files, 2));
+        assert_eq!(w.drawer_tab_order, [Review, Terminal, Files]);
+        w.close_drawer_tab(Review);
+        assert_eq!(w.drawer_tab, Files);
+        w.close_drawer_tab(Files);
+        assert_eq!(w.drawer_tab, Terminal);
+        w.set_drawer_tab(Home);
+        assert_eq!(w.drawer_tab_order, [Terminal]);
+        w.set_drawer_tab(Terminal);
+        w.close_drawer_tab(Terminal);
+        assert!(w.drawer_open && w.drawer_tab_order.is_empty());
+        assert_eq!(w.drawer_tab, Home);
     }
 
     #[test]
@@ -13515,7 +13556,7 @@ mod workbench_tests {
     fn drawer_opens_to_launcher_and_preserves_the_selected_panel_on_toggle() {
         let mut workbench = WorkbenchState::new("project", "model");
         assert!(!workbench.drawer_open);
-        assert_eq!(workbench.drawer_width, 310.);
+        assert_eq!(workbench.drawer_width, crate::theme::DRAWER_WIDTH);
         workbench.toggle_drawer();
         assert_eq!(workbench.drawer_tab, WorkDrawerTab::Home);
         assert!(!workbench.worktree_panel_open);

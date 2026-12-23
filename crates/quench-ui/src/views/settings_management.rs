@@ -149,7 +149,7 @@ fn project_card_summary(
         .ghost()
         .flex_1()
         .min_w(px(0.))
-        .h(px(45.))
+        .min_h(px(52.))
         .tab_stop(!menu_open)
         .disabled(menu_open)
         .accessibility_label(SharedString::from(format!(
@@ -167,11 +167,25 @@ fn project_card_summary(
                 .gap(px(8.))
                 .w_full()
                 .min_w(px(0.))
-                .child(if project.pinned {
-                    Icons::pin(14., tokens.text_secondary)
-                } else {
-                    Icons::folder(14., tokens.text_secondary)
-                })
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .bg(if project.pinned {
+                            tokens.accent_tint
+                        } else {
+                            tokens.tile
+                        })
+                        .child(if project.pinned {
+                            Icons::pin(14., tokens.accent)
+                        } else {
+                            Icons::folder(14., tokens.text_secondary)
+                        }),
+                )
                 .child(
                     div()
                         .flex()
@@ -185,6 +199,7 @@ fn project_card_summary(
                                 .text_ellipsis()
                                 .text_size(px(TEXT_UI_PX))
                                 .text_color(tokens.text_primary)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .child(title),
                         )
                         .child(
@@ -197,13 +212,11 @@ fn project_card_summary(
                                 .child(project.path.to_string_lossy().into_owned()),
                         ),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(TEXT_MICRO_PX))
-                        .text_color(tokens.text_muted)
-                        .child(count_label),
-                )
+                .child(super::settings_controls::value_badge(
+                    count_label,
+                    false,
+                    tokens,
+                ))
                 .child(if expanded {
                     Icons::chevron_down(12., tokens.text_secondary)
                 } else {
@@ -576,13 +589,17 @@ pub fn render_projects_manager(
                     .id(SharedString::from(format!("proj-row-{}", project.id)))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .py(px(4.))
                     .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.surface_deep)
+                    .bg(tokens.surface)
                     .border_1()
-                    .border_color(tokens.border_subtle)
+                    .border_color(if expanded {
+                        tokens.accent.opacity(0.28)
+                    } else {
+                        tokens.border_subtle
+                    })
                     .child(project_card_summary(
                         locale,
                         project,
@@ -611,8 +628,7 @@ pub fn render_projects_manager(
                                 tokens,
                             ))
                             .with_animation(anim_id, crate::motion::pop_in(), |el, p| {
-                                el.opacity(crate::motion::fade(p))
-                                    .pt(px(crate::motion::slide_up(p, 4.0)))
+                                el.opacity(crate::motion::settle_opacity(p))
                             })
                     })),
             );
@@ -624,7 +640,7 @@ pub fn render_projects_manager(
     let add_form = settings_card(tokens)
         .child(
             div().flex().justify_end().child(
-                Button::new("proj-add-folder")
+                super::controls::form_action(Button::new("proj-add-folder"), tokens)
                     .icon(Icons::folder(13., tokens.text_secondary))
                     .label(if zh {
                         "添加本地文件夹"
@@ -719,7 +735,7 @@ pub fn render_external_sessions_and_export(
                 .text_color(tokens.text_primary),
             )
             .child(
-                Button::new("ext-scan-btn")
+                super::controls::form_action(Button::new("ext-scan-btn"), tokens)
                     .icon(Icons::refresh(12.0, tokens.text_secondary))
                     .label(if zh {
                         "扫描本机记录"
@@ -838,7 +854,7 @@ pub fn render_external_sessions_and_export(
                     .text_color(tokens.text_primary),
                 )
                 .child(
-                    Button::new("ext-export-md-btn")
+                    super::controls::form_action(Button::new("ext-export-md-btn"), tokens)
                         .icon(Icons::download(12.0, tokens.text_primary))
                         .label(if zh { "导出 .md" } else { "Export .md" })
                         .small()

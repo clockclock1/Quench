@@ -12,6 +12,7 @@
 //! * **Counts come from the list, not from separate state**, so the header can never
 //!   disagree with the rows underneath it.
 
+use crate::views::controls::FocusVisibleButton as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::{
@@ -651,7 +652,8 @@ pub(crate) fn render(
                             .rotate(gpui_kit::radians(-std::f32::consts::PI * chevron)),
                     ),
                 ),
-        );
+        )
+        .keyboard_focus_ring();
     let mut list = div()
         .id(("todo-list", scope))
         .debug_selector(|| "todo-list".into())
@@ -897,7 +899,8 @@ pub(crate) fn render(
                         .accessibility_label(SharedString::from(format!("{hint}, {label}")))
                         .label(hint)
                         .text_color(tokens.accent)
-                        .on_click(move |_, w, cx| toggle(w, cx)),
+                        .on_click(move |_, w, cx| toggle(w, cx))
+                        .keyboard_focus_ring(),
                 ),
             );
         }

@@ -35,13 +35,17 @@ pub(crate) fn composer_lane() -> gpui_kit::Div {
 
 pub(crate) fn composer_column(tokens: &crate::theme::ThemeTokens) -> gpui_kit::Div {
     use gpui_kit::{Styled as _, div, px};
-    div().w_full().min_w(px(0.)).max_w(px(tokens.reading_width))
+    div().w_full().min_w(px(0.)).max_w(px(tokens
+        .reading_width
+        .min(crate::theme::COMPOSER_MAX_WIDTH)))
 }
 
 pub(crate) mod agent_runs;
 pub mod approval;
 pub mod composer;
 pub mod context_popover;
+pub(crate) mod controls;
+mod nav_motion;
 #[cfg(all(test, feature = "ui-test-support"))]
 mod permission_default_window_tests;
 pub mod plans_panel;

@@ -1,7 +1,7 @@
 //! Built-in IDE-style integrated terminal panel inside the right Workspace drawer.
 //!
 //! Layout hierarchy:
-//! - Compact 32px top segmented header (`终端` / `后台` / `环境` + `+` new tab + optional external).
+//! - A 32px utility toolbar with a terminal view menu and independent new/external actions.
 //! - `终端`: full-height recessed monospace console filling the entire drawer, compact multi-tab
 //!   strip with expandable shell profile picker, syntax-tinted prompt/output lines, and a seamless
 //!   bottom-docked command prompt bar (`运行` / `后台`).
@@ -9,11 +9,13 @@
 //! - `环境`: structured Host OS, active model PowerShell/shell version, clickable detected shells,
 //!   CLI toolchain chips, and recent Agent `run_command` executions.
 
+use super::controls::FocusVisibleButton as _;
 use std::rc::Rc;
 
 use gpui_kit::AnimationExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -248,7 +250,7 @@ pub fn render(
         .min_h(px(0.))
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(5.))
         .child(top_strip)
         .child(
             div()
@@ -261,10 +263,7 @@ pub fn render(
                 .with_animation(
                     ("terminal-subtab-in", state.sub_tab as usize),
                     crate::motion::pop_in(),
-                    |el, p| {
-                        el.opacity(crate::motion::settle_opacity(p))
-                            .pt(px(crate::motion::slide_up(p, 3.0)))
-                    },
+                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
                 ),
         )
 }
@@ -309,60 +308,63 @@ fn render_top_strip(
         ),
     ];
 
-    let mut seg = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(8.))
-        .bg(tokens.surface_deep)
-        .border_1()
-        .border_color(tokens.border_subtle);
-
-    for (tab, id, label, dot) in tabs {
-        let selected = tab == active_sub;
-        let cb = actions.select_sub_tab.clone();
-        seg = seg.child(
-            Button::new(id)
-                .xsmall()
-                .ghost()
-                .selected(selected)
-                .on_click(move |_, window, cx| {
-                    if let Some(cb) = &cb {
-                        cb(tab, window, cx);
-                    }
+    // The outer dock owns resource tabs. These are modes of one terminal
+    // resource, so expose one checked native menu rather than a second tab bar.
+    let current = tabs
+        .iter()
+        .find(|(tab, _, _, _)| *tab == active_sub)
+        .expect("terminal view");
+    let active_label = current.2.clone();
+    let active_indicator = current.3;
+    let select = actions.select_sub_tab.clone();
+    let switcher = Button::new("terminal-view-switcher")
+        .debug_selector(|| "terminal-view-switcher".into())
+        .small()
+        .ghost()
+        .tab_stop(true)
+        .h(px(27.))
+        .px(px(6.))
+        .rounded(px(6.))
+        .accessibility_label(active_label.clone())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .when(active_indicator, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .size(px(5.))
+                            .rounded_full()
+                            .bg(tokens.status_ok),
+                    )
                 })
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.))
-                        .when(dot, |row| {
-                            row.child(div().size(px(5.5)).rounded_full().bg(
-                                if tab == TerminalSubTab::Background {
-                                    tokens.accent
-                                } else {
-                                    tokens.status_ok
-                                },
-                            ))
-                        })
-                        .child(
-                            div()
-                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                .text_color(if selected {
-                                    tokens.text_primary
-                                } else {
-                                    tokens.text_secondary
-                                })
-                                .whitespace_nowrap()
-                                .child(label),
-                        ),
-                ),
-        );
-    }
-
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(tokens.text_primary)
+                        .child(active_label),
+                )
+                .child(Icons::chevron_down(10., tokens.text_muted)),
+        )
+        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopLeft, move |mut menu, _, _| {
+            for (tab, _, label, _) in &tabs {
+                let tab = *tab;
+                let cb = select.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .checked(active_sub == tab)
+                        .on_click(move |_, window, cx| {
+                            if let Some(cb) = &cb {
+                                cb(tab, window, cx);
+                            }
+                        }),
+                );
+            }
+            menu
+        });
     let new_cb = actions.new_terminal.clone();
     let new_shell = selected_shell_id.map(str::to_string);
     let ext_cb = actions.open_external_terminal.clone();
@@ -374,7 +376,10 @@ fn render_top_strip(
         .items_center()
         .justify_between()
         .gap(px(6.))
-        .child(seg)
+        .h(px(32.))
+        .border_b_1()
+        .border_color(tokens.border_subtle)
+        .child(switcher)
         .child(
             div()
                 .flex_none()
@@ -384,7 +389,10 @@ fn render_top_strip(
                 .gap(px(3.))
                 .child(
                     Button::new("terminal-header-new")
+                        .debug_selector(|| "terminal-header-new".into())
                         .xsmall()
+                        .tab_stop(true)
+                        .accessibility_label(copy(locale, "新建终端", "新增終端機", "New terminal"))
                         .ghost()
                         .icon(Icons::plus(12.5, tokens.accent))
                         .tooltip(copy(
@@ -401,7 +409,15 @@ fn render_top_strip(
                 )
                 .child(
                     Button::new("terminal-header-external")
+                        .debug_selector(|| "terminal-header-external".into())
                         .xsmall()
+                        .tab_stop(true)
+                        .accessibility_label(copy(
+                            locale,
+                            "打开外部终端",
+                            "開啟外部終端機",
+                            "Open external terminal",
+                        ))
                         .ghost()
                         .icon(Icons::external_link(11.5, tokens.text_muted))
                         .tooltip(copy(
@@ -655,8 +671,7 @@ fn render_console_view(
             }
         }
         row.with_animation("shell-picker-in", crate::motion::pop_in(), |el, p| {
-            el.opacity(crate::motion::fade(p))
-                .pt(px(crate::motion::slide_up(p, 3.0)))
+            el.opacity(crate::motion::settle_opacity(p))
         })
     });
 
@@ -836,23 +851,25 @@ fn render_console_view(
                         .min_h(px(0.))
                         .flex()
                         .flex_col()
-                        .items_center()
+                        .items_start()
                         .justify_center()
-                        .gap(px(10.))
-                        .p(px(16.))
+                        .gap(px(6.))
+                        .px(px(14.))
+                        .py(px(8.))
                         .child(
                             div()
-                                .size(px(36.))
-                                .rounded(px(10.))
+                                .size(px(26.))
+                                .rounded(px(6.))
                                 .bg(tokens.accent_tint)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(Icons::square_terminal(18.0, tokens.accent)),
+                                .child(Icons::square_terminal(14., tokens.accent)),
                         )
                         .child(
                             div()
-                                .text_center()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                 .text_color(tokens.text_secondary)
                                 .child(format!(
@@ -863,6 +880,8 @@ fn render_console_view(
                         .child(
                             Button::new("terminal-empty-launch")
                                 .small()
+                                .h(px(30.))
+                                .rounded(px(6.))
                                 .primary()
                                 .label(copy(
                                     locale,
@@ -874,7 +893,8 @@ fn render_console_view(
                                     if let Some(cb) = &start_cb {
                                         cb(start_shell.clone(), window, cx);
                                     }
-                                }),
+                                })
+                                .keyboard_focus_ring(),
                         ),
                 )
                 .child(prompt_bar)
@@ -1351,8 +1371,7 @@ fn render_background_view(
                         SharedString::from(task.logs.clone())
                     })
                     .with_animation(anim_id, crate::motion::pop_in(), |el, p| {
-                        el.opacity(crate::motion::fade(p))
-                            .pt(px(crate::motion::slide_up(p, 4.0)))
+                        el.opacity(crate::motion::settle_opacity(p))
                     }),
             );
         }
@@ -1385,7 +1404,7 @@ fn render_environment_view(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(12.))
         .overflow_y_scroll();
 
     // Card 1: Host OS & Model Default Shell.
@@ -1394,8 +1413,9 @@ fn render_environment_view(
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .p(px(10.))
+            .gap(px(9.))
+            .px(px(12.))
+            .py(px(crate::theme::FORM_ROW_GAP))
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
             .border_1()
@@ -1489,8 +1509,9 @@ fn render_environment_view(
                 .flex_none()
                 .flex()
                 .flex_col()
-                .gap(px(5.))
-                .p(px(10.))
+                .gap(px(9.))
+                .px(px(12.))
+                .py(px(crate::theme::FORM_ROW_GAP))
                 .rounded(px(CARD_RADIUS))
                 .bg(tokens.surface)
                 .border_1()
@@ -1620,8 +1641,9 @@ fn render_environment_view(
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
-                    .p(px(10.))
+                    .gap(px(9.))
+                    .px(px(12.))
+                    .py(px(crate::theme::FORM_ROW_GAP))
                     .rounded(px(CARD_RADIUS))
                     .bg(tokens.surface)
                     .border_1()
@@ -1652,8 +1674,9 @@ fn render_environment_view(
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(5.))
-            .p(px(10.))
+            .gap(px(9.))
+            .px(px(12.))
+            .py(px(crate::theme::FORM_ROW_GAP))
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
             .border_1()
@@ -1752,4 +1775,79 @@ fn render_environment_view(
     }
 
     scroll
+}
+
+#[cfg(all(test, feature = "ui-test-support"))]
+mod compact_workspace_chrome_tests {
+    use super::*;
+    use gpui_kit::{AppContext as _, Context, Render, TestAppContext};
+    struct Scene {
+        mode: UiThemeMode,
+        width: f32,
+        tab: TerminalSubTab,
+    }
+    use crate::state::UiThemeMode;
+    impl Render for Scene {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let weak = cx.weak_entity();
+            let actions = Rc::new(TerminalPanelActions {
+                select_sub_tab: Some(Rc::new(move |tab, _, cx| {
+                    let _ = weak.update(cx, |v, cx| {
+                        v.tab = tab;
+                        cx.notify()
+                    });
+                })),
+                ..Default::default()
+            });
+            div().w(px(self.width)).child(render_top_strip(
+                Locale::ZhCn,
+                self.tab,
+                false,
+                0,
+                0,
+                None,
+                &actions,
+                &ThemeTokens::for_mode(self.mode),
+            ))
+        }
+    }
+    #[gpui_kit::test]
+    fn compact_terminal_tabs_stay_aligned_and_switch_without_running_commands(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        for (width, mode) in [(256., UiThemeMode::PiDark), (540., UiThemeMode::PureWhite)] {
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let (_, w) = cx.add_window_view(move |window, cx| {
+                let scene = cx.new(|_| Scene {
+                    width,
+                    mode,
+                    tab: TerminalSubTab::Console,
+                });
+                send.send(scene.clone()).unwrap();
+                gpui_kit::base::Root::new(scene, window, cx)
+            });
+            let view = receive.recv().unwrap();
+            w.update(|w, cx| w.draw(cx).clear(cx));
+            let trigger = w.debug_bounds("terminal-view-switcher").unwrap();
+            let new_button = w.debug_bounds("terminal-header-new").unwrap();
+            let external = w.debug_bounds("terminal-header-external").unwrap();
+            assert!(trigger.right() <= new_button.left() && external.right() <= px(width));
+            assert_eq!(trigger.size.height, px(27.));
+            w.simulate_click(trigger.center(), Default::default());
+            w.run_until_parked();
+            w.update(|w, cx| w.draw(cx).clear(cx));
+            assert_eq!(
+                view.read_with(w, |scene, _| scene.tab),
+                TerminalSubTab::Console
+            );
+            w.simulate_keystrokes("down down enter");
+            w.run_until_parked();
+            w.update(|w, cx| w.draw(cx).clear(cx));
+            assert_ne!(
+                view.read_with(w, |scene, _| scene.tab),
+                TerminalSubTab::Console
+            );
+        }
+    }
 }

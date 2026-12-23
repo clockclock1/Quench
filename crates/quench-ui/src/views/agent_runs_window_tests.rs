@@ -82,13 +82,36 @@ fn agent_attention_and_related_runs_navigate_without_changing_conversations(
     let keep = Rc::new(RefCell::new(None));
     let save = keep.clone();
     let (_, v) = cx.add_window_view(move |win, c| {
-        let scene = c.new(|_| Scene(wb));
+        let scene = c.new(|_| Scene(wb, UiThemeMode::PiDark));
         save.replace(Some(scene.clone()));
         gpui_kit::base::Root::new(scene, win, c)
     });
     let scene = keep.borrow_mut().take().unwrap();
-    v.simulate_resize(gpui_kit::size(px(500.), px(800.)));
-    v.update(|win, c| win.draw(c).clear(c));
+    for (width, mode) in [(308., UiThemeMode::PureWhite), (500., UiThemeMode::PiDark)] {
+        scene.update(v, |view, cx| {
+            view.1 = mode;
+            cx.notify();
+        });
+        v.simulate_resize(gpui_kit::size(px(width), px(800.)));
+        v.update(|w, c| w.draw(c).clear(c));
+        for (id, expected_height) in [("agent-run-follow", 66.), ("agent-run-child", 48.)] {
+            let rect = v.debug_bounds(id).expect(id);
+            assert_eq!(rect.size.height, px(expected_height));
+            assert!(rect.left() >= px(0.) && rect.right() <= px(width));
+        }
+        let row = v.debug_bounds("agent-run-follow").unwrap();
+        for id in [
+            "agent-model-follow",
+            "agent-preview-follow",
+            "agent-phase-follow-Failed",
+        ] {
+            let field = v.debug_bounds(id).expect(id);
+            assert!(
+                row.contains(&field.center()),
+                "{mode:?}: {field:?} outside {row:?}"
+            );
+        }
+    }
     macro_rules! click {
         ($name:literal) => {{
             let hit = v.debug_bounds($name).expect($name).center();
@@ -172,7 +195,7 @@ impl LlmProvider for Provider {
     }
 }
 
-struct Scene(WorkbenchState);
+struct Scene(WorkbenchState, UiThemeMode);
 impl Render for Scene {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
@@ -190,12 +213,16 @@ impl Render for Scene {
             })),
             ..Default::default()
         };
-        div().w(px(440.)).h(px(640.)).child(super::render(
-            Locale::ZhCn,
-            self.0.active_state(),
-            actions,
-            &ThemeTokens::for_mode(UiThemeMode::PiDark),
-        ))
+        div()
+            .w_full()
+            .max_w(px(440.))
+            .h(px(640.))
+            .child(super::render(
+                Locale::ZhCn,
+                self.0.active_state(),
+                actions,
+                &ThemeTokens::for_mode(self.1),
+            ))
     }
 }
 
@@ -308,7 +335,7 @@ fn four_live_builtin_jobs_render_and_drill_down_before_completion_then_replay_in
     let keep = Rc::new(RefCell::new(None));
     let save = keep.clone();
     let (_, v) = cx.add_window_view(|win, c| {
-        let scene = c.new(|_| Scene(w));
+        let scene = c.new(|_| Scene(w, UiThemeMode::PiDark));
         save.replace(Some(scene.clone()));
         gpui_kit::base::Root::new(scene, win, c)
     });

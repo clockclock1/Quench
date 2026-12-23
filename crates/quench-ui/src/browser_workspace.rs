@@ -17,12 +17,21 @@ pub(crate) struct Snapshot {
     pub tabs: Vec<(Option<String>, f64)>,
     pub active: usize,
     pub drawer: WorkDrawerTab,
+    /// Singleton tools open in the right dock, in user-selected order. Missing in old snapshots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_tools: Vec<WorkDrawerTab>,
 }
 impl Snapshot {
-    pub fn capture(tabs: &[BrowserTabState], active: u64, drawer: WorkDrawerTab) -> Self {
+    pub fn capture(
+        tabs: &[BrowserTabState],
+        active: u64,
+        drawer: WorkDrawerTab,
+        open_tools: &[WorkDrawerTab],
+    ) -> Self {
         Self {
             active: tabs.iter().position(|t| t.id == active).unwrap_or(0),
             drawer,
+            open_tools: open_tools.to_vec(),
             tabs: tabs
                 .iter()
                 .take(MAX_BROWSER_TABS)
@@ -36,7 +45,9 @@ impl Snapshot {
         }
     }
     fn empty(&self) -> bool {
-        self.drawer == WorkDrawerTab::Home && self.tabs.as_slice() == [(None, 1.)]
+        self.drawer == WorkDrawerTab::Home
+            && self.open_tools.is_empty()
+            && self.tabs.as_slice() == [(None, 1.)]
     }
 }
 /// Bounded, owner-keyed launch metadata; loaded before starting the GUI event loop.
@@ -82,6 +93,18 @@ impl Archive {
                 {
                     continue;
                 }
+                // Older snapshots only remember the active tool. Ignore launcher entries and duplicates.
+                let mut tools = Vec::new();
+                for tab in snap
+                    .open_tools
+                    .drain(..)
+                    .chain(std::iter::once(snap.drawer))
+                {
+                    if tab != WorkDrawerTab::Home && !tools.contains(&tab) {
+                        tools.push(tab);
+                    }
+                }
+                snap.open_tools = tools;
                 for (u, z) in &mut snap.tabs {
                     *u = u.as_deref().and_then(durable_url);
                     *z = z.clamp(0.5, 2.0);
@@ -200,6 +223,38 @@ mod tests {
             .collect();
         (wb, a, b)
     }
+    #[test]
+    fn open_tools_restore_per_session_even_on_launcher_and_read_old_snapshots() {
+        use WorkDrawerTab::{Browser, Files, Home, Review};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut w, a, b) = fixture();
+        w.select_session(&a);
+        w.open_drawer(Files);
+        w.open_drawer(Review);
+        w.move_drawer_tab(Review, -1);
+        w.set_drawer_tab(Home);
+        let mut archive = Archive::default();
+        archive.set(&a, Some(w.browser_snapshot()));
+        archive.save(dir.path()).unwrap();
+        w.select_session(&b);
+        assert!(w.drawer_tab_order.is_empty());
+        w.open_drawer(Browser);
+        w.select_session(&a);
+        assert_eq!(w.drawer_tab_order, [Review, Files]);
+        assert_eq!(w.drawer_tab, Home);
+        let (mut cold, owner, other) = fixture();
+        cold.browser_archive = Archive::load(dir.path());
+        cold.select_session(&owner);
+        assert_eq!(cold.drawer_tab_order, [Review, Files]);
+        assert_eq!(cold.drawer_tab, Home);
+        cold.select_session(&other);
+        assert!(cold.drawer_tab_order.is_empty());
+        let old = serde_json::json!({"entries":[["a",{"tabs":[[null,1.0]],"active":0,"drawer":"Browser"}]]});
+        fs::write(dir.path().join(FILE), serde_json::to_vec(&old).unwrap()).unwrap();
+        let snap = Archive::load(dir.path());
+        assert_eq!(snap.get(&owner).unwrap().open_tools, [Browser]);
+    }
+
     fn receive(w: &mut WorkbenchState, owner: &SessionId, epoch: u64, event: BridgeEvent) {
         w.apply_bridge_event(BridgeEvent::BrowserScoped {
             owner: Some(owner.clone()),

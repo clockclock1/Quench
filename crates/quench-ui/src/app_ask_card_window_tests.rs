@@ -22,7 +22,13 @@ impl Render for Host {
 #[gpui_kit::test]
 fn ask_card_rows_keyboard_and_inline_answers_are_independent(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    for width in [365., 820.] {
+    for (width, mode, reduced) in [
+        (365., UiThemeMode::PiDark, true),
+        (820., UiThemeMode::PureWhite, false),
+        (365., UiThemeMode::PureWhite, false),
+        (820., UiThemeMode::PiDark, true),
+    ] {
+        cx.update(|cx| cx.set_reduce_motion(reduced));
         let payloads = Rc::new(RefCell::new(Vec::<String>::new()));
         let captured = payloads.clone();
         let composer_entity = Rc::new(RefCell::new(None));
@@ -67,7 +73,7 @@ fn ask_card_rows_keyboard_and_inline_answers_are_independent(cx: &mut TestAppCon
             let dock = cx.new(|cx| {
                 AskChoiceDock::new(
                     form,
-                    Rc::new(|_| (Locale::En, ThemeTokens::for_mode(UiThemeMode::PureWhite))),
+                    Rc::new(move |_| (Locale::En, ThemeTokens::for_mode(mode))),
                     Rc::new(move |answer, _| {
                         let mut wb = wb.borrow_mut();
                         let before = wb.active_state().unwrap().items.len();
@@ -118,12 +124,27 @@ fn ask_card_rows_keyboard_and_inline_answers_are_independent(cx: &mut TestAppCon
         draw!();
         let rows = ["ask-opt-0-0", "ask-opt-0-1", "ask-opt-1-0", "ask-opt-1-1"];
         let initial = rows.map(|s| v.debug_bounds(s).expect(s));
+        let heading = v.debug_bounds("ask-disclosure").unwrap();
+        for b in &initial {
+            assert!(b.size.height >= px(44.));
+            assert!(b.size.width > heading.size.width * 0.80);
+        }
         for pair in initial.windows(2) {
             assert!(
                 pair[0].origin.y + pair[0].size.height <= pair[1].origin.y,
                 "options overlap or share a row at {width}px"
             );
         }
+        click!("ask-disclosure");
+        assert!(v.debug_bounds("ask-submit").is_none());
+        assert!(v.debug_bounds("ask-opt-0-0").is_none());
+        assert_eq!(heading, v.debug_bounds("ask-disclosure").unwrap());
+        click!("ask-disclosure");
+        assert_eq!(initial, rows.map(|s| v.debug_bounds(s).expect(s)));
+        assert!(
+            v.debug_bounds("ask-submit").unwrap().size.height
+                >= px(crate::theme::FORM_CONTROL_HEIGHT)
+        );
         click!("ask-submit");
         assert!(payloads.borrow().is_empty());
         for option in ["ask-opt-0-0", "ask-opt-0-1", "ask-opt-0-0"] {
@@ -141,6 +162,17 @@ fn ask_card_rows_keyboard_and_inline_answers_are_independent(cx: &mut TestAppCon
 
         click!("ask-custom-0");
         v.simulate_keystrokes("/ b g space a");
+        draw!();
+        // The real dock caps its body height to protect the composer on short windows.
+        // Scroll the body like a user before touching the lower question.
+        let position = v.debug_bounds("ask-questions").unwrap().center();
+        v.simulate_event(gpui_kit::ScrollEvent {
+            position,
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-600.))),
+            modifiers: Default::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        });
         draw!();
         click!("ask-opt-1-0");
         click!("ask-opt-1-1");
@@ -167,6 +199,8 @@ fn ask_card_rows_keyboard_and_inline_answers_are_independent(cx: &mut TestAppCon
             "{answer}"
         );
         assert!(answer.find("/bg a").unwrap() < answer.find("xyz").unwrap());
+        click!("ask-disclosure");
+        click!("ask-disclosure");
         // The owner rejected the send: the dock must let us retry with the intact answer.
         accepted.set(true);
         click!("ask-submit");

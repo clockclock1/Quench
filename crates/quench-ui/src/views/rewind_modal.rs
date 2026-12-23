@@ -5,10 +5,10 @@
 //! optionally rolls back recorded workspace file mutations from that turn onward, and
 //! optionally restores the original prompt into the composer for editing and resending.
 
+use crate::views::controls::FocusVisibleButton as _;
 use std::rc::Rc;
 
 use gpui_kit::AnimationExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -217,8 +217,8 @@ pub fn render(
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .p(px(10.0))
+            .gap(px(10.0))
+            .p(px(12.0))
             .rounded(px(ITEM_RADIUS))
             .bg(tokens.tile)
             .border_1()
@@ -233,8 +233,9 @@ pub fn render(
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(9.0))
-                    .p(px(4.0))
+                    .gap(px(10.0))
+                    .min_h(px(tokens.form_control_height()))
+                    .p(px(6.0))
                     .rounded(px(6.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
@@ -350,10 +351,12 @@ pub fn render(
                 .id("rewind-modal-card")
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(crate::theme::FORM_ROW_GAP))
+                .max_h_full()
+                .overflow_y_scroll()
                 .w_full()
                 .max_w(px(500.0))
-                .p(px(16.0))
+                .p(px(crate::theme::FORM_CARD_PADDING))
                 .rounded(px(MODAL_RADIUS))
                 .bg(tokens.surface)
                 .border_1()
@@ -402,15 +405,17 @@ pub fn render(
                         )
                         .child(
                             Button::new("rewind-modal-close")
+                                .w(px(crate::theme::CONTROL_COMPACT_PX))
+                                .h(px(crate::theme::CONTROL_COMPACT_PX))
                                 .icon(Icons::close(13.0, tokens.text_secondary))
-                                .small()
                                 .ghost()
                                 .rounded(px(CARD_RADIUS))
                                 .on_click(move |_, window, cx| {
                                     if let Some(cb) = &close_x {
                                         cb(window, cx);
                                     }
-                                }),
+                                })
+                                .keyboard_focus_ring(),
                         ),
                 )
                 .child(
@@ -452,16 +457,16 @@ pub fn render(
                         .border_t_1()
                         .border_color(tokens.border_subtle)
                         .child(
-                            Button::new("rewind-cancel")
+                            super::controls::form_action(Button::new("rewind-cancel"), tokens)
                                 .label(copy(locale, "Cancel", "取消", "取消"))
-                                .small()
                                 .ghost()
                                 .tab_stop(true)
                                 .on_click(move |_, window, cx| {
                                     if let Some(cb) = &close_cancel {
                                         cb(window, cx);
                                     }
-                                }),
+                                })
+                                .keyboard_focus_ring(),
                         )
                         .child(
                             div()
@@ -470,49 +475,46 @@ pub fn render(
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(
-                                    Button::new("rewind-history-only")
-                                        .icon(Icons::undo(12.0, tokens.text_secondary))
-                                        .label(copy(
-                                            locale,
-                                            "Rewind only",
-                                            "仅撤回历史",
-                                            "僅撤回歷史",
-                                        ))
-                                        .small()
-                                        .outline()
-                                        .tab_stop(true)
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(cb) = &confirm_history_only {
-                                                cb(false, window, cx);
-                                            }
-                                        }),
+                                    super::controls::form_action(
+                                        Button::new("rewind-history-only"),
+                                        tokens,
+                                    )
+                                    .icon(Icons::undo(12.0, tokens.text_secondary))
+                                    .label(copy(locale, "Rewind only", "仅撤回历史", "僅撤回歷史"))
+                                    .outline()
+                                    .tab_stop(true)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &confirm_history_only {
+                                            cb(false, window, cx);
+                                        }
+                                    })
+                                    .keyboard_focus_ring(),
                                 )
                                 .child(
-                                    Button::new("rewind-and-edit")
-                                        .icon(Icons::pencil(12.0, tokens.accent_fg))
-                                        .label(copy(
-                                            locale,
-                                            "Rewind & edit",
-                                            "撤回并编辑",
-                                            "撤回並編輯",
-                                        ))
-                                        .small()
-                                        .primary()
-                                        .tab_stop(true)
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(cb) = &confirm_edit {
-                                                cb(true, window, cx);
-                                            }
-                                        }),
+                                    super::controls::form_action(
+                                        Button::new("rewind-and-edit"),
+                                        tokens,
+                                    )
+                                    .icon(Icons::pencil(12.0, tokens.accent_fg))
+                                    .label(copy(
+                                        locale,
+                                        "Rewind & edit",
+                                        "撤回并编辑",
+                                        "撤回並編輯",
+                                    ))
+                                    .primary()
+                                    .tab_stop(true)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &confirm_edit {
+                                            cb(true, window, cx);
+                                        }
+                                    })
+                                    .keyboard_focus_ring(),
                                 ),
                         ),
                 )
                 .with_animation("rewind-modal-in", crate::motion::surface_in(), |el, p| {
-                    el.opacity(crate::motion::fade(p))
-                        .mt(px(crate::motion::slide_up(
-                            p,
-                            crate::motion::SURFACE_ENTER_OFFSET,
-                        )))
+                    el.opacity(crate::motion::settle_opacity(p))
                 }),
         )
 }

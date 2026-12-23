@@ -11,6 +11,7 @@
 //! - Turn-bound compaction checkpoints are nested alongside thinking and tool activity;
 //! - Smart sticky bottom preserves user scroll position and surfaces `↓ Scroll to bottom`.
 
+use super::controls::{FocusVisibleButton as _, action_button};
 use crate::bridge::TurnAction;
 use gpui_kit::AnimationExt as _;
 use gpui_kit::StyledImage as _;
@@ -90,30 +91,35 @@ pub fn tool_status_glyph(status: ToolCardStatus) -> &'static str {
     }
 }
 
-fn tool_status_icon(
-    call_id: &str,
-    status: ToolCardStatus,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let color = status_color(status, tokens);
-    if status == ToolCardStatus::Running {
-        return div()
-            .child(Icons::clock(14., color))
-            .with_animation(
-                SharedString::from(format!("tool-pulse-{call_id}")),
-                crate::motion::pulse(),
-                |el, p| el.opacity(p),
-            )
-            .into_any_element();
-    }
-    match status {
-        ToolCardStatus::PendingApproval => Icons::alert(14.0, color),
-        ToolCardStatus::Running => Icons::clock(14.0, color),
-        ToolCardStatus::Succeeded => Icons::check(14.0, color),
-        ToolCardStatus::Failed => Icons::close(14.0, color),
-        ToolCardStatus::Rejected | ToolCardStatus::Cancelled => Icons::close(14.0, color),
-    }
-    .into_any_element()
+/// The leading mark describes the operation; the independent trailing badge describes its outcome.
+fn operation_mark(name: &str, t: &ThemeTokens) -> impl IntoElement {
+    let ink = if name == "task" {
+        t.accent
+    } else {
+        t.text_secondary
+    };
+    let icon = match name {
+        "run_command" => Icons::terminal(13., ink),
+        "read_file" => Icons::file(13., ink),
+        "edit_file" | "write_file" => Icons::pencil(13., ink),
+        "list_dir" | "list_files" => Icons::folder(13., ink),
+        "search" | "grep" | "glob" | "web_search" => Icons::search(13., ink),
+        "task" => Icons::bot(13., ink),
+        _ => Icons::command(13., ink),
+    };
+    div()
+        .flex_none()
+        .size(px(20.))
+        .rounded(px(6.))
+        .bg(if name == "task" {
+            t.accent_tint
+        } else {
+            t.tile_deep
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon)
 }
 
 fn caret_fraction(fraction: f32, color: gpui_kit::Hsla) -> impl IntoElement {
@@ -722,25 +728,13 @@ struct RichCache {
     scope: u64,
     cost: usize,
     entries: VecDeque<CachedDocument>,
-    last_row_count: Option<usize>,
-    first_live_chunk: Option<crate::state::ItemId>,
 }
 
-// Animate only appended glyphs. Small network bursts resolve word by word (glyph by
-// glyph for CJK); the native renderer drops staggering for larger pastes/paragraphs.
-fn reply_stream_motion(
-    streaming: bool,
-    reduced: bool,
-) -> gpui_kit::component::text::TextViewMotion {
-    let motion = gpui_kit::component::text::TextViewMotion::default();
-    if streaming && !reduced {
-        motion
-            .with_stream_fade(std::time::Duration::from_millis(160))
-            .with_stream_fade_stagger(std::time::Duration::from_millis(9))
-            .with_stream_fade_easing(gpui_kit::base::Easing::EaseOut)
-    } else {
-        motion
-    }
+// gpui-base 0.11 samples its optional glyph reveal on a 33ms timer. Streaming
+// deltas already trigger a paint; do not place another timer between arrival
+// and full-contrast text. This does not change parsing or selection motion.
+fn reply_text_motion() -> gpui_kit::component::text::TextViewMotion {
+    gpui_kit::component::text::TextViewMotion::default().with_stream_fade(std::time::Duration::ZERO)
 }
 
 fn fast_text_fingerprint(text: &str) -> u64 {
@@ -777,32 +771,6 @@ impl CachedDocument {
 }
 
 impl RichCache {
-    fn observe_frame(&mut self, scope: u64, rows: &crate::state::TimelineItems) {
-        if self.scope != scope {
-            *self = Self {
-                scope,
-                ..Self::default()
-            };
-        }
-        // A cache miss can just be a scroll or session switch. Only a row
-        // newly appended since a previous frame may animate its initial text.
-        // A large initial snapshot (e.g. catching up to a background stream)
-        // is already readable history; only its later deltas should fade.
-        let grew = self
-            .last_row_count
-            .replace(rows.len())
-            .is_some_and(|n| n < rows.len());
-        self.first_live_chunk = match rows.len().checked_sub(1).and_then(|i| rows.get(i)) {
-            Some(TimelineItem::AssistantMessage {
-                id,
-                text,
-                streaming: true,
-                ..
-            }) if grew && text.len() <= 512 => Some(*id),
-            _ => None,
-        };
-    }
-
     fn document(
         &mut self,
         scope: u64,
@@ -834,39 +802,16 @@ impl RichCache {
         }
 
         let prepared = linkify_artifact_markdown(text, artifacts);
-        let live = matches!(
-            row.as_ref(),
-            TimelineItem::AssistantMessage {
-                streaming: true,
-                ..
-            }
-        );
-        let motion = reply_stream_motion(live, cx.reduce_motion());
-        let animate = !motion.stream_fade().is_zero();
         let state = if let Some(entry) = previous {
             self.cost -= entry.budget_cost();
             // set_text appends growing Markdown to the existing parser, preserving its
             // painted blocks, selection and focus. Sealing a row is a no-op on equal text.
             entry.state.update(cx, |state, cx| {
-                state.set_motion(motion);
-                if animate && entry.source_cost == 0 {
-                    // A reasoning-only row has never mounted the text element;
-                    // set_text on an empty parser is replacement, not append.
-                    state.push_str(prepared.as_ref(), cx);
-                } else {
-                    state.set_text(prepared.as_ref(), cx);
-                }
+                state.set_text(prepared.as_ref(), cx);
             });
             entry.state
-        } else if animate && self.first_live_chunk == Some(id) {
-            self.first_live_chunk = None;
-            cx.new(|cx| {
-                let mut state = TextViewState::markdown("", cx).motion(motion);
-                state.push_str(prepared.as_ref(), cx);
-                state
-            })
         } else {
-            cx.new(|cx| TextViewState::markdown(prepared.as_ref(), cx))
+            cx.new(|cx| TextViewState::markdown(prepared.as_ref(), cx).motion(reply_text_motion()))
         };
         // Keep at most two oversized documents (e.g. adjacent long user/assistant
         // messages). They don't evict every normal row when the viewport repaints.
@@ -1202,9 +1147,6 @@ pub(crate) fn render(
         .read(cx)
         .clone();
 
-    rich_cache
-        .borrow_mut()
-        .observe_frame(motion_scope, &snapshot);
     div()
         .flex()
         .flex_col()
@@ -1497,7 +1439,8 @@ fn turn_button(
             .tab_stop(true)
             .accessibility_label(label)
             .tooltip(label)
-            .on_click(move |_, _, cx| cb(turn, action, cx)),
+            .on_click(move |_, _, cx| cb(turn, action, cx))
+            .keyboard_focus_ring(),
     )
 }
 
@@ -1602,6 +1545,7 @@ fn render_assistant_turn(
             title.push_str(&duration);
         }
         let header_id = format!("turn-process-{turn_id}");
+        let focus = process_header_focus(ctx.motion_scope, &header_id, window, cx);
         let motion = ctx.sample_disclosure(&header_id, open, window, cx);
         let mut process = div()
             .w_full()
@@ -1615,6 +1559,7 @@ fn render_assistant_turn(
             .child(process_header(
                 ctx.tokens,
                 header_id,
+                focus,
                 title,
                 clock,
                 label,
@@ -1867,16 +1812,35 @@ fn process_indented(tokens: &ThemeTokens) -> gpui_kit::Div {
         .self_stretch()
         .min_w(px(0.))
         .overflow_x_hidden()
-        .pl(px(11.0))
-        .ml(px(8.0))
+        .pl(px(6.0))
+        .ml(px(6.0))
         .border_l_1()
         .border_color(tokens.border_subtle)
+}
+
+// Virtualized activity rows rebuild when folded; keep keyboard ownership on the
+// same disclosure rather than on the transient button or a now-hidden child.
+fn process_header_focus(
+    scope: u64,
+    id: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::FocusHandle {
+    window
+        .use_keyed_state(
+            SharedString::from(format!("process-focus-{scope}-{id}")),
+            cx,
+            |_, cx| cx.focus_handle(),
+        )
+        .read(cx)
+        .clone()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn process_header(
     tokens: &ThemeTokens,
     id: String,
+    focus: gpui_kit::FocusHandle,
     title: String,
     clock: Option<Entity<TurnClock>>,
     status: ProcessStatus,
@@ -1887,10 +1851,7 @@ fn process_header(
     toggle: ToggleGroupFn,
 ) -> impl IntoElement {
     let color: gpui_kit::Hsla = gpui_kit::rgb(status.summary_ink(tokens.mode.is_dark())).into();
-    let bg = color.opacity(if open { 0.09 } else { 0.06 });
-    let border = color.opacity(if open { 0.36 } else { 0.26 });
-    let hover_bg = color.opacity(0.13);
-    let dot = div().flex_none().size(px(6.0)).rounded_full().bg(color);
+    let dot = div().flex_none().size(px(6.)).rounded_full().bg(color);
     // Only the model request waits between operations. Keep its pulse out
     // of settled activity groups and never move the transcript to animate it.
     let dot = if status == ProcessStatus::Retrying {
@@ -1904,61 +1865,74 @@ fn process_header(
                 |el, opacity| el.opacity(opacity),
             )
             .into_any_element()
+    } else if matches!(key, ProcessDisclosure::Activity(_)) {
+        Icons::layers(12., color).into_any_element()
     } else {
         dot.into_any_element()
     };
-    div()
+    let name = SharedString::from(title);
+    let selector = format!("{id}-{status:?}");
+    Button::new(SharedString::from(id))
+        .ghost()
+        .track_focus(&focus)
+        .tab_stop(true)
+        .aria_expanded(open)
+        .accessibility_label(name.clone())
+        .tooltip(name.clone())
+        .debug_selector(move || selector.clone())
         .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_start()
+        .h(px(crate::theme::CONTROL_COMPACT_PX))
+        .px(px(6.))
+        .rounded(px(ITEM_RADIUS))
+        .when(open, |button| button.bg(tokens.tile))
+        .on_click(move |_, window, cx| {
+            window.focus(&focus, cx);
+            toggle(key, !open, cx);
+        })
         .child(
             div()
-                .id(SharedString::from(id.clone()))
-                .debug_selector(move || format!("{id}-{status:?}"))
+                .w_full()
+                .min_w_0()
+                .h_full()
                 .flex()
-                .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .max_w_full()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .h(px(26.0))
-                .px(px(10.0))
-                .rounded(px(7.0))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(move |_, _, cx| toggle(key, !open, cx))
-                .child(
-                    div().flex_none().flex().items_center().child(
-                        Icons::chevron_right(12.0, color)
-                            .rotate(gpui_kit::radians(std::f32::consts::FRAC_PI_2 * fraction)),
-                    ),
-                )
-                .child(dot)
+                .gap(px(7.))
                 .child(
                     div()
-                        .min_w(px(0.0))
+                        .flex_none()
+                        .size(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .bg(color.opacity(0.11))
+                        .child(dot),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .line_height(px(18.))
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(color)
-                        .child(SharedString::from(title)),
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(tokens.text_secondary)
+                        .child(name),
                 )
                 .children(clock.map(|clock| {
                     div()
                         .flex_none()
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(color)
+                        .rounded_full()
+                        .px(px(6.))
+                        .bg(tokens.inset_control_surface())
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .text_color(tokens.text_secondary)
                         .child(clock)
-                })),
+                }))
+                .child(caret_fraction(fraction, tokens.text_muted)),
         )
+        .keyboard_focus_ring()
 }
 
 /// Only the visible clock entity repaints during a quiet model/tool wait. Its
@@ -2285,6 +2259,7 @@ fn render_thinking_row(
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::AnyElement {
+    let keyboard_controls = window.last_input_was_keyboard();
     let TimelineItem::AssistantMessage { id, reasoning, .. } = item else {
         return div().into_any_element();
     };
@@ -2388,53 +2363,66 @@ fn render_thinking_row(
                 .overflow_hidden()
                 .text_ellipsis()
         });
-        Button::new(SharedString::from(format!("thinking-header-{id}")))
-            .ghost()
-            .small()
-            .tab_stop(true)
-            .toggled(open)
-            .w_full()
-            .min_w(px(0.))
-            .max_w_full()
-            .h(px(TOOL_ROW_HEIGHT))
-            .overflow_hidden()
-            .debug_selector(|| format!("timeline-thinking-{id}"))
-            .accessibility_label(title)
-            .on_click(move |_, _, cx| toggle(key, !open, cx))
-            .child(
-                div()
-                    .w_full()
-                    .h_full()
-                    .overflow_hidden()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(7.))
-                    .child(Icons::sparkles(13., color))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(color)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(18.))
-                            .debug_selector(|| format!("timeline-excerpt-{id}"))
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .children(spill),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(caret_fraction(motion.fraction, tokens.text_muted)),
-                    ),
-            )
-            .into_any_element()
+        action_button(
+            keyboard_controls,
+            SharedString::from(format!("thinking-header-{id}")),
+        )
+        .ghost()
+        .small()
+        .tab_stop(true)
+        .toggled(open)
+        .w_full()
+        .min_w(px(0.))
+        .max_w_full()
+        .h(px(TOOL_ROW_HEIGHT))
+        .overflow_hidden()
+        .debug_selector(|| format!("timeline-thinking-{id}"))
+        .accessibility_label(title)
+        .on_click(move |_, _, cx| toggle(key, !open, cx))
+        .child(
+            div()
+                .w_full()
+                .h_full()
+                .overflow_hidden()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(20.))
+                        .rounded(px(6.))
+                        .bg(tokens.accent_tint)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icons::sparkles(13., tokens.accent)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(color)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(18.))
+                        .debug_selector(|| format!("timeline-excerpt-{id}"))
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .children(spill),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .child(caret_fraction(motion.fraction, tokens.text_muted)),
+                ),
+        )
+        .into_any_element()
     } else {
         // A hidden live thought exposes only status, never an excerpt or body.
         div()
@@ -2671,9 +2659,11 @@ fn render_activity_group(
             title.push_str(&format!(" · {}", process_tool_count(locale, indices.len())));
         }
         outcomes.append_to(&mut title, locale);
+        let focus = process_header_focus(ctx.motion_scope, &header_id, window, cx);
         stack = stack.child(process_header(
             tokens,
             header_id,
+            focus,
             format!("{} · {title}", status.text(locale)),
             None,
             status,
@@ -3010,6 +3000,7 @@ fn render_item(
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::AnyElement {
+    let keyboard_controls = window.last_input_was_keyboard();
     let locale = ctx.locale;
     let body_px = TEXT_BODY_PX * ctx.typography.prompt;
     let toggle = ctx.toggle.clone();
@@ -3092,18 +3083,22 @@ fn render_item(
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .max_w(px(600.0))
+                .max_w(px(620.0))
                 .min_w_0()
                 .when(preview.is_some(), |el| el.w_full())
-                .px(px(15.0))
-                .py(px(10.0))
-                .rounded(px(USER_BUBBLE_RADIUS))
-                .rounded_br(px(7.0))
+                .px(px(if tokens.column_width < 440. { 10. } else { 14. }))
+                .py(px(if tokens.column_width < 440. { 6. } else { 8. }))
+                .rounded(px(if preview.is_some() || has_images {
+                    CARD_RADIUS
+                } else {
+                    USER_BUBBLE_RADIUS
+                }))
+                .rounded_br(px(6.))
                 .border_1()
                 .border_color(if supplement {
                     tokens.border_subtle
                 } else {
-                    tokens.accent.opacity(0.17)
+                    tokens.accent.opacity(0.10)
                 })
                 .bg(if supplement {
                     tokens.inset_control_surface()
@@ -3148,19 +3143,22 @@ fn render_item(
                         .clone();
                     el.child(
                         div().flex().items_center().child(
-                            Button::new(SharedString::from(format!("user-prompt-toggle-{id}")))
-                                .debug_selector(move || format!("user-prompt-toggle-{id}"))
-                                .xsmall()
-                                .ghost()
-                                .track_focus(&focus)
-                                .tab_stop(true)
-                                .aria_expanded(expanded)
-                                .accessibility_label(label)
-                                .label(label)
-                                .on_click(move |_, window, cx| {
-                                    window.focus(&focus, cx);
-                                    toggle(fold, !expanded, cx);
-                                }),
+                            action_button(
+                                keyboard_controls,
+                                SharedString::from(format!("user-prompt-toggle-{id}")),
+                            )
+                            .debug_selector(move || format!("user-prompt-toggle-{id}"))
+                            .xsmall()
+                            .ghost()
+                            .track_focus(&focus)
+                            .tab_stop(true)
+                            .aria_expanded(expanded)
+                            .accessibility_label(label)
+                            .label(label)
+                            .on_click(move |_, window, cx| {
+                                window.focus(&focus, cx);
+                                toggle(fold, !expanded, cx);
+                            }),
                         ),
                     )
                 })
@@ -3220,26 +3218,29 @@ fn render_item(
                             } else {
                                 i18n::t(locale, TextKey::Copy)
                             };
-                            Button::new(SharedString::from(format!("copy-user-{index}")))
-                                .debug_selector(move || format!("copy-user-{index}"))
-                                .icon(if is_copied {
-                                    Icons::check(13.0, tokens.status_ok)
-                                } else {
-                                    Icons::copy(13.0, tokens.text_secondary)
-                                })
-                                .xsmall()
-                                .ghost()
-                                .tab_stop(true)
-                                .accessibility_label(tip)
-                                .tooltip(tip)
-                                .on_click(move |_, _, cx| {
-                                    if let TimelineItem::UserMessage { text, .. }
-                                    | TimelineItem::Supplement { text, .. } = source_row.as_ref()
-                                    {
-                                        copy_action(text.clone(), cx);
-                                    }
-                                    notify_copy(msg_key.clone(), cx);
-                                })
+                            action_button(
+                                keyboard_controls,
+                                SharedString::from(format!("copy-user-{index}")),
+                            )
+                            .debug_selector(move || format!("copy-user-{index}"))
+                            .icon(if is_copied {
+                                Icons::check(13.0, tokens.status_ok)
+                            } else {
+                                Icons::copy(13.0, tokens.text_secondary)
+                            })
+                            .xsmall()
+                            .ghost()
+                            .tab_stop(true)
+                            .accessibility_label(tip)
+                            .tooltip(tip)
+                            .on_click(move |_, _, cx| {
+                                if let TimelineItem::UserMessage { text, .. }
+                                | TimelineItem::Supplement { text, .. } = source_row.as_ref()
+                                {
+                                    copy_action(text.clone(), cx);
+                                }
+                                notify_copy(msg_key.clone(), cx);
+                            })
                         })
                         .when(!supplement, |el| {
                             el.children(turn_button(ctx, index, TurnAction::Edit))
@@ -3362,9 +3363,10 @@ fn render_item(
                                 .children(is_previewable.then(|| {
                                     let key_preview = block_key.clone();
                                     let preview_lang = lang_lower.clone();
-                                    Button::new(SharedString::from(format!(
-                                        "preview-{key_preview}"
-                                    )))
+                                    action_button(
+                                        keyboard_controls,
+                                        SharedString::from(format!("preview-{key_preview}")),
+                                    )
                                     .icon(Icons::globe(11.0, accent))
                                     .label(if preview_lang == "mermaid" {
                                         i18n::t(locale, TextKey::PreviewMermaid)
@@ -3386,35 +3388,36 @@ fn render_item(
                                     )
                                 }))
                                 .child(
-                                    Button::new(SharedString::from(format!("copy-{block_key}")))
-                                        .icon(if is_copied {
-                                            Icons::check(11.0, status_ok)
-                                        } else {
-                                            Icons::copy(11.0, text_secondary)
-                                        })
-                                        .label(if is_copied {
-                                            i18n::t(locale, TextKey::Copied)
-                                        } else {
-                                            i18n::t(locale, TextKey::Copy)
-                                        })
-                                        .small()
-                                        .ghost()
-                                        .text_color(if is_copied {
-                                            status_ok
-                                        } else {
-                                            text_secondary
-                                        })
-                                        .on_click(move |_, _, cx| {
+                                    action_button(
+                                        keyboard_controls,
+                                        SharedString::from(format!("copy-{block_key}")),
+                                    )
+                                    .icon(if is_copied {
+                                        Icons::check(11.0, status_ok)
+                                    } else {
+                                        Icons::copy(11.0, text_secondary)
+                                    })
+                                    .label(if is_copied {
+                                        i18n::t(locale, TextKey::Copied)
+                                    } else {
+                                        i18n::t(locale, TextKey::Copy)
+                                    })
+                                    .small()
+                                    .ghost()
+                                    .text_color(if is_copied { status_ok } else { text_secondary })
+                                    .on_click(
+                                        move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 snippet.to_string(),
                                             ));
                                             notify_copy(block_key.clone(), cx);
-                                        }),
+                                        },
+                                    ),
                                 ),
                         )
                 });
 
-            view = view.motion(reply_stream_motion(streaming, cx.reduce_motion()));
+            view = view.motion(reply_text_motion());
 
             let mut body = div()
                 .id(("assistant-message", index))
@@ -3493,22 +3496,25 @@ fn render_item(
                         } else {
                             i18n::t(locale, TextKey::Copy)
                         };
-                        Button::new(SharedString::from(format!("copy-assistant-{index}")))
-                            .debug_selector(move || format!("copy-assistant-{index}"))
-                            .icon(if is_copied {
-                                Icons::check(13.0, tokens.status_ok)
-                            } else {
-                                Icons::copy(13.0, text_secondary)
-                            })
-                            .xsmall()
-                            .ghost()
-                            .tab_stop(true)
-                            .accessibility_label(tip)
-                            .tooltip(tip)
-                            .on_click(move |_, _, cx| {
-                                copy_msg(value.clone(), cx);
-                                notify_copy(msg_key.clone(), cx);
-                            })
+                        action_button(
+                            keyboard_controls,
+                            SharedString::from(format!("copy-assistant-{index}")),
+                        )
+                        .debug_selector(move || format!("copy-assistant-{index}"))
+                        .icon(if is_copied {
+                            Icons::check(13.0, tokens.status_ok)
+                        } else {
+                            Icons::copy(13.0, text_secondary)
+                        })
+                        .xsmall()
+                        .ghost()
+                        .tab_stop(true)
+                        .accessibility_label(tip)
+                        .tooltip(tip)
+                        .on_click(move |_, _, cx| {
+                            copy_msg(value.clone(), cx);
+                            notify_copy(msg_key.clone(), cx);
+                        })
                     })
                     .children(turn_button(ctx, index, TurnAction::Regenerate))
                     .children(turn_button(ctx, index, TurnAction::Branch));
@@ -3683,16 +3689,19 @@ fn render_item(
                 .children(has_summary.then(|| caret_fraction(motion.fraction, tokens.text_muted)));
             let label = label.debug_selector(|| format!("timeline-checkpoint-{id}"));
             let header = if has_summary {
-                Button::new(SharedString::from(format!("compact-toggle-{id}")))
-                    .ghost()
-                    .small()
-                    .tab_stop(true)
-                    .w_full()
-                    .aria_expanded(open)
-                    .accessibility_label(title)
-                    .on_click(move |_, window, cx| toggle(index, window, cx))
-                    .child(label)
-                    .into_any_element()
+                action_button(
+                    keyboard_controls,
+                    SharedString::from(format!("compact-toggle-{id}")),
+                )
+                .ghost()
+                .small()
+                .tab_stop(true)
+                .w_full()
+                .aria_expanded(open)
+                .accessibility_label(title)
+                .on_click(move |_, window, cx| toggle(index, window, cx))
+                .child(label)
+                .into_any_element()
             } else {
                 label.into_any_element()
             };
@@ -3733,6 +3742,7 @@ fn render_tool_step(
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::AnyElement {
+    let keyboard_controls = window.last_input_was_keyboard();
     let TimelineItem::ToolCallCard {
         call_id,
         tool_name,
@@ -3783,6 +3793,18 @@ fn render_tool_step(
         status_color(shown, tokens)
     };
     let duration = format_duration(duration_ms.filter(|_| ctx.display.tool_durations));
+    let marker = div().size(px(4.)).rounded_full().bg(color);
+    let marker = if !stale && shown == ToolCardStatus::Running && !cx.reduce_motion() {
+        marker
+            .with_animation(
+                SharedString::from(format!("tool-pulse-{call_id}")),
+                crate::motion::pulse(),
+                |el, p| el.opacity(p),
+            )
+            .into_any_element()
+    } else {
+        marker.into_any_element()
+    };
     let copy_command = (tool_name == "run_command")
         .then(|| ctx.snapshot.row_handle(index).cloned())
         .flatten();
@@ -3814,6 +3836,7 @@ fn render_tool_step(
         (Locale::En, false) => "Show tool details",
         (Locale::En, true) => "Hide tool details",
     };
+    let step_description = SharedString::from(format!("{verb}: {target}, {display_status}"));
     let step_bar = div()
         .id(SharedString::from(format!("step-{call_id}")))
         .debug_selector(|| format!("timeline-step-{call_id}"))
@@ -3835,73 +3858,62 @@ fn render_tool_step(
         } else {
             tokens.canvas.opacity(0.0)
         })
-        .border_1()
-        .border_color(if is_subagent {
-            tokens.border_subtle
-        } else {
-            tokens.canvas.opacity(0.0)
-        })
         .cursor_pointer()
         .hover(move |style| style.bg(hover_bg))
         .child(
-            Button::new(SharedString::from(format!("tool-toggle-{card_id}")))
-                .ghost()
-                .small()
-                .toggled(expanded)
-                .accessibility_label(SharedString::from(format!(
-                    "{verb}: {target}, {display_status}"
-                )))
-                .on_click(move |_, window, cx| toggle(index, window, cx))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .flex_1()
-                .h_full()
-                .overflow_hidden()
-                .min_w(px(0.0))
-                .child(if is_subagent {
-                    Icons::bot(14.0, tokens.accent).into_any_element()
-                } else {
-                    if stale {
-                        Icons::alert(14.0, tokens.text_muted).into_any_element()
+            action_button(
+                keyboard_controls,
+                SharedString::from(format!("tool-toggle-{card_id}")),
+            )
+            .ghost()
+            .small()
+            .toggled(expanded)
+            .accessibility_label(step_description.clone())
+            .tooltip(step_description)
+            .on_click(move |_, window, cx| toggle(index, window, cx))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .flex_1()
+            .h_full()
+            .overflow_hidden()
+            .min_w(px(0.0))
+            .child(operation_mark(tool_name, tokens))
+            .child(
+                Label::new(verb)
+                    .id(SharedString::from(format!("tool-verb-{card_id}")))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .line_height(px(18.))
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(if is_subagent {
+                        tokens.accent
                     } else {
-                        tool_status_icon(call_id, shown, tokens).into_any_element()
-                    }
-                })
-                .child(
-                    Label::new(verb)
-                        .id(SharedString::from(format!("tool-verb-{card_id}")))
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .line_height(px(18.))
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(if is_subagent {
-                            tokens.accent
-                        } else {
-                            tokens.text_primary
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .h(px(18.))
-                        .debug_selector(|| format!("timeline-target-{card_id}"))
-                        .child(
-                            Label::new(SharedString::from(target))
-                                .id(SharedString::from(format!("tool-target-{card_id}")))
-                                .w_full()
-                                .min_w(px(0.))
-                                .line_height(px(18.))
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_size(px(mono_px))
-                                .text_color(tokens.text_secondary),
-                        ),
-                ),
+                        tokens.text_primary
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .h(px(18.))
+                    .debug_selector(|| format!("timeline-target-{card_id}"))
+                    .child(
+                        Label::new(SharedString::from(target))
+                            .id(SharedString::from(format!("tool-target-{card_id}")))
+                            .w_full()
+                            .min_w(px(0.))
+                            .line_height(px(18.))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(mono_px))
+                            .text_color(tokens.text_secondary),
+                    ),
+            ),
         )
         .child(
             div()
@@ -3916,7 +3928,7 @@ fn render_tool_step(
                 .children(is_subagent.then(|| {
                     let inspect = inspect_cb.clone();
                     let button_id = SharedString::from(format!("inspect-sub-{card_id}"));
-                    Button::new(button_id)
+                    action_button(keyboard_controls, button_id)
                         .label(i18n::t(locale, TextKey::InspectWorkerLabel))
                         .xsmall()
                         .ghost()
@@ -3929,7 +3941,7 @@ fn render_tool_step(
                 .children(open_target.map(|(path, line)| {
                     let open = open.clone();
                     let button_id = SharedString::from(format!("open-{card_id}"));
-                    Button::new(button_id)
+                    action_button(keyboard_controls, button_id)
                         .icon(Icons::external_link(12.0, tokens.text_secondary))
                         .xsmall()
                         .ghost()
@@ -3938,26 +3950,30 @@ fn render_tool_step(
                 }))
                 .children(copy_command.map(|row| {
                     let copy = ctx.copy.clone();
-                    Button::new(SharedString::from(format!("copy-command-{card_id}")))
-                        .icon(Icons::copy(11.0, tokens.text_secondary))
-                        .tooltip(i18n::t(locale, TextKey::Copy))
-                        .xsmall()
-                        .ghost()
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            if let TimelineItem::ToolCallCard {
-                                arguments_pretty, ..
-                            } = row.as_ref()
-                                && let Some(command) = original_command(arguments_pretty)
-                            {
-                                copy(command, cx);
-                            }
-                        })
+                    action_button(
+                        keyboard_controls,
+                        SharedString::from(format!("copy-command-{card_id}")),
+                    )
+                    .icon(Icons::copy(11.0, tokens.text_secondary))
+                    .tooltip(i18n::t(locale, TextKey::Copy))
+                    .xsmall()
+                    .ghost()
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        if let TimelineItem::ToolCallCard {
+                            arguments_pretty, ..
+                        } = row.as_ref()
+                            && let Some(command) = original_command(arguments_pretty)
+                        {
+                            copy(command, cx);
+                        }
+                    })
                 }))
                 .child(
-                    Button::new(SharedString::from(format!(
-                        "tool-trailing-toggle-{card_id}"
-                    )))
+                    action_button(
+                        keyboard_controls,
+                        SharedString::from(format!("tool-trailing-toggle-{card_id}")),
+                    )
                     .xsmall()
                     .ghost()
                     // The row's main control remains the sole tab stop for toggling.
@@ -3972,13 +3988,26 @@ fn render_tool_step(
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                Label::new(SharedString::from(match exit {
-                                    Some(code) if code != 0 => format!("{display_status} ({code})"),
-                                    _ => display_status.to_string(),
-                                }))
-                                .id(SharedString::from(format!("tool-state-{card_id}")))
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(color),
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .px(px(5.))
+                                    .rounded(px(4.))
+                                    .bg(color.opacity(0.09))
+                                    .child(marker)
+                                    .child(
+                                        Label::new(SharedString::from(match exit {
+                                            Some(code) if code != 0 => {
+                                                format!("{display_status} ({code})")
+                                            }
+                                            _ => display_status.to_string(),
+                                        }))
+                                        .id(SharedString::from(format!("tool-state-{card_id}")))
+                                        .text_size(px(TEXT_MICRO_PX))
+                                        .text_color(color),
+                                    ),
                             )
                             .children((!duration.is_empty()).then(|| {
                                 div()
@@ -4118,31 +4147,34 @@ fn render_tool_step(
                                 .text_color(tokens.text_muted),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("copy-console-{card_id}")))
-                                    .icon(if console_copied {
-                                        Icons::check(11.0, tokens.status_ok)
-                                    } else {
-                                        Icons::copy(11.0, tokens.text_muted)
-                                    })
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip(console_copy_tip)
-                                    .accessibility_label(console_copy_tip)
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(TimelineItem::ToolCallCard {
-                                            command_output,
-                                            output,
-                                            ..
-                                        }) = console_copy_row.as_deref()
-                                        {
-                                            console_copy_cb(
-                                                console_text(command_output, output).to_owned(),
-                                                cx,
-                                            );
-                                        }
-                                        console_notify(console_copy_key.clone(), cx);
-                                    }),
+                                action_button(
+                                    keyboard_controls,
+                                    SharedString::from(format!("copy-console-{card_id}")),
+                                )
+                                .icon(if console_copied {
+                                    Icons::check(11.0, tokens.status_ok)
+                                } else {
+                                    Icons::copy(11.0, tokens.text_muted)
+                                })
+                                .xsmall()
+                                .ghost()
+                                .tooltip(console_copy_tip)
+                                .accessibility_label(console_copy_tip)
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(TimelineItem::ToolCallCard {
+                                        command_output,
+                                        output,
+                                        ..
+                                    }) = console_copy_row.as_deref()
+                                    {
+                                        console_copy_cb(
+                                            console_text(command_output, output).to_owned(),
+                                            cx,
+                                        );
+                                    }
+                                    console_notify(console_copy_key.clone(), cx);
+                                }),
                             ),
                     )
                     .child(
@@ -4387,6 +4419,7 @@ fn render_turn_failure(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
+    let keyboard_controls = window.last_input_was_keyboard();
     let locale = ctx.locale;
     let tokens = ctx.tokens;
     let failure_motion = ctx.sample_disclosure(&format!("failure-{id}"), expanded, window, cx);
@@ -4457,7 +4490,9 @@ fn render_turn_failure(
     };
     let action = |key: &'static str, kind: FailureAction, emphasized: bool| {
         let cb = ctx.on_failure.clone();
-        let btn = Button::new((key, id as usize)).small().tab_stop(true);
+        let btn = action_button(keyboard_controls, (key, id as usize))
+            .small()
+            .tab_stop(true);
         let btn = if emphasized {
             btn.outline()
         } else {
@@ -4598,7 +4633,7 @@ fn render_turn_failure(
                                     .child(format!("{turn} {turn_id}")),
                             )
                             .child(
-                                Button::new(("failure-copy", id as usize))
+                                action_button(keyboard_controls, ("failure-copy", id as usize))
                                     .small()
                                     .ghost()
                                     .tab_stop(true)
@@ -5340,12 +5375,25 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "ui-test-support"))]
-mod process_window_test {
+pub(crate) mod process_window_test {
     use super::*;
     use crate::state::{AppState, UiThemeMode};
     use gpui_kit::{Context, Render, TestAppContext, component::ActiveTheme as _};
     use quench_core::{AgentEvent, AgentState};
 
+    #[cfg(windows)]
+    pub(crate) fn preview_thread(mode: UiThemeMode, cx: &mut App) -> gpui_kit::AnyView {
+        cx.new(|cx| {
+            let mut state = AppState::new("preview", "演示助手");
+            state.submit_user_message("本周的设计评审，应该优先验证哪些交互？").unwrap();
+            let answer = "## 设计评审清单\n\n建议先走一遍完整对话，再检查以下三个状态：\n\n- **输入**：从草稿到发送，焦点是否清楚。\n- **运行**：能否一眼分辨正在执行和等待确认。\n- **结束**：结果、引用和下一步操作是否容易找到。";
+            state.apply_event(AgentEvent::TextDelta { turn_id: 1, delta: answer.into() });
+            state.apply_event(AgentEvent::TurnCompleted { turn_id: 1, final_text: answer.into() });
+            let n = state.items.blocks().len();
+            TimelineHarness { scene: Some((732., 385., mode)), display: Default::default(), state,
+                scroller: cx.new(|cx| MessageScrollerState::new(n, cx)) }
+        }).into()
+    }
     #[derive(Default)]
     struct TestFailureClicks(Vec<(crate::state::ItemId, FailureAction)>);
     impl gpui_kit::Global for TestFailureClicks {}
@@ -6141,6 +6189,39 @@ mod process_window_test {
         let group = v.debug_bounds("activity-group-1-Completed").unwrap();
         v.simulate_click(group.center(), Default::default());
         paint!();
+        assert!(v.debug_bounds("timeline-step-opening").is_none());
+        v.update(|w, cx| {
+            assert!(
+                w.focused(cx).is_some(),
+                "group must retain focus while its body is folded"
+            )
+        });
+        v.simulate_event(gpui_kit::KeyDownEvent {
+            keystroke: gpui_kit::Keystroke::parse("space").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        v.simulate_event(gpui_kit::KeyUpEvent {
+            keystroke: gpui_kit::Keystroke::parse("space").unwrap(),
+        });
+        paint!();
+        assert!(
+            v.debug_bounds("timeline-step-opening").is_some(),
+            "Space on the same focused header reveals its rows"
+        );
+        assert_eq!(
+            v.debug_bounds("activity-group-1-Completed").unwrap().size,
+            group.size
+        );
+        v.simulate_event(gpui_kit::KeyDownEvent {
+            keystroke: gpui_kit::Keystroke::parse("enter").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        v.simulate_event(gpui_kit::KeyUpEvent {
+            keystroke: gpui_kit::Keystroke::parse("enter").unwrap(),
+        });
+        paint!();
         assert!(
             v.debug_bounds("timeline-step-opening").is_none(),
             "manual override wins while busy"
@@ -6265,57 +6346,18 @@ mod process_window_test {
     }
 
     #[gpui_kit::test]
-    fn first_live_chunk_excludes_initial_history_repaints_and_session_switches(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_reduce_motion(false);
-            let mut state = AppState::new("fixture", "model");
-            let mut cache = RichCache::default();
-            cache.observe_frame(4, &state.items);
-            state.apply_event(AgentEvent::TextDelta {
-                turn_id: 3,
-                delta: "First".into(),
+    fn live_text_policy_disables_the_timer_driven_reveal(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for reduced in [false, true] {
+            cx.update(|cx| {
+                cx.set_reduce_motion(reduced);
+                assert!(reply_text_motion().stream_fade().is_zero());
             });
-            cache.observe_frame(4, &state.items);
-            let id = cache.first_live_chunk.expect("newly appended live message");
-            let row = state.items.row_handle(0).unwrap();
-            let links = ArtifactLinkIndex::build(std::path::Path::new("fixture"), &[], &[]);
-            let doc = cache.document(4, id, row, "First", &links, cx);
-            assert!(cache.first_live_chunk.is_none());
-            state.apply_event(AgentEvent::TextDelta {
-                turn_id: 3,
-                delta: " words.".into(),
-            });
-            cache.observe_frame(4, &state.items);
-            assert!(
-                cache.first_live_chunk.is_none(),
-                "next token cannot replay the first chunk"
-            );
-            assert_eq!(
-                doc.entity_id(),
-                cache
-                    .document(
-                        4,
-                        id,
-                        state.items.row_handle(0).unwrap(),
-                        "First words.",
-                        &links,
-                        cx
-                    )
-                    .entity_id()
-            );
-            cache.observe_frame(5, &state.items);
-            assert!(
-                cache.first_live_chunk.is_none(),
-                "already visible at session entry"
-            );
-        });
+        }
     }
 
     #[gpui_kit::test]
-    fn mounted_reply_fade_keeps_text_in_place_through_append_and_seal(cx: &mut TestAppContext) {
+    fn mounted_reply_keeps_text_in_place_through_append_and_seal(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         for reduced in [false, true] {
             cx.update(|cx| cx.set_reduce_motion(reduced));
@@ -6376,12 +6418,6 @@ mod process_window_test {
     ) {
         cx.update(gpui_kit::init);
         cx.update(|cx| {
-            let live_motion = reply_stream_motion(true, false);
-            assert!(live_motion.stream_fade_stagger() > std::time::Duration::ZERO);
-            assert!(live_motion.stream_fade_stagger() < live_motion.stream_fade());
-            for (live, reduced) in [(false, false), (true, true), (false, true)] {
-                assert!(reply_stream_motion(live, reduced).stream_fade().is_zero());
-            }
             let mut cache = RichCache::default();
             let paths = ArtifactLinkIndex::build(std::path::Path::new("C:/fixture"), &[], &[]);
             let history = Arc::new(TimelineItem::UserMessage {

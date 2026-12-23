@@ -417,6 +417,14 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
+fn root_needs_animation_frame(dock: bool, approval: bool, composer: bool) -> bool {
+    dock || approval || composer
+}
+
+#[cfg(all(test, windows, feature = "ui-test-support"))]
+#[path = "app_frame_pacing_tests.rs"]
+mod frame_pacing_tests;
+
 /// Window options for the workbench: 1160 脳 780, titled `Quench`.
 pub fn window_options() -> WindowOptions {
     // The marker is process-local and only set by the isolated QA launcher.
@@ -629,6 +637,8 @@ pub struct QuenchApp {
     composer_mode_rows: [FocusHandle; 3],
     drawer_launcher_focus: FocusHandle,
     drawer_tab_close_focus: FocusHandle,
+    dock_tabs_scroll: gpui_kit::ScrollHandle,
+    dock_tabs_reveal: std::cell::Cell<Option<(WorkDrawerTab, usize, u32)>>,
     file_preview_tabs_scroll: gpui_kit::ScrollHandle,
     file_preview_tabs_reveal: std::cell::Cell<Option<(u64, u32)>>,
     composer_permission_focus: FocusHandle,
@@ -1266,6 +1276,8 @@ impl QuenchApp {
             composer_mode_rows,
             drawer_launcher_focus,
             drawer_tab_close_focus,
+            dock_tabs_scroll: gpui_kit::ScrollHandle::new(),
+            dock_tabs_reveal: std::cell::Cell::new(None),
             file_preview_tabs_scroll: gpui_kit::ScrollHandle::new(),
             file_preview_tabs_reveal: std::cell::Cell::new(None),
             composer_permission_focus,
@@ -3740,20 +3752,7 @@ impl QuenchApp {
             .record_active_session_drawer_layout(self.layout.width);
         self.persist_layout(cx);
         if self.workbench.drawer_open {
-            let workspace = self.workbench.active_workspace_path();
-            self.dispatch(
-                BridgeCommand::LoadWorkspaceGitStatus {
-                    workspace: workspace.clone(),
-                },
-                cx,
-            );
-            self.dispatch(BridgeCommand::ListWorkspaceTree { workspace }, cx);
-        }
-        if self.workbench.worktree_panel_open
-            && let Some(session_id) = self.workbench.active_session_id.clone()
-        {
-            self.pending_worktree_msg_sync = true;
-            self.dispatch(BridgeCommand::QueryWorktreeDiff { session_id }, cx);
+            self.prepare_drawer_content(self.workbench.drawer_tab, false, cx);
         }
         cx.notify();
     }
@@ -10749,6 +10748,70 @@ impl QuenchApp {
         }
     }
 
+    /// Focus the selected tool without moving focus onto a destructive tab action.
+    fn focus_drawer_content(
+        &mut self,
+        tab: WorkDrawerTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match tab {
+            WorkDrawerTab::Home => window.focus(&self.drawer_launcher_focus, cx),
+            // A user opening Browser can enter an address immediately.
+            // Agent-initiated previews do not use this handler.
+            WorkDrawerTab::Browser => self.browser_address_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+            }),
+            WorkDrawerTab::Terminal => self.terminal_command_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+            }),
+            _ => {
+                // Never steal focus onto the top `×` close button when switching
+                // between the workspace dock tabs (avoids focus ring highlight
+                // and accidental close on Space/Enter).
+                if self.drawer_tab_close_focus.is_focused(window) {
+                    window.blur(cx);
+                }
+            }
+        }
+    }
+
+    /// Only initialize the selected tool; the launcher never runs a file or Git scan.
+    fn prepare_drawer_content(
+        &mut self,
+        tab: WorkDrawerTab,
+        explicit_tool_selection: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match tab {
+            WorkDrawerTab::Review => self.refresh_workspace_review(cx),
+            WorkDrawerTab::Files => self.refresh_workspace_tree(cx),
+            WorkDrawerTab::Terminal => {
+                // Closing an adjacent tab or merely revealing the dock must not spawn a shell.
+                if explicit_tool_selection && self.workbench.terminal_sessions.is_empty() {
+                    let workspace = self.workbench.active_workspace_path();
+                    self.dispatch(
+                        BridgeCommand::OpenTerminal {
+                            workspace,
+                            rel_cwd: None,
+                            shell_id: self.workbench.selected_terminal_shell.clone(),
+                        },
+                        cx,
+                    );
+                }
+            }
+            WorkDrawerTab::Worktree => {
+                if self.workbench.worktree_panel_open
+                    && let Some(session_id) = self.workbench.active_session_id.clone()
+                {
+                    self.pending_worktree_msg_sync = true;
+                    self.dispatch(BridgeCommand::QueryWorktreeDiff { session_id }, cx);
+                }
+            }
+            WorkDrawerTab::Home | WorkDrawerTab::Subagents | WorkDrawerTab::Browser => {}
+        }
+    }
+
     /// The right Worktree & Files drawer callbacks.
     fn worktree_actions(&self, weak: WeakEntity<Self>) -> WorktreePanelActions {
         let preview_owner = self.workbench.active_session_id.clone();
@@ -10765,69 +10828,42 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |tab: WorkDrawerTab, window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
-                        // Lock the current drawer width ratio before changing tabs so switching
-                        // between Files, Review, Browser, etc. never jumps the panel width.
-                        if app.workbench.drawer_open {
-                            app.workbench
-                                .record_active_session_drawer_layout(app.layout.width);
-                        }
-                        app.workbench.set_drawer_tab(tab);
-                        match tab {
-                            WorkDrawerTab::Home => window.focus(&app.drawer_launcher_focus, cx),
-                            // A user opening Browser can enter an address immediately.
-                            // Agent-initiated previews do not use this handler.
-                            WorkDrawerTab::Browser => {
-                                app.browser_address_input.update(cx, |input, cx| {
-                                    input.focus(window, cx);
-                                })
-                            }
-                            WorkDrawerTab::Terminal => {
-                                app.terminal_command_input.update(cx, |input, cx| {
-                                    input.focus(window, cx);
-                                })
-                            }
-                            _ => {
-                                // Never steal focus onto the top `×` close button when switching
-                                // between the workspace dock tabs (avoids focus ring highlight
-                                // and accidental close on Space/Enter).
-                                if app.drawer_tab_close_focus.is_focused(window) {
-                                    window.blur(cx);
-                                }
-                            }
-                        }
-                        match tab {
-                            WorkDrawerTab::Review => app.refresh_workspace_review(cx),
-                            WorkDrawerTab::Files => app.refresh_workspace_tree(cx),
-                            WorkDrawerTab::Terminal => {
-                                if app.workbench.terminal_sessions.is_empty() {
-                                    let workspace = app.workbench.active_workspace_path();
-                                    app.dispatch(
-                                        BridgeCommand::OpenTerminal {
-                                            workspace,
-                                            rel_cwd: None,
-                                            shell_id: app.workbench.selected_terminal_shell.clone(),
-                                        },
-                                        cx,
-                                    );
-                                }
-                            }
-                            WorkDrawerTab::Worktree => {
-                                if app.workbench.worktree_panel_open
-                                    && let Some(session_id) =
-                                        app.workbench.active_session_id.clone()
-                                {
-                                    app.pending_worktree_msg_sync = true;
-                                    app.dispatch(
-                                        BridgeCommand::QueryWorktreeDiff { session_id },
-                                        cx,
-                                    );
-                                }
-                            }
-                            WorkDrawerTab::Home
-                            | WorkDrawerTab::Subagents
-                            | WorkDrawerTab::Browser => {}
+                        let changed = app.workbench.drawer_tab != tab;
+                        app.workbench.open_drawer(tab);
+                        app.focus_drawer_content(tab, window, cx);
+                        if changed {
+                            app.prepare_drawer_content(tab, true, cx);
+                            app.remember_browser();
                         }
                         cx.notify();
+                    });
+                }
+            })),
+            close_tab: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |tab: WorkDrawerTab, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let active = app.workbench.drawer_tab;
+                        if app.workbench.close_drawer_tab(tab) {
+                            let next = app.workbench.drawer_tab;
+                            if next != active {
+                                app.focus_drawer_content(next, window, cx);
+                                app.prepare_drawer_content(next, false, cx);
+                            }
+                            app.remember_browser();
+                            cx.notify();
+                        }
+                    });
+                }
+            })),
+            move_tab: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |tab, delta, _window, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.workbench.move_drawer_tab(tab, delta) {
+                            app.remember_browser();
+                            cx.notify();
+                        }
                     });
                 }
             })),
@@ -11542,6 +11578,23 @@ impl QuenchApp {
         } else {
             Vec::new()
         };
+        if let Some(index) = self
+            .workbench
+            .drawer_tab_order
+            .iter()
+            .position(|t| *t == self.workbench.drawer_tab)
+        {
+            let key = (
+                self.workbench.drawer_tab,
+                index,
+                self.right_dock.content_width().to_bits(),
+            );
+            if self.dock_tabs_reveal.replace(Some(key)) != Some(key) {
+                self.dock_tabs_scroll.scroll_to_item(index);
+            }
+        } else {
+            self.dock_tabs_reveal.set(None);
+        }
         if self.workbench.drawer_tab == WorkDrawerTab::Files
             && let Some(active) = self.workbench.preview_path.as_ref()
             && let Some(index) = self
@@ -11635,6 +11688,8 @@ impl QuenchApp {
                 self.commit_message_input.clone(),
                 self.browser_address_input.clone(),
                 crate::views::worktree_drawer::DrawerExtras {
+                    open_tabs: &self.workbench.drawer_tab_order,
+                    dock_tabs_scroll: &self.dock_tabs_scroll,
                     turn_snapshots: &self.workbench.turn_snapshots,
                     review_show_snapshots: self.workbench.review_show_snapshots,
                     selected_snapshot_file: self
@@ -11895,8 +11950,7 @@ impl QuenchApp {
                 .pb(px(6.0))
                 .child(
                     dock.with_animation("task-dock-in", crate::motion::pop_in(), |el, p| {
-                        el.opacity(crate::motion::fade(p))
-                            .pt(px(crate::motion::slide_up(p, 5.0)))
+                        el.opacity(crate::motion::settle_opacity(p))
                     }),
                 )
                 .into_any_element(),
@@ -11999,9 +12053,6 @@ impl Render for QuenchApp {
         let dock_moving = self.left_dock.moving() || self.right_dock.moving();
         if let Some(trace) = self.motion_trace.as_mut() {
             trace.observe(dock_moving, now);
-        }
-        if dock_moving {
-            window.request_animation_frame();
         }
         self.sync_browser_panel(window, cx);
         if std::mem::take(&mut self.pending_mcp_editor_return_focus)
@@ -12109,9 +12160,6 @@ impl Render for QuenchApp {
         if let Some(trace) = self.approval_trace.as_mut() {
             trace.observe(approval_moving, now);
         }
-        if !dock_moving && approval_moving {
-            window.request_animation_frame();
-        }
         let sidebar_visible = left > 0.;
         let session_preview_pending = self.session_preview_pending();
         let is_empty_welcome =
@@ -12124,7 +12172,9 @@ impl Render for QuenchApp {
             instant,
         );
         let composer_dock_moving = self.composer_dock.moving();
-        if !dock_moving && !approval_moving && composer_dock_moving {
+        // All root-owned moving surfaces share the next native display callback.
+        // Widget-owned transitions schedule themselves; do not invent a separate refresh timer.
+        if root_needs_animation_frame(dock_moving, approval_moving, composer_dock_moving) {
             window.request_animation_frame();
         }
 
@@ -12652,43 +12702,45 @@ impl Render for QuenchApp {
                         1 => Icons::check(13., tokens.text_muted),
                         _ => Icons::branch(13., tokens.text_muted),
                     };
-                    let hover_border = tokens.border_focus.opacity(0.45);
-                    let hover_bg = tokens.surface;
+                    let hover_bg = tokens.hover;
                     chips = chips.child(
                         div()
                             .rounded_full()
                             .border_1()
                             .border_color(tokens.border_subtle.opacity(0.85))
                             .bg(tokens.surface.opacity(0.55))
-                            .hover(move |s| s.border_color(hover_border).bg(hover_bg))
+                            .hover(move |s| s.bg(hover_bg))
                             .child(
-                                Button::new(("welcome-starter", idx))
-                                    .ghost()
-                                    .tab_stop(true)
-                                    .accessibility_label(prompt)
-                                    .tooltip(if can_insert {
-                                        t(locale, TextKey::WelcomeInsertDraft)
-                                    } else {
-                                        t(locale, TextKey::WelcomeDraftInProgress)
-                                    })
-                                    .disabled(!can_insert)
-                                    .h(px(30.))
-                                    .px(px(12.))
-                                    .rounded_full()
-                                    .child(
-                                        div().flex().items_center().gap(px(6.)).child(mark).child(
-                                            div()
-                                                .whitespace_nowrap()
-                                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                                .text_color(tokens.text_secondary)
-                                                .child(prompt),
-                                        ),
-                                    )
-                                    .on_click(move |_, window, cx| {
-                                        let _ = fill_h.update(cx, |app, cx| {
-                                            app.fill_suggestion(prompt, window, cx);
-                                        });
-                                    }),
+                                crate::views::controls::action_button(
+                                    window.last_input_was_keyboard(),
+                                    ("welcome-starter", idx),
+                                )
+                                .ghost()
+                                .tab_stop(true)
+                                .accessibility_label(prompt)
+                                .tooltip(if can_insert {
+                                    t(locale, TextKey::WelcomeInsertDraft)
+                                } else {
+                                    t(locale, TextKey::WelcomeDraftInProgress)
+                                })
+                                .disabled(!can_insert)
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded_full()
+                                .child(
+                                    div().flex().items_center().gap(px(6.)).child(mark).child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                            .text_color(tokens.text_secondary)
+                                            .child(prompt),
+                                    ),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    let _ = fill_h.update(cx, |app, cx| {
+                                        app.fill_suggestion(prompt, window, cx);
+                                    });
+                                }),
                             ),
                     );
                 }
@@ -12791,10 +12843,7 @@ impl Render for QuenchApp {
                 .with_animation(
                     crate::motion::scoped_id("welcome-in", self.session_epoch),
                     crate::motion::surface_in(),
-                    |el, p| {
-                        el.opacity(crate::motion::fade(p))
-                            .pt(px(crate::motion::slide_up(p, 10.0)))
-                    },
+                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
                 )
                 .into_any_element()
         } else {
@@ -13195,8 +13244,7 @@ impl Render for QuenchApp {
                                     }),
                             )
                             .with_animation("goal-banner-in", crate::motion::pop_in(), |el, p| {
-                                el.opacity(crate::motion::fade(p))
-                                    .mt(px(crate::motion::slide_up(p, 5.0)))
+                                el.opacity(crate::motion::settle_opacity(p))
                             }),
                     )
             });
@@ -13290,10 +13338,7 @@ impl Render for QuenchApp {
                             .with_animation(
                                 "plan-approval-bar-in",
                                 crate::motion::surface_in(),
-                                |el, p| {
-                                    el.opacity(crate::motion::fade(p))
-                                        .mt(px(crate::motion::slide_up(p, 6.0)))
-                                },
+                                |el, p| el.opacity(crate::motion::settle_opacity(p)),
                             ),
                     )
             });
@@ -13474,8 +13519,19 @@ impl Render for QuenchApp {
                 .justify_center()
                 .cursor_col_resize()
                 .group("drawer-resize-grip")
-                .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
                     let _ = drag_h.update(cx, |app, cx| {
+                        if event.click_count == 2 {
+                            app.dragging_pane = None;
+                            app.workbench.set_drawer_width_for_viewport(
+                                crate::theme::DRAWER_WIDTH,
+                                app.layout.width,
+                            );
+                            app.set_browser_mouse_passthrough(false, cx);
+                            app.persist_layout(cx);
+                            cx.notify();
+                            return;
+                        }
                         app.dragging_pane = Some(ResizePane::Drawer);
                         app.set_browser_mouse_passthrough(true, cx);
                         cx.notify();
@@ -13853,8 +13909,7 @@ impl Render for QuenchApp {
                     })
                     .child(
                         card.with_animation(menu_anim_id, crate::motion::pop_in(), |el, p| {
-                            el.opacity(crate::motion::fade(p))
-                                .mt(px(crate::motion::slide_up(p, 4.0)))
+                            el.opacity(crate::motion::settle_opacity(p))
                         }),
                     ),
             )
@@ -13898,6 +13953,10 @@ impl Render for QuenchApp {
                 });
             })
             .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
+                // Ordinary hover does not need a mutable borrow of the entire workbench.
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
                 let _ = move_h.update(cx, |app, cx| {
                     let Some(pane) = app.dragging_pane else {
                         return;
@@ -14025,10 +14084,7 @@ impl Render for QuenchApp {
                     .with_animation(
                         crate::motion::scoped_id("quench-toast-in", *serial),
                         crate::motion::pop_in(),
-                        |el, p| {
-                            el.opacity(crate::motion::fade(p))
-                                .mb(px(crate::motion::slide_up(p, 8.0)))
-                        },
+                        |el, p| el.opacity(crate::motion::settle_opacity(p)),
                     )
             }))
             .children(self.workbench.lightbox_image.as_ref().map(|url| {
@@ -14074,14 +14130,7 @@ impl Render for QuenchApp {
                             .with_animation(
                                 "lightbox-card-in",
                                 crate::motion::surface_in(),
-                                |el, p| {
-                                    el.opacity(crate::motion::fade(p)).mt(px(
-                                        crate::motion::slide_up(
-                                            p,
-                                            crate::motion::SURFACE_ENTER_OFFSET,
-                                        ),
-                                    ))
-                                },
+                                |el, p| el.opacity(crate::motion::settle_opacity(p)),
                             )
                             .child(
                                 div()
@@ -14160,6 +14209,16 @@ impl Render for QuenchApp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn root_frame_demand_stops_when_idle_and_respects_every_active_surface() {
+        for mask in 0..8 {
+            assert_eq!(
+                super::root_needs_animation_frame(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0),
+                mask != 0
+            );
+        }
+        assert!(super::window_options().inactive_frame_interval.is_none());
+    }
     #[test]
     fn reported_progress_burst_is_bounded_and_keeps_tool_turn_and_session_barriers() {
         use super::{BridgeEvent, collect_bridge_slice};

@@ -26,7 +26,7 @@ pub const SIDEBAR_WIDTH_MIN: f32 = 240.0;
 /// Widest expanded sidebar (`SIDEBAR_WIDTH_MAX` in `sidebar-preferences.ts`).
 pub const SIDEBAR_WIDTH_MAX: f32 = 520.0;
 /// Right Worktree & Files inspector drawer width.
-pub const DRAWER_WIDTH: f32 = 310.0;
+pub const DRAWER_WIDTH: f32 = 360.0;
 /// Minimal 40px integrated split title bar height.
 pub const TOP_BAR_HEIGHT: f32 = 40.0;
 /// Centered reading column width used by the timeline, inline approvals and composer.
@@ -63,9 +63,21 @@ pub const SIDEBAR_ROW_RADIUS: f32 = 10.0;
 /// Bottom breathing space under the floating composer.
 pub const COMPOSER_BOTTOM_MARGIN: f32 = 14.0;
 /// Height of the bottom toolbar inside the composer capsule.
-pub const COMPOSER_TOOLBAR_HEIGHT: f32 = 32.0;
+pub const CONTROL_COMPACT_PX: f32 = 32.;
+/// Regular control height at desktop widths.
+pub const CONTROL_ROOMY_PX: f32 = 38.;
+/// Primary action target; independent of its interior animated glyph.
+pub const ACTION_TARGET_PX: f32 = 40.;
+
+/// Desktop form rhythm. These are for editing surfaces, not dense navigation or the composer.
+pub const FORM_CONTROL_HEIGHT: f32 = CONTROL_ROOMY_PX;
+/// A label stays closer to its own field than to the preceding row.
+pub const FORM_LABEL_GAP: f32 = 7.;
+pub const FORM_ROW_GAP: f32 = 14.;
+pub const FORM_CARD_PADDING: f32 = 18.;
+pub const COMPOSER_TOOLBAR_HEIGHT: f32 = 36.;
 /// Diameter of the primary Send / Stop circle button.
-pub const SEND_BUTTON_SIZE: f32 = 30.0;
+pub const SEND_BUTTON_SIZE: f32 = 36.;
 /// Left accent bar thickness on inline approval cards.
 pub const APPROVAL_ACCENT_BAR_WIDTH: f32 = 3.0;
 /// Maximum scroll height for expanded inline approval diffs / previews.
@@ -77,9 +89,11 @@ pub const TOOL_DRAWER_MAX_HEIGHT: f32 = 420.0;
 /// Height cap for the scrollable console block inside an expanded `run_command` step row.
 pub const TOOL_CONSOLE_MAX_HEIGHT: f32 = 260.0;
 /// Corner radii.
-pub const COMPOSER_RADIUS: f32 = 18.0;
+pub const COMPOSER_RADIUS: f32 = 22.;
+/// Maximum width of the centered command surface regardless of viewport width.
+pub const COMPOSER_MAX_WIDTH: f32 = 736.;
 pub const MODAL_RADIUS: f32 = 16.0;
-pub const USER_BUBBLE_RADIUS: f32 = 16.0;
+pub const USER_BUBBLE_RADIUS: f32 = 20.0;
 pub const CARD_RADIUS: f32 = 12.0;
 pub const CODE_BLOCK_RADIUS: f32 = 10.0;
 
@@ -869,6 +883,12 @@ impl ThemeTokens {
         gpui_kit::base::animation::Lerp::lerp(&self.surface, &self.surface_deep, 0.48)
     }
 
+    /// Form controls reserve one text line with breathing room for the preferred interface size.
+    /// A smaller text preference never shrinks the pointer target.
+    pub fn form_control_height(&self) -> f32 {
+        FORM_CONTROL_HEIGHT + (self.ui_font_scale.clamp(1., 2.) - 1.) * 20.
+    }
+
     /// Semantic interface typography, separate from reply/code sizing.
     pub fn ui_text(&self, size: f32) -> Pixels {
         px(size * self.ui_font_scale)
@@ -879,12 +899,12 @@ impl ThemeTokens {
         self.shadow_composer_focus(if focused { 1.0 } else { 0.0 })
     }
 
-    /// Continuous VSync-interpolated focus glow and elevation shadow for the composer capsule.
+    /// Ambient elevation only: editor focus is drawn once, by the shell's hairline.
     pub fn shadow_composer_focus(&self, focus: f32) -> Vec<BoxShadow> {
         let f = focus.clamp(0.0, 1.0);
         let dark = self.mode.is_dark();
         let black: Hsla = rgb(0x000000).into();
-        let mut shadows = vec![
+        vec![
             BoxShadow {
                 color: black.opacity(if dark {
                     0.23 + 0.05 * f
@@ -907,17 +927,7 @@ impl ThemeTokens {
                 spread_radius: px(0.0),
                 inset: false,
             },
-        ];
-        if f > 0.01 {
-            shadows.push(BoxShadow {
-                color: self.accent.opacity((if dark { 0.16 } else { 0.13 }) * f),
-                offset: point(px(0.0), px(0.0)),
-                blur_radius: px(0.0),
-                spread_radius: px(2.5 * f),
-                inset: false,
-            });
-        }
-        shadows
+        ]
     }
 
     /// Subtle elevation shadow for inline cards, starter chips, and floating toasts.
@@ -1349,6 +1359,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn form_density_preserves_target_size_and_spacing_hierarchy() {
+        let mut t = ThemeTokens::for_mode(UiThemeMode::PureWhite);
+        t.ui_font_scale = 0.8;
+        assert_eq!(t.form_control_height(), 38.);
+        t.ui_font_scale = 1.;
+        assert_eq!(t.form_control_height(), 38.);
+        t.ui_font_scale = 1.5;
+        assert_eq!(t.form_control_height(), 48.);
+        t.ui_font_scale = 2.;
+        assert_eq!(t.form_control_height(), 58.);
+        assert_eq!(
+            (FORM_LABEL_GAP, FORM_ROW_GAP, FORM_CARD_PADDING),
+            (7., 14., 18.)
+        );
+    }
 
     #[test]
     fn sidebar_geometry_matches_the_reference_shell() {

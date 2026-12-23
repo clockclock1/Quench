@@ -8,6 +8,7 @@
 //! - Right action cluster (before native Min/Max/Close): plans, grouped New Task/Search, and
 //!   the right drawer toggle.
 
+use super::controls::FocusVisibleButton as _;
 use gpui_kit::AnimationExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
@@ -325,7 +326,8 @@ pub fn render(
                 .tooltip(t(locale, TextKey::ToggleSidebarTip))
                 .accessibility_label(t(locale, TextKey::ToggleSidebarTip))
                 .tab_stop(true)
-                .on_click(move |_, window, cx| on_toggle_sidebar(window, cx)),
+                .on_click(move |_, window, cx| on_toggle_sidebar(window, cx))
+                .keyboard_focus_ring(),
         ));
 
     let center_cluster = div()
@@ -396,7 +398,7 @@ pub fn render(
         .children(worktree_branch.map(|branch| {
             let label = worktree_pill_label(branch, worktree_diff_counts);
             let hover_bg = tokens.tile_hover;
-            let hover_border = tokens.border;
+            let keyline = tokens.border_focus;
             let tooltip_label = label.clone();
             let accessibility = label.clone();
             titlebar_interactive(
@@ -418,7 +420,8 @@ pub fn render(
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                    .hover(move |s| s.bg(hover_bg))
+                    .focus_visible(move |s| s.border_color(keyline))
                     .active(|s| s.opacity(0.8))
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(tooltip_label.clone())
@@ -480,6 +483,7 @@ pub fn render(
                             .accessibility_label(folder_tip)
                             .tab_stop(true)
                             .on_click(move |_, window, cx| cb(window, cx))
+                            .keyboard_focus_ring()
                     }))
                     .children(open_editor.map(|cb| {
                         Button::new("topbar-open-editor")
@@ -493,6 +497,7 @@ pub fn render(
                             .accessibility_label(editor_tip)
                             .tab_stop(true)
                             .on_click(move |_, window, cx| cb(window, cx))
+                            .keyboard_focus_ring()
                     }))
                     .children(open_terminal.map(|cb| {
                         Button::new("topbar-open-terminal")
@@ -506,6 +511,7 @@ pub fn render(
                             .accessibility_label(term_tip)
                             .tab_stop(true)
                             .on_click(move |_, window, cx| cb(window, cx))
+                            .keyboard_focus_ring()
                     })),
             )
         }))
@@ -518,7 +524,8 @@ pub fn render(
                 .tooltip(t(locale, TextKey::PlansTitle))
                 .accessibility_label(t(locale, TextKey::PlansTitle))
                 .tab_stop(true)
-                .on_click(move |_, window, cx| on_open_plans(window, cx)),
+                .on_click(move |_, window, cx| on_open_plans(window, cx))
+                .keyboard_focus_ring(),
         ))
         .child(titlebar_interactive(
             div()
@@ -540,7 +547,8 @@ pub fn render(
                         .tooltip(new_task)
                         .accessibility_label(new_task)
                         .tab_stop(true)
-                        .on_click(move |_, window, cx| on_new_task(window, cx)),
+                        .on_click(move |_, window, cx| on_new_task(window, cx))
+                        .keyboard_focus_ring(),
                 )
                 .child(
                     div()
@@ -561,7 +569,8 @@ pub fn render(
                         .tooltip(t(locale, TextKey::SearchCommandsTip))
                         .accessibility_label(t(locale, TextKey::SearchCommandsTip))
                         .tab_stop(true)
-                        .on_click(move |_, window, cx| on_open_search(window, cx)),
+                        .on_click(move |_, window, cx| on_open_search(window, cx))
+                        .keyboard_focus_ring(),
                 ),
         ))
         .children(drawer_title_lane.map(|(width, _tab)| {
@@ -596,7 +605,8 @@ pub fn render(
                         .tooltip(t(locale, TextKey::ToggleDrawerTip))
                         .accessibility_label(t(locale, TextKey::ToggleDrawerTip))
                         .tab_stop(true)
-                        .on_click(move |_, window, cx| on_toggle_drawer(window, cx)),
+                        .on_click(move |_, window, cx| on_toggle_drawer(window, cx))
+                        .keyboard_focus_ring(),
                 ),
         ));
 
