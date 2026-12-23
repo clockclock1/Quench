@@ -11,10 +11,7 @@ pub(super) const MAX_PER_ROOT: usize = 128;
 pub(super) const MAX_SCANNED: usize = 4096;
 
 pub(super) fn roots(workspace: Option<&WorkspaceRoot>) -> Vec<(SkillSource, PathBuf)> {
-    let home = std::env::var_os("QUENCH_SKILLS_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_owned()));
+    let home = super::scoped::home();
     let codex = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());

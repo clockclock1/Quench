@@ -20,11 +20,70 @@ pub enum SkillScope {
     Agent(String),
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("QUENCH_SKILLS_HOME")
+pub(super) fn home() -> Option<PathBuf> {
+    let path = std::env::var_os("QUENCH_SKILLS_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_owned()))
+        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_owned()))?;
+    #[cfg(windows)]
+    {
+        checked_windows_home(&path)
+    }
+    #[cfg(not(windows))]
+    {
+        Some(path)
+    }
+}
+
+// An NTFS 8.3 name is another name for the same directory entry, unlike a
+// junction or symbolic link. Do not promote a canonicalized link target to
+// a trusted skill home. Both discovery and mutation must use the same root.
+#[cfg(windows)]
+fn checked_windows_home(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt as _;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetLongPathNameW};
+    if !path.is_absolute()
+        || !matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(_, _) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _)))
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    // Check from the root down, before following an ancestor to the leaf.
+    let ancestors: Vec<_> = path.ancestors().collect();
+    for part in ancestors.into_iter().rev() {
+        let meta = std::fs::symlink_metadata(part).ok()?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    let canonical = dunce::canonicalize(path).ok()?;
+    (canonical == path || windows_name(path, GetLongPathNameW).as_deref() == Some(&canonical))
+        .then_some(canonical)
+}
+
+#[cfg(windows)]
+fn windows_name(
+    path: &Path,
+    convert: unsafe extern "system" fn(*const u16, *mut u16, u32) -> u32,
+) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    let mut input: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if input.contains(&0) {
+        return None;
+    }
+    input.push(0);
+    // SAFETY: input is NUL-terminated; the first query has no output buffer
+    // and the second passes exactly its allocated capacity, in UTF-16 units.
+    let size = unsafe { convert(input.as_ptr(), std::ptr::null_mut(), 0) };
+    if size == 0 || size > 32768 {
+        return None;
+    }
+    let mut out = vec![0; size as usize];
+    let used = unsafe { convert(input.as_ptr(), out.as_mut_ptr(), size) };
+    (used > 0 && used < size).then(|| OsString::from_wide(&out[..used as usize]).into())
 }
 
 fn hex(s: &[u8]) -> String {

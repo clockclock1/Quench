@@ -1,5 +1,52 @@
 use super::*;
 
+#[cfg(windows)]
+#[test]
+fn windows_skill_home_resolves_real_dos_names_for_writes_and_discovery() {
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let fixture = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(fixture.path()).unwrap();
+    let long = root.root().join("My isolated long skill profile");
+    std::fs::create_dir(&long).unwrap();
+    let short = windows_name(&long, GetShortPathNameW).unwrap();
+    // NTFS volumes may disable 8.3 generation; ReFS has no short aliases.
+    if short == long {
+        eprintln!("8.3 generation unavailable on the test volume");
+        return;
+    }
+    let actual = checked_windows_home(&short).expect("reject redirects, not real DOS names");
+    assert_eq!(actual, long);
+    let (base, native) = target_at(&root, &SkillScope::Global, Some(&actual)).unwrap();
+    let skill = save_at(&base, &native, None, "DOS home", "", "isolated").unwrap();
+    let roots = [(SkillSource::User, actual.join(".quench/skills"))];
+    let found = SkillSet::management_at(&root, &SkillScope::Global, Some(&actual), &roots);
+    assert!(found.skill(&skill.id).unwrap().managed);
+    assert!(delete_at(&base, &native, &skill.id).unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_skill_home_rejects_a_real_junction_its_descendants_and_parent_traversal() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot::new(fixture.path()).unwrap();
+    let target = root.root().join("untrusted target");
+    let link = root.root().join("linked profile");
+    std::fs::create_dir_all(target.join("nested")).unwrap();
+    // Creating a local directory junction does not need symlink privileges.
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference='Stop'; New-Item -Type Junction -Path $env:QUENCH_TEST_JUNCTION -Target $env:QUENCH_TEST_TARGET | Out-Null"])
+        .env("QUENCH_TEST_JUNCTION", &link)
+        .env("QUENCH_TEST_TARGET", &target)
+        .status().unwrap();
+    assert!(status.success());
+    assert_eq!(dunce::canonicalize(&link).unwrap(), target);
+    assert!(checked_windows_home(&link).is_none());
+    assert!(checked_windows_home(&link.join("nested")).is_none());
+    assert!(checked_windows_home(&target.join("nested/..")).is_none());
+    assert!(!target.join(".quench").exists());
+}
+
 #[test]
 fn scope_crud_isolation_precedence_and_owned_documents_only() {
     let project = tempfile::tempdir().unwrap();

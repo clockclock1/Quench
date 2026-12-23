@@ -5,15 +5,20 @@ fn scoped_skill_bridge_crud_keeps_the_same_slug_separate() {
     const CHILD: &str = "QUENCH_SCOPED_BRIDGE_FIXTURE";
     if std::env::var_os(CHILD).is_none() {
         let fixture = tempfile::tempdir().unwrap();
+        // Windows runners can spell TEMP with an 8.3 alias. Pass the actual
+        // directory to the child: managed skill writes deliberately reject
+        // noncanonical home overrides. Keep the TempDir owner alive below.
+        let canonical = WorkspaceRoot::new(fixture.path()).unwrap();
+        let root = canonical.root();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "bridge::tests::scoped_skill_bridge_crud_keeps_the_same_slug_separate",
                 "--nocapture",
             ])
-            .env(CHILD, fixture.path())
-            .env("QUENCH_SKILLS_HOME", fixture.path().join("home"))
-            .env("CODEX_HOME", fixture.path().join("codex"))
+            .env(CHILD, root)
+            .env("QUENCH_SKILLS_HOME", root.join("home"))
+            .env("CODEX_HOME", root.join("codex"))
             .output()
             .unwrap();
         assert!(
@@ -54,9 +59,20 @@ fn scoped_skill_bridge_crud_keeps_the_same_slug_separate() {
                 body: body.into(),
             })
             .unwrap();
-        assert!(
-            matches!(wait_for(&mut events,|e|matches!(e,BridgeEvent::SkillSaved{..})),BridgeEvent::SkillSaved{scope:owner,revision:8,skill_id:Some(saved),error:None,..} if owner==*scope && saved==id)
-        );
+        let BridgeEvent::SkillSaved {
+            scope: owner,
+            revision,
+            skill_id,
+            error,
+            ..
+        } = wait_for(&mut events, |e| matches!(e, BridgeEvent::SkillSaved { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(error, None, "save failed in {scope:?}");
+        assert_eq!(&owner, scope);
+        assert_eq!(revision, 8);
+        assert_eq!(skill_id.as_deref(), Some(id.as_str()));
         assert!(
             matches!(wait_for(&mut events,|e|matches!(e,BridgeEvent::SkillsLoaded{..})),BridgeEvent::SkillsLoaded{scope:owner,skills,..} if owner==*scope && skills.iter().any(|s|s.id==id && s.managed))
         );
