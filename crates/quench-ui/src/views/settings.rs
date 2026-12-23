@@ -502,6 +502,7 @@ pub struct SettingsInputs {
     pub mcp_target: Entity<InputState>,
     pub mcp_url: Entity<InputState>,
     pub mcp_editor_trigger: FocusHandle,
+    pub mcp_secret_map: Entity<InputState>,
     /// Visual MCP form: space-separated arguments for stdio servers.
     pub mcp_args: Entity<InputState>,
     /// Skills tab creator: skill display name.
@@ -690,29 +691,11 @@ impl SettingsInputs {
         self.project_actions_menu.dismiss(cx)
     }
 
-    /// Fills only the global MCP server field, which is not part of a provider profile.
-    pub fn load_mcp_servers(&self, settings: &AppSettings, window: &mut Window, cx: &mut App) {
-        set_textarea(
-            &self.mcp_servers,
-            &quench_core::render_server_configs(&settings.mcp_servers),
-            window,
-            cx,
-        );
+    /// The import scratchpad never displays saved configuration, including HTTP credentials.
+    pub fn load_mcp_servers(&self, _settings: &AppSettings, window: &mut Window, cx: &mut App) {
+        set_textarea(&self.mcp_servers, "", window, cx);
     }
 
-    /// Reads the MCP server JSON back, reporting a parse failure instead of saving garbage.
-    pub fn apply_mcp_servers(&self, settings: &mut AppSettings, cx: &App) -> Result<(), String> {
-        let text = read_textarea(&self.mcp_servers, cx);
-        match quench_core::parse_server_configs(&text) {
-            Ok(configs) => {
-                settings.mcp_servers = configs;
-                Ok(())
-            }
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
-    /// Whether the MCP field has been touched (used to skip work on unrelated saves).
     pub fn mcp_servers_text(&self, cx: &App) -> String {
         read_textarea(&self.mcp_servers, cx)
     }
@@ -796,13 +779,15 @@ impl SettingsInputs {
                 .new(|cx| InputState::new(window, cx).placeholder("code -g {path}:{line}")),
             mcp_servers: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder("{\n  \"fs\": { \"command\": \"npx\", \"args\": [...] }\n}")
+                    .placeholder(r#"{"mcpServers":{"docs":{"command":"my-server"}}}"#)
             }),
             mcp_name: cx.new(|cx| InputState::new(window, cx).placeholder("filesystem")),
             mcp_target: cx.new(|cx| InputState::new(window, cx).placeholder("npx")),
             mcp_url: cx
                 .new(|cx| InputState::new(window, cx).placeholder("https://mcp.example.com/mcp")),
             mcp_editor_trigger: cx.focus_handle(),
+            mcp_secret_map: cx
+                .new(|cx| InputState::new(window, cx).masked(true).placeholder("{…}")),
             mcp_args: cx
                 .new(|cx| InputState::new(window, cx).placeholder("-y @modelcontextprotocol/...")),
             skill_name: cx.new(|cx| InputState::new(window, cx).placeholder("Code Review")),
@@ -1230,6 +1215,7 @@ pub(crate) enum Preference {
 }
 
 /// Intents emitted by the Settings modal.
+pub type SkillScopeHandler = Rc<dyn Fn(quench_core::SkillScope, &mut Window, &mut App)>;
 type ProviderDefaultModelAction = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
 
 #[derive(Clone, Default)]
@@ -1295,6 +1281,11 @@ pub struct SettingsActions {
     pub add_mcp_server: Option<Handler>,
     /// Removes one MCP server by name.
     pub remove_mcp_server: Option<ProfileHandler>,
+    pub show_mcp_details: Option<ProfileHandler>,
+    pub mcp_admin_busy: bool,
+    pub mcp_details: Option<String>,
+    pub mcp_confirm_delete: Option<String>,
+    pub cancel_mcp_delete: Option<Handler>,
     /// Load one saved server into the visual editor.
     pub edit_mcp_server: Option<ProfileHandler>,
     /// Discard the current visual form draft.
@@ -1320,6 +1311,11 @@ pub struct SettingsActions {
     pub dismiss_mcp_import: Option<Handler>,
     /// Toggles the raw JSON disclosure inside the MCP tab.
     pub toggle_mcp_raw_json: Option<Handler>,
+    pub skill_scope: quench_core::SkillScope,
+    pub skill_workspace: std::path::PathBuf,
+    pub set_skill_scope: Option<SkillScopeHandler>,
+    pub skill_editing: bool,
+    pub skill_read_only: bool,
     /// Toggles whether a skill id is enabled.
     pub toggle_skill: Option<ProfileHandler>,
     /// Loads a skill into the editor form for updating.
@@ -2629,7 +2625,7 @@ fn render_mcp_editor_dialog(
             "HTTP 地址",
             "命令",
             "服务地址",
-            "全局级 · 对新会话生效",
+            "全局配置 · 新服务保存后默认停用",
         ],
         Locale::ZhTw => [
             "連線方式",
@@ -2637,7 +2633,7 @@ fn render_mcp_editor_dialog(
             "HTTP 位址",
             "命令",
             "服務位址",
-            "全域 · 對新對話生效",
+            "全域設定 · 新服務儲存後預設停用",
         ],
         _ => [
             "Transport",
@@ -2645,7 +2641,7 @@ fn render_mcp_editor_dialog(
             "HTTP address",
             "Command",
             "Server URL",
-            "Global · Applies to new sessions",
+            "Global configuration · New servers start disabled",
         ],
     };
     let close_scrim = actions.clone();
@@ -2771,6 +2767,15 @@ fn render_mcp_editor_dialog(
                         ))
                         .into_any_element()
                 })
+                .child(field_interactive(
+                    "mcp_credentials",
+                    if http { model_copy(locale,"HTTP headers · JSON","HTTP 请求头 · JSON","HTTP 請求標頭 · JSON") } else {model_copy(locale,"Environment variables · JSON","环境变量 · JSON","環境變數 · JSON")},
+                    &inputs.mcp_secret_map, !saving, tokens,
+                ))
+                .child(div().whitespace_normal().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(model_copy(locale,
+                    "Saved values stay hidden. Leave blank to keep them for this connection; enter a JSON object to replace, or {} to clear.",
+                    "已保存的值不会显示。同一连接留空保留原值；填写 JSON 对象可替换，填 {} 可清空。",
+                    "已儲存的值不會顯示。同一連線留空保留原值；填寫 JSON 物件可取代，填 {} 可清空。")))
                 .child(
                     div()
                         .text_size(tokens.ui_text(TEXT_SMALL_PX))
@@ -3866,17 +3871,16 @@ fn provider_connection_field(
 }
 
 fn provider_pane_search(input: &Entity<InputState>, tokens: &ThemeTokens) -> impl IntoElement {
-    div()
+    field_chrome(div(), tokens)
+        .flex_none()
+        .debug_selector(|| "provider-pane-search-shell".into())
         .flex()
         .items_center()
-        .gap(px(5.))
-        .w(px(156.))
-        .h(px(25.))
-        .min_w(px(100.))
-        .px(px(7.))
-        .rounded(px(6.))
-        .bg(settings_tone(tokens, 0x1f1f1f, tokens.tile))
-        .child(Icons::search(11., tokens.text_muted))
+        .gap(px(8.))
+        .w(px(176.))
+        .max_w_full()
+        .px(px(10.))
+        .child(Icons::search(14., tokens.text_muted))
         .child(
             div()
                 .flex_1()
@@ -3958,7 +3962,7 @@ fn model_advanced_token_field(
     } else {
         model_copy(locale, "Unknown", "未公布", "未公布")
     };
-    let mut chips = div().flex().flex_wrap().gap(px(2.)).min_w(px(0.));
+    let mut chips = div().flex().flex_wrap().gap(px(5.)).min_w(px(0.));
     for (index, &(label, value)) in presets.iter().enumerate() {
         let field = field.clone();
         let model = model.to_owned();
@@ -3969,10 +3973,17 @@ fn model_advanced_token_field(
                 .ghost()
                 .xsmall()
                 .tab_stop(true)
+                .debug_selector(move || format!("{}-choice-{}", id, index))
                 .selected(selected)
-                .h(px(23.))
-                .px(px(3.))
-                .rounded(px(5.))
+                .h(px(32. * tokens.ui_font_scale.max(1.)))
+                .min_w(px(38.))
+                .px(px(8.))
+                .rounded(px(7.))
+                .bg(if selected {
+                    tokens.accent_tint
+                } else {
+                    tokens.inset_control_surface()
+                })
                 .label(label)
                 .accessibility_label(SharedString::from(format!("{caption} · {label}")))
                 .on_click(move |_, window, cx| {
@@ -4006,7 +4017,7 @@ fn model_advanced_token_field(
                     .ghost()
                     .xsmall()
                     .tab_stop(true)
-                    .h(px(23.))
+                    .h(px(32. * tokens.ui_font_scale.max(1.)))
                     .icon(Icons::rotate_cw(12., tokens.text_secondary))
                     .tooltip(restore_name)
                     .accessibility_label(SharedString::from(format!("{restore_name} · {caption}")))
@@ -4020,10 +4031,17 @@ fn model_advanced_token_field(
         });
     model_parameter_panel(tokens)
         .flex()
-        .flex_1()
+        .when(
+            tokens.column_width < 650. * tokens.ui_font_scale.max(1.),
+            |panel| panel.flex_none().w_full(),
+        )
+        .when(
+            tokens.column_width >= 650. * tokens.ui_font_scale.max(1.),
+            |panel| panel.flex_1(),
+        )
         .flex_col()
-        .gap(px(5.))
-        .p(px(8.))
+        .gap(px(9.))
+        .p(px(12.))
         .child(
             div()
                 .flex()
@@ -4145,7 +4163,7 @@ fn render_model_advanced(
                 .disabled(rejected_by_service)
                 .tooltip(tip)
                 .flex_1()
-                .h(px(28.))
+                .h(px(32. * tokens.ui_font_scale.max(1.)))
                 .px(px(7.))
                 .rounded(px(6.))
                 .label(label)
@@ -4306,7 +4324,11 @@ fn render_model_advanced(
         .child(
             div()
                 .flex()
-                .gap(px(8.))
+                .when(
+                    tokens.column_width < 650. * tokens.ui_font_scale.max(1.),
+                    |el| el.flex_col(),
+                )
+                .gap(px(12.))
                 .child(model_advanced_token_field(
                     "model-context-preset",
                     model_copy(locale, "Context window", "上下文窗口", "上下文視窗"),
@@ -4836,10 +4858,11 @@ fn render_provider_model_panes(
         div()
             .flex()
             .flex_col()
-            .flex_1()
+            .when(compact, |pane| pane.flex_none().w_full())
+            .when(!compact, |pane| pane.flex_1())
             .min_w(px(0.))
-            .gap(px(7.))
-            .p(px(9.))
+            .gap(px(11.))
+            .p(px(12.))
             .border_1()
             .border_color(tokens.border_subtle)
             .bg(tokens.tile)
@@ -4873,8 +4896,8 @@ fn render_provider_model_panes(
                                         .tab_stop(true)
                                         .toggled(all_selected)
                                         .disabled(fetching)
-                                        .w(px(20.))
-                                        .h(px(20.))
+                                        .w(px(32.))
+                                        .h(px(32.))
                                         .accessibility_label(model_copy(
                                             locale,
                                             "Select or clear matching models",
@@ -5068,12 +5091,10 @@ fn render_provider_manual_model(
                 .items_center()
                 .gap(px(6.))
                 .min_w(px(0.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(85.))
-                        .child(Input::new(&inputs.provider_manual_model).small()),
-                )
+                .child(div().flex_1().min_w(px(112.)).child(field_chrome(
+                    Input::new(&inputs.provider_manual_model).small(),
+                    tokens,
+                )))
                 .child(
                     super::controls::form_action(Button::new("settings-manual-model-add"), tokens)
                         .small()
@@ -5205,6 +5226,9 @@ pub(super) fn catalog_form_button(
         .on_click(move |_, window, cx| call(&actions.toggle_catalog_editor, window, cx))
 }
 
+#[path = "settings_mcp_cards.rs"]
+mod mcp_cards;
+
 #[allow(clippy::too_many_arguments)]
 fn render_mcp_tab(
     locale: Locale,
@@ -5227,8 +5251,13 @@ fn render_mcp_tab(
             &query,
             &[
                 &server.name,
-                &server.command,
-                server.url.as_deref().unwrap_or(""),
+                &server.management_target(),
+                if server.is_http() { "HTTP" } else { "stdio" },
+                if server.disabled {
+                    model_copy(locale, "disabled", "已停用", "已停用")
+                } else {
+                    model_copy(locale, "enabled", "已启用", "已啟用")
+                },
             ],
         )
     };
@@ -5250,6 +5279,7 @@ fn render_mcp_tab(
                     tokens,
                 )
                 .track_focus(&inputs.mcp_editor_trigger)
+                .disabled(actions.mcp_admin_busy)
                 .tab_stop(true),
             ),
             &[TextKey::McpCommandOrUrlLabel],
@@ -5271,11 +5301,20 @@ fn render_mcp_tab(
                     .text_color(tokens.text_primary),
             )
             .child(
-                Label::new(SharedString::from(format!(
-                    "{} · {} tools",
-                    settings.mcp_servers.len(),
-                    connected_tools
-                )))
+                Label::new(SharedString::from(match locale {
+                    Locale::ZhCn => format!(
+                        "{} 项服务 · {connected_tools} 个工具",
+                        settings.mcp_servers.len()
+                    ),
+                    Locale::ZhTw => format!(
+                        "{} 個服務 · {connected_tools} 個工具",
+                        settings.mcp_servers.len()
+                    ),
+                    _ => format!(
+                        "{} servers · {connected_tools} tools",
+                        settings.mcp_servers.len()
+                    ),
+                }))
                 .id("mcp-tools-badge")
                 .text_size(px(TEXT_MICRO_PX))
                 .text_color(if connected_tools > 0 {
@@ -5317,205 +5356,19 @@ fn render_mcp_tab(
             .enumerate()
             .filter(|(_, item)| matches(item))
         {
-            let name = server.name.clone();
-            let transport_badge = if server.url.is_some() {
-                "HTTP"
-            } else {
-                "stdio"
-            };
-            let target_summary = server.url.clone().unwrap_or_else(|| {
-                if server.args.is_empty() {
-                    server.command.clone()
-                } else {
-                    format!("{} {}", server.command, server.args.join(" "))
-                }
-            });
-            let fail_msg = failures
-                .iter()
-                .find(|(n, _)| n == &server.name)
-                .map(|(_, err)| err.clone());
-            let remove_actions = actions.clone();
-            let remove_name = name.clone();
-            let oauth_actions = actions.clone();
-            let oauth_name = name.clone();
-            let oauth = oauth_status.get(&name);
-            let probe = test_status.get(&name);
-            let row_actions = actions.clone();
-            let row_name = name.clone();
-            let disabled = server.disabled;
-            server_list = server_list.child(
-                div()
-                    .id(SharedString::from(format!("mcp-server-card-{idx}"))).debug_selector(|| format!("local-mcp-{idx}"))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .p(px(10.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.surface_deep)
-                    .border_1()
-                    .border_color(if fail_msg.is_some() {
-                        tokens.status_error.opacity(0.6)
-                    } else {
-                        tokens.border_subtle
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .child(div().size(px(7.0)).rounded_full().bg(
-                                        if disabled {
-                                            tokens.text_muted
-                                        } else if fail_msg.is_some() {
-                                            tokens.status_error
-                                        } else {
-                                            tokens.status_ok
-                                        },
-                                    ))
-                                    .child(
-                                        Label::new(SharedString::from(name))
-                                            .id(SharedString::from(format!("mcp-name-{idx}")))
-                                            .text_size(px(TEXT_UI_PX))
-                                            .text_color(tokens.text_primary),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(PILL_RADIUS))
-                                            .bg(tokens.tile)
-                                            .child(
-                                                Label::new(transport_badge)
-                                                    .text_size(px(TEXT_MICRO_PX))
-                                                    .text_color(tokens.text_muted),
-                                            ),
-                                    ),
-                            )
-                            .when(server.is_http() && !disabled, |row| {
-                                use crate::bridge::McpOAuthStatus;
-                                let pending = matches!(oauth, Some(McpOAuthStatus::Pending));
-                                let signed_in = matches!(oauth, Some(McpOAuthStatus::SignedIn));
-                                let text = match (locale, pending, signed_in) {
-                                    (Locale::ZhCn, true, _) => "取消登录",
-                                    (Locale::ZhCn, _, true) => "退出 OAuth",
-                                    (Locale::ZhCn, _, _) => "OAuth 登录",
-                                    (Locale::ZhTw, true, _) => "取消登入",
-                                    (Locale::ZhTw, _, true) => "登出 OAuth",
-                                    (Locale::ZhTw, _, _) => "OAuth 登入",
-                                    (_, true, _) => "Cancel sign-in",
-                                    (_, _, true) => "Disconnect OAuth",
-                                    _ => "Sign in with OAuth",
-                                };
-                                row.child(
-                                    Button::new(SharedString::from(format!("mcp-oauth-{idx}")))
-                                        .label(text)
-                                        .xsmall()
-                                        .on_click(move |_, window, cx| {
-                                            let callback = if pending || signed_in {
-                                                &oauth_actions.disconnect_mcp_oauth
-                                            } else {
-                                                &oauth_actions.start_mcp_oauth
-                                            };
-                                            if let Some(callback) = callback {
-                                                callback(oauth_name.clone(), window, cx);
-                                            }
-                                        }),
-                                )
-                            })
-                            .child(
-                                Button::new(SharedString::from(format!("mcp-del-{idx}")))
-                                    .icon(Icons::trash(12.0, tokens.status_error))
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip(t(locale, TextKey::Delete))
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &remove_actions.remove_mcp_server {
-                                            cb(remove_name.clone(), window, cx);
-                                        }
-                                    }),
-                            ),
-                    )
-                    .when(matches!(oauth, Some(crate::bridge::McpOAuthStatus::Pending)), |card| {
-                        let message = match locale {
-                            Locale::ZhCn => "正在准备 OAuth 登录，请在系统浏览器中完成授权。",
-                            Locale::ZhTw => "正在準備 OAuth 登入，請在系統瀏覽器中完成授權。",
-                            _ => "Preparing OAuth sign-in. Complete authorization in your browser.",
-                        };
-                        card.child(Label::new(message).text_size(px(TEXT_MICRO_PX)).text_color(tokens.text_muted))
-                    })
-                    .when(matches!(oauth, Some(crate::bridge::McpOAuthStatus::SignedIn)), |card| {
-                        let message = match locale {
-                            Locale::ZhCn => "已授权。本次应用运行期间有效；新打开的会话可用。",
-                            Locale::ZhTw => "已授權。本次應用程式執行期間有效；新開的會話可用。",
-                            _ => "Authorized for this app run. Available to newly opened sessions.",
-                        };
-                        card.child(Label::new(message).text_size(px(TEXT_MICRO_PX)).text_color(tokens.text_muted))
-                    })
-                    .when_some(match oauth {
-                        Some(crate::bridge::McpOAuthStatus::Failed(message)) => Some(message.clone()),
-                        _ => None,
-                    }, |card, message| {
-                        card.child(Label::new(SharedString::from(message)).text_size(px(TEXT_MICRO_PX)).text_color(tokens.status_error))
-                    })
-                    .child(
-                        Label::new(SharedString::from(target_summary))
-                            .id(SharedString::from(format!("mcp-cmd-{idx}")))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.text_secondary),
-                    )
-                    .children(fail_msg.map(|err| {
-                        Label::new(SharedString::from(err))
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.status_error)
-                    }))
-                    .child({
-                        let testing = matches!(probe, Some(None));
-                        let row_buttons: [(_, _, Option<ProfileHandler>); 3] = [
-                            ("edit", t(locale, TextKey::EditLabel), row_actions.edit_mcp_server.clone()),
-                            ("test", t(locale, TextKey::TestConnection), if testing { None } else { row_actions.test_mcp_server.clone() }),
-                            ("toggle", match (locale, disabled) {
-                                (Locale::ZhCn | Locale::ZhTw, true) => "为新会话启用",
-                                (Locale::ZhCn | Locale::ZhTw, false) => "为新会话停用",
-                                (_, true) => "Enable for new sessions",
-                                (_, false) => "Disable for new sessions",
-                            }, row_actions.toggle_mcp_enabled.clone()),
-                        ];
-                        div().flex().flex_row().flex_wrap().gap(px(4.)).children(row_buttons.into_iter().map(|(id, title, action)| {
-                            let name = row_name.clone();
-                            Button::new(SharedString::from(format!("mcp-{id}-{idx}"))).label(title)
-                                .xsmall().ghost().disabled(action.is_none())
-                                .on_click(move |_, window, cx| {
-                                    if let Some(action) = &action {
-                                        action(name.clone(), window, cx);
-                                    }
-                                })
-                        }))
-                    })
-                    .children(probe.map(|status| {
-                        let (text, color) = match status {
-                            None => (t(locale, TextKey::TestingConnection).to_owned(), tokens.text_muted),
-                            Some(Err(message)) => (message.clone(), tokens.status_error),
-                            Some(Ok(count)) => (match locale {
-                                Locale::ZhCn | Locale::ZhTw => format!("连接成功：发现 {count} 个工具"),
-                                _ => format!("Connected: {count} tools"),
-                            }, tokens.status_ok),
-                        };
-                        Label::new(SharedString::from(text)).text_size(px(TEXT_MICRO_PX)).text_color(color)
-                    })),
-            );
+            server_list = server_list.child(mcp_cards::server_card(
+                locale,
+                idx,
+                server,
+                failures
+                    .iter()
+                    .find(|(n, _)| n == &server.name)
+                    .map(|(_, e)| e.as_str()),
+                oauth_status.get(&server.name),
+                test_status.get(&server.name),
+                actions,
+                tokens,
+            ));
         }
     }
 
@@ -5569,7 +5422,10 @@ fn render_mcp_tab(
                 .flex_col()
                 .gap(px(4.))
                 .children(msg.lines().map(|line| {
-                    Label::new(SharedString::from(line.to_owned()))
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(SharedString::from(line.to_owned()))
                         .whitespace_normal()
                         .text_size(px(TEXT_MICRO_PX))
                         .text_color(tokens.text_secondary)
@@ -5605,13 +5461,15 @@ fn render_mcp_tab(
                 )
         }));
     let new_session_actions = actions.clone();
-    let scope = div().flex().flex_row().flex_wrap().items_center().gap(px(8.))
-        .child(Label::new(model_copy(locale,
-            "Running sessions keep their current tools. New sessions use the latest enabled servers.",
-            "运行中的会话保留原有工具。新会话使用最新启用的服务。",
-            "執行中的會話保留原有工具。新會話使用最新啟用的服務。"
-        )).whitespace_normal().text_size(px(TEXT_MICRO_PX)).text_color(tokens.text_secondary))
-        .child(super::controls::form_action(Button::new("mcp-new-session"), tokens).small().outline()
+    let scope = div().w_full().min_w(px(0.)).flex().flex_col().items_start().gap(px(8.))
+        .child(div().debug_selector(||"mcp-scope-help".into()).w_full().min_w(px(0.))
+            .whitespace_normal().line_height(tokens.ui_text(18.)).text_size(tokens.ui_text(TEXT_SMALL_PX))
+            .text_color(tokens.text_secondary).child(model_copy(locale,
+            "Disabling or removing blocks calls in open sessions. Newly enabled or edited tools are available in a new session.",
+            "停用或删除后，现有会话也不能再调用该服务。新启用、编辑后的工具在新会话中可用。",
+            "停用或刪除後，現有會話也不能再呼叫該服務。新啟用、編輯後的工具在新會話中可用。"
+        )))
+        .child(super::controls::form_action(Button::new("mcp-new-session"), tokens).debug_selector(||"mcp-new-session".into()).small().outline()
             .label(model_copy(locale,"Start new session","新建会话","新增會話"))
             .on_click(move|_,w,c|call(&new_session_actions.new_mcp_session,w,c)));
     let mut raw_section = div()
@@ -5641,11 +5499,12 @@ fn render_mcp_tab(
             actions
                 .focus
                 .mark(settings_card(tokens), &[TextKey::McpServersLabel], tokens)
-                .child(Label::new(model_copy(locale,
-                    "Paste an mcpServers/servers object to preview an import. A Quench array edits the entire list.",
-                    "粘贴 mcpServers / servers 对象可预览追加导入；Quench 数组会编辑整个列表。",
-                    "貼上 mcpServers / servers 物件可預覽追加匯入；Quench 陣列會編輯整個清單。"
-                )).whitespace_normal().text_size(px(TEXT_MICRO_PX)).text_color(tokens.text_secondary))
+                .child(div().w_full().min_w(px(0.)).whitespace_normal().line_height(tokens.ui_text(18.))
+                    .text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(model_copy(locale,
+                    "Paste a server map or Quench array for review. Imported servers start disabled and never replace saved entries.",
+                    "粘贴服务配置或 Quench 数组以预览导入。新服务默认停用，不会替换现有配置。",
+                    "貼上服務設定或 Quench 陣列以預覽匯入。新服務預設停用，不會取代現有設定。"
+                )))
                 .child(textarea_field(
                     "mcp_servers_raw",
                     t(locale, TextKey::McpServersLabel),
@@ -5656,7 +5515,7 @@ fn render_mcp_tab(
                 .child(
                     div().flex().flex_row().justify_end().child(
                         super::controls::form_action(Button::new("mcp-save-raw"), tokens)
-                            .label(t(locale, TextKey::SaveAndApply))
+                            .label(model_copy(locale,"Preview import","预览导入","預覽匯入"))
                             .small()
                             .primary()
                             .on_click(move |_, window, cx| {
@@ -5677,313 +5536,9 @@ fn render_mcp_tab(
         .child(raw_section)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_skills_tab(
-    locale: Locale,
-    settings: &AppSettings,
-    skills: &[SkillSummary],
-    feedback: Option<&(bool, String)>,
-    query: &str,
-    editor_open: bool,
-    inputs: &SettingsInputs,
-    actions: &Rc<SettingsActions>,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let refresh_actions = actions.clone();
-    let query = query.trim().to_lowercase();
-    let matches = |skill: &SkillSummary| {
-        catalog_match(
-            &query,
-            &[
-                &skill.name,
-                &skill.id,
-                &skill.description,
-                &skill.path.to_string_lossy(),
-            ],
-        )
-    };
-    let matched_count = skills.iter().filter(|item| matches(item)).count();
-    let toolbar = local_catalog_toolbar(
-        &inputs.catalog_query[0],
-        catalog_form_button(
-            "skills-toggle-editor",
-            TextKey::CreateSkillTitle,
-            editor_open,
-            locale,
-            actions,
-            tokens,
-        ),
-        tokens,
-    );
-    let mut catalog = settings_card(tokens).child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                Label::new(SharedString::from(format!(
-                    "{} ({})",
-                    t(locale, TextKey::SkillsTab),
-                    skills.len()
-                )))
-                .id("skills-list-heading")
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
-            )
-            .child(
-                super::controls::form_action(Button::new("skills-refresh"), tokens)
-                    .icon(Icons::refresh(12.0, tokens.text_secondary))
-                    .xsmall()
-                    .ghost()
-                    .tooltip(t(locale, TextKey::RefreshTip))
-                    .on_click(move |_, window, cx| {
-                        call(&refresh_actions.refresh_skills, window, cx)
-                    }),
-            ),
-    );
-
-    if matched_count == 0 {
-        catalog = catalog.child(catalog_empty(
-            Icons::book_open(16., tokens.text_muted),
-            t(
-                locale,
-                if skills.is_empty() {
-                    TextKey::SkillsEmptyState
-                } else {
-                    TextKey::NoMatchingResults
-                },
-            ),
-            (skills.is_empty() && !editor_open).then(|| {
-                catalog_form_button(
-                    "skills-toggle-editor-empty",
-                    TextKey::CreateSkillTitle,
-                    false,
-                    locale,
-                    actions,
-                    tokens,
-                )
-                .into_any_element()
-            }),
-            tokens,
-        ));
-    } else {
-        for (idx, skill) in skills.iter().enumerate().filter(|(_, item)| matches(item)) {
-            let enabled = !settings.disabled_skills.iter().any(|id| id == &skill.id);
-            let toggle_actions = actions.clone();
-            let toggle_id = skill.id.clone();
-            let source_label = skill.source.as_str();
-            catalog = catalog.child(
-                div()
-                    .id(SharedString::from(format!("skill-card-{idx}")))
-                    .debug_selector(|| format!("local-skill-{idx}"))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .p(px(10.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.surface_deep)
-                    .border_1()
-                    .border_color(tokens.border_subtle)
-                    .opacity(if enabled { 1.0 } else { 0.6 })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .child(Icons::book_open(13.0, tokens.accent))
-                                    .child(
-                                        Label::new(SharedString::from(skill.name.clone()))
-                                            .id(SharedString::from(format!("skill-name-{idx}")))
-                                            .text_size(px(TEXT_UI_PX))
-                                            .text_color(tokens.text_primary),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(PILL_RADIUS))
-                                            .bg(tokens.tile)
-                                            .child(
-                                                Label::new(SharedString::from(source_label))
-                                                    .text_size(px(TEXT_MICRO_PX))
-                                                    .text_color(tokens.text_muted),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .children(skill.managed.then(|| {
-                                        let edit_actions = actions.clone();
-                                        let edit_id = skill.id.clone();
-                                        Button::new(SharedString::from(format!("skill-edit-{idx}")))
-                                            .label(t(locale, TextKey::EditLabel))
-                                            .xsmall()
-                                            .ghost()
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(cb) = &edit_actions.edit_skill {
-                                                    cb(edit_id.clone(), window, cx);
-                                                }
-                                            })
-                                    }))
-                                    .children(skill.managed.then(|| {
-                                        let del_actions = actions.clone();
-                                        let del_id = skill.id.clone();
-                                        Button::new(SharedString::from(format!("skill-del-{idx}")))
-                                            .icon(Icons::trash(11.0, tokens.status_error))
-                                            .xsmall()
-                                            .ghost()
-                                            .tooltip(t(locale, TextKey::DeleteLabel))
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(cb) = &del_actions.delete_skill {
-                                                    cb(del_id.clone(), window, cx);
-                                                }
-                                            })
-                                    }))
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "skill-toggle-{idx}"
-                                        )))
-                                        .label(if enabled {
-                                            t(locale, TextKey::EnabledLabel)
-                                        } else {
-                                            t(locale, TextKey::DisabledLabel)
-                                        })
-                                        .xsmall()
-                                        .outline()
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                if let Some(cb) = &toggle_actions.toggle_skill {
-                                                    cb(toggle_id.clone(), window, cx);
-                                                }
-                                            },
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted)
-                                    .child(format!("{} · {}", skill.id, skill.path.display())),
-                            )
-                            .child({
-                                let path = skill.path.display().to_string();
-                                Button::new(SharedString::from(format!("skill-path-copy-{idx}")))
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(Icons::copy(12., tokens.text_secondary))
-                                    .tooltip(t(locale, TextKey::GuideCopyPath))
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(
-                                            gpui_kit::gpui::ClipboardItem::new_string(path.clone()),
-                                        )
-                                    })
-                            }),
-                    )
-                    .children((!skill.description.is_empty()).then(|| {
-                        Label::new(SharedString::from(skill.description.clone()))
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_secondary)
-                    })),
-            );
-        }
-    }
-
-    let save_actions = actions.clone();
-    let mut create_card = settings_card(tokens)
-        .child(
-            Label::new(t(locale, TextKey::CreateSkillTitle))
-                .id("skills-create-heading")
-                .text_size(px(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
-        )
-        .child(
-            settings_form_pair(tokens)
-                .child(field(
-                    "skill_new_name",
-                    t(locale, TextKey::SkillNameLabel),
-                    &inputs.skill_name,
-                    tokens,
-                ))
-                .child(field(
-                    "skill_new_desc",
-                    t(locale, TextKey::SkillDescLabel),
-                    &inputs.skill_desc,
-                    tokens,
-                )),
-        )
-        .child(textarea_field(
-            "skill_new_body",
-            t(locale, TextKey::SkillBodyLabel),
-            &inputs.skill_body,
-            100.0,
-            tokens,
-        ));
-    if let Some((ok, msg)) = feedback {
-        create_card = create_card.child(
-            Label::new(SharedString::from(msg.clone()))
-                .id("skill-save-feedback")
-                .text_size(px(TEXT_MICRO_PX))
-                .text_color(if *ok {
-                    tokens.status_ok
-                } else {
-                    tokens.status_error
-                }),
-        );
-    }
-    create_card = create_card.child(
-        div().flex().flex_row().justify_end().child(
-            super::controls::form_action(Button::new("skill-save-btn"), tokens)
-                .label(t(locale, TextKey::SaveSkill))
-                .small()
-                .primary()
-                .on_click(move |_, window, cx| call(&save_actions.save_skill, window, cx)),
-        ),
-    );
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(14.0))
-        .w_full()
-        .child(toolbar)
-        .child(catalog)
-        .children(
-            (!editor_open)
-                .then_some(feedback)
-                .flatten()
-                .map(|(_, message)| {
-                    div()
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_secondary)
-                        .child(message.clone())
-                }),
-        )
-        .children(editor_open.then_some(create_card))
-}
+#[path = "settings_skills.rs"]
+mod skills_page;
+use skills_page::render_skills_tab;
 
 fn render_subagents_tab(
     locale: Locale,
@@ -8229,7 +7784,7 @@ fn render_appearance_tab(
                         .child(div().size(px(4.)).rounded_full().bg(rgb(palette.accent))),
                 ),
         );
-    let mut theme_swatches = div().flex().flex_wrap().gap(px(4.));
+    let mut theme_swatches = div().flex().flex_wrap().gap(px(6.));
     for (idx, mode) in UiThemeMode::ALL.into_iter().enumerate() {
         let chosen = mode == theme_mode;
         let ink = crate::theme::palette_hex(mode);
@@ -8242,8 +7797,9 @@ fn render_appearance_tab(
                 .tab_stop(true)
                 .selected(chosen)
                 .accessibility_label(caption)
-                .h(px(26.))
-                .px(px(6.))
+                .debug_selector(move || format!("settings-theme-choice-{idx}"))
+                .h(px(34. * tokens.ui_font_scale.max(1.)))
+                .px(px(9.))
                 .rounded(px(6.))
                 .bg(if chosen {
                     tokens.accent_tint
@@ -9030,7 +8586,7 @@ fn render_shortcuts_tab(
                                     .small()
                                     .outline()
                                     .w(px(164.))
-                                    .h(px(32.))
+                                    .h(px(tokens.form_control_height()))
                                     .tab_stop(true)
                                     .selected(is_recording)
                                     .accessibility_label(SharedString::from(format!(
@@ -9047,8 +8603,8 @@ fn render_shortcuts_tab(
                                 Button::new(SharedString::from(format!("shortcut-unbind-{id}")))
                                     .small()
                                     .ghost()
-                                    .w(px(32.))
-                                    .h(px(32.))
+                                    .w(px(tokens.form_control_height()))
+                                    .h(px(tokens.form_control_height()))
                                     .tab_stop(true)
                                     .icon(
                                         Icon::new(IconName::Power)
@@ -9068,8 +8624,8 @@ fn render_shortcuts_tab(
                                 Button::new(SharedString::from(format!("shortcut-reset-{id}")))
                                     .small()
                                     .ghost()
-                                    .w(px(32.))
-                                    .h(px(32.))
+                                    .w(px(tokens.form_control_height()))
+                                    .h(px(tokens.form_control_height()))
                                     .tab_stop(true)
                                     .icon(Icons::rotate_cw(13., tokens.text_muted))
                                     .disabled(!is_custom)
@@ -10132,7 +9688,13 @@ pub(super) fn field_interactive(
                 .debug_selector(|| format!("settings-input-{key}"))
                 .h(px(tokens.form_control_height()))
                 .w_full()
-                .child(field_chrome(Input::new(input).disabled(!enabled), tokens)),
+                .child(field_chrome(
+                    Input::new(input).disabled(!enabled).when(
+                        matches!(key, "mcp_new_url" | "mcp_new_args" | "mcp_credentials"),
+                        |field| field.mask_toggle(),
+                    ),
+                    tokens,
+                )),
         )
 }
 

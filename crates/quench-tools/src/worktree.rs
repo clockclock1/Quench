@@ -405,7 +405,7 @@ fn parse_untracked(stdout: &str) -> Vec<String> {
 
 /// True when `path` names Quench's own bookkeeping directory rather than user work.
 ///
-/// The worktree registry ([`REGISTRY_FILE`]) and saved plan artifacts live under `.quench`, so a
+/// The worktree registry ([`REGISTRY_FILE`]) and legacy app metadata live under `.quench`, so a
 /// bare `git status` reports them as untracked. They must never count as uncommitted changes or
 /// they would block every merge into a repository that has merely been used by Quench.
 fn is_bookkeeping_path(path: &str) -> bool {
@@ -1893,7 +1893,7 @@ mod tests {
         assert_eq!(
             has_uncommitted_changes(repo.path()).expect("bookkeeping only"),
             None,
-            "the registry and plan artifacts must not count as uncommitted work"
+            "the registry and legacy bookkeeping must not count as uncommitted work"
         );
         let summary = worktree_diff_summary(repo.path(), &info.base_branch).expect("summary");
         assert!(

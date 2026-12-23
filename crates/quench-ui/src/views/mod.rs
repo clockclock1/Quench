@@ -10,7 +10,6 @@
 //! | [`composer`]          | floating 18px rounded capsule with `/` commands & 30×30 send/stop|
 //! | [`settings`]          | 640×500 modal drawer (Providers / Appearance / Editor / Shortcuts)|
 //! | [`search_modal`]      | `Ctrl+K` session search & quick command palette                  |
-//! | [`plans_panel`]       | plan-artifact drawer: list, raw preview, reopen & execute        |
 //! | [`context_popover`]   | compact top-right context budget inspector & Compact trigger     |
 //! | [`worktree_drawer`]   | 360px right Worktree diff/merge & session-touched Files drawer   |
 //! | [`worktree_panel`]    | compatibility facade re-exporting worktree diff/merge helpers    |
@@ -48,7 +47,6 @@ pub(crate) mod controls;
 mod nav_motion;
 #[cfg(all(test, feature = "ui-test-support"))]
 mod permission_default_window_tests;
-pub mod plans_panel;
 pub mod rewind_modal;
 pub mod search_modal;
 pub mod settings;

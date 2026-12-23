@@ -459,7 +459,6 @@ impl TurnRunner {
 
         match outcome {
             TurnOutcome::Completed(final_text) => {
-                self.persist_plan_artifact(&final_text);
                 emit(
                     &self.events,
                     AgentEvent::TurnCompleted {
@@ -613,38 +612,6 @@ impl TurnRunner {
         );
     }
 
-    /// Persists a read-only (plan) turn as a Markdown artifact and announces it.
-    ///
-    /// A plan is the deliverable of a read-only turn, so it is written into the workspace
-    /// instead of living only in the transcript. Without session persistence there is no stable
-    /// artifact name, so the write is skipped.
-    fn persist_plan_artifact(&self, final_text: &str) {
-        if !self.config.is_read_only() || final_text.trim().is_empty() {
-            return;
-        }
-        let Some(persistence) = self.persistence.as_ref() else {
-            return;
-        };
-        let Ok(root) = WorkspaceRoot::new(&self.config.workspace) else {
-            return;
-        };
-        match crate::plans::save_plan(
-            &root,
-            persistence.session_id.as_str(),
-            self.turn_id,
-            final_text,
-        ) {
-            Ok(artifact) => emit(
-                &self.events,
-                AgentEvent::PlanArtifactSaved {
-                    turn_id: self.turn_id,
-                    display: artifact.display,
-                    truncated: artifact.truncated,
-                },
-            ),
-            Err(error) => tracing::warn!(%error, "failed to persist the plan artifact"),
-        }
-    }
     async fn drive(&mut self) -> TurnOutcome {
         let workspace = match WorkspaceRoot::new(&self.config.workspace) {
             Ok(workspace) => {
@@ -2641,6 +2608,8 @@ impl AgentRuntime {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
 
         let supplements = Arc::new(StdMutex::new(SupplementInbox::default()));
+        let mut turn_tools = crate::network_tools::bind(&self.tools, &self.config, false);
+        let skill_catalog = self.config.bind_turn_skills(&mut turn_tools);
         let runner = TurnRunner {
             checklist: self.checklist.clone(),
             web_request_scope,
@@ -2649,7 +2618,7 @@ impl AgentRuntime {
             metrics: Default::default(),
             cancel: cancel.clone(),
             config: Arc::new(self.config.clone()),
-            tools: Arc::new(crate::network_tools::bind(&self.tools, &self.config, false)),
+            tools: Arc::new(turn_tools),
             llm: self.llm.clone(),
             conversation: self.conversation.clone(),
             events: self.events.clone(),
@@ -2657,7 +2626,9 @@ impl AgentRuntime {
             base_len,
             persistence: self.persistence.clone(),
             last_usage: self.last_usage.clone(),
-            system_prompt: self.config.full_system_prompt(),
+            system_prompt: self
+                .config
+                .prompt_with_skill_catalog(skill_catalog.as_deref()),
             session_approvals: Arc::clone(&self.session_approvals),
             acp_envelope: Arc::clone(&self.acp_envelope),
         };

@@ -12,7 +12,8 @@
 //! * **A broken server never disables the healthy ones.** Both entry points return one
 //!   `(server, error)` pair per failure and keep every tool that did connect.
 
-use std::sync::Arc;
+use quench_tools::mcp::McpTool;
+use std::sync::{Arc, Weak};
 
 use quench_tools::{
     McpServerConfig, Tool, ToolError, ToolRegistry, mcp::connect_all_authenticated,
@@ -25,7 +26,36 @@ pub use quench_tools::mcp_oauth::{McpOAuthGrant, McpOAuthLogin};
 /// Cloning is cheap: the tools are `Arc`s and the servers live as long as any clone does.
 #[derive(Clone, Default)]
 pub struct McpToolSet {
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<Arc<McpTool>>,
+}
+
+/// Weak handles across all session registries, including older connection generations.
+#[derive(Default)]
+pub struct McpSessionAccess {
+    handles: Vec<Weak<McpTool>>,
+}
+
+impl McpSessionAccess {
+    /// Track tools without holding their connections open.
+    pub fn track(&mut self, set: &McpToolSet) {
+        self.handles.retain(|tool| tool.strong_count() > 0);
+        self.handles.extend(set.tools.iter().map(Arc::downgrade));
+    }
+
+    /// Invalidate every occurrence of this server, without touching other servers.
+    pub fn revoke(&mut self, name: &str) {
+        self.handles.retain(|handle| {
+            let Some(tool) = handle.upgrade() else {
+                return false;
+            };
+            if tool.server_name() == name {
+                tool.revoke();
+                false
+            } else {
+                true
+            }
+        });
+    }
 }
 
 /// Parses the settings panel's JSON array into validated MCP server configs.
@@ -87,14 +117,11 @@ impl McpToolSet {
             return (Self::default(), Vec::new());
         }
         let (_servers, tools, failures) = connect_all_authenticated(configs, oauth).await;
-        for (server, error) in &failures {
-            tracing::warn!(%server, %error, "MCP server did not connect");
+        for (server, _) in &failures {
+            tracing::warn!(%server, "MCP server did not connect");
         }
         let set = Self {
-            tools: tools
-                .into_iter()
-                .map(|tool| Arc::new(tool) as Arc<dyn Tool>)
-                .collect(),
+            tools: tools.into_iter().map(Arc::new).collect(),
         };
         if !set.tools.is_empty() {
             tracing::debug!(tools = set.tools.len(), "connected MCP servers");
@@ -122,7 +149,7 @@ impl McpToolSet {
     /// The registry owns only the `Arc`, so two sessions can share one server process.
     pub fn extend_registry(&self, registry: &mut ToolRegistry) {
         for tool in &self.tools {
-            registry.register(Arc::clone(tool));
+            registry.register(tool.clone());
         }
     }
 }

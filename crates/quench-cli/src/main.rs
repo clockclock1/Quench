@@ -299,11 +299,6 @@ async fn main() -> Result<()> {
                         );
                         flush_stdout();
                     }
-                    AgentEvent::PlanArtifactSaved { display, truncated, .. } => {
-                        let suffix = if truncated { " (truncated)" } else { "" };
-                        println!("{DIM}plan saved to {display}{suffix}{RESET}");
-                        flush_stdout();
-                    }
                     AgentEvent::ModelInterrupted { .. } => {
                         println!("{DIM}Model step interrupted. Previous tool results are retained; send a follow-up to continue.{RESET}");
                     }

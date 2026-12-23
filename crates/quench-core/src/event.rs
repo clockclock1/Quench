@@ -210,15 +210,6 @@ pub enum AgentEvent {
         /// First characters of the generated summary.
         summary_preview: String,
     },
-    /// A Plan-mode turn was persisted as a Markdown artifact inside the workspace.
-    PlanArtifactSaved {
-        /// Turn whose final message became the artifact.
-        turn_id: TurnId,
-        /// Workspace-relative display path of the artifact.
-        display: String,
-        /// Whether the plan body was truncated to fit the artifact budget.
-        truncated: bool,
-    },
     /// The agent replaced its checklist via the `todo` tool.
     ///
     /// Emitted after every `todo` call so the desktop can render progress without

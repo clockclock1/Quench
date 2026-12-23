@@ -2344,12 +2344,6 @@ impl AppState {
                     expanded: false,
                 })
             }
-            AgentEvent::PlanArtifactSaved {
-                display, truncated, ..
-            } => {
-                let text = crate::i18n::fmt_plan_artifact(self.locale, &display, truncated);
-                self.push_notice(NoticeLevel::Info, text)
-            }
             AgentEvent::WorkUpdated { turn_id, job } => {
                 self.apply_work(turn_id, job);
                 ReduceEffect::REPAINT
@@ -3858,7 +3852,9 @@ pub enum TerminalSubTab {
 }
 
 /// Active tab inside the collapsible right Work Panel drawer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum WorkDrawerTab {
     /// Workspace panel launcher; opening it does not scan files or Git.
     #[default]
@@ -3875,6 +3871,14 @@ pub enum WorkDrawerTab {
     Subagents,
     /// Embedded WebView2 browser panel (Windows only; elsewhere the system browser opens).
     Browser,
+}
+
+/// An actual tab in the shared work-panel strip. The launcher and browser
+/// content modes are not themselves closable tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DockTab {
+    Tool(WorkDrawerTab),
+    Page(u64),
 }
 
 impl WorkDrawerTab {
@@ -3918,7 +3922,6 @@ pub enum CommandAction {
     CopyWorkspacePath,
     ToggleSidebar,
     ToggleDrawer,
-    OpenPlans,
     CompactContext,
     ExportMarkdown,
     ToggleTheme,
@@ -4554,55 +4557,6 @@ pub enum PreviewState {
     Failed(String),
 }
 
-/// One plan artifact saved under `<workspace>/.quench/plans`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanEntry {
-    /// Short title derived from the plan body, falling back to the file stem.
-    pub title: String,
-    /// Workspace-relative path with forward slashes.
-    pub path: String,
-    /// Last modification time in milliseconds since the Unix epoch.
-    pub modified_ms: u64,
-    /// File size in bytes.
-    pub bytes: usize,
-}
-
-/// Compact byte-size label for a plan row (`812 B`, `4 KB`, `1.2 MB`).
-pub fn plan_size_label(bytes: usize) -> String {
-    const KIB: usize = 1024;
-    const MIB: usize = KIB * 1024;
-    if bytes >= MIB {
-        format!("{:.1} MB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.0} KB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-/// Coarse relative age of a plan file (`now`, `5m`, `3h`, `2d`, `3w`).
-///
-/// Only unit suffixes are rendered, so the label needs no locale-specific wording and stays
-/// compact enough for a 34px row.
-pub fn plan_age_label(modified_ms: u64, now_ms: u64) -> String {
-    let minutes = now_ms.saturating_sub(modified_ms) / 60_000;
-    if minutes < 1 {
-        return "now".to_string();
-    }
-    if minutes < 60 {
-        return format!("{minutes}m");
-    }
-    let hours = minutes / 60;
-    if hours < 24 {
-        return format!("{hours}h");
-    }
-    let days = hours / 24;
-    if days < 7 {
-        return format!("{days}d");
-    }
-    format!("{}w", days / 7)
-}
-
 /// Every session the workbench knows about plus the one shown in the main column.
 ///
 /// The shell owns exactly one of these. It is GPUI-free, so the multi-session rules (background
@@ -4841,6 +4795,8 @@ pub struct WorkbenchState {
     pub active_context_window_tokens: u32,
     /// Whether the right Worktree & Files drawer is open.
     pub drawer_open: bool,
+    /// Temporary preview presentation; never replaces the saved split/rail width.
+    drawer_maximized: bool,
     /// Active tab inside the right drawer.
     pub drawer_tab: WorkDrawerTab,
     /// Workspace-relative path of the file shown in the drawer preview, when open.
@@ -4877,14 +4833,6 @@ pub struct WorkbenchState {
     pub browser_zoom: f64,
     /// Why the browser panel failed to start or load, if it did.
     pub browser_error: Option<String>,
-    /// Whether the plan-artifact panel is on screen.
-    pub plans_open: bool,
-    /// Plan artifacts found in the active workspace, newest first.
-    pub plans: Vec<PlanEntry>,
-    /// Title plus body of the plan currently previewed in the panel.
-    pub open_plan: Option<(String, String)>,
-    /// Reason the plan list or the previewed plan could not be loaded.
-    pub plans_error: Option<String>,
     /// Worktrees recorded under the workspace that no session owns any more.
     pub orphan_worktrees: Vec<WorktreeRecord>,
     /// Workspace the current orphan list was computed for.
@@ -5043,10 +4991,10 @@ pub struct WorkbenchState {
     /// Latest live-voice error message, if any.
     pub voice_error: Option<String>,
     /// User-customized ordering of right-hand Work Panel tabs.
-    pub drawer_tab_order: Vec<WorkDrawerTab>,
+    pub drawer_tab_order: Vec<DockTab>,
     /// Per-session remembered right-hand Work Panel tab so switching sessions restores context.
     pub session_drawer_tabs: HashMap<SessionId, WorkDrawerTab>,
-    session_open_tools: HashMap<SessionId, Vec<WorkDrawerTab>>,
+    session_open_tools: HashMap<SessionId, Vec<DockTab>>,
     /// Whether the quick radial action menu overlay is open.
     pub radial_menu_open: bool,
     /// Sorted workspace relative file paths for the Files tab directory tree.
@@ -5065,6 +5013,8 @@ pub struct WorkbenchState {
     pub mcp_raw_json_open: bool,
     /// Discovered user & workspace skills for Settings -> Skills.
     pub discovered_skills: Vec<SkillSummary>,
+    /// Management scope currently displayed by the Skills pane.
+    pub skill_scope: quench_core::SkillScope,
     /// Feedback `(ok, message)` after creating/saving a skill.
     pub skill_save_feedback: Option<(bool, String)>,
     /// Data URL of an image currently zoomed in the full-screen lightbox, if any.
@@ -5215,16 +5165,13 @@ impl WorkbenchState {
             connection_test: ConnectionTestState::Idle,
             active_context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
             drawer_open: false,
+            drawer_maximized: false,
             drawer_tab: WorkDrawerTab::default(),
             preview_path: None,
             preview: None,
             preview_scope: None,
             preview_tabs: Vec::new(),
             preview_capacity_reached: false,
-            plans_open: false,
-            plans: Vec::new(),
-            open_plan: None,
-            plans_error: None,
             orphan_worktrees: Vec::new(),
             orphan_cleanup_prompt: None,
             orphan_workspace: None,
@@ -5319,6 +5266,7 @@ impl WorkbenchState {
             mcp_test_status: HashMap::new(),
             mcp_raw_json_open: false,
             discovered_skills: Vec::new(),
+            skill_scope: quench_core::SkillScope::Workspace,
             skill_save_feedback: None,
             lightbox_image: None,
             background_tasks: Vec::new(),
@@ -5523,12 +5471,18 @@ impl WorkbenchState {
 
     /// Updates the resizable right drawer width in pixels (no artificial 640px cap).
     pub fn set_drawer_width(&mut self, width: f32) {
+        if self.drawer_is_maximized() {
+            return;
+        }
         self.drawer_width = width.clamp(300., 2400.);
     }
 
     /// Updates the resizable right drawer width and remembers its proportional ratio for both the
     /// active session and as the fallback ratio for future sessions.
     pub fn set_drawer_width_for_viewport(&mut self, width: f32, viewport: f32) {
+        if self.drawer_is_maximized() {
+            return;
+        }
         let clamped_px = width.clamp(300., viewport.max(300.));
         self.set_drawer_width(clamped_px);
         if viewport > 1.0 {
@@ -5582,7 +5536,7 @@ impl WorkbenchState {
 
     /// Target geometry before dock animations; both visibility choices belong to the selected session.
     pub(crate) fn target_pane_layout(&self, width: f32) -> crate::motion::Layout {
-        crate::motion::Layout::fit(
+        let split = crate::motion::Layout::fit(
             width,
             if self.sidebar_collapsed {
                 0.
@@ -5594,7 +5548,12 @@ impl WorkbenchState {
             } else {
                 0.
             },
-        )
+        );
+        if self.drawer_is_maximized() {
+            split.maximize_drawer()
+        } else {
+            split
+        }
     }
 
     pub fn requested_drawer_width(&self, viewport: f32) -> f32 {
@@ -6855,6 +6814,8 @@ impl WorkbenchState {
         if self.active_session_id == id {
             return;
         }
+        // Do not carry another conversation's temporary preview into its restored split.
+        self.drawer_maximized = false;
         let old_workspace = self.active_workspace_path();
         self.switch_browser_workspace(id.as_ref());
         if let Some(old) = self
@@ -6910,8 +6871,6 @@ impl WorkbenchState {
         self.project_instructions_list.clear();
         self.discovered_modes.clear();
         self.discovered_skills.clear();
-        self.close_plans();
-        self.plans.clear();
     }
 
     fn set_merge_feedback(&mut self, owner: SessionId, feedback: WorktreeMergeFeedback) {
@@ -7009,6 +6968,7 @@ impl WorkbenchState {
     pub fn toggle_drawer(&mut self) {
         self.file_revision = self.file_revision.wrapping_add(1);
         self.drawer_open = !self.drawer_open;
+        self.drawer_maximized = false;
         self.sync_worktree_panel_flag();
         if self.drawer_open {
             self.context_inspector_open = false;
@@ -7065,6 +7025,24 @@ impl WorkbenchState {
         }
     }
 
+    /// Launch a blank page from the tool picker. Use the invisible seed only
+    /// for the first visible page; even a visible blank page owns its own tab.
+    pub fn launch_new_dock_page(&mut self) -> Option<u64> {
+        let existing = self
+            .drawer_tab_order
+            .iter()
+            .any(|tab| matches!(tab, DockTab::Page(_)));
+        if existing && self.browser_tabs.len() >= MAX_BROWSER_TABS {
+            return None;
+        }
+        self.open_drawer(WorkDrawerTab::Browser);
+        if existing {
+            self.open_browser_tab(true)
+        } else {
+            Some(self.active_browser_tab_id)
+        }
+    }
+
     /// Allocates and appends a new browser tab (up to [`MAX_BROWSER_TABS`]).
     ///
     /// When the tab cap is reached, falls back to activating the current tab and returns `None`.
@@ -7075,11 +7053,13 @@ impl WorkbenchState {
         let id = self.next_browser_tab_id;
         self.next_browser_tab_id = self.next_browser_tab_id.saturating_add(1);
         self.browser_tabs.push(BrowserTabState::blank(id));
+        self.drawer_tab_order.push(DockTab::Page(id));
         if activate {
             self.active_browser_tab_id = id;
             self.browser_error = None;
             self.sync_active_browser_tab_mirrors();
         }
+        self.remember_tool_strip();
         Some(id)
     }
 
@@ -7128,40 +7108,48 @@ impl WorkbenchState {
         self.sync_active_browser_tab_mirrors();
     }
 
-    /// Closes `tab_id`. If it was the last tab, replaces it with a fresh blank tab.
+    /// Close a real page, not the browser content mode. The last page leaves an
+    /// invisible blank backing record for the next launch, not an immortal tab.
     pub fn close_browser_tab(&mut self, tab_id: u64) -> Option<BrowserTabCloseOutcome> {
         let pos = self.browser_tabs.iter().position(|t| t.id == tab_id)?;
         let was_active = self.active_browser_tab_id == tab_id;
+        let was_selected = self.active_dock_tab() == Some(DockTab::Page(tab_id));
+        let dock_index = self
+            .drawer_tab_order
+            .iter()
+            .position(|x| *x == DockTab::Page(tab_id));
+        if let Some(i) = dock_index {
+            self.drawer_tab_order.remove(i);
+        }
         self.browser_tabs.remove(pos);
-        if self.browser_tabs.is_empty() {
-            let new_tab_id = self.next_browser_tab_id;
-            self.next_browser_tab_id = self.next_browser_tab_id.saturating_add(1);
-            self.browser_tabs.push(BrowserTabState::blank(new_tab_id));
-            self.active_browser_tab_id = new_tab_id;
-            self.browser_error = None;
-            self.sync_active_browser_tab_mirrors();
-            return Some(BrowserTabCloseOutcome::ReplacedWithBlank {
-                closed_id: tab_id,
-                new_tab_id,
-            });
+        let last = self.browser_tabs.is_empty();
+        if last {
+            let blank = self.fresh_browser_tab();
+            self.active_browser_tab_id = blank.id;
+            self.browser_tabs.push(blank);
+        } else if was_active {
+            self.active_browser_tab_id = self.browser_tabs[pos.min(self.browser_tabs.len() - 1)].id;
         }
         if was_active {
-            let next_idx = pos.min(self.browser_tabs.len() - 1);
-            let next_id = self.browser_tabs[next_idx].id;
-            self.active_browser_tab_id = next_id;
             self.browser_error = None;
             self.sync_active_browser_tab_mirrors();
-            Some(BrowserTabCloseOutcome::Closed {
+        }
+        if was_selected {
+            self.select_dock_neighbor(dock_index.unwrap_or(0));
+        } else {
+            self.remember_tool_strip();
+        }
+        let next_active_id = self.active_browser_tab_id;
+        if last {
+            Some(BrowserTabCloseOutcome::ReplacedWithBlank {
                 closed_id: tab_id,
-                next_active_id: next_id,
-                switched: true,
+                new_tab_id: next_active_id,
             })
         } else {
-            let next_active_id = self.active_browser_tab_id;
             Some(BrowserTabCloseOutcome::Closed {
                 closed_id: tab_id,
                 next_active_id,
-                switched: false,
+                switched: was_active,
             })
         }
     }
@@ -7173,10 +7161,25 @@ impl WorkbenchState {
         self.set_drawer_tab(tab);
     }
 
+    /// Presentation-only, never a native maximize or a write to layout preferences.
+    pub fn drawer_is_maximized(&self) -> bool {
+        self.drawer_open && self.drawer_maximized
+    }
+
+    /// Toggle preview for an open pane. Returns whether the command changed the view.
+    pub fn toggle_drawer_maximized(&mut self) -> bool {
+        if !self.drawer_open {
+            return false;
+        }
+        self.drawer_maximized = !self.drawer_maximized;
+        true
+    }
+
     /// Hide the whole dock; the open tools and selection survive.
     pub fn close_drawer(&mut self) {
         self.file_revision = self.file_revision.wrapping_add(1);
         self.drawer_open = false;
+        self.drawer_maximized = false;
         self.worktree_panel_open = false;
     }
 
@@ -7196,19 +7199,36 @@ impl WorkbenchState {
             .unwrap_or_default();
         self.drawer_tab_order = owner
             .and_then(|id| self.session_open_tools.get(id).cloned())
-            .or_else(|| archived.map(|s| s.open_tools.clone()))
+            .or_else(|| archived.map(|s| s.restored_dock_order(&self.browser_tabs)))
             .unwrap_or_default();
-        if self.drawer_tab != WorkDrawerTab::Home
-            && !self.drawer_tab_order.contains(&self.drawer_tab)
-        {
-            self.drawer_tab_order.push(self.drawer_tab);
+        if let Some(entry) = self.active_dock_tab() {
+            self.ensure_dock_entry(entry);
         }
     }
 
-    /// The launcher is a view, never a tab. Reopening an existing tool just selects it.
+    /// The browser remains a content mode for native webview ownership; each
+    /// webpage, rather than the mode, owns a tab in the shared header.
+    pub fn active_dock_tab(&self) -> Option<DockTab> {
+        match self.drawer_tab {
+            WorkDrawerTab::Home => None,
+            WorkDrawerTab::Browser => Some(DockTab::Page(self.active_browser_tab_id)),
+            tool => Some(DockTab::Tool(tool)),
+        }
+    }
+
+    fn ensure_dock_entry(&mut self, entry: DockTab) {
+        if !self.drawer_tab_order.contains(&entry) {
+            self.drawer_tab_order.push(entry);
+        }
+    }
+
     pub fn set_drawer_tab(&mut self, tab: WorkDrawerTab) {
-        if tab != WorkDrawerTab::Home && !self.drawer_tab_order.contains(&tab) {
-            self.drawer_tab_order.push(tab);
+        match tab {
+            WorkDrawerTab::Home => (),
+            WorkDrawerTab::Browser => {
+                self.ensure_dock_entry(DockTab::Page(self.active_browser_tab_id))
+            }
+            tool => self.ensure_dock_entry(DockTab::Tool(tool)),
         }
         if self.drawer_tab != tab {
             self.file_revision = self.file_revision.wrapping_add(1);
@@ -7221,28 +7241,42 @@ impl WorkbenchState {
         self.sync_worktree_panel_flag();
     }
 
-    /// Closing a background tab does not navigate; the final close reveals the launcher.
+    fn select_dock_neighbor(&mut self, index: usize) {
+        match self
+            .drawer_tab_order
+            .get(index)
+            .or_else(|| self.drawer_tab_order.last())
+            .copied()
+        {
+            Some(DockTab::Page(id)) => {
+                self.select_browser_tab(id);
+                self.set_drawer_tab(WorkDrawerTab::Browser);
+            }
+            Some(DockTab::Tool(tool)) => self.set_drawer_tab(tool),
+            None => self.set_drawer_tab(WorkDrawerTab::Home),
+        }
+    }
+
+    /// Closing a background tool does not navigate; final close shows the launcher.
     pub fn close_drawer_tab(&mut self, tab: WorkDrawerTab) -> bool {
-        let Some(index) = self.drawer_tab_order.iter().position(|t| *t == tab) else {
+        let Some(index) = self
+            .drawer_tab_order
+            .iter()
+            .position(|t| *t == DockTab::Tool(tab))
+        else {
             return false;
         };
         self.drawer_tab_order.remove(index);
         if self.drawer_tab == tab {
-            let next = self
-                .drawer_tab_order
-                .get(index)
-                .or_else(|| self.drawer_tab_order.last())
-                .copied()
-                .unwrap_or_default();
-            self.set_drawer_tab(next);
+            self.select_dock_neighbor(index);
         } else {
             self.remember_tool_strip();
         }
         true
     }
 
-    /// Move a tool by its position in the live strip, preserving intervening neighbors.
-    pub fn move_drawer_tab(&mut self, tab: WorkDrawerTab, delta: isize) -> bool {
+    /// Move an actual tab across any mixture of tools and webpages.
+    pub fn move_dock_tab(&mut self, tab: DockTab, delta: isize) -> bool {
         let Some(pos) = self.drawer_tab_order.iter().position(|t| *t == tab) else {
             return false;
         };
@@ -7278,6 +7312,9 @@ impl WorkbenchState {
                 .settings
                 .drawer_width_ratio
                 .map(|r| r.clamp(0.15, 0.85));
+        }
+        if !self.drawer_open {
+            self.drawer_maximized = false;
         }
         self.sync_worktree_panel_flag();
     }
@@ -7448,43 +7485,6 @@ impl WorkbenchState {
         self.set_search_query(String::new());
     }
 
-    /// Opens the plan-artifact panel, closing the other overlays it competes with.
-    pub fn open_plans(&mut self) {
-        self.plans_open = true;
-        self.settings_open = false;
-        self.close_search();
-        self.close_shortcuts();
-        self.close_context_inspector();
-        self.close_all_composer_popovers();
-    }
-
-    /// Closes the plan-artifact panel and forgets the previewed body.
-    pub fn close_plans(&mut self) {
-        self.plans_open = false;
-        self.open_plan = None;
-    }
-
-    /// Replaces the cached plan list and clears any previous list error.
-    ///
-    /// An already previewed body stays on screen: reopening the panel must not cost the reader
-    /// the plan they were reading.
-    pub fn set_plans(&mut self, plans: Vec<PlanEntry>) {
-        self.plans_error = None;
-        self.plans = plans;
-    }
-
-    /// Shows one plan body in the panel preview.
-    pub fn show_plan(&mut self, title: String, body: String) {
-        self.plans_error = None;
-        self.open_plan = Some((title, body));
-    }
-
-    /// Records why the plan list or the previewed plan could not be loaded.
-    pub fn set_plans_error(&mut self, message: String) {
-        self.plans_error = Some(message);
-        self.open_plan = None;
-    }
-
     /// Replaces the orphan-worktree list pushed by the bridge.
     ///
     /// A confirmation prompt whose worktree vanished from the list is dropped: the action it
@@ -7504,14 +7504,6 @@ impl WorkbenchState {
     /// Records that removing one orphan needs a forced second confirmation.
     pub fn set_orphan_cleanup_prompt(&mut self, prompt: OrphanCleanupPrompt) {
         self.orphan_cleanup_prompt = Some(prompt);
-    }
-
-    /// Titles of the plans known to the panel, in display order.
-    pub fn plan_titles(&self) -> Vec<&str> {
-        self.plans
-            .iter()
-            .map(|entry| entry.title.as_str())
-            .collect()
     }
 
     /// Opens or closes the `F1` keyboard-shortcut cheat sheet.
@@ -7604,7 +7596,7 @@ impl WorkbenchState {
             Locale::ZhTw => tw,
             _ => en,
         };
-        let all: [(CommandItem, &'static str); 14] = [
+        let all = [
             (
                 CommandItem {
                     action: CommandAction::NewChat,
@@ -7688,15 +7680,6 @@ impl WorkbenchState {
                     enabled: true,
                 },
                 "toggle drawer files review worktree",
-            ),
-            (
-                CommandItem {
-                    action: CommandAction::OpenPlans,
-                    label: t(locale, TextKey::PlansTitle),
-                    shortcut: "",
-                    enabled: true,
-                },
-                "open plans",
             ),
             (
                 CommandItem {
@@ -8731,8 +8714,12 @@ impl WorkbenchState {
                 }
             }
             BridgeEvent::WorkspaceSkillEditLoaded { .. } => WorkbenchEffect::REPAINT,
-            BridgeEvent::SkillsLoaded { workspace, skills } => {
-                if workspace == self.active_workspace_path() {
+            BridgeEvent::SkillsLoaded {
+                workspace,
+                scope,
+                skills,
+            } => {
+                if workspace == self.active_workspace_path() && scope == self.skill_scope {
                     self.discovered_skills = skills;
                     WorkbenchEffect::REPAINT
                 } else {
@@ -8740,8 +8727,15 @@ impl WorkbenchState {
                 }
             }
             BridgeEvent::SkillSaved {
-                skill_id, error, ..
+                workspace,
+                scope,
+                skill_id,
+                error,
+                ..
             } => {
+                if workspace != self.active_workspace_path() || scope != self.skill_scope {
+                    return WorkbenchEffect::NONE;
+                }
                 self.skill_save_feedback = match (skill_id, error) {
                     (Some(id), None) => Some((true, id)),
                     (_, Some(msg)) => Some((false, msg)),
@@ -8750,8 +8744,15 @@ impl WorkbenchState {
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::SkillDeleted {
-                skill_id, error, ..
+                workspace,
+                scope,
+                skill_id,
+                error,
+                ..
             } => {
+                if workspace != self.active_workspace_path() || scope != self.skill_scope {
+                    return WorkbenchEffect::NONE;
+                }
                 self.skill_save_feedback = match error {
                     None => Some((true, format!("Deleted {skill_id}"))),
                     Some(msg) => Some((false, msg)),
@@ -8979,7 +8980,6 @@ impl WorkbenchState {
             }
             BridgeEvent::WorkspaceUnavailable { .. }
             | BridgeEvent::FileChangeReady(_)
-            | BridgeEvent::PlanSessionReady { .. }
             | BridgeEvent::GenerativePreviewReady { .. } => WorkbenchEffect::REPAINT,
             BridgeEvent::UpdateCheckFinished { release, error } => {
                 self.checking_updates = false;
@@ -9296,37 +9296,6 @@ impl WorkbenchState {
                 } else {
                     WorkbenchEffect::NONE
                 }
-            }
-            BridgeEvent::PlansListed { plans } => {
-                self.set_plans(plans);
-                if self.plans_open {
-                    WorkbenchEffect::REPAINT
-                } else {
-                    WorkbenchEffect::NONE
-                }
-            }
-            BridgeEvent::PlanLoaded {
-                path,
-                content,
-                error,
-            } => {
-                match content {
-                    Some(body) => {
-                        let title = self
-                            .plans
-                            .iter()
-                            .find(|entry| entry.path == path)
-                            .map(|entry| entry.title.clone())
-                            .unwrap_or_else(|| path.clone());
-                        self.show_plan(title, body);
-                    }
-                    None => {
-                        let message = error
-                            .unwrap_or_else(|| t(self.locale, TextKey::PlansFailed).to_string());
-                        self.set_plans_error(message);
-                    }
-                }
-                WorkbenchEffect::REPAINT
             }
             BridgeEvent::Error {
                 session_id,
@@ -13486,22 +13455,106 @@ mod workbench_tests {
         for t in [Files, Review, Terminal, Files] {
             w.open_drawer(t);
         }
-        assert_eq!(w.drawer_tab_order, [Files, Review, Terminal]);
+        assert_eq!(
+            w.drawer_tab_order,
+            [Files, Review, Terminal].map(DockTab::Tool)
+        );
         w.close_drawer();
         w.toggle_drawer();
         assert_eq!(w.drawer_tab, Files);
-        assert!(w.move_drawer_tab(Files, 2));
-        assert_eq!(w.drawer_tab_order, [Review, Terminal, Files]);
+        assert!(w.move_dock_tab(DockTab::Tool(Files), 2));
+        assert_eq!(
+            w.drawer_tab_order,
+            [Review, Terminal, Files].map(DockTab::Tool)
+        );
         w.close_drawer_tab(Review);
         assert_eq!(w.drawer_tab, Files);
         w.close_drawer_tab(Files);
         assert_eq!(w.drawer_tab, Terminal);
         w.set_drawer_tab(Home);
-        assert_eq!(w.drawer_tab_order, [Terminal]);
+        assert_eq!(w.drawer_tab_order, [Terminal].map(DockTab::Tool));
         w.set_drawer_tab(Terminal);
         w.close_drawer_tab(Terminal);
         assert!(w.drawer_open && w.drawer_tab_order.is_empty());
         assert_eq!(w.drawer_tab, Home);
+    }
+
+    #[test]
+    fn panel_preview_maximizes_beside_rail_and_restores_saved_split_without_touching_tabs() {
+        use WorkDrawerTab::{Files, Terminal};
+        let mut w = WorkbenchState::new("project", "test");
+        let a = preview_fixture_session("preview-a", "project");
+        let b = preview_fixture_session("preview-b", "project");
+        w.sessions = vec![a.clone(), b.clone()];
+        w.select_session(&a.id);
+        assert!(!w.toggle_drawer_maximized());
+        w.open_drawer(Files);
+        w.set_drawer_width_for_viewport(420., 1280.);
+        let saved = w.settings.session_drawer_layouts.clone();
+        let px_width = w.drawer_width;
+        let ratio = w.drawer_width_ratio;
+        let split = w.target_pane_layout(1280.);
+        assert!(split.left > 0. && split.column() > 0.);
+        assert!(w.toggle_drawer_maximized());
+        let wide = w.target_pane_layout(1280.);
+        assert!(wide.drawer_maximized && !wide.overlay);
+        assert_eq!(wide.left, split.left);
+        assert_eq!(wide.column(), 0.);
+        assert_eq!(wide.right, 1280. - split.left);
+        // The normal chat minimum cannot creep back in when frame widths are sampled.
+        assert_eq!(wide.with_sampled_widths(wide.left, wide.right).column(), 0.);
+        w.set_drawer_width(300.);
+        w.set_drawer_width_for_viewport(1100., 1280.);
+        w.record_active_session_drawer_layout(1280.);
+        assert_eq!(w.settings.session_drawer_layouts, saved);
+        assert_eq!((w.drawer_width, w.drawer_width_ratio), (px_width, ratio));
+        w.open_drawer(Terminal);
+        assert!(w.drawer_is_maximized());
+        assert_eq!(w.active_dock_tab(), Some(DockTab::Tool(Terminal)));
+        let order = w.drawer_tab_order.clone();
+        assert!(w.toggle_drawer_maximized());
+        assert!(!w.drawer_is_maximized());
+        assert_eq!(w.target_pane_layout(1280.).right, split.right);
+        assert_eq!(w.drawer_tab_order, order);
+        assert!(w.toggle_drawer_maximized());
+        w.select_session(&b.id);
+        assert!(!w.drawer_is_maximized());
+        w.select_session(&a.id);
+        assert!(w.drawer_open && !w.drawer_is_maximized());
+        assert_eq!(w.drawer_tab_order, order);
+        let mut cold = WorkbenchState::new("project", "test");
+        cold.sessions = vec![a.clone()];
+        cold.settings = w.settings.clone();
+        cold.select_session(&a.id);
+        assert!(cold.drawer_open && !cold.drawer_is_maximized());
+        assert_eq!(cold.target_pane_layout(1280.).right, split.right);
+    }
+
+    #[test]
+    fn compact_overlay_preview_fills_only_the_client_and_resets_on_close() {
+        let mut w = WorkbenchState::new("project", "test");
+        w.open_drawer(WorkDrawerTab::Browser);
+        let before = w.target_pane_layout(500.);
+        assert!(before.overlay);
+        let page = w.active_dock_tab();
+        assert!(w.toggle_drawer_maximized());
+        let full = w.target_pane_layout(500.);
+        assert!(!full.overlay);
+        assert_eq!((full.left, full.right, full.column()), (0., 500., 0.));
+        let rect =
+            crate::motion::browser_host_rect(500., 600., full.right, [80., 4., 4.], 1.25).unwrap();
+        assert_eq!(rect, [5, 100, 615, 645]);
+        assert_eq!(w.active_dock_tab(), page);
+        w.close_drawer();
+        assert!(!w.drawer_is_maximized());
+        w.toggle_drawer();
+        let restored = w.target_pane_layout(500.);
+        assert!(restored.overlay && !restored.drawer_maximized);
+        assert_eq!((restored.left, restored.right), (before.left, before.right));
+        assert!(w.toggle_drawer_maximized());
+        w.toggle_drawer();
+        w.toggle_drawer();
+        assert!(!w.drawer_is_maximized());
     }
 
     #[test]
@@ -13996,69 +14049,9 @@ mod orphan_panel_tests {
 }
 
 #[cfg(test)]
-mod plan_panel_tests {
+mod conversation_presentation_tests {
     use super::*;
     use crate::bridge::BridgeEvent;
-
-    #[test]
-    fn plan_size_labels_stay_readable() {
-        assert_eq!(plan_size_label(512), "512 B");
-        assert_eq!(plan_size_label(2048), "2 KB");
-        assert_eq!(plan_size_label(1024 * 1024), "1.0 MB");
-    }
-
-    #[test]
-    fn plan_age_labels_are_relative() {
-        let now = 1_700_000_000_000;
-        assert_eq!(plan_age_label(now, now), "now");
-        assert_eq!(plan_age_label(now, now + 90_000), "1m");
-        assert_eq!(plan_age_label(now, now + 3 * 3_600_000), "3h");
-        assert_eq!(plan_age_label(now, now + 2 * 86_400_000), "2d");
-        assert_eq!(plan_age_label(now, now + 10 * 86_400_000), "1w");
-        assert_eq!(
-            plan_age_label(now + 5_000, now),
-            "now",
-            "a clock skew must not produce a negative age"
-        );
-    }
-
-    #[test]
-    fn listing_and_loading_plans_drives_the_panel() {
-        let mut workbench = WorkbenchState::new("C:/work/quench", "deepseek-chat");
-        workbench.open_plans();
-        assert!(workbench.plans_open);
-
-        let entry = PlanEntry {
-            title: "1. Add the panel.".to_string(),
-            path: ".quench/plans/s-1-turn-002.md".to_string(),
-            modified_ms: 1_700_000_000_000,
-            bytes: 128,
-        };
-        let effect = workbench.apply_bridge_event(BridgeEvent::PlansListed { plans: vec![entry] });
-        assert!(effect.repaint);
-        assert_eq!(workbench.plan_titles(), vec!["1. Add the panel."]);
-
-        workbench.apply_bridge_event(BridgeEvent::PlanLoaded {
-            path: ".quench/plans/s-1-turn-002.md".to_string(),
-            content: Some("# Plan — turn 2".to_string()),
-            error: None,
-        });
-        let (title, body) = workbench.open_plan.clone().expect("preview");
-        assert_eq!(title, "1. Add the panel.", "the row title is reused");
-        assert_eq!(body, "# Plan — turn 2");
-
-        workbench.apply_bridge_event(BridgeEvent::PlanLoaded {
-            path: "missing.md".to_string(),
-            content: None,
-            error: Some("no such file".to_string()),
-        });
-        assert!(workbench.open_plan.is_none());
-        assert_eq!(workbench.plans_error.as_deref(), Some("no such file"));
-
-        workbench.close_plans();
-        assert!(!workbench.plans_open);
-        assert!(workbench.open_plan.is_none());
-    }
 
     #[test]
     fn reasoning_remains_expanded_when_auto_collapse_is_disabled() {
@@ -14899,6 +14892,19 @@ mod plan_panel_tests {
 
     #[test]
     fn command_palette_includes_desktop_open_actions_and_english_fallback() {
+        // Exercise the real Ctrl+K query path without relying on a hard-coded command count.
+        for (locale, removed) in [
+            (Locale::ZhCn, "计划产物"),
+            (Locale::ZhTw, "計畫產物"),
+            (Locale::En, "open plans"),
+        ] {
+            assert!(WorkbenchState::filter_commands_for_locale(locale, removed, true).is_empty());
+            assert!(
+                WorkbenchState::filter_commands_for_locale(locale, "toggle drawer", false)
+                    .iter()
+                    .any(|c| c.action == CommandAction::ToggleDrawer)
+            );
+        }
         let cmds = WorkbenchState::filter_commands_for_locale(Locale::ZhCn, "terminal", true);
         assert!(
             cmds.iter()

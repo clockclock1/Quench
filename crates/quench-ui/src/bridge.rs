@@ -22,26 +22,26 @@ use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, AppSettings, BackgroundTaskInfo,
     BackgroundTaskManager, CoreError, DEFAULT_RELEASE_REPO, DiscoveredExternalSession,
     FileSessionStore, FileSettingsStore, GeneratedImage, HostEnvironment, McpServerConfig,
-    McpToolSet, ModeDefinition, PLAN_EXTENSION, PLANS_SUBDIR, PermissionMode, ProjectInstructions,
-    ProjectRecord, ProjectStore, ProviderProfile, ReleaseAsset, ReleaseInfo, RemoteHost,
-    RemoteProbeResult, RollbackOutcome, S3SyncConfig, ScheduledRunRecord, ScheduledStore,
-    ScheduledTask, SessionId, SessionMeta, SessionPersistence, SessionRecord, SessionSearchHit,
-    SessionStore, SkillSet, SkillSource, SnapshotStore, StorageStats, TerminalManager,
-    TerminalSessionInfo, ThinkingLevel, TurnId, TurnSnapshot, UserCommand, WebUiChatSubmission,
-    WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo,
-    WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, build_generative_preview_html,
-    check_latest_release, clone_git_repository, delete_workspace_mode, delete_workspace_skill,
-    discover_external_sessions, export_session_markdown, import_external_tool_configs, load_modes,
-    mask_api_key, now_epoch_ms, probe_remote_host, read_project_memory, rebuild_conversation,
-    relocate_data_directory, s3_sync_pull, s3_sync_push, save_project_memory, save_workspace_mode,
-    save_workspace_skill, sync_pull_file, sync_push_file, workspace_fs, worktree,
+    McpToolSet, ModeDefinition, PermissionMode, ProjectInstructions, ProjectRecord, ProjectStore,
+    ProviderProfile, ReleaseAsset, ReleaseInfo, RemoteHost, RemoteProbeResult, RollbackOutcome,
+    S3SyncConfig, ScheduledRunRecord, ScheduledStore, ScheduledTask, SessionId, SessionMeta,
+    SessionPersistence, SessionRecord, SessionSearchHit, SessionStore, SkillScope, SkillSet,
+    SkillSource, SnapshotStore, StorageStats, TerminalManager, TerminalSessionInfo, ThinkingLevel,
+    TurnId, TurnSnapshot, UserCommand, WebUiChatSubmission, WebUiServer, WebUiStatus,
+    WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo, WorktreeMergeOptions, WorktreeMergeResult,
+    WorktreeRecord, build_generative_preview_html, check_latest_release, clone_git_repository,
+    delete_workspace_mode, discover_external_sessions, export_session_markdown,
+    import_external_tool_configs, load_modes, mask_api_key, now_epoch_ms, probe_remote_host,
+    read_project_memory, rebuild_conversation, relocate_data_directory, s3_sync_pull, s3_sync_push,
+    save_project_memory, save_workspace_mode, sync_pull_file, sync_push_file, workspace_fs,
+    worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle as TaskHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::state::{AppState, PlanEntry};
+use crate::state::AppState;
 use quench_core::session_model::SessionModel;
 
 /// A pasted config may contain credentials. Never include its contents in a command debug log.
@@ -210,12 +210,6 @@ pub enum BridgeCommand {
         owner: SessionId,
         source: SessionId,
         token: String,
-    },
-    /// Bind the plan to the exact session created for it.
-    CreatePlanSession {
-        source: SessionId,
-        workspace: PathBuf,
-        body: String,
     },
     /// Create a separate transcript at the selected user turn.
     ForkTurn {
@@ -417,11 +411,17 @@ pub enum BridgeCommand {
     LoadSkills {
         /// Active workspace root.
         workspace: PathBuf,
+        /// Explicit management scope; never inferred from a document ID.
+        scope: SkillScope,
     },
     /// Load a complete editable skill document, not the preview.
     LoadWorkspaceSkillEdit {
         /// Active workspace root.
         workspace: PathBuf,
+        /// Explicit management scope; never inferred from a document ID.
+        scope: SkillScope,
+        /// Editor generation, guarding deferred responses after switching documents.
+        revision: u64,
         /// Existing app-managed skill ID.
         skill_id: String,
     },
@@ -429,6 +429,10 @@ pub enum BridgeCommand {
     SaveWorkspaceSkill {
         /// Active workspace root.
         workspace: PathBuf,
+        /// Explicit management scope; never inferred from a document ID.
+        scope: SkillScope,
+        /// Editor generation, guarding deferred responses after switching documents.
+        revision: u64,
         /// When editing, preserve this app-managed skill ID.
         existing_id: Option<String>,
         /// Display name of the skill.
@@ -442,6 +446,8 @@ pub enum BridgeCommand {
     DeleteWorkspaceSkill {
         /// Active workspace root.
         workspace: PathBuf,
+        /// Explicit management scope; never inferred from a document ID.
+        scope: SkillScope,
         /// Skill id (`skill:<slug>`).
         skill_id: String,
     },
@@ -869,18 +875,6 @@ pub enum BridgeCommand {
         /// Workspace-relative path.
         path: String,
     },
-    /// List the plan artifacts saved under `<workspace>/.quench/plans` for the plan panel.
-    ListPlans {
-        /// Workspace whose plan directory is scanned.
-        workspace: PathBuf,
-    },
-    /// Read one plan artifact body for the plan panel preview.
-    ReadPlan {
-        /// Workspace the path is resolved against.
-        workspace: PathBuf,
-        /// Workspace-relative plan path (`.quench/plans/<name>.md`).
-        path: String,
-    },
     /// Attach a fresh session to a worktree that is still on disk but has no session.
     AdoptOrphanWorktree {
         /// Repository root whose registry holds the record.
@@ -1005,12 +999,6 @@ pub enum BridgeEvent {
         owner: Option<SessionId>,
         epoch: u64,
         event: Box<BridgeEvent>,
-    },
-    /// The new runtime and transcript are ready to receive this plan.
-    PlanSessionReady {
-        source: SessionId,
-        session_id: SessionId,
-        body: String,
     },
     /// Workspace vanished before session creation. Never substitute a different project.
     WorkspaceUnavailable {
@@ -1224,6 +1212,8 @@ pub enum BridgeEvent {
     SkillsLoaded {
         /// Workspace that was scanned.
         workspace: PathBuf,
+        /// Explicit management scope; never inferred from a document ID.
+        scope: SkillScope,
         /// Discovered standalone skills across user and workspace roots.
         skills: Vec<SkillSummary>,
     },
@@ -1231,6 +1221,10 @@ pub enum BridgeEvent {
     WorkspaceSkillEditLoaded {
         /// Requested workspace.
         workspace: PathBuf,
+        /// Explicit management scope; never inferred from a document ID.
+        scope: SkillScope,
+        /// Editor generation, guarding deferred responses after switching documents.
+        revision: u64,
         /// Requested skill ID.
         skill_id: String,
         /// Name, description and Markdown body, or a load failure.
@@ -1240,6 +1234,10 @@ pub enum BridgeEvent {
     SkillSaved {
         /// Workspace root.
         workspace: PathBuf,
+        /// Explicit management scope; never inferred from a document ID.
+        scope: SkillScope,
+        /// Editor generation, guarding deferred responses after switching documents.
+        revision: u64,
         /// Saved skill id on success.
         skill_id: Option<String>,
         /// Error message on failure.
@@ -1249,6 +1247,8 @@ pub enum BridgeEvent {
     SkillDeleted {
         /// Workspace root.
         workspace: PathBuf,
+        /// Explicit management scope; never inferred from a document ID.
+        scope: SkillScope,
         /// Deleted skill id.
         skill_id: String,
         /// Error message on failure.
@@ -1653,20 +1653,6 @@ pub enum BridgeEvent {
         /// Human-readable failure when the file could not be read.
         error: Option<String>,
     },
-    /// Result of [`BridgeCommand::ListPlans`], newest plan first.
-    PlansListed {
-        /// Plan artifacts found in the workspace.
-        plans: Vec<PlanEntry>,
-    },
-    /// Result of [`BridgeCommand::ReadPlan`].
-    PlanLoaded {
-        /// Workspace-relative path that was requested.
-        path: String,
-        /// Plan body, or `None` when it could not be read.
-        content: Option<String>,
-        /// Human-readable failure when the body could not be read.
-        error: Option<String>,
-    },
     /// A background failure that is not tied to an agent turn.
     Error {
         /// Session the error belongs to, when known.
@@ -2040,6 +2026,7 @@ fn run_background_thread(
             sessions: HashMap::new(),
             reference_picks: HashMap::new(),
             mcp: McpToolSet::default(),
+            mcp_access: Default::default(),
             mcp_oauth_tx,
             mcp_oauth_seq: 0,
             mcp_oauth_pending: HashMap::new(),
@@ -2224,6 +2211,7 @@ struct Worker {
 
     /// MCP tools connected once for the whole app; shared by every session runtime.
     mcp: McpToolSet,
+    mcp_access: quench_core::mcp::McpSessionAccess,
     mcp_oauth_tx: UnboundedSender<McpOAuthResult>,
     mcp_oauth_seq: u64,
     mcp_oauth_pending: HashMap<String, (u64, CancellationToken)>,
@@ -2344,9 +2332,11 @@ fn eligible_for_auto_archive(
         && now_ms.saturating_sub(meta.updated_at_ms) >= u64::from(days) * 86_400_000
 }
 
-fn discover_skill_summaries(workspace: &Path) -> Vec<SkillSummary> {
-    let root = WorkspaceRoot::new(workspace).ok();
-    let set = SkillSet::load(root.as_ref());
+fn discover_skill_summaries(workspace: &Path, scope: &SkillScope) -> Vec<SkillSummary> {
+    let Ok(root) = WorkspaceRoot::new(workspace) else {
+        return Vec::new();
+    };
+    let set = SkillSet::for_management(&root, scope);
     let mut out = Vec::new();
     for (source, skill) in set.skill_records() {
         out.push(SkillSummary {
@@ -2371,6 +2361,18 @@ fn browser_request_is_current(
     active == Some(caller) && epoch == requested_epoch
 }
 impl Worker {
+    async fn load_skill_catalog(&self, workspace: PathBuf, scope: SkillScope) {
+        let (dir, which) = (workspace.clone(), scope.clone());
+        let skills = tokio::task::spawn_blocking(move || discover_skill_summaries(&dir, &which))
+            .await
+            .unwrap_or_default();
+        self.emit(BridgeEvent::SkillsLoaded {
+            workspace,
+            scope,
+            skills,
+        });
+    }
+
     /// The command loop is paused while checking. This includes pending input ahead
     /// of the idle probe, not only the last state the GUI happened to paint.
     async fn can_exit_for_update(&self) -> bool {
@@ -3055,7 +3057,7 @@ impl Worker {
                     Ok(Some(session_id)) => {
                         self.emit(BridgeEvent::DesktopSessionReused { session_id })
                     }
-                    Ok(None) => self.create_session(workspace, None, false, None).await,
+                    Ok(None) => self.create_session(workspace, None, false).await,
                     Err(error) => self.report(None, error.to_string()),
                 }
             }
@@ -3063,18 +3065,7 @@ impl Worker {
                 workspace,
                 title,
                 use_worktree,
-            } => {
-                self.create_session(workspace, title, use_worktree, None)
-                    .await
-            }
-            BridgeCommand::CreatePlanSession {
-                source,
-                workspace,
-                body,
-            } => {
-                self.create_session(workspace, None, false, Some((source, body)))
-                    .await
-            }
+            } => self.create_session(workspace, title, use_worktree).await,
             BridgeCommand::OpenSession { session_id } => self.open_session(session_id).await,
             BridgeCommand::SendAgentCommand {
                 session_id,
@@ -3454,96 +3445,93 @@ impl Worker {
                 .unwrap_or_default();
                 self.emit(BridgeEvent::WorkspaceTreeLoaded { workspace, files });
             }
-            BridgeCommand::LoadSkills { workspace } => {
-                let dir = workspace.clone();
-                let skills = tokio::task::spawn_blocking(move || discover_skill_summaries(&dir))
-                    .await
-                    .unwrap_or_default();
-                self.emit(BridgeEvent::SkillsLoaded { workspace, skills });
+            BridgeCommand::LoadSkills { workspace, scope } => {
+                self.load_skill_catalog(workspace, scope).await;
             }
             BridgeCommand::LoadWorkspaceSkillEdit {
                 workspace,
+                scope,
+                revision,
                 skill_id,
             } => {
-                let dir = workspace.clone();
-                let id = skill_id.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    let root = WorkspaceRoot::new(&dir)?;
-                    let (skill, body) = quench_core::load_workspace_skill_for_edit(&root, &id)?;
-                    Ok::<_, CoreError>((skill.name, skill.description, body))
+                let (dir, which, id) = (workspace.clone(), scope.clone(), skill_id.clone());
+                let result = tokio::task::spawn_blocking(move || {
+                    let root = WorkspaceRoot::new(&dir).map_err(|e| e.to_string())?;
+                    let (skill, body) = quench_core::read_scoped_skill(&root, &which, &id)
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>((skill.name, skill.description, body))
                 })
-                .await;
-                let result = match outcome {
-                    Ok(outcome) => outcome.map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                };
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
                 self.emit(BridgeEvent::WorkspaceSkillEditLoaded {
                     workspace,
+                    scope,
+                    revision,
                     skill_id,
                     result,
                 });
             }
             BridgeCommand::SaveWorkspaceSkill {
                 workspace,
+                scope,
+                revision,
                 existing_id,
                 name,
                 description,
                 body,
             } => {
-                let dir = workspace.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    let root = WorkspaceRoot::new(&dir)?;
-                    let saved = if let Some(id) = existing_id {
-                        quench_core::edit_workspace_skill(&root, &id, &name, &description, &body)?
-                    } else {
-                        save_workspace_skill(&root, &name, &description, &body)?
-                    };
-                    Ok::<_, CoreError>(saved.id)
+                let (dir, which) = (workspace.clone(), scope.clone());
+                let result = tokio::task::spawn_blocking(move || {
+                    let root = WorkspaceRoot::new(&dir).map_err(|e| e.to_string())?;
+                    quench_core::save_scoped_skill(
+                        &root,
+                        &which,
+                        existing_id.as_deref(),
+                        &name,
+                        &description,
+                        &body,
+                    )
+                    .map(|skill| skill.id)
+                    .map_err(|e| e.to_string())
                 })
-                .await;
-                let (skill_id, error) = match outcome {
-                    Ok(Ok(id)) => (Some(id), None),
-                    Ok(Err(err)) => (None, Some(err.to_string())),
-                    Err(err) => (None, Some(err.to_string())),
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                let (skill_id, error) = match result {
+                    Ok(id) => (Some(id), None),
+                    Err(e) => (None, Some(e)),
                 };
                 self.emit(BridgeEvent::SkillSaved {
                     workspace: workspace.clone(),
+                    scope: scope.clone(),
+                    revision,
                     skill_id,
                     error,
                 });
-                let dir2 = workspace.clone();
-                let skills = tokio::task::spawn_blocking(move || discover_skill_summaries(&dir2))
-                    .await
-                    .unwrap_or_default();
-                self.emit(BridgeEvent::SkillsLoaded { workspace, skills });
+                self.load_skill_catalog(workspace, scope).await;
             }
             BridgeCommand::DeleteWorkspaceSkill {
                 workspace,
+                scope,
                 skill_id,
             } => {
-                let dir = workspace.clone();
-                let id_copy = skill_id.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    let root = WorkspaceRoot::new(&dir)?;
-                    delete_workspace_skill(&root, &id_copy)?;
-                    Ok::<_, CoreError>(())
+                let (dir, which, id) = (workspace.clone(), scope.clone(), skill_id.clone());
+                let result = tokio::task::spawn_blocking(move || {
+                    let root = WorkspaceRoot::new(&dir).map_err(|e| e.to_string())?;
+                    match quench_core::delete_scoped_skill(&root, &which, &id) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err("Skill no longer exists".to_owned()),
+                        Err(e) => Err(e.to_string()),
+                    }
                 })
-                .await;
-                let error = match outcome {
-                    Ok(Ok(())) => None,
-                    Ok(Err(err)) => Some(err.to_string()),
-                    Err(err) => Some(err.to_string()),
-                };
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
                 self.emit(BridgeEvent::SkillDeleted {
                     workspace: workspace.clone(),
+                    scope: scope.clone(),
                     skill_id,
-                    error,
+                    error: result.err(),
                 });
-                let dir2 = workspace.clone();
-                let skills = tokio::task::spawn_blocking(move || discover_skill_summaries(&dir2))
-                    .await
-                    .unwrap_or_default();
-                self.emit(BridgeEvent::SkillsLoaded { workspace, skills });
+                self.load_skill_catalog(workspace, scope).await;
             }
             BridgeCommand::ImportExternalConfigs { workspace, file } => {
                 let events = self.events.clone();
@@ -4990,29 +4978,6 @@ impl Worker {
                     error,
                 });
             }
-            BridgeCommand::ListPlans { workspace } => {
-                let scan = workspace.clone();
-                let plans = tokio::task::spawn_blocking(move || list_plan_entries(&scan))
-                    .await
-                    .unwrap_or_default();
-                self.emit(BridgeEvent::PlansListed { plans });
-            }
-            BridgeCommand::ReadPlan { workspace, path } => {
-                let ws = workspace.clone();
-                let lookup = path.clone();
-                let loaded =
-                    tokio::task::spawn_blocking(move || read_plan_body(&ws, &lookup)).await;
-                let (content, error) = match loaded {
-                    Ok(Ok(body)) => (Some(body), None),
-                    Ok(Err(message)) => (None, Some(message)),
-                    Err(join) => (None, Some(join.to_string())),
-                };
-                self.emit(BridgeEvent::PlanLoaded {
-                    path,
-                    content,
-                    error,
-                });
-            }
             BridgeCommand::AdoptOrphanWorktree {
                 workspace,
                 short_id,
@@ -5171,7 +5136,7 @@ impl Worker {
             base_branch: record.base_branch,
             repo_root: workspace,
         });
-        self.attach_new_session(meta, None).await;
+        self.attach_new_session(meta).await;
     }
 
     /// Removes the checkout of an orphaned worktree and drops its registry record.
@@ -5209,11 +5174,7 @@ impl Worker {
     }
 
     /// Saves `meta`, spawns its runtime and announces the session to the shell.
-    async fn attach_new_session(
-        &mut self,
-        mut meta: SessionMeta,
-        plan: Option<(SessionId, String)>,
-    ) {
+    async fn attach_new_session(&mut self, mut meta: SessionMeta) {
         if meta.model_selection.is_none() {
             meta.model_selection = SessionModel::resolve(&self.model_settings, None, &meta.model);
             if let Some(choice) = &meta.model_selection {
@@ -5228,11 +5189,7 @@ impl Worker {
             return;
         }
 
-        if plan.is_some() {
-            self.emit(BridgeEvent::SessionUpdated { meta: meta.clone() });
-        } else {
-            self.emit(BridgeEvent::SessionCreated { meta: meta.clone() });
-        }
+        self.emit(BridgeEvent::SessionCreated { meta: meta.clone() });
         if let Err(error) = self.spawn_session(&meta, &[]) {
             self.report(Some(session_id), error.to_string());
             return;
@@ -5241,13 +5198,6 @@ impl Worker {
             meta: meta.clone(),
             records: Vec::new(),
         });
-        if let Some((source, body)) = plan {
-            self.emit(BridgeEvent::PlanSessionReady {
-                source,
-                session_id,
-                body,
-            });
-        }
         self.probe_git(meta.primary_workspace.clone()).await;
         self.refresh_orphans(meta.primary_workspace.clone()).await;
     }
@@ -5257,7 +5207,6 @@ impl Worker {
         workspace: PathBuf,
         title: Option<String>,
         use_worktree: bool,
-        plan: Option<(SessionId, String)>,
     ) {
         let requested = workspace.clone();
         let fallback = self.base.workspace.clone();
@@ -5312,15 +5261,13 @@ impl Worker {
         }
 
         // Only this interactive creation path may snapshot the explicit desktop preference.
-        // A plan handoff, imported/forked/adopted session or background run is not a new chat.
-        if plan.is_none() {
-            let (agent, permission) = self.model_settings.new_desktop_session_modes();
-            if let Err(err) = meta.initialize_desktop_execution(agent, permission) {
-                self.report(Some(meta.id), err.to_string());
-                return;
-            }
+        // Imported/forked/adopted sessions and background runs are not new chats.
+        let (agent, permission) = self.model_settings.new_desktop_session_modes();
+        if let Err(err) = meta.initialize_desktop_execution(agent, permission) {
+            self.report(Some(meta.id), err.to_string());
+            return;
         }
-        self.attach_new_session(meta, plan).await;
+        self.attach_new_session(meta).await;
     }
 
     async fn open_session(&mut self, session_id: SessionId) {
@@ -6081,16 +6028,30 @@ impl Worker {
         });
     }
 
+    // Errors returned by subprocesses or HTTP peers are untrusted and may echo secrets.
+    fn mcp_status_error(raw: &str) -> &'static str {
+        let s = raw.to_ascii_lowercase();
+        if ["401", "403", "oauth", "auth", "token"]
+            .iter()
+            .any(|k| s.contains(k))
+        {
+            "MCP authorization failed"
+        } else if s.contains("time") || s.contains("within") {
+            "MCP connection timed out"
+        } else {
+            "MCP connection failed; verify the command or endpoint"
+        }
+    }
+
     fn test_mcp_server(&self, name: String) {
-        let Some(mut config) = self
+        let Some(config) = self
             .mcp_configs
             .iter()
-            .find(|item| item.name == name)
+            .find(|item| item.name == name && !item.disabled)
             .cloned()
         else {
             return;
         };
-        config.disabled = false;
         let grants = self
             .mcp_oauth_grants
             .get(&name)
@@ -6113,7 +6074,7 @@ impl Worker {
                 Ok((_, failures)) => Err(failures
                     .into_iter()
                     .next()
-                    .map(|(_, err)| err.to_string())
+                    .map(|(_, err)| Self::mcp_status_error(&err.to_string()).to_owned())
                     .unwrap_or_else(|| "The MCP server did not report its tools.".to_owned())),
                 Err(_) => Err("MCP connection test timed out.".to_owned()),
             };
@@ -6128,7 +6089,7 @@ impl Worker {
         let Some(config) = self
             .mcp_configs
             .iter()
-            .find(|item| item.name == name && item.is_http())
+            .find(|item| item.name == name && item.is_http() && !item.disabled)
             .cloned()
         else {
             return;
@@ -6180,7 +6141,7 @@ impl Worker {
                 self.reconnect_mcp_after_oauth().await;
                 McpOAuthStatus::SignedIn
             }
-            Err(message) => McpOAuthStatus::Failed(message),
+            Err(_) => McpOAuthStatus::Failed("MCP authorization failed".into()),
         };
         self.emit(BridgeEvent::McpOAuthStatus { name, status });
     }
@@ -6203,6 +6164,7 @@ impl Worker {
 
     async fn disconnect_mcp_oauth(&mut self, name: String) {
         if self.forget_mcp_oauth(&name) {
+            self.mcp_access.revoke(&name);
             self.reconnect_mcp_after_oauth().await;
         }
     }
@@ -6221,7 +6183,8 @@ impl Worker {
             .iter()
             .filter(|old| {
                 !settings.iter().any(|next| {
-                    next.name == old.name
+                    !next.disabled
+                        && next.name == old.name
                         && next.url == old.url
                         && next.oauth_client_id == old.oauth_client_id
                         && next.oauth_enabled == old.oauth_enabled
@@ -6231,6 +6194,11 @@ impl Worker {
             .collect();
         for name in removed {
             self.forget_mcp_oauth(&name);
+        }
+        for old in &self.mcp_configs {
+            if !settings.iter().any(|next| !next.disabled && next == old) {
+                self.mcp_access.revoke(&old.name);
+            }
         }
         self.mcp_configs = settings.to_vec();
         let merged = self.mcp_configs.clone();
@@ -6254,14 +6222,17 @@ impl Worker {
         let connected_tools = set.len();
         let reported_failures: Vec<(String, String)> = failures
             .iter()
-            .map(|(server, error)| (server.clone(), error.to_string()))
+            .map(|(server, error)| {
+                (
+                    server.clone(),
+                    Self::mcp_status_error(&error.to_string()).to_owned(),
+                )
+            })
             .collect();
-        for (server, error) in failures {
-            self.report(
-                None,
-                format!("MCP server `{server}` did not start: {error}"),
-            );
+        for (server, error) in &reported_failures {
+            self.report(None, format!("MCP server `{server}`: {error}"));
         }
+        self.mcp_access.track(&set);
         self.mcp = set;
         self.emit(BridgeEvent::McpStatusUpdated {
             connected_tools,
@@ -7107,102 +7078,6 @@ where
     }
 }
 
-/// Longest plan title derived from a plan document body.
-const MAX_PLAN_TITLE_CHARS: usize = 60;
-
-/// Lists the plan artifacts saved under `<workspace>/.quench/plans`, newest first.
-///
-/// The directory is resolved through [`WorkspaceRoot::resolve_existing`], so a hostile
-/// workspace path cannot make the listing escape the sandbox. A file that cannot be read is
-/// skipped (and logged) instead of failing the whole listing.
-fn list_plan_entries(workspace: &Path) -> Vec<PlanEntry> {
-    let Ok(root) = WorkspaceRoot::new(workspace) else {
-        return Vec::new();
-    };
-    let Ok(directory) = root.resolve_existing(Path::new(PLANS_SUBDIR)) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return Vec::new();
-    };
-
-    let mut plans = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some(PLAN_EXTENSION) {
-            continue;
-        }
-        let Ok(metadata) = entry.metadata() else {
-            tracing::debug!(path = %path.display(), "skipping an unreadable plan artifact");
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        let Ok(document) = std::fs::read_to_string(&path) else {
-            tracing::debug!(path = %path.display(), "skipping an unreadable plan artifact");
-            continue;
-        };
-        plans.push(PlanEntry {
-            title: plan_title(&document, &path),
-            path: root.display_path(&path),
-            modified_ms: metadata
-                .modified()
-                .ok()
-                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|elapsed| elapsed.as_millis() as u64)
-                .unwrap_or_default(),
-            bytes: metadata.len() as usize,
-        });
-    }
-    plans.sort_by(|left, right| {
-        right
-            .modified_ms
-            .cmp(&left.modified_ms)
-            .then_with(|| left.path.cmp(&right.path))
-    });
-    plans
-}
-
-/// Derives a readable title from a plan document, falling back to the file stem.
-///
-/// [`quench_core::plan_document`] writes a comment banner, a `# Plan — turn N` heading and three
-/// provenance bullets before the body, so those lines are skipped to reach the first real step.
-fn plan_title(document: &str, path: &Path) -> String {
-    let body = document.lines().map(str::trim).find(|line| {
-        !line.is_empty()
-            && !line.starts_with("<!--")
-            && !line.starts_with('#')
-            && !line.starts_with("- session:")
-            && !line.starts_with("- turn:")
-            && !line.starts_with("- created_at_ms:")
-    });
-    let title = match body {
-        Some(line) => line.to_string(),
-        None => path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("plan")
-            .to_string(),
-    };
-    if title.chars().count() <= MAX_PLAN_TITLE_CHARS {
-        return title;
-    }
-    let kept: String = title.chars().take(MAX_PLAN_TITLE_CHARS).collect();
-    format!("{}…", kept.trim_end())
-}
-
-/// Reads one sandboxed plan artifact body for the plan panel.
-///
-/// Anything that is not a text file is reported instead of being rendered as mojibake.
-fn read_plan_body(workspace: &Path, path: &str) -> Result<String, String> {
-    match quench_core::read_workspace_preview(workspace, path) {
-        Ok(WorkspacePreview::Text { content, .. }) => Ok(content),
-        Ok(other) => Err(format!("{} is not a text plan artifact", other.path())),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
 /// Builds the `code -g` target, appending the line when there is one.
 fn editor_target(path: &Path, line: Option<u32>) -> String {
     match line {
@@ -7555,6 +7430,8 @@ mod tests {
         }
     }
 
+    include!("bridge/skill_catalog_tests.rs");
+
     #[test]
     fn retired_manifests_are_ignored_while_standalone_workspace_skills_remain_editable() {
         let tmp = tempfile::tempdir().unwrap();
@@ -7591,6 +7468,8 @@ mod tests {
         let description = "本".repeat(quench_core::MAX_SKILL_DESCRIPTION_CHARS + 5);
         bridge
             .send(BridgeCommand::SaveWorkspaceSkill {
+                scope: SkillScope::Workspace,
+                revision: 0,
                 workspace: ws.clone(),
                 existing_id: None,
                 name: "My local skill".into(),
@@ -7623,6 +7502,8 @@ mod tests {
         }
         bridge
             .send(BridgeCommand::LoadWorkspaceSkillEdit {
+                scope: SkillScope::Workspace,
+                revision: 0,
                 workspace: ws.clone(),
                 skill_id: "skill:my-local-skill".into(),
             })
@@ -8559,7 +8440,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_workspace_does_not_create_session_and_plan_targets_its_new_runtime() {
+    fn missing_workspace_does_not_create_session() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().to_path_buf();
         let store = Arc::new(FileSessionStore::open(tmp.path()).unwrap());
@@ -8580,25 +8461,6 @@ mod tests {
         });
         assert!(matches!(result, BridgeEvent::WorkspaceUnavailable { .. }));
         assert!(store.list_sessions().unwrap().is_empty());
-        let source = SessionId::generate();
-        bridge
-            .send(BridgeCommand::CreatePlanSession {
-                workspace,
-                source: source.clone(),
-                body: "my plan".into(),
-            })
-            .unwrap();
-        let BridgeEvent::SessionOpened { meta, .. } = wait_for(&mut events, |e| {
-            matches!(e, BridgeEvent::SessionOpened { .. })
-        }) else {
-            unreachable!()
-        };
-        let ready = wait_for(&mut events, |e| {
-            matches!(e, BridgeEvent::PlanSessionReady { .. })
-        });
-        assert!(
-            matches!(ready, BridgeEvent::PlanSessionReady{source:s,session_id,body} if s==source && session_id==meta.id && body=="my plan")
-        );
     }
 
     #[test]
@@ -10145,119 +10007,5 @@ mod tests {
         );
 
         bridge.send(BridgeCommand::Shutdown).expect("shutdown");
-    }
-
-    #[test]
-    fn plan_artifacts_are_listed_and_read_through_the_bridge() {
-        let session_dir = tempfile::tempdir().expect("session dir");
-        let workspace = session_dir.path().join("workspace");
-        fs::create_dir_all(&workspace).expect("workspace");
-
-        let root = quench_core::WorkspaceRoot::new(&workspace).expect("root");
-        let older = quench_core::save_plan(&root, "s-old", 1, "first step of the old plan")
-            .expect("save old plan");
-        let newer = quench_core::save_plan(&root, "s-new", 2, "1. Add the panel.\n2. Wire it up.")
-            .expect("save new plan");
-
-        let store = Arc::new(FileSessionStore::open(session_dir.path()).expect("store"));
-        let (bridge, mut events) =
-            TokioAgentBridge::start_with_store(test_config(&workspace), store).expect("bridge");
-
-        bridge
-            .send(BridgeCommand::ListPlans {
-                workspace: workspace.clone(),
-            })
-            .expect("list plans");
-        match wait_for(&mut events, |event| {
-            matches!(event, BridgeEvent::PlansListed { .. })
-        }) {
-            BridgeEvent::PlansListed { plans } => {
-                assert_eq!(plans.len(), 2, "both artifacts are listed");
-                assert!(
-                    plans.iter().any(|plan| plan.path == older.display),
-                    "the old plan keeps its workspace-relative path"
-                );
-                let listed = plans
-                    .iter()
-                    .find(|plan| plan.path == newer.display)
-                    .expect("the new plan is listed");
-                assert_eq!(
-                    listed.title, "1. Add the panel.",
-                    "the title comes from the first real body line"
-                );
-                assert!(listed.bytes > 0);
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-
-        bridge
-            .send(BridgeCommand::ReadPlan {
-                workspace: workspace.clone(),
-                path: newer.display.clone(),
-            })
-            .expect("read plan");
-        match wait_for(&mut events, |event| {
-            matches!(event, BridgeEvent::PlanLoaded { .. })
-        }) {
-            BridgeEvent::PlanLoaded {
-                path,
-                content,
-                error,
-            } => {
-                assert_eq!(path, newer.display);
-                assert!(error.is_none(), "reading a real plan must not fail");
-                let body = content.expect("plan body");
-                assert!(body.contains("# Plan — turn 2"));
-                assert!(body.contains("2. Wire it up."));
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-
-        bridge
-            .send(BridgeCommand::ReadPlan {
-                workspace: workspace.clone(),
-                path: "../escape.md".to_string(),
-            })
-            .expect("read escaping plan");
-        match wait_for(&mut events, |event| {
-            matches!(event, BridgeEvent::PlanLoaded { .. })
-        }) {
-            BridgeEvent::PlanLoaded { content, error, .. } => {
-                assert!(content.is_none(), "an escaping path must not be read");
-                assert!(error.is_some(), "the failure is reported to the UI");
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-
-        bridge.send(BridgeCommand::Shutdown).expect("shutdown");
-    }
-
-    #[test]
-    fn plan_titles_skip_the_provenance_header() {
-        let document = quench_core::plan_document("s-test", 7, 1_700_000_000_000, "Do the thing");
-        assert_eq!(
-            plan_title(&document, Path::new("s-test-turn-007.md")),
-            "Do the thing"
-        );
-
-        let header_only = quench_core::plan_document("s-test", 8, 1_700_000_000_000, " ");
-        assert_eq!(
-            plan_title(&header_only, Path::new("s-test-turn-008.md")),
-            "s-test-turn-008",
-            "a plan without a body falls back to the file stem"
-        );
-
-        let long = "x".repeat(200);
-        let document = quench_core::plan_document("s-test", 9, 1_700_000_000_000, &long);
-        let title = plan_title(&document, Path::new("s-test-turn-009.md"));
-        assert_eq!(title.chars().count(), MAX_PLAN_TITLE_CHARS + 1);
-        assert!(title.ends_with('…'));
-    }
-
-    #[test]
-    fn a_workspace_without_plans_lists_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        assert!(list_plan_entries(dir.path()).is_empty());
-        assert!(list_plan_entries(&dir.path().join("missing")).is_empty());
     }
 }

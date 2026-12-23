@@ -10,6 +10,7 @@ use crate::tool::{Tool, ToolSpec};
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
+    managed_skills: bool,
 }
 
 impl ToolRegistry {
@@ -27,9 +28,21 @@ impl ToolRegistry {
         registry
     }
 
+    /// Opt this registry into refreshing the read-only Quench skill catalog each turn.
+    pub fn enable_managed_skills(&mut self) {
+        self.managed_skills = true;
+    }
+    /// Custom or narrowed registries never implicitly gain a skill loader.
+    pub fn manages_skills(&self) -> bool {
+        self.managed_skills
+    }
+
     /// Insert (or replace) a tool by its spec name.
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> &mut Self {
         let name = tool.spec().name;
+        if name == crate::SKILL_TOOL_NAME {
+            self.managed_skills = false;
+        }
         self.tools.insert(name, tool);
         self
     }
@@ -37,6 +50,9 @@ impl ToolRegistry {
     /// Remove a capability before building a scoped tool list.
     pub fn remove(&mut self, name: &str) {
         self.tools.remove(name);
+        if name == crate::SKILL_TOOL_NAME {
+            self.managed_skills = false;
+        }
     }
 
     /// Look a tool up by name.

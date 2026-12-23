@@ -808,6 +808,10 @@ impl AgentConfig {
     /// Reading instruction files and skill metadata touches the disk, so callers should
     /// invoke this **once per turn** rather than once per tool step.
     pub fn full_system_prompt(&self) -> String {
+        self.prompt_with_skill_catalog(self.skill_set().render_catalog().as_deref())
+    }
+
+    pub(crate) fn prompt_with_skill_catalog(&self, skill_catalog: Option<&str>) -> String {
         let mut prompt = self.effective_system_prompt();
         prompt.push_str("\n\n");
         prompt.push_str(&quench_tools::HostEnvironment::detect().render_system_prompt_block());
@@ -820,9 +824,9 @@ impl AgentConfig {
             prompt.push_str("\n\n");
             prompt.push_str(&block);
         }
-        if let Some(catalog) = self.skill_set().render_catalog() {
+        if let Some(catalog) = skill_catalog {
             prompt.push_str("\n\n");
-            prompt.push_str(&catalog);
+            prompt.push_str(catalog);
         }
         prompt
     }
@@ -832,11 +836,10 @@ impl AgentConfig {
     ///
     /// Both the built-in registry and the catalog use the same discovery and filtering rules.
     pub fn skill_set(&self) -> quench_tools::SkillSet {
-        let set = match quench_tools::WorkspaceRoot::new(&self.workspace) {
-            Ok(root) => quench_tools::SkillSet::load(Some(&root)),
+        match quench_tools::WorkspaceRoot::new(&self.workspace) {
+            Ok(root) => quench_tools::SkillSet::for_agent(&root, "main", &self.disabled_skills),
             Err(_) => quench_tools::SkillSet::default(),
-        };
-        set.without_skills(&self.disabled_skills)
+        }
     }
 
     /// Default CLI/desktop tools, plus a read-only loader for enabled standalone skills.
@@ -850,7 +853,35 @@ impl AgentConfig {
                 &skills, root,
             )));
         }
+        tools.enable_managed_skills();
         tools
+    }
+
+    /// Rebind one turn from a single catalog snapshot. A custom registry or
+    /// explicit capability removal is never undone by adding a new package.
+    pub(crate) fn bind_turn_skills(
+        &self,
+        registry: &mut quench_tools::ToolRegistry,
+    ) -> Option<String> {
+        if !registry.manages_skills() {
+            return None;
+        }
+        registry.remove(quench_tools::SKILL_TOOL_NAME);
+        if self.tool_permission(quench_tools::SKILL_TOOL_NAME) == ToolPermission::Deny
+            || self
+                .effective_tool_allowlist()
+                .is_some_and(|names| !names.iter().any(|n| n == quench_tools::SKILL_TOOL_NAME))
+        {
+            return None;
+        }
+        let root = quench_tools::WorkspaceRoot::new(&self.workspace).ok()?;
+        let set = quench_tools::SkillSet::for_agent(&root, "main", &self.disabled_skills);
+        let catalog = set.render_catalog()?;
+        registry.register(std::sync::Arc::new(quench_tools::SkillTool::new(
+            &set,
+            Some(root),
+        )));
+        Some(catalog)
     }
 
     /// Returns the API key, or a [`CoreError::Config`] when it is empty.
@@ -880,6 +911,30 @@ mod tests {
         assert!(!config.full_system_prompt().contains("skill:local-only"));
         assert!(config.skill_set().skill("skill:local-only").is_none());
     }
+    #[test]
+    fn turn_skill_snapshot_refreshes_but_never_widens_explicit_registries() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = super::AgentConfig::new(temp.path());
+        let source = cfg.builtin_registry_with_skills();
+        let root = quench_tools::WorkspaceRoot::new(temp.path()).unwrap();
+        quench_tools::save_workspace_skill(&root, "Turn-local skill fixture", "", "one").unwrap();
+        let id = "skill:turn-local-skill-fixture";
+        let mut one = source.clone();
+        assert!(cfg.bind_turn_skills(&mut one).unwrap().contains(id));
+        assert!(one.get("skill").is_some());
+        let cfg = cfg.with_disabled_skills(vec![id.to_owned()]);
+        let mut two = source.clone();
+        assert!(
+            !cfg.bind_turn_skills(&mut two)
+                .unwrap_or_default()
+                .contains(id)
+        );
+        let mut restricted = source;
+        restricted.remove("skill");
+        assert!(cfg.bind_turn_skills(&mut restricted).is_none());
+        assert!(restricted.get("skill").is_none());
+    }
+
     #[test]
     fn reasoning_tiers_roundtrip_without_collapsing_xhigh_or_max() {
         use super::ThinkingLevel;

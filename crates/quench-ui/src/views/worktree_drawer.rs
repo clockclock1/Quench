@@ -7,6 +7,9 @@
 //!   `Merge to Base` (with 2-step confirm + conflict feedback), and `Copy git command`;
 //! - `Files` tab: unique files read/edited/written in the active session with one-click editor jump.
 
+#[path = "dock_tab_ink.rs"]
+mod tab_ink;
+
 use super::controls::FocusVisibleButton as _;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -22,8 +25,8 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
+    AnyElement, App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use quench_core::{
     MergeStrategy, SessionId, SessionMeta, TurnId, TurnSnapshot, WorkspacePreview,
@@ -33,8 +36,8 @@ use quench_core::{
 use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
 use crate::state::{
-    BrowserTabState, FileTouchKind, MAX_BROWSER_TABS, PreviewState, TimelineItem, TimelineItems,
-    TouchedFile, WorkDrawerTab, WorktreeMergeFeedback, build_folder_tree,
+    BrowserTabState, DockTab, FileTouchKind, MAX_BROWSER_TABS, PreviewState, TimelineItem,
+    TimelineItems, TouchedFile, WorkDrawerTab, WorktreeMergeFeedback, build_folder_tree,
 };
 use crate::theme::{
     CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_MONO_PX, TEXT_SMALL_PX, TEXT_UI_PX,
@@ -44,16 +47,17 @@ use crate::theme::{
 const DRAWER_PADDING: f32 = 10.0;
 const FILES_PADDING: f32 = 8.;
 const DRAWER_TAB_HEADER_HEIGHT: f32 = 38.0;
-const BROWSER_TAB_STRIP_HEIGHT: f32 = 30.0;
 const BROWSER_TOOLBAR_HEIGHT: f32 = 34.0;
-/// Insets of the full-bleed `wry` WebView2 content box within the right dock.
-///
-/// The drawer uses flush edge-to-edge chrome (`0px` outer padding), so the WebView starts
-/// immediately below the titlebar (`TOP_BAR_HEIGHT`), IDE underline tab strip
-/// (`DRAWER_TAB_HEADER_HEIGHT`), browser page tab strip (`BROWSER_TAB_STRIP_HEIGHT`),
-/// and unified browser address bar (`BROWSER_TOOLBAR_HEIGHT`).
-pub(crate) const BROWSER_PANEL_TOP: f32 =
-    TOP_BAR_HEIGHT + DRAWER_TAB_HEADER_HEIGHT + BROWSER_TAB_STRIP_HEIGHT + BROWSER_TOOLBAR_HEIGHT;
+/// Native child WebView coordinates are window-relative. A strip in the top chrome contributes
+/// no second row, while standalone dock hosts retain their original in-panel header.
+const BROWSER_PANEL_TOP: f32 = TOP_BAR_HEIGHT + DRAWER_TAB_HEADER_HEIGHT + BROWSER_TOOLBAR_HEIGHT;
+pub(crate) const fn browser_panel_top(tab_in_titlebar: bool) -> f32 {
+    if tab_in_titlebar {
+        TOP_BAR_HEIGHT + BROWSER_TOOLBAR_HEIGHT
+    } else {
+        BROWSER_PANEL_TOP
+    }
+}
 pub(crate) const BROWSER_PANEL_BOTTOM: f32 = 0.0;
 pub(crate) const BROWSER_PANEL_SIDE: f32 = 1.0;
 
@@ -189,11 +193,11 @@ pub fn feedback_color(
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 type StrategyHandler = Rc<dyn Fn(MergeStrategy, &mut Window, &mut App)>;
 type TabHandler = Rc<dyn Fn(WorkDrawerTab, &mut Window, &mut App)>;
-type MoveTabHandler = Rc<dyn Fn(WorkDrawerTab, isize, &mut Window, &mut App)>;
+type MoveTabHandler = Rc<dyn Fn(DockTab, isize, &mut Window, &mut App)>;
 type OpenHandler = Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
 type PreviewHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type BrowserHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
-type BrowserTabHandler = Rc<dyn Fn(u64, &mut Window, &mut App)>;
+type DockTabHandler = Rc<dyn Fn(DockTab, &mut Window, &mut App)>;
 type TurnFilterHandler = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
 type WorkerHandler = Rc<dyn Fn(SessionId, &mut Window, &mut App)>;
 type BoolHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
@@ -203,7 +207,8 @@ type SnapshotRollbackHandler = Rc<dyn Fn(TurnId, Option<String>, &mut Window, &m
 /// Extra state handed to the drawer for Turn Snapshots (A7) and File Manager CRUD (B5).
 pub struct DrawerExtras<'a> {
     /// Open workspace tools in the user's tab order (Home is a launcher, not a tool).
-    pub open_tabs: &'a [WorkDrawerTab],
+    pub open_tabs: &'a [DockTab],
+    pub active_dock_tab: Option<DockTab>,
     pub dock_tabs_scroll: &'a gpui_kit::ScrollHandle,
     /// Message-owned per-turn file snapshots for the active session.
     pub turn_snapshots: &'a [TurnSnapshot],
@@ -240,18 +245,17 @@ pub struct DrawerExtras<'a> {
     pub browser_zoom: f64,
     /// Open page tabs inside the embedded WRY browser.
     pub browser_tabs: &'a [BrowserTabState],
-    /// Currently active browser tab identifier.
-    pub active_browser_tab_id: u64,
-    /// Horizontal scroll handle for the browser multi-tab strip.
-    pub browser_tabs_scroll: &'a gpui_kit::ScrollHandle,
 }
 
 /// Actions emitted by the right Worktree & Files inspector drawer.
 #[derive(Clone, Default)]
 pub struct WorktreePanelActions {
-    pub close: Option<Handler>,
+    /// Expand the workspace panel into the chat column; never changes OS window state.
+    pub panel_maximized: bool,
+    pub toggle_panel_maximized: Option<Handler>,
     pub select_tab: Option<TabHandler>,
-    pub close_tab: Option<TabHandler>,
+    pub select_dock_tab: Option<DockTabHandler>,
+    pub close_tab: Option<DockTabHandler>,
     pub move_tab: Option<MoveTabHandler>,
     pub refresh: Option<Handler>,
     pub set_strategy: Option<StrategyHandler>,
@@ -331,10 +335,6 @@ pub struct WorktreePanelActions {
     pub browser_open_external: Option<Handler>,
     /// Open a brand-new blank browser tab and focus the address bar.
     pub browser_new_tab: Option<Handler>,
-    /// Switch to an existing browser tab by ID.
-    pub browser_select_tab: Option<BrowserTabHandler>,
-    /// Close a browser tab by ID.
-    pub browser_close_tab: Option<BrowserTabHandler>,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -371,26 +371,33 @@ pub fn render(
     commit_message: Entity<InputState>,
     browser_address: Entity<InputState>,
     extras: DrawerExtras<'_>,
-    actions: WorktreePanelActions,
+    actions: Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let actions = Rc::new(actions);
-    let panel_surface = tokens.workbench_rail();
-    let _ = tab_in_titlebar;
-    let header = WorkspaceStrip {
-        locale,
-        active: active_tab,
-        tabs: extras.open_tabs.to_vec(),
-        scroll: extras.dock_tabs_scroll.clone(),
-        close_focus: tab_close_focus.clone(),
-        actions: actions.clone(),
-        tokens: tokens.clone(),
+    let header = || {
+        workspace_strip(
+            locale,
+            extras.active_dock_tab,
+            extras.open_tabs,
+            extras.browser_tabs,
+            extras.dock_tabs_scroll,
+            tab_close_focus,
+            actions.clone(),
+            tokens,
+            None,
+        )
+        .into_any_element()
     };
 
     let body = match active_tab {
-        WorkDrawerTab::Home => {
-            drawer_home(locale, launcher_focus, &actions, tokens).into_any_element()
-        }
+        WorkDrawerTab::Home => drawer_home(
+            locale,
+            launcher_focus,
+            extras.browser_tabs.len(),
+            &actions,
+            tokens,
+        )
+        .into_any_element(),
         WorkDrawerTab::Review => render_review_tab(
             locale,
             workspace_git_status,
@@ -454,9 +461,6 @@ pub fn render(
             locale,
             drawer_width,
             browser_address,
-            extras.browser_tabs,
-            extras.active_browser_tab_id,
-            extras.browser_tabs_scroll,
             extras.browser_loading,
             extras.browser_title,
             extras.browser_zoom,
@@ -474,40 +478,52 @@ pub fn render(
         | WorkDrawerTab::Worktree
         | WorkDrawerTab::Subagents => DRAWER_PADDING,
     };
+    dock_shell(drawer_width, tokens, tab_in_titlebar, header, {
+        let content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .when(body_padding > 0.0, |el| el.p(px(body_padding)))
+            .child(body);
+        if active_tab == WorkDrawerTab::Browser {
+            // The native HWND isn't painted by GPUI. Do not fade or mount a
+            // transition shield over the WebView2 chrome, host or input area.
+            content.into_any_element()
+        } else {
+            content
+                .with_animation(
+                    ElementId::Name(format!("workspace-pane-in:{}", active_tab.label()).into()),
+                    crate::motion::pop_in(),
+                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                )
+                .into_any_element()
+        }
+    })
+}
+
+fn dock_shell(
+    drawer_width: f32,
+    tokens: &ThemeTokens,
+    tab_in_titlebar: bool,
+    header: impl FnOnce() -> AnyElement,
+    body: AnyElement,
+) -> AnyElement {
     div()
         .id("worktree-drawer")
+        .debug_selector(|| "workspace-dock-body".into())
         .flex_none()
         .flex()
         .flex_col()
         .w(px(drawer_width))
         .h_full()
-        .bg(panel_surface)
+        .bg(tokens.workbench_rail())
         .border_l_1()
         .border_color(tokens.border_subtle)
-        .child(header)
-        .child({
-            let content = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .when(body_padding > 0.0, |el| el.p(px(body_padding)))
-                .child(body);
-            if active_tab == WorkDrawerTab::Browser {
-                // The native HWND isn't painted by GPUI. Do not fade or mount a
-                // transition shield over the WebView2 chrome, host or input area.
-                content.into_any_element()
-            } else {
-                content
-                    .with_animation(
-                        ElementId::Name(format!("workspace-pane-in:{}", active_tab.label()).into()),
-                        crate::motion::pop_in(),
-                        |el, p| el.opacity(crate::motion::settle_opacity(p)),
-                    )
-                    .into_any_element()
-            }
-        })
+        .children((!tab_in_titlebar).then(header))
+        .child(body)
+        .into_any_element()
 }
 
 const WORKSPACE_TOOLS: [WorkDrawerTab; 6] = [
@@ -583,7 +599,12 @@ fn tool_hint(locale: Locale, tab: WorkDrawerTab) -> &'static str {
             "查看委派任务",
             "檢視委派任務",
         ),
-        WorkDrawerTab::Browser => dock_copy(locale, "Preview a page", "预览网页", "預覽網頁"),
+        WorkDrawerTab::Browser => dock_copy(
+            locale,
+            "Open a new web page",
+            "打开一个新网页",
+            "開啟一個新網頁",
+        ),
         WorkDrawerTab::Home => "",
     }
 }
@@ -591,6 +612,7 @@ fn tool_hint(locale: Locale, tab: WorkDrawerTab) -> &'static str {
 fn drawer_home(
     locale: Locale,
     launcher_focus: &gpui_kit::FocusHandle,
+    page_count: usize,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -606,8 +628,14 @@ fn drawer_home(
         .bg(tokens.surface);
     for (i, tab) in WORKSPACE_TOOLS.into_iter().enumerate() {
         let select = actions.select_tab.clone();
+        let new_page = actions.browser_new_tab.clone();
         let label = tool_label(locale, tab);
         let row = Button::new(("dock-launch", i))
+            .debug_selector(move || format!("dock-launch-{tab:?}"))
+            .disabled(
+                tab == WorkDrawerTab::Browser
+                    && (page_count >= MAX_BROWSER_TABS || new_page.is_none()),
+            )
             .ghost()
             .tab_stop(true)
             .when(i == 0, |b| b.track_focus(launcher_focus))
@@ -617,7 +645,9 @@ fn drawer_home(
             .rounded(px(0.))
             .accessibility_label(label)
             .on_click(move |_, w, cx| {
-                if let Some(cb) = &select {
+                if tab == WorkDrawerTab::Browser {
+                    call(&new_page, w, cx);
+                } else if let Some(cb) = &select {
                     cb(tab, w, cx);
                 }
             })
@@ -699,9 +729,66 @@ fn drawer_home(
 }
 
 #[derive(Clone)]
-struct DraggedDockTab(WorkDrawerTab);
+struct DockPage {
+    id: u64,
+    label: SharedString,
+    loading: bool,
+}
+impl DockPage {
+    fn from_tab(page: &BrowserTabState, locale: Locale) -> Self {
+        Self {
+            id: page.id,
+            label: page.display_label(locale).into(),
+            loading: page.loading,
+        }
+    }
+}
 
-struct DockDragLabel(&'static str, Hsla, Hsla);
+// Only the stable identity belongs in focus, drag and close actions. A page's
+// title can change on every navigation and may be identical to another tab's.
+fn dock_key(tab: DockTab) -> String {
+    match tab {
+        DockTab::Tool(tool) => tool.label().to_owned(),
+        DockTab::Page(id) => format!("page-{id}"),
+    }
+}
+fn dock_title(tab: DockTab, pages: &[DockPage], locale: Locale) -> SharedString {
+    match tab {
+        DockTab::Tool(tool) => tool_label(locale, tool).into(),
+        DockTab::Page(id) => pages
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.label.clone())
+            .unwrap_or_else(|| dock_copy(locale, "New tab", "新标签页", "新增分頁").into()),
+    }
+}
+fn dock_icon(tab: DockTab, pages: &[DockPage], ink: Hsla) -> AnyElement {
+    match tab {
+        DockTab::Tool(tool) => tool_icon(tool, 13., ink).into_any_element(),
+        DockTab::Page(id) if pages.iter().any(|p| p.id == id && p.loading) =>
+        // Only the ink animates; loading never changes the tab's hit box.
+        {
+            div()
+                .size(px(13.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(px(6.)).rounded_full().bg(ink).with_animation(
+                    ElementId::Name(format!("dock-page-loading-{id}").into()),
+                    crate::motion::pulse(),
+                    |el, p| el.opacity(p),
+                ))
+                .into_any_element()
+        }
+        DockTab::Page(_) => Icons::globe(13., ink).into_any_element(),
+    }
+}
+
+#[derive(Clone)]
+struct DraggedDockTab(DockTab);
+
+struct DockDragLabel(SharedString, Hsla, Hsla);
 impl gpui_kit::Render for DockDragLabel {
     fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
         div()
@@ -711,15 +798,89 @@ impl gpui_kit::Render for DockDragLabel {
             .text_size(px(12.))
             .text_color(self.1)
             .bg(self.2)
-            .child(self.0)
+            .child(self.0.clone())
+    }
+}
+
+/// Mounts the one real workspace tab list in a titlebar slot, retaining existing focus, scroll,
+/// close, DnD, launcher and menu behavior. The drawer must then be rendered with tab_in_titlebar.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_tab_strip(
+    locale: Locale,
+    active: Option<DockTab>,
+    open_tabs: &[DockTab],
+    pages: &[BrowserTabState],
+    scroll: &gpui_kit::ScrollHandle,
+    close_focus: &gpui_kit::FocusHandle,
+    actions: Rc<WorktreePanelActions>,
+    tokens: &ThemeTokens,
+    title_lane_width: f32,
+) -> gpui_kit::AnyElement {
+    workspace_strip(
+        locale,
+        active,
+        open_tabs,
+        pages,
+        scroll,
+        close_focus,
+        actions,
+        tokens,
+        Some(title_lane_width),
+    )
+    .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn workspace_strip(
+    locale: Locale,
+    active: Option<DockTab>,
+    open_tabs: &[DockTab],
+    pages: &[BrowserTabState],
+    scroll: &gpui_kit::ScrollHandle,
+    close_focus: &gpui_kit::FocusHandle,
+    actions: Rc<WorktreePanelActions>,
+    tokens: &ThemeTokens,
+    title_lane_width: Option<f32>,
+) -> WorkspaceStrip {
+    WorkspaceStrip {
+        locale,
+        active,
+        tabs: open_tabs.to_vec(),
+        pages: pages
+            .iter()
+            .map(|p| DockPage::from_tab(p, locale))
+            .collect(),
+        scroll: scroll.clone(),
+        close_focus: close_focus.clone(),
+        actions,
+        tokens: tokens.clone(),
+        title_lane_width,
+    }
+}
+
+// Native hit testing must return client space only over actual tab and button rectangles.
+// Blank space above the drawer stays caption space so users can drag or double-click it.
+fn chrome_hit(child: impl IntoElement, in_titlebar: bool) -> gpui_kit::AnyElement {
+    if in_titlebar {
+        div()
+            .flex_none()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(child)
+            .into_any_element()
+    } else {
+        child.into_any_element()
     }
 }
 
 #[derive(IntoElement)]
 struct WorkspaceStrip {
+    title_lane_width: Option<f32>,
     locale: Locale,
-    active: WorkDrawerTab,
-    tabs: Vec<WorkDrawerTab>,
+    active: Option<DockTab>,
+    tabs: Vec<DockTab>,
+    pages: Vec<DockPage>,
     scroll: gpui_kit::ScrollHandle,
     close_focus: gpui_kit::FocusHandle,
     actions: Rc<WorktreePanelActions>,
@@ -739,24 +900,136 @@ fn next_dock_tab(key: &str, idx: usize, n: usize) -> Option<usize> {
     }
 }
 
+/// Keep the native Popover and keyboard-operated PopupMenu. Fade its *ink* after the
+/// anchored bounds are known; never translate its rows, delay Escape or retain a dismissed menu.
+fn dock_overflow_menu(
+    window: &mut Window,
+    cx: &mut App,
+    trigger: Button,
+    builder: impl Fn(
+        gpui_kit::component::menu::PopupMenu,
+        &mut Window,
+        &mut gpui_kit::Context<gpui_kit::component::menu::PopupMenu>,
+    ) -> gpui_kit::component::menu::PopupMenu
+    + 'static,
+) -> gpui_kit::component::popover::Popover {
+    use gpui_kit::component::{menu::PopupMenu, popover::Popover};
+    use gpui_kit::{DismissEvent, Focusable as _};
+    let slot = window.use_keyed_state("dock-overflow-menu-presentation", cx, |_, _| {
+        (0u64, None::<Entity<PopupMenu>>)
+    });
+    let on_change = slot.clone();
+    let builder = Rc::new(builder);
+    Popover::new("dock-overflow-popover")
+        .appearance(false)
+        .overlay_closable(false)
+        .anchor(gpui_kit::Anchor::TopRight)
+        .trigger(trigger)
+        .on_open_change(move |open, _, cx| {
+            on_change.update(cx, |(generation, menu), _| {
+                if *open {
+                    *generation = generation.wrapping_add(1);
+                } else {
+                    *menu = None;
+                }
+            });
+        })
+        .content(move |_, w, cx| {
+            let (generation, existing) = slot.read(cx).clone();
+            let menu = existing.unwrap_or_else(|| {
+                let build = builder.clone();
+                let menu = PopupMenu::build(w, cx, move |menu, w, cx| build(menu, w, cx));
+                slot.update(cx, |(_, current), _| *current = Some(menu.clone()));
+                let parent = cx.entity().downgrade();
+                let on_dismiss = parent.clone();
+                let slot = slot.downgrade();
+                w.subscribe(&menu, cx, move |_, _: &DismissEvent, w, cx| {
+                    if let Some(p) = on_dismiss.upgrade() {
+                        p.update(cx, |p, cx| p.dismiss(w, cx));
+                    }
+                    let _ = slot.update(cx, |(_, current), _| *current = None);
+                })
+                .detach();
+                let focus = menu.focus_handle(cx);
+                w.defer(cx, move |w, cx| {
+                    if parent.upgrade().is_some_and(|p| p.read(cx).is_open()) {
+                        w.focus(&focus, cx);
+                    }
+                });
+                menu
+            });
+            let panel = div()
+                .debug_selector(|| "dock-overflow-surface".into())
+                .child(menu);
+            if cx.reduce_motion() {
+                panel.into_any_element()
+            } else {
+                panel
+                    .with_animation(
+                        ("workspace-overflow-enter", generation),
+                        crate::motion::pop_in(),
+                        |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                    )
+                    .into_any_element()
+            }
+        })
+}
+
 impl gpui_kit::RenderOnce for WorkspaceStrip {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         use gpui_kit::AppContext as _;
-        use gpui_kit::component::menu::DropdownMenu as _;
+
         let Self {
+            title_lane_width,
             locale,
             active,
             tabs,
+            pages,
             scroll,
             close_focus,
             actions,
             tokens,
         } = self;
-        let add_label = dock_copy(locale, "Open a tool", "打开工具", "開啟工具");
+        let in_titlebar = title_lane_width.is_some();
+        let expanded = actions.panel_maximized;
+        let toggle_expand = actions.toggle_panel_maximized.clone();
+        let has_expand = toggle_expand.is_some();
+        // Reserve native hit targets before measuring the label. A constrained title lane can
+        // use an icon-only tab, but never puts the close or toggle behind the scroll clip.
+        let controls = 1 + usize::from(!tabs.is_empty()) + usize::from(has_expand);
+        let inset = if title_lane_width.is_some_and(|w| w < 220.) {
+            4.
+        } else {
+            12.
+        };
+        let tail = 4. + inset + controls as f32 * (28. + 4.);
+        let tab_cap = title_lane_width.map_or(180., |w| (w - tail).clamp(48., 180.));
+        let compact = tab_cap < 78.;
+        let label_cap = (tab_cap - 60.).max(0.);
+        // Share one immutable snapshot with tab/keyboard/drag/menu callbacks.
+        // Adding web pages must not multiply copies of the tab or focus list.
+        let tabs: Rc<[DockTab]> = tabs.into();
+        // Only paint live model entries. Time is sampled once for the entire strip, from
+        // GPUI's monotonic executor (including its deterministic test clock).
+        let clock = window
+            .use_keyed_state("workspace-tab-ink", cx, |_, _| {
+                Rc::new(std::cell::RefCell::new(tab_ink::StripInk::default()))
+            })
+            .read(cx)
+            .clone();
+        let now = cx.background_executor().now();
+        let mut ink = clock.borrow_mut();
+        ink.reconcile(&tabs, active, now, cx.reduce_motion());
+        if ink.moving() {
+            window.request_animation_frame();
+        }
+        let can_add_page = pages.len() < MAX_BROWSER_TABS && actions.browser_new_tab.is_some();
+        let page_label = dock_copy(locale, "New browser tab", "新建网页标签", "新增網頁分頁");
+        let tool_launcher_label = dock_copy(locale, "Open a tool", "打开工具", "開啟工具");
         let menu_label = dock_copy(locale, "Panel tabs", "面板标签", "面板分頁");
         let close_label = dock_copy(locale, "Close tab", "关闭标签", "關閉分頁");
-        let index = tabs.iter().position(|t| *t == active);
-        let reveal = (active, index);
+        let index = tabs.iter().position(|t| Some(*t) == active);
+        let reveal = (active, index, title_lane_width.map(|w| w.round() as i32));
         let last = window.use_keyed_state("workspace-last-revealed-tab", cx, |_, _| {
             std::cell::Cell::new(None)
         });
@@ -764,13 +1037,39 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
             && let Some(i) = index
         {
             scroll.scroll_to_item(i);
+            if in_titlebar {
+                // After resize, old measured bounds belong to the previous lane width.
+                let scroll = scroll.clone();
+                window.on_next_frame(move |window, cx| {
+                    if last.read(cx).get() != Some(reveal) {
+                        return;
+                    }
+                    let Some(item) = scroll.bounds_for_item(i) else {
+                        return;
+                    };
+                    let area = scroll.bounds();
+                    let mut offset = scroll.offset();
+                    let mut x = offset.x;
+                    if item.right() + x > area.right() {
+                        x = area.right() - item.right();
+                    }
+                    if item.left() + x < area.left() {
+                        x = area.left() - item.left();
+                    }
+                    if offset.x != x {
+                        offset.x = x;
+                        scroll.set_offset(offset);
+                        window.refresh();
+                    }
+                });
+            }
         }
-        let focuses: Vec<_> = tabs
+        let focuses: Rc<[_]> = tabs
             .iter()
             .map(|t| {
                 window
                     .use_keyed_state(
-                        ElementId::Name(format!("dock-tab-focus-{}", t.label()).into()),
+                        ElementId::Name(format!("dock-tab-focus-{}", dock_key(*t)).into()),
                         cx,
                         |_, cx| cx.focus_handle(),
                     )
@@ -784,18 +1083,21 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
             .aria_label(menu_label)
             .flex()
             .items_center()
-            .gap(px(2.))
-            .flex_1()
+            .gap(px(6.))
             .min_w(px(0.))
-            .h_full()
+            .max_w_full()
+            .h(px(32.))
             .overflow_x_scroll()
             .track_scroll(&scroll);
         for (i, tab) in tabs.iter().copied().enumerate() {
-            let selected = tab == active;
-            let label = tool_label(locale, tab);
+            let selected = Some(tab) == active;
+            let paint = ink.ink(tab, now);
+            let label = dock_title(tab, &pages, locale);
+            let drag_label = label.clone();
+            let tooltip_label = label.clone();
             let (fg, bg) = (tokens.text_primary, tokens.surface);
-            let select = actions.select_tab.clone();
-            let key_sel = actions.select_tab.clone();
+            let select = actions.select_dock_tab.clone();
+            let key_sel = actions.select_dock_tab.clone();
             let key_close = actions.close_tab.clone();
             let close = actions.close_tab.clone();
             let middle_close = actions.close_tab.clone();
@@ -806,25 +1108,33 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
             let handles = focuses.clone();
             let hovered = tokens.tile_hover;
             let tint = if selected {
-                tokens.accent
+                tokens.text_primary
             } else {
                 tokens.text_muted
             };
             let opener = div()
-                .id(("dock-tab-hit", tab as usize))
-                .debug_selector(move || format!("dock-hit-{}", tab.label()))
+                .id(ElementId::Name(
+                    format!("dock-tab-hit-{}", dock_key(tab)).into(),
+                ))
+                .debug_selector(move || format!("dock-hit-{}", dock_key(tab)))
                 .role(gpui_kit::Role::Tab)
                 .aria_selected(selected)
-                .aria_label(label)
+                .aria_label(label.clone())
+                .tooltip(move |w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tooltip_label.clone()).build(w, cx)
+                })
                 .track_focus(&focuses[i])
                 .tab_stop(selected || (index.is_none() && i == 0))
-                .cursor_pointer()
+                .cursor(gpui_kit::CursorStyle::OpenHand)
+                .min_w(px(0.))
+                .flex_grow(1.)
                 .flex()
                 .items_center()
                 .h_full()
-                .px(px(6.))
-                .gap(px(5.))
-                .rounded(px(4.))
+                .pl(px(if compact { 4. } else { 10. }))
+                .pr(px(2.))
+                .gap(px(if compact { 0. } else { 6. }))
+                .rounded(px(8.))
                 .border_1()
                 .border_color(tokens.border.opacity(0.))
                 .focus_visible(move |s| s.border_color(tint))
@@ -860,55 +1170,77 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
                         cx.stop_propagation();
                     }
                 })
-                .child(tool_icon(tab, 13., tint))
+                .overflow_hidden()
                 .child(
                     div()
-                        .max_w(px(116.))
-                        .min_w(px(0.))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                        .text_color(if selected { fg } else { tokens.text_secondary })
-                        .child(label),
-                );
+                        .debug_selector(move || format!("dock-ink-{}", dock_key(tab)))
+                        .relative()
+                        .left(px(paint.x))
+                        .opacity(paint.alpha)
+                        .flex_none()
+                        .child(dock_icon(tab, &pages, tint)),
+                )
+                .when(!compact, |el| {
+                    el.child(
+                        div()
+                            .relative()
+                            .left(px(paint.x))
+                            .opacity(paint.alpha)
+                            .max_w(px(label_cap))
+                            .min_w(px(0.))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(tokens.ui_text(12.5))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(if selected { fg } else { tokens.text_secondary })
+                            .child(label.clone()),
+                    )
+                });
             let close_text = SharedString::from(format!("{close_label}: {label}"));
-            let closer = Button::new(("dock-tab-close", tab as usize))
-                .debug_selector(move || format!("dock-close-{}", tab.label()))
-                .ghost()
-                .xsmall()
-                .tab_stop(selected)
-                .when(selected, |b| b.track_focus(&close_focus))
-                .size(px(20.))
-                .rounded(px(4.))
-                .icon(Icons::close(10., tokens.text_muted))
-                .tooltip(close_text.clone())
-                .accessibility_label(close_text)
-                .on_click(move |_, w, cx| {
-                    cx.stop_propagation();
-                    if let Some(cb) = &close {
-                        cb(tab, w, cx);
-                    }
-                })
-                .keyboard_focus_ring();
+            let closer = Button::new(ElementId::Name(
+                format!("dock-tab-close-{}", dock_key(tab)).into(),
+            ))
+            .debug_selector(move || format!("dock-close-{}", dock_key(tab)))
+            .ghost()
+            .xsmall()
+            .tab_stop(selected)
+            .when(selected, |b| b.track_focus(&close_focus))
+            .size(px(24.))
+            .flex_shrink_0()
+            .rounded(px(8.))
+            .icon(Icons::close(12., tokens.text_muted))
+            .tooltip(close_text.clone())
+            .accessibility_label(close_text)
+            .on_click(move |_, w, cx| {
+                cx.stop_propagation();
+                if let Some(cb) = &close {
+                    cb(tab, w, cx);
+                }
+            })
+            .keyboard_focus_ring();
             let tab_actions = actions.clone();
             let others = tabs.clone();
             let tab_control = div()
-                .id(("dock-tab-shell", tab as usize))
+                .id(ElementId::Name(
+                    format!("dock-tab-shell-{}", dock_key(tab)).into(),
+                ))
+                .debug_selector(move || format!("dock-shell-{}", dock_key(tab)))
+                .group("workspace-header-tab")
                 .flex_none()
                 .flex()
                 .items_center()
                 .relative()
-                .h(px(29.))
+                .min_w(px(tab_cap.min(92.)))
+                .max_w(px(tab_cap))
+                .h(px(28.))
                 .pr(px(2.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(if selected {
-                    tokens.border_subtle
+                .rounded(px(10.))
+                .bg(if selected {
+                    hovered.opacity(paint.selected_fill)
                 } else {
-                    tokens.border.opacity(0.)
+                    bg.opacity(0.)
                 })
-                .bg(if selected { bg } else { bg.opacity(0.) })
                 .hover(move |s| if selected { s } else { s.bg(hovered) })
                 .on_mouse_down(gpui_kit::MouseButton::Middle, move |_, w, cx| {
                     cx.stop_propagation();
@@ -917,7 +1249,7 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
                     }
                 })
                 .on_drag(DraggedDockTab(tab), move |_, _, _, cx| {
-                    cx.new(|_| DockDragLabel(label, fg, bg))
+                    cx.new(|_| DockDragLabel(drag_label.clone(), fg, bg))
                 })
                 .on_drop(move |drag: &DraggedDockTab, w, cx| {
                     if let Some(source) = tab_snapshot.iter().position(|x| *x == drag.0)
@@ -928,7 +1260,16 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
                     }
                 })
                 .child(opener)
-                .child(closer)
+                .child(
+                    div()
+                        .size(px(24.))
+                        .flex_none()
+                        .when(!selected, |el| {
+                            el.opacity(0.)
+                                .group_hover("workspace-header-tab", |style| style.opacity(1.))
+                        })
+                        .child(closer),
+                )
                 .context_menu(move |menu, _, _| {
                     let c = tab_actions.close_tab.clone();
                     let co = tab_actions.close_tab.clone();
@@ -976,24 +1317,30 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
                             }),
                     )
                 });
-            strip = strip.child(tab_control);
+            strip = strip.child(chrome_hit(tab_control, in_titlebar));
         }
+        drop(ink);
         let add = actions.select_tab.clone();
-        let collapse = actions.close.clone();
-        let menu_select = actions.select_tab.clone();
-        let hide = i18n::t(locale, TextKey::CloseDrawer);
+        let menu_select = actions.select_dock_tab.clone();
+        let open_tools = actions.select_tab.clone();
+        let menu_page = actions.browser_new_tab.clone();
         div()
             .id("drawer-ide-tab-strip")
-            .h(px(DRAWER_TAB_HEADER_HEIGHT))
+            .debug_selector(|| "unified-dock-strip".into())
+            .when(in_titlebar, |row| row.h_full())
+            .when(!in_titlebar, |row| {
+                row.h(px(DRAWER_TAB_HEADER_HEIGHT))
+                    .bg(tokens.workbench_rail())
+                    .border_b_1()
+                    .border_color(tokens.border_subtle)
+            })
             .flex_none()
             .w_full()
             .flex()
             .items_center()
-            .gap(px(2.))
-            .px(px(4.))
-            .bg(tokens.workbench_rail())
-            .border_b_1()
-            .border_color(tokens.border_subtle)
+            .gap(px(4.))
+            .pl(px(inset))
+            .pr(px(4.))
             .when(tabs.is_empty(), |row| {
                 row.child(
                     div()
@@ -1004,68 +1351,118 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
                         .child(tool_label(locale, WorkDrawerTab::Home)),
                 )
             })
-            .child(strip)
             .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(strip),
+            )
+            .child(chrome_hit(
                 Button::new("dock-new-tab")
                     .debug_selector(|| "dock-add".into())
                     .ghost()
                     .xsmall()
-                    .size(px(26.))
+                    .size(px(28.))
                     .tab_stop(true)
-                    .icon(Icons::plus(15., tokens.text_secondary))
-                    .tooltip(add_label)
-                    .accessibility_label(add_label)
+                    .icon(Icons::plus(16., tokens.text_secondary))
+                    .tooltip(tool_launcher_label)
+                    .accessibility_label(tool_launcher_label)
                     .on_click(move |_, w, cx| {
                         if let Some(cb) = &add {
                             cb(WorkDrawerTab::Home, w, cx);
                         }
                     })
                     .keyboard_focus_ring(),
-            )
+                in_titlebar,
+            ))
             .when(!tabs.is_empty(), |row| {
-                row.child(
-                    Button::new("dock-tabs-menu")
+                row.child(chrome_hit(
+                    dock_overflow_menu(
+                        window,
+                        cx,
+                        Button::new("dock-tabs-menu")
+                            .debug_selector(|| "dock-overflow".into())
+                            .ghost()
+                            .xsmall()
+                            .size(px(28.))
+                            .tab_stop(true)
+                            .icon(Icons::chevron_down(14., tokens.text_muted))
+                            .accessibility_label(menu_label)
+                            .tooltip(menu_label),
+                        move |mut menu, _, _| {
+                            for tab in tabs.iter().copied() {
+                                let act = menu_select.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(dock_title(tab, &pages, locale))
+                                        .checked(Some(tab) == active)
+                                        .on_click(move |_, w, cx| {
+                                            if let Some(cb) = &act {
+                                                cb(tab, w, cx);
+                                            }
+                                        }),
+                                );
+                            }
+                            menu.separator()
+                                .item(PopupMenuItem::new(tool_launcher_label).on_click({
+                                    let action = open_tools.clone();
+                                    move |_, w, cx| {
+                                        if let Some(open) = &action {
+                                            open(WorkDrawerTab::Home, w, cx);
+                                        }
+                                    }
+                                }))
+                                .item(
+                                    PopupMenuItem::new(page_label)
+                                        .disabled(!can_add_page)
+                                        .on_click({
+                                            let action = menu_page.clone();
+                                            move |_, w, cx| call(&action, w, cx)
+                                        }),
+                                )
+                        },
+                    ),
+                    in_titlebar,
+                ))
+            })
+            .when_some(toggle_expand, |row, cb| {
+                let tip = if expanded {
+                    dock_copy(locale, "Restore panel", "还原工作面板", "還原工作面板")
+                } else {
+                    dock_copy(locale, "Expand panel", "放大工作面板", "放大工作面板")
+                };
+                let glyph = if expanded {
+                    gpui_kit::assets::IconName::Shrink
+                } else {
+                    gpui_kit::assets::IconName::Expand
+                };
+                row.child(chrome_hit(
+                    Button::new("dock-panel-size")
+                        .debug_selector(|| "dock-maximize".into())
                         .ghost()
                         .xsmall()
-                        .size(px(24.))
+                        .size(px(28.))
+                        .rounded(px(8.))
                         .tab_stop(true)
-                        .icon(Icons::chevron_down(12., tokens.text_muted))
-                        .accessibility_label(menu_label)
-                        .tooltip(menu_label)
-                        .dropdown_menu_with_anchor(
-                            gpui_kit::Anchor::TopRight,
-                            move |mut menu, _, _| {
-                                for tab in tabs.iter().copied() {
-                                    let act = menu_select.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(tool_label(locale, tab))
-                                            .checked(tab == active)
-                                            .on_click(move |_, w, cx| {
-                                                if let Some(cb) = &act {
-                                                    cb(tab, w, cx);
-                                                }
-                                            }),
-                                    );
-                                }
-                                menu
-                            },
-                        ),
-                )
+                        .toggled(expanded)
+                        .icon(
+                            gpui_kit::component::Icon::new(glyph)
+                                .size(px(15.))
+                                .text_color(tokens.text_secondary),
+                        )
+                        .tooltip(tip)
+                        .accessibility_label(tip)
+                        .on_click(move |_, w, cx| {
+                            cx.stop_propagation();
+                            cb(w, cx);
+                        })
+                        .keyboard_focus_ring(),
+                    in_titlebar,
+                ))
             })
-            .child(div().w(px(1.)).h(px(16.)).bg(tokens.border_subtle))
-            .child(
-                Button::new("drawer-close")
-                    .debug_selector(|| "dock-hide".into())
-                    .ghost()
-                    .xsmall()
-                    .size(px(26.))
-                    .tab_stop(true)
-                    .icon(Icons::panel_right(14., tokens.text_secondary))
-                    .tooltip(hide)
-                    .accessibility_label(hide)
-                    .on_click(move |_, w, cx| call(&collapse, w, cx))
-                    .keyboard_focus_ring(),
-            )
     }
 }
 
@@ -1101,9 +1498,6 @@ fn render_browser_tab(
     locale: Locale,
     drawer_width: f32,
     address: Entity<InputState>,
-    browser_tabs: &[BrowserTabState],
-    active_browser_tab_id: u64,
-    browser_tabs_scroll: &gpui_kit::ScrollHandle,
     browser_loading: bool,
     browser_title: Option<&str>,
     browser_zoom: f64,
@@ -1119,185 +1513,9 @@ fn render_browser_tab(
     let zoom_reset = actions.clone();
     let zoom_in = actions.clone();
     let open_external = actions.clone();
-    let new_tab_actions = actions.clone();
+
     let address_go = address.clone();
     let address_copy = address.clone();
-
-    let new_tab_tip = match locale {
-        Locale::ZhCn => "新建标签页",
-        Locale::ZhTw => "新增分頁",
-        _ => "New tab",
-    };
-    let close_tab_tip = match locale {
-        Locale::ZhCn => "关闭标签页",
-        Locale::ZhTw => "關閉分頁",
-        _ => "Close tab",
-    };
-    let can_add_tab = browser_tabs.len() < MAX_BROWSER_TABS && actions.browser_new_tab.is_some();
-
-    let tab_strip = div()
-        .id("drawer-browser-tab-bar")
-        .flex_none()
-        .h(px(BROWSER_TAB_STRIP_HEIGHT))
-        .w_full()
-        .pl(px(4.0))
-        .pr(px(4.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.0))
-        .bg(tokens.surface_deep)
-        .border_b_1()
-        .border_color(tokens.border_subtle)
-        .child(
-            div()
-                .id("drawer-browser-tabs-strip")
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .overflow_x_scroll()
-                .track_scroll(browser_tabs_scroll)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .children(browser_tabs.iter().map(|tab| {
-                    let tab_id = tab.id;
-                    let active = tab_id == active_browser_tab_id;
-                    let loading = tab.loading;
-                    let label = tab.display_label(locale);
-                    let select_actions = actions.clone();
-                    let close_actions = actions.clone();
-                    let middle_close_actions = actions.clone();
-
-                    let icon = if loading {
-                        div()
-                            .flex_none()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .bg(tokens.accent)
-                            .with_animation(
-                                ElementId::Name(format!("browser-tab-load-{tab_id}").into()),
-                                crate::motion::pulse(),
-                                |el, p| el.opacity(p),
-                            )
-                            .into_any_element()
-                    } else {
-                        Icons::globe(
-                            11.0,
-                            if active {
-                                tokens.accent
-                            } else {
-                                tokens.text_muted
-                            },
-                        )
-                        .into_any_element()
-                    };
-
-                    div()
-                        .id(ElementId::Name(
-                            format!("drawer-browser-tab-{tab_id}").into(),
-                        ))
-                        .flex_none()
-                        .h(px(26.0))
-                        .min_w(px(74.0))
-                        .max_w(px(164.0))
-                        .px(px(7.0))
-                        .rounded(px(6.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .cursor_pointer()
-                        .bg(if active {
-                            tokens.surface
-                        } else {
-                            tokens.surface_deep
-                        })
-                        .when(!active, |el| el.hover(|s| s.bg(tokens.hover.opacity(0.55))))
-                        .on_mouse_down(gpui_kit::gpui::MouseButton::Middle, move |_, window, cx| {
-                            cx.stop_propagation();
-                            if let Some(close) = middle_close_actions.browser_close_tab.as_ref() {
-                                close(tab_id, window, cx);
-                            }
-                        })
-                        .on_click(move |_, window, cx| {
-                            if let Some(select) = select_actions.browser_select_tab.as_ref() {
-                                select(tab_id, window, cx);
-                            }
-                        })
-                        .child(icon)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(if active {
-                                    tokens.text_primary
-                                } else {
-                                    tokens.text_secondary
-                                })
-                                .child(label),
-                        )
-                        .child(
-                            Button::new(ElementId::Name(
-                                format!("drawer-browser-tab-close-{tab_id}").into(),
-                            ))
-                            .icon(Icons::close(
-                                10.0,
-                                if active {
-                                    tokens.text_secondary
-                                } else {
-                                    tokens.text_muted
-                                },
-                            ))
-                            .xsmall()
-                            .ghost()
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .tooltip(close_tab_tip)
-                            .accessibility_label(close_tab_tip)
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                if let Some(close) = close_actions.browser_close_tab.as_ref() {
-                                    close(tab_id, window, cx);
-                                }
-                            }),
-                        )
-                        .with_animation(
-                            ElementId::Name(format!("drawer-browser-tab-in-{tab_id}").into()),
-                            crate::motion::pop_in(),
-                            |el, p| el.opacity(crate::motion::settle_opacity(p)),
-                        )
-                })),
-        )
-        .child(
-            div().flex_none().h_full().flex().items_center().child(
-                Button::new("drawer-browser-new-tab")
-                    .icon(Icons::plus(
-                        12.0,
-                        if can_add_tab {
-                            tokens.text_secondary
-                        } else {
-                            tokens.text_muted.opacity(0.38)
-                        },
-                    ))
-                    .disabled(!can_add_tab)
-                    .xsmall()
-                    .ghost()
-                    .w(px(22.0))
-                    .h(px(22.0))
-                    .tooltip(new_tab_tip)
-                    .accessibility_label(new_tab_tip)
-                    .on_click(move |_, window, cx| {
-                        call(&new_tab_actions.browser_new_tab, window, cx)
-                    }),
-            ),
-        );
 
     let copy_url_tip = match locale {
         Locale::ZhCn => "复制网址",
@@ -1577,10 +1795,10 @@ fn render_browser_tab(
         .flex_col()
         .w_full()
         .h_full()
-        .child(tab_strip)
         .child(
             div()
                 .id("drawer-browser-address")
+                .debug_selector(|| "dock-address-bar".into())
                 .flex_none()
                 .h(px(BROWSER_TOOLBAR_HEIGHT))
                 .w_full()
@@ -1599,6 +1817,7 @@ fn render_browser_tab(
         .child(
             div()
                 .id("drawer-browser-viewport-frame")
+                .debug_selector(|| "dock-webview-slot".into())
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
@@ -4711,11 +4930,11 @@ mod tests {
 
     #[cfg(feature = "ui-test-support")]
     #[gpui_kit::test]
-    fn dock_strip_mounts_only_open_tabs_and_separates_close_add_and_collapse(
+    fn dock_strip_ends_at_overflow_and_only_the_titlebar_can_collapse_it(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use gpui_kit::{AppContext as _, Context, Render};
-        type Events = Rc<std::cell::RefCell<Vec<(&'static str, WorkDrawerTab)>>>;
+        type Events = Rc<std::cell::RefCell<Vec<(&'static str, DockTab)>>>;
         struct Harness {
             events: Events,
             focus: gpui_kit::FocusHandle,
@@ -4724,23 +4943,28 @@ mod tests {
         impl Render for Harness {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let select = self.events.clone();
+                let select_tool = self.events.clone();
                 let close = self.events.clone();
-                let hide = self.events.clone();
                 div().w(px(360.)).child(WorkspaceStrip {
+                    title_lane_width: None,
                     locale: Locale::En,
-                    active: WorkDrawerTab::Files,
-                    tabs: vec![WorkDrawerTab::Files, WorkDrawerTab::Review],
+                    active: Some(DockTab::Tool(WorkDrawerTab::Files)),
+                    tabs: vec![
+                        DockTab::Tool(WorkDrawerTab::Files),
+                        DockTab::Tool(WorkDrawerTab::Review),
+                    ],
+                    pages: vec![],
                     scroll: self.scroll.clone(),
                     close_focus: self.focus.clone(),
                     actions: Rc::new(WorktreePanelActions {
                         select_tab: Some(Rc::new(move |t, _, _| {
+                            select_tool.borrow_mut().push(("select", DockTab::Tool(t)))
+                        })),
+                        select_dock_tab: Some(Rc::new(move |t, _, _| {
                             select.borrow_mut().push(("select", t))
                         })),
                         close_tab: Some(Rc::new(move |t, _, _| {
                             close.borrow_mut().push(("close", t))
-                        })),
-                        close: Some(Rc::new(move |_, _| {
-                            hide.borrow_mut().push(("hide", WorkDrawerTab::Home))
                         })),
                         ..Default::default()
                     }),
@@ -4761,11 +4985,218 @@ mod tests {
         });
         v.update(|w, cx| w.draw(cx).clear(cx));
         assert!(v.debug_bounds("dock-hit-Browser").is_none());
+        let strip = v.debug_bounds("unified-dock-strip").unwrap();
+        let add = v.debug_bounds("dock-add").unwrap();
+        let menu = v.debug_bounds("dock-overflow").unwrap();
+        assert_eq!(
+            strip.right() - menu.right(),
+            px(4.),
+            "no divider, blank lane, or duplicate pane toggle after overflow"
+        );
+        assert_eq!(menu.left() - add.right(), px(4.));
+        assert!(v.debug_bounds("dock-hide").is_none());
+
         for key in [
             "dock-hit-Review",
             "dock-close-Review",
             "dock-add",
-            "dock-hide",
+            "dock-overflow",
+        ] {
+            let hit = v
+                .debug_bounds(key)
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .center();
+            v.simulate_click(hit, Default::default());
+        }
+        v.run_until_parked();
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let popup = v
+            .debug_bounds("dock-overflow-surface")
+            .expect("native keyboard menu");
+        for ms in [8, 20, 42, 90] {
+            v.executor()
+                .advance_clock(std::time::Duration::from_millis(ms));
+            v.update(|w, c| w.draw(c).clear(c));
+            assert_eq!(v.debug_bounds("dock-overflow-surface"), Some(popup));
+            assert_eq!(v.debug_bounds("dock-overflow"), Some(menu));
+        }
+        v.simulate_keystrokes("down down enter");
+        v.run_until_parked();
+        v.update(|w, c| w.draw(c).clear(c));
+        assert!(
+            v.debug_bounds("dock-overflow-surface").is_none(),
+            "exit must release the entire menu on action"
+        );
+        assert_eq!(
+            &*events.borrow(),
+            &[
+                ("select", DockTab::Tool(WorkDrawerTab::Review)),
+                ("close", DockTab::Tool(WorkDrawerTab::Review)),
+                ("select", DockTab::Tool(WorkDrawerTab::Home)),
+                ("select", DockTab::Tool(WorkDrawerTab::Review))
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_page_labels_follow_real_titles_without_changing_identity() {
+        let mut a = BrowserTabState::blank(7);
+        let b = BrowserTabState::blank(8);
+        let before = vec![
+            DockPage::from_tab(&a, Locale::En),
+            DockPage::from_tab(&b, Locale::En),
+        ];
+        assert_eq!(
+            dock_title(DockTab::Page(7), &before, Locale::En),
+            dock_title(DockTab::Page(8), &before, Locale::En)
+        );
+        assert_ne!(dock_key(DockTab::Page(7)), dock_key(DockTab::Page(8)));
+        a.title = Some("Project documentation".into());
+        assert_eq!(
+            dock_title(
+                DockTab::Page(7),
+                &[DockPage::from_tab(&a, Locale::En)],
+                Locale::En
+            )
+            .as_ref(),
+            "Project documentation"
+        );
+        assert_eq!(dock_key(DockTab::Page(7)), "page-7");
+    }
+
+    #[cfg(feature = "ui-test-support")]
+    #[gpui_kit::test]
+    fn dock_browser_pages_share_one_strip_and_address_touches_header(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, Context, Render};
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            Open(DockTab),
+            Close(DockTab),
+            NewPage,
+            Launcher,
+        }
+        type Events = Rc<std::cell::RefCell<Vec<Event>>>;
+        struct Demo {
+            events: Events,
+            focus: gpui_kit::FocusHandle,
+            scroll: gpui_kit::ScrollHandle,
+            address: Entity<InputState>,
+        }
+        impl Render for Demo {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let event = self.events.clone();
+                let close = event.clone();
+                let add = event.clone();
+                let home = event.clone();
+                let actions = Rc::new(WorktreePanelActions {
+                    select_dock_tab: Some(Rc::new(move |t, _, _| {
+                        event.borrow_mut().push(Event::Open(t))
+                    })),
+                    close_tab: Some(Rc::new(move |t, _, _| {
+                        close.borrow_mut().push(Event::Close(t))
+                    })),
+                    browser_new_tab: Some(Rc::new(move |_, _| {
+                        add.borrow_mut().push(Event::NewPage)
+                    })),
+                    select_tab: Some(Rc::new(move |_, _, _| {
+                        home.borrow_mut().push(Event::Launcher)
+                    })),
+                    ..Default::default()
+                });
+                let tokens = ThemeTokens::for_mode(UiThemeMode::PureWhite);
+                let mut a = BrowserTabState::blank(7);
+                a.title = Some("Start".into());
+                let mut b = BrowserTabState::blank(8);
+                b.title = Some("Documentation".into());
+                div()
+                    .w(px(580.))
+                    .h(px(420.))
+                    .flex()
+                    .flex_col()
+                    .child(div().h(px(TOP_BAR_HEIGHT)).w_full().flex_none().child(
+                        render_tab_strip(
+                            Locale::En,
+                            Some(DockTab::Page(7)),
+                            &[
+                                DockTab::Tool(WorkDrawerTab::Files),
+                                DockTab::Page(7),
+                                DockTab::Page(8),
+                            ],
+                            &[a, b],
+                            &self.scroll,
+                            &self.focus,
+                            actions.clone(),
+                            &tokens,
+                            580.,
+                        ),
+                    ))
+                    .child(
+                        div().flex_1().min_h(px(0.)).child(dock_shell(
+                            580.,
+                            &tokens,
+                            true,
+                            || panic!("titlebar mode must not mount a duplicate header"),
+                            render_browser_tab(
+                                Locale::En,
+                                580.,
+                                self.address.clone(),
+                                false,
+                                None,
+                                1.,
+                                &actions,
+                                &tokens,
+                            )
+                            .into_any_element(),
+                        )),
+                    )
+            }
+        }
+        cx.update(gpui_kit::init);
+        let events: Events = Default::default();
+        let out = events.clone();
+        let (_, v) = cx.add_window_view(|w, cx| {
+            let h = cx.new(|cx| Demo {
+                events: out,
+                focus: cx.focus_handle(),
+                scroll: gpui_kit::ScrollHandle::new(),
+                address: cx.new(|cx| InputState::new(w, cx)),
+            });
+            gpui_kit::base::Root::new(h, w, cx)
+        });
+        v.simulate_resize(gpui_kit::size(px(650.), px(500.)));
+        v.run_until_parked();
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let strip = v.debug_bounds("unified-dock-strip").unwrap();
+        let drawer = v.debug_bounds("workspace-dock-body").unwrap();
+        let address = v.debug_bounds("dock-address-bar").unwrap();
+        assert_eq!(drawer.top(), address.top());
+        assert_eq!(
+            browser_panel_top(false) - browser_panel_top(true),
+            DRAWER_TAB_HEADER_HEIGHT
+        );
+        let web = v.debug_bounds("dock-webview-slot").unwrap();
+        assert_eq!(
+            strip.bottom(),
+            address.top(),
+            "No nested browser tabs or reserved spacer"
+        );
+        assert_eq!(
+            address.bottom(),
+            web.top(),
+            "The native WebView slot starts directly below the address bar"
+        );
+        assert_eq!(web.top() - strip.top(), px(browser_panel_top(true)));
+        assert!(
+            v.debug_bounds("dock-hit-Browser").is_none(),
+            "No container masquerading as another tab"
+        );
+        for key in [
+            "dock-hit-page-8",
+            "dock-close-page-8",
+            "dock-add",
+            "dock-hit-Files",
         ] {
             let hit = v
                 .debug_bounds(key)
@@ -4776,11 +5207,371 @@ mod tests {
         assert_eq!(
             &*events.borrow(),
             &[
-                ("select", WorkDrawerTab::Review),
-                ("close", WorkDrawerTab::Review),
-                ("select", WorkDrawerTab::Home),
-                ("hide", WorkDrawerTab::Home)
+                Event::Open(DockTab::Page(8)),
+                Event::Close(DockTab::Page(8)),
+                Event::Launcher,
+                Event::Open(DockTab::Tool(WorkDrawerTab::Files)),
             ]
+        );
+    }
+
+    #[cfg(feature = "ui-test-support")]
+    #[gpui_kit::test]
+    fn titlebar_pointer_drag_reorders_and_narrow_lane_keeps_active_close_reachable(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::state::WorkbenchState;
+        use gpui_kit::{AppContext as _, Context, Render};
+        struct Harness {
+            state: Rc<std::cell::RefCell<WorkbenchState>>,
+            expanded: Rc<std::cell::Cell<bool>>,
+            close: gpui_kit::FocusHandle,
+            scroll: gpui_kit::ScrollHandle,
+            events: Rc<std::cell::RefCell<Vec<String>>>,
+        }
+        impl Render for Harness {
+            fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let lane = (f32::from(w.viewport_size().width) - 138.).max(0.);
+                let state = self.state.borrow();
+                let for_close = self.state.clone();
+                let for_drag = self.state.clone();
+                let for_select = self.state.clone();
+                let closed = self.events.clone();
+                let added = self.events.clone();
+                let resized = self.events.clone();
+                let expanded = self.expanded.clone();
+                let actions = Rc::new(WorktreePanelActions {
+                    panel_maximized: expanded.get(),
+                    toggle_panel_maximized: Some(Rc::new(move |w, _| {
+                        let next = !expanded.get();
+                        expanded.set(next);
+                        resized
+                            .borrow_mut()
+                            .push(if next { "expanded" } else { "restored" }.into());
+                        w.refresh();
+                    })),
+                    move_tab: Some(Rc::new(move |tab, delta, w, _| {
+                        assert!(for_drag.borrow_mut().move_dock_tab(tab, delta));
+                        w.refresh()
+                    })),
+                    select_dock_tab: Some(Rc::new(move |tab, w, _| {
+                        if let DockTab::Page(id) = tab {
+                            let _ = for_select.borrow_mut().select_browser_tab(id);
+                            w.refresh();
+                        }
+                    })),
+                    close_tab: Some(Rc::new(move |tab, w, _| {
+                        if let DockTab::Page(id) = tab {
+                            assert!(for_close.borrow_mut().close_browser_tab(id).is_some());
+                        }
+                        closed.borrow_mut().push(dock_key(tab));
+                        w.refresh();
+                    })),
+                    select_tab: Some(Rc::new(move |t, _, _| {
+                        assert_eq!(t, WorkDrawerTab::Home);
+                        added.borrow_mut().push("launcher".into());
+                    })),
+                    ..Default::default()
+                });
+                div()
+                    .w(px(lane))
+                    .h(px(TOP_BAR_HEIGHT))
+                    .child(render_tab_strip(
+                        Locale::En,
+                        state.active_dock_tab(),
+                        &state.drawer_tab_order,
+                        &state.browser_tabs,
+                        &self.scroll,
+                        &self.close,
+                        actions,
+                        &ThemeTokens::for_mode(UiThemeMode::PureWhite),
+                        lane,
+                    ))
+            }
+        }
+        cx.update(gpui_kit::init);
+        let mut state = WorkbenchState::new(".", "fixture");
+        state.open_drawer(WorkDrawerTab::Files);
+        let page = state.launch_new_dock_page().expect("fixture page");
+        state
+            .browser_tabs
+            .iter_mut()
+            .find(|p| p.id == page)
+            .unwrap()
+            .title = Some(
+            "A long title that must never push the separate close button outside its scrollport"
+                .into(),
+        );
+        let original = state.drawer_tab_order.clone();
+        let state = Rc::new(std::cell::RefCell::new(state));
+        let editor = state.clone();
+        let events: Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let log = events.clone();
+        let (_, v) = cx.add_window_view(move |w, cx| {
+            let h = cx.new(|cx| Harness {
+                state: editor,
+                expanded: Default::default(),
+                events: log,
+                close: cx.focus_handle(),
+                scroll: gpui_kit::ScrollHandle::new(),
+            });
+            gpui_kit::base::Root::new(h, w, cx)
+        });
+        v.update(|_, c| c.set_reduce_motion(false));
+        v.simulate_resize(gpui_kit::size(px(718.), px(300.)));
+        v.run_until_parked();
+        v.update(|w, c| w.draw(c).clear(c));
+        // Resolve the FIFO fixture identity without leaking dynamic selectors into the test UI.
+        let page_hit = match page {
+            1 => "dock-hit-page-1",
+            2 => "dock-hit-page-2",
+            other => panic!("unexpected fresh page id: {other}"),
+        };
+        let page_close = match page {
+            1 => "dock-close-page-1",
+            2 => "dock-close-page-2",
+            _ => unreachable!(),
+        };
+        let tab = v.debug_bounds("dock-shell-Files").unwrap();
+        let long = v
+            .debug_bounds(match page {
+                1 => "dock-shell-page-1",
+                2 => "dock-shell-page-2",
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(tab.size.height, px(28.));
+        assert!(tab.size.width >= px(92.));
+        assert!(long.size.width <= px(180.) && long.size.width >= px(92.));
+        assert_eq!(long.left() - tab.right(), px(6.));
+        let src = v.debug_bounds("dock-hit-Files").unwrap().center();
+        let dst = v.debug_bounds(page_hit).unwrap().center();
+        let left = MouseButton::Left;
+        v.simulate_mouse_down(src, left, Default::default());
+        v.simulate_mouse_move(
+            gpui_kit::point(src.x + px(9.), src.y),
+            Some(left),
+            Default::default(),
+        );
+        v.run_until_parked();
+        v.simulate_mouse_move(dst, Some(left), Default::default());
+        v.run_until_parked();
+        v.simulate_mouse_up(dst, left, Default::default());
+        v.run_until_parked();
+        v.update(|w, c| w.draw(c).clear(c));
+        let reordering = &state.borrow().drawer_tab_order.clone();
+        assert_ne!(
+            *reordering, original,
+            "dragging a label must reorder, not only select it"
+        );
+        assert!(
+            reordering
+                .iter()
+                .position(|t| *t == DockTab::Page(page))
+                .unwrap()
+                < reordering
+                    .iter()
+                    .position(|t| *t == DockTab::Tool(WorkDrawerTab::Files))
+                    .unwrap()
+        );
+        let stationary_hit = v.debug_bounds("dock-hit-Files").unwrap();
+        let stationary_close = v.debug_bounds("dock-close-Files").unwrap();
+        let starting_ink = v.debug_bounds("dock-ink-Files").unwrap();
+        for us in [4_167, 8_333, 16_667, 140_000] {
+            v.executor()
+                .advance_clock(std::time::Duration::from_micros(us));
+            v.update(|w, c| w.draw(c).clear(c));
+            assert_eq!(v.debug_bounds("dock-hit-Files"), Some(stationary_hit));
+            assert_eq!(v.debug_bounds("dock-close-Files"), Some(stationary_close));
+        }
+        let final_ink = v.debug_bounds("dock-ink-Files").unwrap();
+        assert!(
+            final_ink.left() > starting_ink.left(),
+            "only the glyph should settle right after this drop: {starting_ink:?} -> {final_ink:?}"
+        );
+        let page_center = v.debug_bounds(page_hit).unwrap().center();
+        v.simulate_click(page_center, Default::default());
+        v.simulate_resize(gpui_kit::size(px(300.), px(300.)));
+        v.run_until_parked();
+        v.update(|w, c| w.draw(c).clear(c));
+        v.run_until_parked();
+        let header = v.debug_bounds("unified-dock-strip").unwrap();
+        let opener = v.debug_bounds(page_hit).unwrap();
+        let close = v.debug_bounds(page_close).unwrap();
+        let add = v.debug_bounds("dock-add").unwrap();
+        let menu = v.debug_bounds("dock-overflow").unwrap();
+        let expand = v
+            .debug_bounds("dock-maximize")
+            .expect("panel maximize independent of system controls");
+        for b in [add, menu, expand] {
+            assert_eq!(b.size, gpui_kit::size(px(28.), px(28.)));
+        }
+        assert_eq!(close.size, gpui_kit::size(px(24.), px(24.)));
+        assert_eq!(header.size.width, px(162.));
+        assert!(
+            header.left() <= opener.left()
+                && opener.right() <= close.left()
+                && close.right() <= add.left()
+                && add.right() <= menu.left()
+                && menu.right() + px(4.) == expand.left()
+                && expand.right() <= header.right(),
+            "narrow chrome overlap: {opener:?} {close:?} {add:?} {menu:?}"
+        );
+        v.simulate_click(close.center(), Default::default());
+        v.run_until_parked();
+        v.update(|w, c| w.draw(c).clear(c));
+        assert!(
+            v.debug_bounds(page_hit).is_none() && v.debug_bounds(page_close).is_none(),
+            "no outgoing tab may receive pointer or keyboard input"
+        );
+        v.simulate_click(add.center(), Default::default());
+        v.simulate_click(expand.center(), Default::default());
+        v.run_until_parked();
+        let restore = v.debug_bounds("dock-maximize").unwrap();
+        assert_eq!(
+            restore, expand,
+            "switching glyph/tooltip must not shift the hit area"
+        );
+        v.simulate_click(restore.center(), Default::default());
+        assert_eq!(
+            *events.borrow(),
+            [
+                format!("page-{page}"),
+                "launcher".into(),
+                "expanded".into(),
+                "restored".into()
+            ]
+        );
+    }
+
+    #[cfg(feature = "ui-test-support")]
+    #[gpui_kit::test]
+    fn dock_add_always_opens_tools_and_browser_launch_always_creates_a_page(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::state::WorkbenchState;
+        use gpui_kit::{AppContext as _, Context, Render};
+        struct Dock {
+            state: Rc<std::cell::RefCell<WorkbenchState>>,
+            focus: gpui_kit::FocusHandle,
+            scroll: gpui_kit::ScrollHandle,
+        }
+        impl Render for Dock {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let state = self.state.borrow();
+                let select = self.state.clone();
+                let create = self.state.clone();
+                let actions = Rc::new(WorktreePanelActions {
+                    select_tab: Some(Rc::new(move |t, w, _| {
+                        assert_ne!(
+                            t,
+                            WorkDrawerTab::Browser,
+                            "browser must create, never select"
+                        );
+                        select.borrow_mut().open_drawer(t);
+                        w.refresh();
+                    })),
+                    browser_new_tab: Some(Rc::new(move |w, _| {
+                        create.borrow_mut().launch_new_dock_page().unwrap();
+                        w.refresh();
+                    })),
+                    ..Default::default()
+                });
+                let tokens = ThemeTokens::for_mode(UiThemeMode::PureWhite);
+                let strip = WorkspaceStrip {
+                    title_lane_width: None,
+                    locale: Locale::En,
+                    active: state.active_dock_tab(),
+                    tabs: state.drawer_tab_order.clone(),
+                    pages: state
+                        .browser_tabs
+                        .iter()
+                        .map(|p| DockPage::from_tab(p, Locale::En))
+                        .collect(),
+                    scroll: self.scroll.clone(),
+                    close_focus: self.focus.clone(),
+                    actions: actions.clone(),
+                    tokens: tokens.clone(),
+                };
+                div()
+                    .w(px(540.))
+                    .h(px(500.))
+                    .flex()
+                    .flex_col()
+                    .child(strip)
+                    .when(state.drawer_tab == WorkDrawerTab::Home, |col| {
+                        col.child(drawer_home(
+                            Locale::En,
+                            &self.focus,
+                            state.browser_tabs.len(),
+                            &actions,
+                            &tokens,
+                        ))
+                    })
+            }
+        }
+        cx.update(gpui_kit::init);
+        let state = Rc::new(std::cell::RefCell::new(WorkbenchState::new("test", "test")));
+        state.borrow_mut().open_drawer(WorkDrawerTab::Files);
+        let model = state.clone();
+        let (_, v) = cx.add_window_view(|w, cx| {
+            let h = cx.new(|cx| Dock {
+                state: model,
+                focus: cx.focus_handle(),
+                scroll: gpui_kit::ScrollHandle::new(),
+            });
+            gpui_kit::base::Root::new(h, w, cx)
+        });
+        v.simulate_resize(gpui_kit::size(px(600.), px(550.)));
+        v.run_until_parked();
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let mut click = |key: &'static str| {
+            let hit = v
+                .debug_bounds(key)
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .center();
+            v.simulate_click(hit, Default::default());
+            v.run_until_parked();
+            v.update(|w, cx| w.draw(cx).clear(cx));
+        };
+        let mut ids = Vec::new();
+        for count in 0..3 {
+            click("dock-add");
+            assert_eq!(state.borrow().drawer_tab, WorkDrawerTab::Home);
+            assert_eq!(
+                state
+                    .borrow()
+                    .drawer_tab_order
+                    .iter()
+                    .filter(|t| matches!(t, DockTab::Page(_)))
+                    .count(),
+                count
+            );
+            click("dock-launch-Browser");
+            let s = state.borrow();
+            let id = s.active_browser_tab_id;
+            assert!(
+                !ids.contains(&id),
+                "each picker invocation creates a different blank page"
+            );
+            ids.push(id);
+            assert_eq!(s.active_dock_tab(), Some(DockTab::Page(id)));
+            assert_eq!(s.browser_tabs.len(), count + 1);
+        }
+        click("dock-add");
+        click("dock-launch-Files");
+        assert_eq!(
+            state.borrow().active_dock_tab(),
+            Some(DockTab::Tool(WorkDrawerTab::Files))
+        );
+        assert_eq!(
+            state
+                .borrow()
+                .drawer_tab_order
+                .iter()
+                .filter(|t| **t == DockTab::Tool(WorkDrawerTab::Files))
+                .count(),
+            1
         );
     }
 

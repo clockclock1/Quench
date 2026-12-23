@@ -1,5 +1,5 @@
 //! Device-local browser UI snapshots. Never part of exported/synced settings or model context.
-use crate::state::{BrowserTabState, MAX_BROWSER_TABS, WorkDrawerTab};
+use crate::state::{BrowserTabState, DockTab, MAX_BROWSER_TABS, WorkDrawerTab};
 use quench_core::SessionId;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,6 +12,14 @@ const LIMIT: u64 = 8 * 1024 * 1024;
 const CAP: usize = 128;
 
 use quench_core::browser_metadata::restorable_address as durable_url;
+// Use page positions in durable metadata; native page IDs are newly allocated
+// on each launch and must never be applied to another session's WebView.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+enum SavedDockTab {
+    Tool(WorkDrawerTab),
+    Page(usize),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     pub tabs: Vec<(Option<String>, f64)>,
@@ -20,18 +28,43 @@ pub(crate) struct Snapshot {
     /// Singleton tools open in the right dock, in user-selected order. Missing in old snapshots.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_tools: Vec<WorkDrawerTab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dock_order: Option<Vec<SavedDockTab>>,
 }
 impl Snapshot {
     pub fn capture(
         tabs: &[BrowserTabState],
         active: u64,
         drawer: WorkDrawerTab,
-        open_tools: &[WorkDrawerTab],
+        order: &[DockTab],
     ) -> Self {
         Self {
             active: tabs.iter().position(|t| t.id == active).unwrap_or(0),
             drawer,
-            open_tools: open_tools.to_vec(),
+            // Preserve the coarse list for earlier app versions.
+            open_tools: order.iter().fold(Vec::new(), |mut tools, entry| {
+                let tool = match entry {
+                    DockTab::Page(_) => WorkDrawerTab::Browser,
+                    DockTab::Tool(t) => *t,
+                };
+                if tool != WorkDrawerTab::Home && !tools.contains(&tool) {
+                    tools.push(tool)
+                };
+                tools
+            }),
+            dock_order: Some(
+                order
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        DockTab::Page(id) => tabs
+                            .iter()
+                            .position(|t| t.id == *id)
+                            .map(SavedDockTab::Page),
+                        DockTab::Tool(WorkDrawerTab::Home | WorkDrawerTab::Browser) => None,
+                        DockTab::Tool(tool) => Some(SavedDockTab::Tool(*tool)),
+                    })
+                    .collect(),
+            ),
             tabs: tabs
                 .iter()
                 .take(MAX_BROWSER_TABS)
@@ -44,6 +77,58 @@ impl Snapshot {
                 .collect(),
         }
     }
+    pub(crate) fn restored_dock_order(&self, tabs: &[BrowserTabState]) -> Vec<DockTab> {
+        let mut order = Vec::new();
+        let mut add = |entry| {
+            if !order.contains(&entry) {
+                order.push(entry);
+            }
+        };
+        if let Some(saved) = self.dock_order.as_ref() {
+            for entry in saved {
+                match *entry {
+                    SavedDockTab::Page(index) => {
+                        if let Some(page) = tabs.get(index) {
+                            add(DockTab::Page(page.id));
+                        }
+                    }
+                    SavedDockTab::Tool(WorkDrawerTab::Home | WorkDrawerTab::Browser) => (),
+                    SavedDockTab::Tool(tool) => add(DockTab::Tool(tool)),
+                }
+            }
+        } else {
+            // In v0.15 the Browser singleton owned all page tabs. Expand it
+            // in-place so surrounding tools retain their previous order.
+            for tool in self
+                .open_tools
+                .iter()
+                .copied()
+                .chain(std::iter::once(self.drawer))
+            {
+                match tool {
+                    WorkDrawerTab::Home => (),
+                    WorkDrawerTab::Browser => {
+                        for page in tabs {
+                            add(DockTab::Page(page.id));
+                        }
+                    }
+                    tool => add(DockTab::Tool(tool)),
+                }
+            }
+            // Old versions could close the Browser singleton without closing
+            // its pages. Keep actual work accessible, not its hidden blank seed.
+            if !self.open_tools.contains(&WorkDrawerTab::Browser)
+                && self.drawer != WorkDrawerTab::Browser
+                && (tabs.len() > 1 || tabs.iter().any(|page| !page.is_blank()))
+            {
+                for page in tabs {
+                    add(DockTab::Page(page.id));
+                }
+            }
+        }
+        order
+    }
+
     fn empty(&self) -> bool {
         self.drawer == WorkDrawerTab::Home
             && self.open_tools.is_empty()
@@ -231,7 +316,7 @@ mod tests {
         w.select_session(&a);
         w.open_drawer(Files);
         w.open_drawer(Review);
-        w.move_drawer_tab(Review, -1);
+        w.move_dock_tab(DockTab::Tool(Review), -1);
         w.set_drawer_tab(Home);
         let mut archive = Archive::default();
         archive.set(&a, Some(w.browser_snapshot()));
@@ -240,12 +325,12 @@ mod tests {
         assert!(w.drawer_tab_order.is_empty());
         w.open_drawer(Browser);
         w.select_session(&a);
-        assert_eq!(w.drawer_tab_order, [Review, Files]);
+        assert_eq!(w.drawer_tab_order, [Review, Files].map(DockTab::Tool));
         assert_eq!(w.drawer_tab, Home);
         let (mut cold, owner, other) = fixture();
         cold.browser_archive = Archive::load(dir.path());
         cold.select_session(&owner);
-        assert_eq!(cold.drawer_tab_order, [Review, Files]);
+        assert_eq!(cold.drawer_tab_order, [Review, Files].map(DockTab::Tool));
         assert_eq!(cold.drawer_tab, Home);
         cold.select_session(&other);
         assert!(cold.drawer_tab_order.is_empty());
@@ -253,6 +338,94 @@ mod tests {
         fs::write(dir.path().join(FILE), serde_json::to_vec(&old).unwrap()).unwrap();
         let snap = Archive::load(dir.path());
         assert_eq!(snap.get(&owner).unwrap().open_tools, [Browser]);
+    }
+
+    #[test]
+    fn mixed_dock_restores_interleaved_pages_by_position_not_runtime_id() {
+        use DockTab::{Page, Tool};
+        use WorkDrawerTab::{Browser, Files, Home, Terminal};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut w, owner, other) = fixture();
+        w.select_session(&owner);
+        w.open_drawer(Files);
+        w.open_drawer(Browser);
+        let p1 = w.active_browser_tab_id;
+        w.open_drawer(Terminal);
+        w.open_drawer(Browser);
+        let p2 = w.open_browser_tab(true).unwrap();
+        assert!(w.move_dock_tab(Page(p2), -3));
+        assert_eq!(
+            w.drawer_tab_order,
+            [Page(p2), Tool(Files), Page(p1), Tool(Terminal)]
+        );
+        assert_eq!(w.active_dock_tab(), Some(Page(p2)));
+        assert!(w.drawer_open);
+        let mut archive = Archive::default();
+        archive.set(&owner, Some(w.browser_snapshot()));
+        archive.save(dir.path()).unwrap();
+        w.select_session(&other);
+        assert!(w.drawer_tab_order.is_empty());
+        w.select_session(&owner);
+        assert_eq!(
+            w.drawer_tab_order,
+            [Page(p2), Tool(Files), Page(p1), Tool(Terminal)]
+        );
+        let (mut cold, owner, other) = fixture();
+        cold.browser_archive = Archive::load(dir.path());
+        cold.select_session(&other); // allocate another page before cold restore
+        cold.select_session(&owner);
+        let first = cold.browser_tabs[0].id;
+        let second = cold.browser_tabs[1].id;
+        assert_ne!(second, p2);
+        assert_eq!(
+            cold.drawer_tab_order,
+            [Page(second), Tool(Files), Page(first), Tool(Terminal)]
+        );
+        assert_eq!(cold.active_dock_tab(), Some(Page(second)));
+        // Closing the selected page chooses its mixed neighbor (Files), not another webpage.
+        cold.close_browser_tab(second).unwrap();
+        assert_eq!(cold.active_dock_tab(), Some(Tool(Files)));
+        cold.close_drawer_tab(Files);
+        assert_eq!(cold.active_dock_tab(), Some(Page(first)));
+        cold.close_browser_tab(first).unwrap();
+        assert_eq!(cold.drawer_tab_order, [Tool(Terminal)]);
+        assert_eq!(cold.active_dock_tab(), Some(Tool(Terminal)));
+        assert!(cold.browser_tabs[0].is_blank()); // internal seed never appears in the strip
+        cold.close_drawer_tab(Terminal);
+        assert_eq!(cold.drawer_tab, Home);
+        assert!(cold.drawer_tab_order.is_empty());
+    }
+
+    #[test]
+    fn old_tool_group_expands_in_place_and_invalid_new_page_positions_are_ignored() {
+        use DockTab::{Page, Tool};
+        use WorkDrawerTab::{Files, Review};
+        let dir = tempfile::tempdir().unwrap();
+        let load = |value: serde_json::Value| {
+            fs::write(dir.path().join(FILE), serde_json::to_vec(&value).unwrap()).unwrap();
+            let (mut w, owner, _) = fixture();
+            w.browser_archive = Archive::load(dir.path());
+            w.select_session(&owner);
+            w
+        };
+        let old = serde_json::json!({"entries":[["a",{"tabs":[[null,1.0],[null,1.0]],"active":1,"drawer":"Browser","open_tools":["Files","Browser","Review"]}]]});
+        let w = load(old);
+        assert_eq!(
+            w.drawer_tab_order,
+            [
+                Tool(Files),
+                Page(w.browser_tabs[0].id),
+                Page(w.browser_tabs[1].id),
+                Tool(Review)
+            ]
+        );
+        assert_eq!(w.active_dock_tab(), Some(Page(w.browser_tabs[1].id)));
+        let dirty = serde_json::json!({"entries":[["a",{"tabs":[[null,1.0]],"active":0,"drawer":"Files","dock_order":[{"Page":1000},{"Tool":"Home"},{"Tool":"Browser"},{"Tool":"Files"},{"Page":0},{"Page":0}]}]]});
+        let w = load(dirty);
+        assert_eq!(
+            w.drawer_tab_order,
+            [Tool(Files), Page(w.browser_tabs[0].id)]
+        );
     }
 
     fn receive(w: &mut WorkbenchState, owner: &SessionId, epoch: u64, event: BridgeEvent) {

@@ -5,8 +5,7 @@
 //!   only the toggle remains at the leading edge;
 //! - Center draggable canvas strip (`bg = canvas`): truncated session title (localized new-task title when empty)
 //!   + optional clickable Worktree pill (`[branch] <name> · +N -M`);
-//! - Right action cluster (before native Min/Max/Close): plans, grouped New Task/Search, and
-//!   the right drawer toggle.
+//! - Right action cluster (before native Min/Max/Close): search and the right drawer toggle.
 
 use super::controls::FocusVisibleButton as _;
 use gpui_kit::AnimationExt as _;
@@ -23,24 +22,13 @@ use quench_core::AgentState;
 
 use crate::i18n::{self, Locale, TextKey, t};
 use crate::icons::Icons;
-use crate::state::{AppState, WorkDrawerTab};
+use crate::state::AppState;
 use crate::theme::{
     ITEM_RADIUS, PILL_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, TOP_BAR_HEIGHT, ThemeTokens,
 };
 
 const COLLAPSED_NAV_WIDTH: f32 = 34.;
 const BRANCH_PILL_WIDTH: f32 = 196.;
-
-fn top_label(locale: Locale, en: &'static str, zh: &'static str, tw: &'static str) -> &'static str {
-    match locale {
-        Locale::ZhCn => zh,
-        Locale::ZhTw => tw,
-        _ => en,
-    }
-}
-
-/// Callback used by top-bar quick-launch buttons.
-pub type QuickOpenHandler = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Isolates interactive titlebar children from the parent `WindowControlArea::Drag` hitbox.
 ///
@@ -59,37 +47,96 @@ fn titlebar_interactive(child: impl IntoElement) -> impl IntoElement {
         .child(child)
 }
 
-/// Optional quick-launch callbacks for the active workspace (Explorer, Editor, Terminal).
-#[derive(Clone, Default)]
-pub struct WorkspaceQuickActions {
-    /// Open the active workspace/worktree folder in the OS file manager.
-    pub open_folder: Option<QuickOpenHandler>,
-    /// Open the active workspace/worktree in the external editor.
-    pub open_editor: Option<QuickOpenHandler>,
-    /// Open an interactive OS terminal in the active workspace/worktree.
-    pub open_terminal: Option<QuickOpenHandler>,
-}
-
 fn sidebar_control_lane_width(sidebar_width: f32) -> f32 {
     sidebar_width.max(COLLAPSED_NAV_WIDTH)
 }
 
-/// Add room between the pane controls and native caption cluster only on wider windows.
-fn trailing_chrome_spacing(viewport_width: f32) -> (f32, f32) {
-    let wide = ((viewport_width - 760.) / 300.).clamp(0., 1.);
-    (4. + 6. * wide, 8. + 25. * wide)
-}
+// Keep the toggle in a fixed slot immediately before the system caption controls.
+// Opening the dock may only add width on the *left* of that slot.
+const ACTION_GAP: f32 = 4.;
+const CAPTION_INSET: f32 = 6.;
+const TOGGLE_HIT_SIZE: f32 = 24.;
 
-/// Reserve the pane's share of the titlebar without displacing the native
-/// buttons. Narrow or overlay layouts use the pane's own accessible header.
+/// Space for the shared dock tabs in the window titlebar. Keep room for
+/// system buttons, search, the pane toggle and a genuine window drag surface.
+/// A narrow drawer may borrow a little space from the session title so the
+/// active tab and the two fixed actions stay usable.
 pub(crate) fn workspace_tab_lane(
     window_width: f32,
-    target_width: f32,
     visible_width: f32,
-    overlay: bool,
+    sidebar_width: f32,
 ) -> Option<f32> {
-    (window_width >= 1020. && target_width >= 300. && !overlay)
-        .then(|| (visible_width - 170.).max(0.))
+    const MIN_TABS: f32 = 160.;
+    // GPUI custom Windows titlebar: measured end of the strip to the outer window edge,
+    // including the three caption buttons, pane toggle, padding and gaps.
+    const CAPTION_AND_TOGGLE: f32 = 138.;
+    const OTHER_CHROME_AND_DRAG: f32 = 138.;
+    let available = window_width
+        - sidebar_control_lane_width(sidebar_width)
+        - CAPTION_AND_TOGGLE
+        - OTHER_CHROME_AND_DRAG;
+    (visible_width > 0. && available >= MIN_TABS)
+        .then(|| (visible_width - CAPTION_AND_TOGGLE).clamp(MIN_TABS, available))
+}
+
+/// Work-panel focus mode removes the conversation header as well as the chat.
+/// The search and left rail toggle remain accessible before the work tabs.
+pub(crate) fn workspace_caption_layout(
+    width: f32,
+    panel: f32,
+    left: f32,
+    maximized: bool,
+) -> (Option<f32>, f32) {
+    if !maximized {
+        return (workspace_tab_lane(width, panel, left), left);
+    }
+    // On a visible navigation rail, let search use its trailing space so the
+    // first tab lines up with the expanded workspace. On a compact window keep
+    // a short leading lane for navigation, search and dragging.
+    let sidebar = (left - 74.).max(COLLAPSED_NAV_WIDTH);
+    let available = (width - sidebar - 64. - 138.).max(0.);
+    let tabs = (panel - 138.).min(available);
+    ((tabs >= 140.).then_some(tabs), sidebar)
+}
+
+/// Blend the two caption allocations on the same display tick as the drawer.
+/// Both ends leave the fixed system-control and drawer-toggle slot untouched.
+pub(crate) fn workspace_caption_layout_phase(
+    width: f32,
+    panel: f32,
+    left: f32,
+    focus: f32,
+) -> (Option<f32>, f32) {
+    let split = workspace_caption_layout(width, panel, left, false);
+    if focus <= 0. {
+        return split;
+    }
+    let full = workspace_caption_layout(width, panel, left, true);
+    if focus >= 1. {
+        return full;
+    }
+    let mix = |a: f32, b: f32| a + (b - a) * focus;
+    let lane = match (split.0, full.0) {
+        (Some(a), Some(b)) => Some(mix(a, b)),
+        (a, b) => a.or(b),
+    };
+    (lane, mix(split.1, full.1))
+}
+
+/// Infer the unclipped title lane from this frame's width/opacity, not the
+/// previous or next target. That keeps search and tabs continuous if an
+/// opening drawer is expanded, then closed, before reaching either target.
+pub(crate) fn unmasked_caption_width(
+    viewport: f32,
+    sampled: f32,
+    reveal: f32,
+    initial: f32,
+) -> f32 {
+    if reveal > 0.001 {
+        (sampled / reveal).clamp(0., viewport)
+    } else {
+        initial.min(viewport)
+    }
 }
 
 /// Localized label of a runtime state.
@@ -220,21 +267,18 @@ pub fn render(
     sidebar_collapsed: bool,
     sidebar_width: f32,
     drawer_open: bool,
-    drawer_title_lane: Option<(f32, WorkDrawerTab)>,
-    _drawer_tab_close_focus: &gpui_kit::FocusHandle,
+    focus_progress: f32,
+    drawer_title_lane: Option<(f32, gpui_kit::AnyElement)>,
     worktree_branch: Option<&str>,
     worktree_diff_counts: Option<(usize, usize)>,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_sidebar: impl Fn(&mut Window, &mut App) + 'static,
     on_open_worktree: impl Fn(&mut Window, &mut App) + 'static,
-    on_new_task: impl Fn(&mut Window, &mut App) + 'static,
     on_open_search: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_drawer: impl Fn(&mut Window, &mut App) + 'static,
-    _on_close_drawer_tab: impl Fn(&mut Window, &mut App) + 'static,
-    on_open_plans: impl Fn(&mut Window, &mut App) + 'static,
-    quick_open: WorkspaceQuickActions,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let drawer_maximized = focus_progress >= 1.;
     let left_reserved = sidebar_control_lane_width(sidebar_width);
     let new_task = super::sidebar::new_task_label(locale);
     let branch_reserved = if worktree_branch.is_some() {
@@ -242,28 +286,16 @@ pub fn render(
     } else {
         0.
     };
-    let (action_gap, caption_gap) = trailing_chrome_spacing(viewport_width);
-    // Right action group, native controls, and padding. Reserve the additional
-    // wide-window gaps here too so conversation titles still truncate safely.
-    let extra_chrome = (action_gap - 4.) * 2.
-        + (caption_gap - 8.)
-        + drawer_title_lane.map_or(0., |(width, _)| width + action_gap);
-    let show_quick_open = viewport_width >= 880.
-        && (quick_open.open_folder.is_some()
-            || quick_open.open_editor.is_some()
-            || quick_open.open_terminal.is_some());
-    let quick_open_reserved = if show_quick_open { 96.0 } else { 0.0 };
-    let show_status_pill = agent_state != AgentState::Idle && viewport_width >= 760.;
+    let extra_chrome = drawer_title_lane
+        .as_ref()
+        .map_or(0., |(width, _)| *width + ACTION_GAP);
+    let show_status_pill =
+        !drawer_maximized && agent_state != AgentState::Idle && viewport_width >= 760.;
     let status_reserved = if show_status_pill { 108.0 } else { 0.0 };
-    let title_budget = (viewport_width
-        - left_reserved
-        - branch_reserved
-        - status_reserved
-        - quick_open_reserved
-        - 304.0
-        - extra_chrome)
-        .clamp(0.0, 460.0);
-    let visible_title = (title_budget >= 48.0).then(|| {
+    let title_budget =
+        (viewport_width - left_reserved - branch_reserved - status_reserved - 220.0 - extra_chrome)
+            .clamp(0.0, 460.0);
+    let visible_title = (!drawer_maximized && title_budget >= 48.0).then(|| {
         display_session_title(session_title, has_messages)
             .unwrap_or(new_task)
             .to_owned()
@@ -331,6 +363,7 @@ pub fn render(
         ));
 
     let center_cluster = div()
+        .opacity(1. - focus_progress.clamp(0., 1.))
         .flex()
         .flex_row()
         .items_center()
@@ -395,7 +428,7 @@ pub fn render(
                     el.opacity(crate::motion::settle_opacity(p))
                 })
         }))
-        .children(worktree_branch.map(|branch| {
+        .children(worktree_branch.filter(|_| !drawer_maximized).map(|branch| {
             let label = worktree_pill_label(branch, worktree_diff_counts);
             let hover_bg = tokens.tile_hover;
             let keyline = tokens.border_focus;
@@ -452,138 +485,39 @@ pub fn render(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(action_gap))
-        .pr(px(caption_gap))
-        .children(show_quick_open.then(|| {
-            let open_folder = quick_open.open_folder.clone();
-            let open_editor = quick_open.open_editor.clone();
-            let open_terminal = quick_open.open_terminal.clone();
-            let folder_tip = top_label(locale, "Open folder", "打开文件夹", "開啟資料夾");
-            let editor_tip =
-                top_label(locale, "Open in editor", "在编辑器中打开", "在編輯器中開啟");
-            let term_tip = top_label(locale, "Open in terminal", "在终端中打开", "在終端機中開啟");
-            titlebar_interactive(
-                div()
-                    .flex()
-                    .items_center()
-                    .rounded(px(10.))
-                    .bg(tokens.tile)
-                    .border_1()
-                    .border_color(tokens.border_subtle)
-                    .p(px(2.))
-                    .children(open_folder.map(|cb| {
-                        Button::new("topbar-open-folder")
-                            .icon(Icons::folder_open(13., tokens.text_secondary))
-                            .small()
-                            .ghost()
-                            .w(px(26.))
-                            .h(px(26.))
-                            .rounded(px(ITEM_RADIUS))
-                            .tooltip(folder_tip)
-                            .accessibility_label(folder_tip)
-                            .tab_stop(true)
-                            .on_click(move |_, window, cx| cb(window, cx))
-                            .keyboard_focus_ring()
-                    }))
-                    .children(open_editor.map(|cb| {
-                        Button::new("topbar-open-editor")
-                            .icon(Icons::external_link(13., tokens.text_secondary))
-                            .small()
-                            .ghost()
-                            .w(px(26.))
-                            .h(px(26.))
-                            .rounded(px(ITEM_RADIUS))
-                            .tooltip(editor_tip)
-                            .accessibility_label(editor_tip)
-                            .tab_stop(true)
-                            .on_click(move |_, window, cx| cb(window, cx))
-                            .keyboard_focus_ring()
-                    }))
-                    .children(open_terminal.map(|cb| {
-                        Button::new("topbar-open-terminal")
-                            .icon(Icons::terminal(13., tokens.text_secondary))
-                            .small()
-                            .ghost()
-                            .w(px(26.))
-                            .h(px(26.))
-                            .rounded(px(ITEM_RADIUS))
-                            .tooltip(term_tip)
-                            .accessibility_label(term_tip)
-                            .tab_stop(true)
-                            .on_click(move |_, window, cx| cb(window, cx))
-                            .keyboard_focus_ring()
-                    })),
-            )
-        }))
+        .gap(px(ACTION_GAP))
+        .pr(px(CAPTION_INSET))
         .child(titlebar_interactive(
-            Button::new("open-plans")
-                .icon(Icons::files(14.0, tokens.text_secondary))
+            Button::new("open-search")
+                .debug_selector(|| "topbar-search".into())
+                .icon(Icons::search(14., tokens.text_secondary))
                 .small()
                 .ghost()
+                .w(px(28.))
+                .h(px(28.))
                 .rounded(px(ITEM_RADIUS))
-                .tooltip(t(locale, TextKey::PlansTitle))
-                .accessibility_label(t(locale, TextKey::PlansTitle))
+                .tooltip(t(locale, TextKey::SearchCommandsTip))
+                .accessibility_label(t(locale, TextKey::SearchCommandsTip))
                 .tab_stop(true)
-                .on_click(move |_, window, cx| on_open_plans(window, cx))
+                .on_click(move |_, window, cx| on_open_search(window, cx))
                 .keyboard_focus_ring(),
         ))
-        .child(titlebar_interactive(
-            div()
-                .flex()
-                .items_center()
-                .rounded(px(10.))
-                .bg(tokens.tile)
-                .border_1()
-                .border_color(tokens.border_subtle)
-                .p(px(2.))
-                .child(
-                    Button::new("topbar-new-task")
-                        .icon(Icons::new_task(14., tokens.text_secondary))
-                        .small()
-                        .ghost()
-                        .w(px(26.))
-                        .h(px(26.))
-                        .rounded(px(ITEM_RADIUS))
-                        .tooltip(new_task)
-                        .accessibility_label(new_task)
-                        .tab_stop(true)
-                        .on_click(move |_, window, cx| on_new_task(window, cx))
-                        .keyboard_focus_ring(),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(1.0))
-                        .h(px(14.0))
-                        .mx(px(1.0))
-                        .bg(tokens.border_subtle),
-                )
-                .child(
-                    Button::new("open-search")
-                        .icon(Icons::search(14.0, tokens.text_secondary))
-                        .small()
-                        .ghost()
-                        .w(px(26.))
-                        .h(px(26.))
-                        .rounded(px(ITEM_RADIUS))
-                        .tooltip(t(locale, TextKey::SearchCommandsTip))
-                        .accessibility_label(t(locale, TextKey::SearchCommandsTip))
-                        .tab_stop(true)
-                        .on_click(move |_, window, cx| on_open_search(window, cx))
-                        .keyboard_focus_ring(),
-                ),
-        ))
-        .children(drawer_title_lane.map(|(width, _tab)| {
-            // Keep the titlebar space above the right drawer calm and draggable; the drawer's
-            // own flush IDE tab strip owns pane switching and closing without duplicate chrome.
+        .children(drawer_title_lane.map(|(width, strip)| {
+            // Only tab and action hitboxes intercept the titlebar's native drag.
+            // Leave the spare lane itself transparent to native caption gestures.
             div()
                 .id("workspace-titlebar-tab-lane")
+                .debug_selector(|| "titlebar-dock-lane".into())
+                .overflow_hidden()
                 .flex_none()
                 .w(px(width))
                 .h_full()
+                .child(strip)
         }))
         .child(titlebar_interactive(
             div()
+                .id("titlebar-drawer-toggle-slot")
+                .size(px(TOGGLE_HIT_SIZE + 2.))
                 .rounded(px(ITEM_RADIUS))
                 .border_1()
                 .border_color(if drawer_open {
@@ -598,8 +532,10 @@ pub fn render(
                 })
                 .child(
                     Button::new("toggle-work-drawer")
+                        .debug_selector(|| "topbar-drawer-toggle".into())
                         .icon(Icons::panel_right(14.0, drawer_icon_color))
                         .small()
+                        .size(px(TOGGLE_HIT_SIZE))
                         .ghost()
                         .rounded(px(ITEM_RADIUS))
                         .tooltip(t(locale, TextKey::ToggleDrawerTip))
@@ -631,10 +567,78 @@ pub fn render(
         .child(right_cluster)
 }
 
+#[cfg(all(test, windows, feature = "ui-test-support"))]
+#[path = "native_dock_motion_probe.rs"]
+mod native_dock_motion_probe;
+
+#[cfg(all(test, feature = "ui-test-support"))]
+#[path = "top_bar_window_tests.rs"]
+mod dock_window_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::UiThemeMode;
+
+    #[cfg(feature = "ui-test-support")]
+    #[gpui_kit::test]
+    fn titlebar_search_and_drawer_remain_interactive_without_the_shortcut_groups(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, Context, Render};
+        use std::{cell::Cell, rc::Rc};
+        struct Bar(Rc<Cell<u8>>);
+        impl Render for Bar {
+            fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let search = self.0.clone();
+                let toggle = self.0.clone();
+                super::render(
+                    Locale::En,
+                    f32::from(w.viewport_size().width),
+                    "Fixture",
+                    true,
+                    AgentState::Idle,
+                    false,
+                    180.,
+                    false,
+                    0.,
+                    None,
+                    None,
+                    None,
+                    |_, _| {},
+                    |_, _| {},
+                    |_, _| {},
+                    move |_, _| search.set(search.get() + 1),
+                    move |_, _| toggle.set(toggle.get() + 2),
+                    &ThemeTokens::for_mode(UiThemeMode::PureWhite),
+                )
+                .into_any_element()
+            }
+        }
+        cx.update(gpui_kit::init);
+        let count = Rc::new(Cell::new(0));
+        let result = count.clone();
+        let (_, v) = cx.add_window_view(|w, cx| {
+            let bar = cx.new(|_| Bar(result));
+            gpui_kit::base::Root::new(bar, w, cx)
+        });
+        for width in [760., 1250.] {
+            v.simulate_resize(gpui_kit::size(px(width), px(640.)));
+            v.run_until_parked();
+            v.update(|w, cx| w.draw(cx).clear(cx));
+            let search = v.debug_bounds("topbar-search").unwrap();
+            let drawer = v.debug_bounds("topbar-drawer-toggle").unwrap();
+            assert!(search.right() <= drawer.left() && drawer.left() - search.right() <= px(14.));
+            for pos in [search.center(), drawer.center()] {
+                v.simulate_click(pos, Default::default());
+            }
+        }
+        assert_eq!(
+            count.get(),
+            6,
+            "search and drawer toggle respond at both widths"
+        );
+    }
 
     #[test]
     fn token_usage_sums_and_formats() {
@@ -739,19 +743,13 @@ mod tests {
     }
 
     #[test]
-    fn pane_tab_moves_only_into_a_wide_docked_titlebar() {
-        assert_eq!(workspace_tab_lane(1160., 310., 310., false), Some(140.));
-        assert_eq!(workspace_tab_lane(1160., 310., 170., false), Some(0.));
-        assert_eq!(workspace_tab_lane(800., 310., 310., false), None);
-        assert_eq!(workspace_tab_lane(1160., 310., 310., true), None);
-        assert_eq!(workspace_tab_lane(1160., 0., 310., false), None);
-    }
-
-    #[test]
-    fn titlebar_action_spacing_stays_compact_and_interpolates_for_wide_windows() {
-        assert_eq!(trailing_chrome_spacing(734.), (4., 8.));
-        assert_eq!(trailing_chrome_spacing(910.), (7., 20.5));
-        assert_eq!(trailing_chrome_spacing(1160.), (10., 33.));
+    fn dock_tabs_share_caption_space_without_crowding_window_controls() {
+        assert_eq!(workspace_tab_lane(1160., 500., 240.), Some(362.));
+        assert_eq!(workspace_tab_lane(1160., 300., 240.), Some(162.));
+        assert_eq!(workspace_tab_lane(760., 300., 0.), Some(162.));
+        assert_eq!(workspace_tab_lane(500., 300., 0.), Some(162.));
+        assert_eq!(workspace_tab_lane(460., 300., 0.), None);
+        assert_eq!(workspace_tab_lane(1160., 0., 240.), None);
     }
 
     #[test]

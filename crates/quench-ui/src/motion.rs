@@ -219,6 +219,8 @@ const MIN_DRAWER_WIDTH: f32 = 300.;
 /// space and are used only where even a single dock cannot fit.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Layout {
+    /// Workspace preview occupies the chat column without resizing the native window.
+    pub drawer_maximized: bool,
     pub left: f32,
     pub right: f32,
     pub overlay: bool,
@@ -246,15 +248,38 @@ impl Layout {
             left = left.min((room - right).max(0.));
         }
         Self {
+            drawer_maximized: false,
             left,
             right,
             overlay,
             width,
         }
     }
+    /// Expand from the *displayed* split: keep any visible left rail, including
+    /// its responsive collapse, but release the entire chat-width reservation.
+    pub fn maximize_drawer(self) -> Self {
+        let width = self.width.max(0.);
+        let left = self.left.clamp(0., width);
+        Self {
+            width,
+            left,
+            right: width - left,
+            overlay: false,
+            drawer_maximized: true,
+        }
+    }
+
     /// Computes the visible frame from the sampled dock widths, not their targets.
     pub fn with_sampled_widths(self, left: f32, right: f32) -> Self {
-        let available = (self.width - MIN_CHAT_WIDTH).max(0.);
+        self.clip_sample(left, right, self.drawer_maximized)
+    }
+
+    fn clip_sample(self, left: f32, right: f32, full_client_budget: bool) -> Self {
+        let available = if full_client_budget {
+            self.width.max(0.)
+        } else {
+            (self.width - MIN_CHAT_WIDTH).max(0.)
+        };
         let combined = left + right;
         let scale = if !self.overlay && combined > available {
             available / combined
@@ -317,6 +342,8 @@ pub(crate) struct Dock {
     from: f32,
     start: Option<std::time::Instant>,
     fade_width: f32,
+    opacity: f32,
+    from_opacity: f32,
 }
 impl Dock {
     pub fn sample(&mut self, target: f32, now: std::time::Instant, snap: bool) -> f32 {
@@ -324,6 +351,8 @@ impl Dock {
             self.width = target;
             self.target = target;
             self.fade_width = 0.;
+            self.opacity = if target > 0. { 1. } else { 0. };
+            self.from_opacity = self.opacity;
             self.start = None;
             return target;
         }
@@ -333,12 +362,18 @@ impl Dock {
             let t = now.saturating_duration_since(start).as_secs_f32() * 1000. / NORMAL_MS as f32;
             if t >= 1. {
                 self.width = self.target;
+                self.opacity = if self.target > 0. { 1. } else { 0. };
                 self.start = None;
             } else {
                 // Quintic smootherstep stays symmetric at t = 0.5 (preserving paired dock
                 // budget invariants) while delivering zero-jerk starts and landings at high Hz.
                 let progress = t * t * t * (t * (t * 6. - 15.) + 10.);
                 self.width = lerp(self.from, self.target, progress);
+                self.opacity = lerp(
+                    self.from_opacity,
+                    if self.target > 0. { 1. } else { 0. },
+                    progress,
+                );
             }
         }
         if self.target != target {
@@ -348,8 +383,11 @@ impl Dock {
                 0.
             };
             self.from = self.width;
+            self.from_opacity = self.opacity;
             self.target = target;
-            self.start = (self.width != target).then_some(now);
+            self.start = (self.width != target
+                || self.opacity != if target > 0. { 1. } else { 0. })
+            .then_some(now);
         }
         self.width
     }
@@ -367,14 +405,83 @@ impl Dock {
         }
     }
 
-    /// Visible fraction during opening/closing, without fading a resize.
-    pub fn fraction(&self) -> f32 {
-        if self.fade_width > 0. {
-            (self.width / self.fade_width).clamp(0., 1.)
-        } else if self.width > 0. {
-            1.
+    /// A reveal clips a stable final layout. An already visible pane resizing
+    /// between split and preview must instead lay out its native surfaces at
+    /// this actual, sampled width (not at the final destination on frame one).
+    pub fn render_width(&self) -> f32 {
+        if self.moving() && self.fade_width == 0. {
+            self.width
         } else {
-            0.
+            self.content_width()
+        }
+    }
+
+    /// Continuous even when an opening pane is maximized or reversed mid-flight.
+    pub fn fraction(&self) -> f32 {
+        self.opacity.clamp(0., 1.)
+    }
+}
+
+/// Coordinates pane geometry and caption progress on the same display callback.
+/// Contains no timer: the owner requests a native frame only while any lane is moving.
+#[derive(Default)]
+pub(crate) struct PaneMotion {
+    previous: Option<Layout>,
+    focus: Dock,
+    crossing_focus: bool,
+    overlay_during_focus: bool,
+    was_overlay: bool,
+}
+impl PaneMotion {
+    pub fn focus_progress(&self) -> f32 {
+        self.focus.width.clamp(0., 1.)
+    }
+    pub fn focus_transitioning(&self) -> bool {
+        self.crossing_focus || self.focus.moving()
+    }
+
+    pub fn sample(
+        &mut self,
+        goal: Layout,
+        left: &mut Dock,
+        right: &mut Dock,
+        now: std::time::Instant,
+        snap: bool,
+    ) -> Layout {
+        // Live viewport resize and explicit user dragging follow physical geometry directly.
+        let instant = snap || self.previous.is_none_or(|old| old.width != goal.width);
+        let changed = self
+            .previous
+            .is_some_and(|old| old.drawer_maximized != goal.drawer_maximized);
+        if changed && !instant {
+            self.crossing_focus = true;
+            self.overlay_during_focus |= self.was_overlay || goal.overlay;
+        }
+        let l = left.sample(goal.left, now, instant);
+        let r = right.sample(goal.right, now, instant);
+        self.focus
+            .sample(if goal.drawer_maximized { 1. } else { 0. }, now, instant);
+        if instant || !(left.moving() || right.moving() || self.focus.moving()) {
+            self.crossing_focus = false;
+            self.overlay_during_focus = false;
+        }
+        let mut frame = goal;
+        if self.crossing_focus && self.overlay_during_focus {
+            // Preserve overlay stacking as its edge moves over the chat. Switch
+            // to the docked tree only when it completely covers the hidden pane.
+            frame.overlay = true;
+        } else if !instant && self.was_overlay && goal.left == 0. && goal.right == 0. {
+            // Keep the outgoing scrim out of the split row through the final frame.
+            frame.overlay = l > 0. || r > 0.;
+        }
+        let full_budget = goal.drawer_maximized || self.crossing_focus;
+        frame.drawer_maximized = goal.drawer_maximized && !self.crossing_focus;
+        self.previous = Some(goal);
+        self.was_overlay = frame.overlay;
+        if self.crossing_focus {
+            frame.clip_sample(l, r, full_budget)
+        } else {
+            frame.with_sampled_widths(l, r)
         }
     }
 }
@@ -900,6 +1007,115 @@ mod tests {
         assert_eq!(dock.sample(0., later, true), 0.);
         assert_eq!(dock.fraction(), 0.);
         assert!(!dock.moving());
+    }
+
+    #[test]
+    fn preview_follows_every_display_sample_and_restores_without_min_chat_snap() {
+        use super::{Dock, Layout, PaneMotion};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        for hz in [60u32, 100, 144, 240] {
+            let mut pane = PaneMotion::default();
+            let (mut left, mut right) = (Dock::default(), Dock::default());
+            let split = Layout::fit(1280., 240., 420.);
+            let full = split.maximize_drawer();
+            pane.sample(split, &mut left, &mut right, now, true);
+            pane.sample(full, &mut left, &mut right, now, false);
+            let mut prev = split.right;
+            let mut count = 0;
+            let frame = Duration::from_secs_f64(1. / f64::from(hz));
+            for n in 1.. {
+                let dt = frame * n;
+                if dt >= Duration::from_millis(super::NORMAL_MS) {
+                    break;
+                }
+                let f = pane.sample(full, &mut left, &mut right, now + dt, false);
+                assert!(f.right >= prev && f.right <= full.right);
+                assert!(!f.drawer_maximized && pane.focus_transitioning());
+                assert!((f.right - right.render_width()).abs() < 0.01);
+                assert!((f.width - f.right - f.left - f.column()).abs() < 0.01);
+                assert!(pane.focus_progress() > 0. && pane.focus_progress() <= 1.);
+                if f.right > prev {
+                    count += 1;
+                }
+                prev = f.right;
+            }
+            assert!(
+                count >= hz * super::NORMAL_MS as u32 / 1000 - 2,
+                "{hz}Hz: repeated or skipped display samples: {count}"
+            );
+            let end = now + Duration::from_millis(super::NORMAL_MS);
+            let last = pane.sample(full, &mut left, &mut right, end, false);
+            assert!(last.drawer_maximized && !pane.focus_transitioning() && !right.moving());
+            assert_eq!((last.column(), pane.focus_progress()), (0., 1.));
+            let first = pane.sample(split, &mut left, &mut right, end, false);
+            assert_eq!(
+                first.right, full.right,
+                "restore must start at the last drawn width, not width - minimum chat"
+            );
+            let next = pane.sample(split, &mut left, &mut right, end + frame, false);
+            assert!(
+                next.right > split.right
+                    && next.right <= full.right
+                    && next.column() < super::MIN_CHAT_WIDTH
+            );
+            let settled = pane.sample(
+                split,
+                &mut left,
+                &mut right,
+                end + Duration::from_millis(super::NORMAL_MS),
+                false,
+            );
+            assert_eq!(settled.right, split.right);
+            assert!(!left.moving() && !right.moving() && !pane.focus_transitioning());
+        }
+    }
+
+    #[test]
+    fn preview_retarget_samples_outgoing_geometry_and_alpha_before_reversing() {
+        use super::{Dock, Layout, PaneMotion};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let half = now + Duration::from_millis(super::NORMAL_MS / 2);
+        let mut pane = PaneMotion::default();
+        let (mut l, mut r) = (Dock::default(), Dock::default());
+        let closed = Layout::fit(1280., 240., 0.);
+        let split = Layout::fit(1280., 240., 420.);
+        let full = split.maximize_drawer();
+        pane.sample(closed, &mut l, &mut r, now, true);
+        pane.sample(split, &mut l, &mut r, now, false);
+        let opening = pane.sample(full, &mut l, &mut r, half, false);
+        assert_eq!(
+            (opening.right, r.fraction()),
+            (210., 0.5),
+            "maximize mid-reveal cannot flash opaque"
+        );
+        let mid = half + Duration::from_millis(super::NORMAL_MS / 2);
+        let a = pane.sample(full, &mut l, &mut r, mid, false);
+        let alpha = r.fraction();
+        let b = pane.sample(split, &mut l, &mut r, mid, false);
+        assert_eq!((a.left, a.right), (b.left, b.right));
+        assert_eq!(r.fraction(), alpha);
+        assert_eq!(pane.focus_progress(), 0.5);
+        // Motion settings and live viewport resize can settle the UI mid-flight.
+        let reduced = pane.sample(split, &mut l, &mut r, mid, true);
+        assert_eq!(reduced.right, split.right);
+        assert_eq!(pane.focus_progress(), 0.);
+        assert!(!l.moving() && !r.moving() && !pane.focus_transitioning());
+        pane.sample(full, &mut l, &mut r, mid, false);
+        let narrow = Layout::fit(500., 240., 300.);
+        let snap = pane.sample(narrow, &mut l, &mut r, mid, false);
+        assert!(snap.overlay && !pane.focus_transitioning());
+        assert_eq!(snap.right, narrow.right);
+        let nfull = narrow.maximize_drawer();
+        let s = pane.sample(nfull, &mut l, &mut r, mid, false);
+        assert!(s.overlay && !s.drawer_maximized);
+        let end = mid + Duration::from_millis(super::NORMAL_MS);
+        let s = pane.sample(nfull, &mut l, &mut r, end, false);
+        assert!(s.drawer_maximized && !s.overlay);
+        let s = pane.sample(narrow, &mut l, &mut r, end, false);
+        assert!(s.overlay && !s.drawer_maximized);
+        assert_eq!(s.right, nfull.right);
     }
 
     #[test]

@@ -890,10 +890,36 @@ impl Tool for SubagentTool {
                 l.began(journal.id.clone());
             }
             let owner = lease.as_ref().map(|l| l.id());
+            let mut job_tools = self.job_tools(role.access, config);
+            let mut instructions = role.instructions.to_owned();
+            // Only Quench-managed workers get a fresh, read-only skill loader.
+            // Never reuse the parent's loader: it may contain main-agent-only packages.
+            if let Some(cfg) = config
+                && self.tools.manages_skills()
+                && cfg.tool_permission(quench_tools::SKILL_TOOL_NAME) != crate::ToolPermission::Deny
+                && cfg
+                    .effective_tool_allowlist()
+                    .is_none_or(|names| names.iter().any(|n| n == quench_tools::SKILL_TOOL_NAME))
+            {
+                let role_key = format!("role:{}", job.role);
+                let skills = quench_tools::SkillSet::for_agent(
+                    &ctx.workspace,
+                    &role_key,
+                    &cfg.disabled_skills,
+                );
+                if let Some(catalog) = skills.render_catalog() {
+                    instructions.push_str("\n\n");
+                    instructions.push_str(&catalog);
+                    job_tools.register(Arc::new(quench_tools::SkillTool::new(
+                        &skills,
+                        Some(ctx.workspace.clone()),
+                    )));
+                }
+            }
             let future = run_job(
                 provider.as_ref(),
                 model,
-                self.job_tools(role.access, config),
+                job_tools,
                 ctx.workspace.clone(),
                 &job.prompt,
                 clamp_steps(job.max_steps),
@@ -901,7 +927,7 @@ impl Tool for SubagentTool {
                 ctx.cancel.clone(),
                 None,
                 config,
-                role.instructions,
+                &instructions,
                 role.fallback,
                 lease.as_mut(),
             );

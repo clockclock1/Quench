@@ -1,0 +1,276 @@
+//! Managed package scopes. UI metadata, prompt catalog and read-tool resolution
+//! all use the same discovery order. Never execute external skill packages.
+use super::*;
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeSet;
+
+#[cfg(test)]
+#[path = "scoped_tests.rs"]
+mod tests;
+
+/// Independent skill libraries. Workspace is retained for existing projects.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkillScope {
+    /// Available to every agent.
+    #[default]
+    Global,
+    /// Available only in this project.
+    Workspace,
+    /// Available to the main agent ("main") or exactly one delegation role.
+    Agent(String),
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("QUENCH_SKILLS_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_owned()))
+}
+
+fn hex(s: &[u8]) -> String {
+    s.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl SkillScope {
+    /// Namespace key for this library. Use enabled_in/toggle_in for project isolation.
+    pub fn key(&self, id: &str) -> String {
+        match self {
+            Self::Global => format!("global|{id}"),
+            Self::Workspace => format!("workspace|{id}"),
+            Self::Agent(role) => format!("agent:{}|{id}", hex(role.as_bytes())),
+        }
+    }
+    fn local_key(&self, workspace: &Path, id: &str) -> String {
+        if matches!(self, Self::Workspace) {
+            let p = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_owned());
+            // A preferences export should not disclose an absolute project path.
+            return format!(
+                "workspace:{:x}|{id}",
+                Sha256::digest(p.as_os_str().as_encoded_bytes())
+            );
+        }
+        self.key(id)
+    }
+    /// Read a scoped enable/disable override without forgetting old unscoped choices.
+    pub fn enabled_in(&self, workspace: &Path, disabled: &[String], id: &str) -> bool {
+        self.enabled_checker(workspace, disabled)(id)
+    }
+    /// Prepare a list filter once, not a filesystem lookup per rendered row.
+    pub fn enabled_checker<'a>(
+        &self,
+        workspace: &Path,
+        disabled: &'a [String],
+    ) -> impl Fn(&str) -> bool + use<'a> {
+        let prefix = if disabled.is_empty() {
+            String::new()
+        } else {
+            self.local_key(workspace, "")
+        };
+        move |id| {
+            if disabled.is_empty() {
+                return true;
+            }
+            let key = format!("{prefix}{id}");
+            let enable = format!("+{key}");
+            disabled.contains(&enable)
+                || !(disabled.contains(&key) || disabled.iter().any(|s| s == id))
+        }
+    }
+    /// Toggle this one package. A legacy disabled ID still applies in every other scope.
+    pub fn toggle_in(&self, workspace: &Path, disabled: &mut Vec<String>, id: &str) {
+        let enabled = self.enabled_in(workspace, disabled, id);
+        let key = self.local_key(workspace, id);
+        let enable = format!("+{key}");
+        disabled.retain(|s| s != &key && s != &enable);
+        if enabled {
+            disabled.push(key);
+        } else if disabled.iter().any(|s| s == id) {
+            disabled.push(enable);
+        }
+    }
+}
+
+fn target_at(
+    workspace: &WorkspaceRoot,
+    scope: &SkillScope,
+    home: Option<&Path>,
+) -> Result<(WorkspaceRoot, PathBuf), ToolError> {
+    if *scope == SkillScope::Workspace {
+        return Ok((workspace.clone(), workspace.root().join(".quench/skills")));
+    }
+    let home =
+        home.ok_or_else(|| ToolError::InvalidInput("User skills directory is unavailable".into()))?;
+    let root = WorkspaceRoot::new(home)?;
+    // A relocated home may be an intentional mount, but a symlink override
+    // cannot silently grant write access somewhere else.
+    if root.root() != home {
+        return Err(ToolError::InvalidInput(
+            "Redirected user skills directory".into(),
+        ));
+    }
+    let native = match scope {
+        SkillScope::Agent(role) => {
+            if role.trim().is_empty() || role.len() > 96 {
+                return Err(ToolError::InvalidInput("Invalid agent identity".into()));
+            }
+            root.root()
+                .join(".quench/agents")
+                .join(hex(role.as_bytes()))
+                .join("skills")
+        }
+        _ => root.root().join(".quench/skills"),
+    };
+    Ok((root, native))
+}
+
+impl SkillSet {
+    /// Enumerate one scope independently, even when another scope uses the same ID.
+    pub fn for_management(workspace: &WorkspaceRoot, scope: &SkillScope) -> Self {
+        Self::management_at(
+            workspace,
+            scope,
+            home().as_deref(),
+            &Self::skill_roots(Some(workspace)),
+        )
+    }
+    fn management_at(
+        workspace: &WorkspaceRoot,
+        scope: &SkillScope,
+        home: Option<&Path>,
+        all: &[(SkillSource, PathBuf)],
+    ) -> Self {
+        let native = target_at(workspace, scope, home).ok().map(|(_, dir)| dir);
+        let roots: Vec<_> = match scope {
+            SkillScope::Agent(_) => native
+                .iter()
+                .map(|d| (SkillSource::User, d.clone()))
+                .collect(),
+            SkillScope::Workspace => all
+                .iter()
+                .filter(|(s, _)| *s == SkillSource::Workspace)
+                .cloned()
+                .collect(),
+            SkillScope::Global => all
+                .iter()
+                .filter(|(s, _)| *s == SkillSource::User)
+                .cloned()
+                .collect(),
+        };
+        let mut records = standalone::load(&roots, Some(workspace));
+        for (_, s) in &mut records {
+            s.managed = native
+                .as_deref()
+                .is_some_and(|d| s.path.parent().and_then(Path::parent) == Some(d));
+        }
+        Self { records }
+    }
+    /// Resolve the actual agent library, including shared project/global packages.
+    /// Disabled entries are removed *before* precedence, so a same-ID entry in
+    /// another enabled library remains available.
+    pub fn for_agent(workspace: &WorkspaceRoot, role: &str, disabled: &[String]) -> Self {
+        Self::for_agent_at(
+            workspace,
+            role,
+            disabled,
+            home().as_deref(),
+            &Self::skill_roots(Some(workspace)),
+        )
+    }
+    fn for_agent_at(
+        workspace: &WorkspaceRoot,
+        role: &str,
+        disabled: &[String],
+        home: Option<&Path>,
+        roots: &[(SkillSource, PathBuf)],
+    ) -> Self {
+        let mut records = Vec::new();
+        let mut seen = BTreeSet::new();
+        for scope in [
+            SkillScope::Agent(role.into()),
+            SkillScope::Workspace,
+            SkillScope::Global,
+        ] {
+            let enabled = scope.enabled_checker(workspace.root(), disabled);
+            for (source, skill) in Self::management_at(workspace, &scope, home, roots).records {
+                if enabled(&skill.id) && seen.insert(skill.id.clone()) {
+                    records.push((source, skill));
+                }
+            }
+        }
+        Self { records }
+    }
+}
+
+/// Read the full document on explicit request. External packages are view-only.
+pub fn read_scoped_skill(
+    workspace: &WorkspaceRoot,
+    scope: &SkillScope,
+    id: &str,
+) -> Result<(LocalSkill, String), ToolError> {
+    let set = SkillSet::for_management(workspace, scope);
+    let skill = set
+        .skill(id)
+        .cloned()
+        .ok_or_else(|| ToolError::InvalidInput("Unknown skill in selected library".into()))?;
+    if skill.managed {
+        let (base, _) = target_at(workspace, scope, home().as_deref())?;
+        read_editable_skill(&base, skill)
+    } else {
+        let body = read_skill_document(&skill.path, Some(workspace))
+            .ok_or_else(|| ToolError::InvalidInput("Skill document is unavailable".into()))?;
+        Ok((skill, body))
+    }
+}
+
+fn managed(base: &WorkspaceRoot, native: &Path, id: &str) -> Result<LocalSkill, ToolError> {
+    standalone::load(&[(SkillSource::Workspace, native.to_owned())], Some(base))
+        .into_iter()
+        .map(|(_, s)| s)
+        .find(|s| s.id == id)
+        .ok_or_else(|| {
+            ToolError::InvalidInput("Unknown or read-only skill in selected library".into())
+        })
+}
+/// Create/edit only Quench-owned Markdown packages in the selected library.
+pub fn save_scoped_skill(
+    workspace: &WorkspaceRoot,
+    scope: &SkillScope,
+    existing_id: Option<&str>,
+    name: &str,
+    desc: &str,
+    body: &str,
+) -> Result<LocalSkill, ToolError> {
+    let (base, native) = target_at(workspace, scope, home().as_deref())?;
+    save_at(&base, &native, existing_id, name, desc, body)
+}
+fn save_at(
+    base: &WorkspaceRoot,
+    native: &Path,
+    existing_id: Option<&str>,
+    name: &str,
+    desc: &str,
+    body: &str,
+) -> Result<LocalSkill, ToolError> {
+    let prev = existing_id
+        .map(|id| managed(base, native, id))
+        .transpose()?;
+    write_workspace_skill(base, native, prev.as_ref(), name, desc, body)
+}
+/// Delete exactly the requested native SKILL.md. Preserve other package files.
+pub fn delete_scoped_skill(
+    workspace: &WorkspaceRoot,
+    scope: &SkillScope,
+    id: &str,
+) -> Result<bool, ToolError> {
+    let (base, native) = target_at(workspace, scope, home().as_deref())?;
+    delete_at(&base, &native, id)
+}
+fn delete_at(base: &WorkspaceRoot, native: &Path, id: &str) -> Result<bool, ToolError> {
+    let skill = managed(base, native, id)?;
+    let path = base.resolve_existing(&skill.path)?;
+    if path != skill.path {
+        return Err(ToolError::InvalidInput("Redirected skill document".into()));
+    }
+    std::fs::remove_file(&path).map_err(|e| ToolError::io(&path, e))?;
+    Ok(true)
+}

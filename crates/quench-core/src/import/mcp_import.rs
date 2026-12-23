@@ -341,6 +341,21 @@ pub fn preview_external_mcp_json(raw: &str) -> ExternalConfigImport {
         Err(e) => return ExternalConfigImport::failed(e),
     };
     let mut out = ExternalConfigImport::default();
+    if let Some(entries) = root.as_array() {
+        for (index, value) in entries.iter().enumerate() {
+            match serde_json::from_value::<McpServerConfig>(value.clone()) {
+                Ok(mut cfg) if cfg.validate().is_ok() => {
+                    cfg.disabled = true;
+                    out.mcp_servers.push(cfg);
+                }
+                _ => out
+                    .issues
+                    .push(format!("entry #{}: invalid MCP configuration", index + 1)),
+            }
+        }
+        out.retain_new(&[]);
+        return out;
+    }
     let mut found = false;
     for key in ["mcpServers", "servers"] {
         let Some(v) = root.get(key) else { continue };

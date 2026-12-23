@@ -5,6 +5,8 @@ enum DensityPage {
     Prompt,
     Conversation,
     Editor,
+    Skills,
+    Mcp,
 }
 struct DensityFixture {
     inputs: SettingsInputs,
@@ -40,6 +42,63 @@ impl Render for DensityFixture {
             }
             DensityPage::Editor => {
                 render_editor_tab(locale, &self.inputs, &actions, &t).into_any_element()
+            }
+            DensityPage::Skills => {
+                let rows = [SkillSummary {
+                    id: "skill:weekly-report".into(),
+                    name: "周报整理".into(),
+                    description: "将项目进度整理为周报草稿。".into(),
+                    managed: true,
+                    source: quench_core::SkillSource::User,
+                    path: "fixture/weekly-report/SKILL.md".into(),
+                }];
+                render_skills_tab(
+                    locale,
+                    &AppSettings::default(),
+                    &rows,
+                    None,
+                    "",
+                    false,
+                    &self.inputs,
+                    &actions,
+                    &t,
+                )
+                .into_any_element()
+            }
+            DensityPage::Mcp => {
+                let row_action: ProfileHandler = Rc::new(|_, _, _| {});
+                let actions = Rc::new(SettingsActions {
+                    edit_mcp_server: Some(row_action.clone()),
+                    toggle_mcp_enabled: Some(row_action.clone()),
+                    show_mcp_details: Some(row_action),
+                    ..Default::default()
+                });
+                let mut server = quench_core::McpServerConfig::new(
+                    "本地文档索引",
+                    "fixture-never-run",
+                    ["--demo"],
+                );
+                server.disabled = true;
+                let settings = AppSettings {
+                    mcp_servers: vec![server],
+                    ..Default::default()
+                };
+                render_mcp_tab(
+                    locale,
+                    &settings,
+                    0,
+                    &[],
+                    &Default::default(),
+                    &Default::default(),
+                    "",
+                    false,
+                    false,
+                    None,
+                    &self.inputs,
+                    &actions,
+                    &t,
+                )
+                .into_any_element()
             }
         };
         div()
@@ -158,6 +217,20 @@ fn capture_settings_density_gallery() {
                     UiThemeMode::PiDark,
                     DensityPage::Editor,
                 ),
+                (
+                    "skills-global-light",
+                    660.,
+                    560.,
+                    UiThemeMode::PureWhite,
+                    DensityPage::Skills,
+                ),
+                (
+                    "mcp-narrow-dark",
+                    390.,
+                    580.,
+                    UiThemeMode::PiDark,
+                    DensityPage::Mcp,
+                ),
             ] {
                 crate::theme::apply_to_gpui(mode, cx);
                 let handle = cx
@@ -211,4 +284,52 @@ fn capture_settings_density_gallery() {
             })
             .detach();
         });
+}
+
+#[gpui_kit::test]
+fn model_catalog_controls_keep_distinct_hit_targets_at_narrow_width(cx: &mut TestAppContext) {
+    use gpui_kit::AppContext as _;
+    struct ModelControls {
+        field: Entity<InputState>,
+    }
+    impl Render for ModelControls {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut theme = ThemeTokens::for_mode(UiThemeMode::PureWhite);
+            theme.column_width = 275.;
+            div()
+                .w(px(275.))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(14.))
+                .child(provider_pane_search(&self.field, &theme))
+                .child(model_advanced_token_field(
+                    "density-model-preset",
+                    "Context window",
+                    "fixture",
+                    ModelAdvancedChange::ContextWindow,
+                    &Rc::new(SettingsActions::default()),
+                    &self.field,
+                    &[("200k", 200_000), ("400k", 400_000)],
+                    None,
+                    Some(200_000),
+                    Locale::ZhCn,
+                    &theme,
+                ))
+        }
+    }
+    cx.update(gpui_kit::init);
+    let (_, w) = cx.add_window_view(|window, cx| {
+        let control = cx.new(|cx| ModelControls {
+            field: cx.new(|cx| InputState::new(window, cx)),
+        });
+        Root::new(control, window, cx)
+    });
+    w.update(|window, cx| window.draw(cx).clear(cx));
+    let search = w.debug_bounds("provider-pane-search-shell").unwrap();
+    let first = w.debug_bounds("density-model-preset-choice-0").unwrap();
+    let second = w.debug_bounds("density-model-preset-choice-1").unwrap();
+    assert!(search.size.height >= px(38.));
+    assert!(first.size.height >= px(32.) && first.size.width >= px(38.));
+    assert!(second.left() >= first.right() + px(4.) || second.top() >= first.bottom() + px(4.));
 }

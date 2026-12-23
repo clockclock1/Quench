@@ -27,7 +27,6 @@ pub mod modes;
 mod network_tools;
 pub mod orchestrator;
 pub mod paths;
-pub mod plans;
 mod progress;
 pub mod projects;
 pub mod remote;
@@ -133,10 +132,6 @@ pub use orchestrator::{
 pub use paths::{
     PORTABLE_DATA_DIR, PORTABLE_MARKER, data_root, platform_data_root, portable_data_root,
 };
-pub use plans::{
-    MAX_PLAN_BYTES, PLAN_EXTENSION, PLANS_SUBDIR, PlanArtifact, plan_document, plan_filename,
-    sanitize_segment, save_plan,
-};
 pub use projects::{ProjectRecord, ProjectStore, clone_git_repository, validate_git_clone_url};
 pub use quench_tools::{
     AskQuestion, BackgroundTaskInfo, BackgroundTaskManager, ComputerDriverStatus, CuaDriverSource,
@@ -144,12 +139,13 @@ pub use quench_tools::{
     MAX_BG_LOG_BYTES, MAX_CONCURRENT_BG_TASKS, MAX_SKILL_CATALOG_BYTES,
     MAX_SKILL_DESCRIPTION_CHARS, MAX_TERMINAL_BUFFER_BYTES, MAX_TERMINAL_SESSIONS,
     McpOAuthMetadata, McpServerConfig, OutputStream, PkcePair, SKILL_TOOL_NAME, ShellKind,
-    SkillSet, SkillSource, SkillTool, TerminalManager, TerminalSessionInfo, TodoItem, TodoStatus,
-    ToolRegistry, WebSearchBackend, WorkspacePreview, WorkspaceRoot, build_mcp_oauth_authorize_url,
-    builtin_registry, builtin_tool_names, computer_tools, cua_driver_source,
-    delete_workspace_skill, derive_pkce_s256, discover_mcp_oauth_metadata, edit_workspace_skill,
-    load_workspace_skill, load_workspace_skill_for_edit, parse_ask_questions, parse_todo_items,
-    read_skill_document, render_todo_list, save_workspace_skill,
+    SkillScope, SkillSet, SkillSource, SkillTool, TerminalManager, TerminalSessionInfo, TodoItem,
+    TodoStatus, ToolRegistry, WebSearchBackend, WorkspacePreview, WorkspaceRoot,
+    build_mcp_oauth_authorize_url, builtin_registry, builtin_tool_names, computer_tools,
+    cua_driver_source, delete_scoped_skill, delete_workspace_skill, derive_pkce_s256,
+    discover_mcp_oauth_metadata, edit_workspace_skill, load_workspace_skill,
+    load_workspace_skill_for_edit, parse_ask_questions, parse_todo_items, read_scoped_skill,
+    read_skill_document, render_todo_list, save_scoped_skill, save_workspace_skill,
 };
 pub use remote::{
     REMOTE_CMD_TIMEOUT, REMOTE_READ_MAX_BYTES, RemoteCommandOutput, RemoteDirEntry, RemoteHost,

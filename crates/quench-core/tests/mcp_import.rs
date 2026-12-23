@@ -89,3 +89,16 @@ fn visual_editor_argv_preserves_quoted_windows_paths_and_empty_arguments() {
     assert!(parse(r#""unfinished"#).is_err());
     assert!(parse(r#"["a",7]"#).is_err());
 }
+
+#[test]
+fn native_array_preview_is_additive_disabled_and_does_not_echo_credentials() {
+    let existing = McpServerConfig::new("keep", "never-launched", ["old"]);
+    let raw = r#"[{"name":"keep","command":"other"},{"name":"new","command":"dummy","env":{"TOKEN":"fake-token"}},{"name":"!","command":"fake-token"}]"#;
+    let mut preview = preview_external_mcp_json(raw);
+    preview.retain_new(std::slice::from_ref(&existing));
+    assert_eq!(preview.mcp_servers.len(), 1);
+    assert!(preview.mcp_servers[0].disabled);
+    assert_eq!(preview.mcp_servers[0].env["TOKEN"], "fake-token");
+    assert!(!preview.issues.join(" ").contains("fake-token"));
+    assert!(!format!("{preview:?}").contains("fake-token"));
+}

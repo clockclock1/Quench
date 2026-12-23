@@ -228,6 +228,55 @@ fn seed_session(store: &FileSessionStore, workspace: &Path, id: &SessionId) -> S
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn plan_turn_stays_in_transcript_without_creating_or_overwriting_workspace_files() {
+    const PLAN: &str = "1. Inspect requirements. 2. Agree on changes.";
+    for legacy in [false, true] {
+        let workspace = TempDir::new().unwrap();
+        let storage = TempDir::new().unwrap();
+        let store = Arc::new(FileSessionStore::open(storage.path()).unwrap());
+        let id = SessionId::new("plan-transcript").unwrap();
+        let archive = workspace.path().join(".quench/plans");
+        let old = archive.join("plan-transcript-turn-001.md");
+        if legacy {
+            std::fs::create_dir_all(&archive).unwrap();
+            std::fs::write(&old, b"previously saved plan").unwrap();
+        }
+        seed_session(&store, workspace.path(), &id);
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            LlmStreamEvent::TextDelta(PLAN.into()),
+            LlmStreamEvent::Done,
+        ]]));
+        let mut harness = Harness::start(
+            provider,
+            workspace.path(),
+            Some((id.clone(), store.clone())),
+        );
+        harness.send(UserCommand::UpdateConfig {
+            config: AgentConfig::new(workspace.path())
+                .with_model("mock-model")
+                .with_agent_mode(quench_core::AgentMode::Plan),
+        });
+        harness.send_message("Plan the change without modifying files");
+        harness.until_completed().await;
+        harness.shutdown().await;
+        let records = store.load_records(&id).unwrap();
+        let rebuilt = rebuild_conversation("test prompt", &records);
+        assert!(
+            rebuilt
+                .messages()
+                .iter()
+                .any(|message| message.content == PLAN)
+        );
+        if legacy {
+            assert_eq!(std::fs::read(old).unwrap(), b"previously saved plan");
+            assert_eq!(std::fs::read_dir(archive).unwrap().count(), 1);
+        } else {
+            assert!(!archive.exists());
+        }
+    }
+}
+
+#[tokio::test]
 async fn tool_call_turn_is_recorded_in_the_session_log() {
     let store_dir = TempDir::new().expect("store dir");
     let workspace = TempDir::new().expect("workspace");

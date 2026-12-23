@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-23
+
+### 简体中文
+
+- **工作面板只留一行标签。** 点窗口标题栏右侧固定的侧栏开关，然后用 **＋** 打开工具选择页。文件、终端和网页共用这行标签，可以拖动排序、单独关闭；每个网页保留自己的历史，地址栏紧接标签栏。**⌄** 可切换到挤出视野的标签，也可直接新建网页。面板的**放大／还原**只在当前窗口内展开工作区，不会最大化系统窗口。
+- **技能有了明确的归属。** 在**设置 → 技能**按全局、当前项目或指定 Agent 查找技能。Quench 自己管理的技能可以新建、查看、编辑、删除或停用；外部发现的技能可以查看和启停，不会改写来源文件。指定 Agent 的技能只供该角色使用，可跨项目生效。
+- **MCP 按服务器管理。** 在设置里搜索、添加、编辑、启停或删除本地 stdio 和远程 Streamable HTTP 连接。可以显式测试已启用的连接。停用或删除会阻止已有会话再发起调用；新建会话即可使用新启用或编辑后的工具。同一连接留空凭据字段会保留已存值，不会把请求头或环境变量的值回显到编辑器。
+- **窄窗口与动态效果。** 技能和 MCP 的详情、状态与操作不再挤在细长的一行。面板展开、标签落位和菜单渐显按显示回调推进，支持减少动态效果；关闭的标签不再截获点击。这些过渡没有固定 60 FPS 上限；实际呈现帧率取决于屏幕、系统和负载。
+- **计划模式保留，独立的“计划产物”功能移除。** 只读计划仍保存在会话中，任务清单仍可使用；不再自动另写计划 Markdown，也不删除已有文件。
+
+### English
+
+- **One tab strip for the work panel.** Use the fixed panel toggle on the right of the window title bar, then **+** to open the tool launcher. Files, terminals and web pages share this strip; drag to reorder or close individual tabs. Each page keeps its own history, with its address bar directly below. **⌄** lists overflow tabs and offers **New browser tab**. **Expand panel / Restore panel** changes the workspace split, not the OS window.
+- **Skills have an explicit scope.** In **Settings → Skills**, search the global library, the current project, or one agent. Create, inspect, edit, delete or disable Quench-managed skills. Externally discovered skills can be inspected or toggled without editing their source. Agent-specific skills follow the selected role across projects.
+- **Manage MCP connections individually.** Find, add, edit, enable, disable or remove local stdio and remote Streamable HTTP servers in Settings. Test an enabled connection on demand. Disabling or removing a server blocks subsequent calls from existing sessions; start a new session for newly enabled or changed tools. When editing the same connection, blank credential fields preserve the stored values without revealing headers or environment variables.
+- **Narrow windows and motion.** Skill and MCP cards separate details, status and actions instead of squeezing them into one thin row. Panel expansion, tab changes and menu entrances use display-paced frames and respect reduced motion. Closed tabs stop accepting clicks immediately. These transitions have no fixed 60 FPS cap; presented frame rate still depends on the display, OS and workload.
+- **Plan mode stays; standalone plan artifacts are gone.** Read-only plans remain in the conversation and task checklists are unchanged. Quench no longer writes a separate Markdown file automatically. Previously saved files are left untouched.
+
 ## [0.15.0] - 2026-12-23
 
 ### English

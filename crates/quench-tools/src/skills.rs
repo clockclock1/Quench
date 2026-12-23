@@ -1,5 +1,7 @@
 //! Standalone local Markdown skills. Discovery indexes bounded metadata, never executes packages.
+mod scoped;
 mod standalone;
+pub use scoped::{SkillScope, delete_scoped_skill, read_scoped_skill, save_scoped_skill};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -371,7 +373,14 @@ pub fn save_workspace_skill(
     description: &str,
     body: &str,
 ) -> Result<LocalSkill, ToolError> {
-    write_workspace_skill(workspace, None, name, description, body)
+    write_workspace_skill(
+        workspace,
+        &workspace.root().join(".quench/skills"),
+        None,
+        name,
+        description,
+        body,
+    )
 }
 
 /// Edits an existing app-managed skill without changing its model-facing ID or its path.
@@ -383,7 +392,14 @@ pub fn edit_workspace_skill(
     body: &str,
 ) -> Result<LocalSkill, ToolError> {
     let skill = find_managed_skill(workspace, id)?;
-    write_workspace_skill(workspace, Some(&skill), name, description, body)
+    write_workspace_skill(
+        workspace,
+        &workspace.root().join(".quench/skills"),
+        Some(&skill),
+        name,
+        description,
+        body,
+    )
 }
 
 /// Loads full editable metadata for one native package in the selected workspace.
@@ -396,7 +412,14 @@ pub fn load_workspace_skill_for_edit(
     workspace: &WorkspaceRoot,
     id: &str,
 ) -> Result<(LocalSkill, String), ToolError> {
-    let mut skill = find_managed_skill(workspace, id)?;
+    let skill = find_managed_skill(workspace, id)?;
+    read_editable_skill(workspace, skill)
+}
+
+fn read_editable_skill(
+    workspace: &WorkspaceRoot,
+    mut skill: LocalSkill,
+) -> Result<(LocalSkill, String), ToolError> {
     // Catalog descriptions are display previews, not editable field values. Re-read only
     // the explicitly selected document with the normal per-skill byte and path bounds.
     let path = workspace.resolve_existing(&skill.path)?;
@@ -431,6 +454,7 @@ fn find_managed_skill(workspace: &WorkspaceRoot, id: &str) -> Result<LocalSkill,
 }
 fn write_workspace_skill(
     workspace: &WorkspaceRoot,
+    native: &Path,
     existing: Option<&LocalSkill>,
     name: &str,
     description: &str,
@@ -462,14 +486,7 @@ fn write_workspace_skill(
                 "Invalid or overlong skill ID".into(),
             ));
         }
-        (
-            format!("skill:{slug}"),
-            workspace
-                .root()
-                .join(".quench/skills")
-                .join(slug)
-                .join("SKILL.md"),
-        )
+        (format!("skill:{slug}"), native.join(slug).join("SKILL.md"))
     };
     let path = workspace.resolve_for_write(&declared)?;
     if path != declared {
@@ -486,7 +503,7 @@ fn write_workspace_skill(
         )));
     }
     if existing.is_none() && !path.exists() {
-        let base = workspace.root().join(".quench/skills");
+        let base = native.to_path_buf();
         if base.exists() {
             if workspace.resolve_existing(&base)? != base {
                 return Err(ToolError::InvalidInput("Redirected skill root".into()));

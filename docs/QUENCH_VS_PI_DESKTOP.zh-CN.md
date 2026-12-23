@@ -7,7 +7,7 @@
 
 ## 0. 先说结论
 
-- 18 个维度里：**10 项明确超越**（模式、MCP、Worktree、Provider、权限、压缩、桌面端平台、计算机使用、浏览器/工作面板、快捷键/搜索），**7 项对齐**（多智能体、会话、重试、i18n、图像、计划产物、会话导入）；插件生态有意不做。
+- 18 个维度里：**10 项明确超越**（模式、MCP、Worktree、Provider、权限、压缩、桌面端平台、计算机使用、浏览器/工作面板、快捷键/搜索），**6 项对齐**（多智能体、会话、重试、i18n、图像、会话导入）；插件生态和独立计划文件归档有意不做。
 - Quench 选择直接使用已有的本地独立技能和直接配置的 MCP 服务；不内置软件包商店。
 - Quench 的结构性优势来自“**单进程原生 Rust**”：没有 Electron / Node 运行时，计算机控制委托给跨平台的 [trycua/cua](https://github.com/trycua/cua) `cua-driver`（子进程 + stdin JSON，本仓库零平台/图像依赖），MCP 同时支持 stdio 与 HTTP/SSE，Provider 同时支持 OpenAI Chat Completions 与 Anthropic Messages。
 - 本轮把上一版文档里列出的 P0 缺口全部关掉：Anthropic 原生适配、MCP HTTP 传输、模型能力目录、计算机使用 6 工具、9 语言界面、工具级权限、子代理深度、Provider 协议选择。
@@ -68,7 +68,7 @@ Electron 外壳 + React 前端 + `crates/host-core`（Rust，经 napi 桥接）+
 | 14 | 图像 | 贴图 / 视觉模型 | 附件走 `Message.images` data URL（`conversation.rs`）；**模型能力门控**（`supports_vision` + `models::CATALOG`），不支持视觉时在 `attach_image` 就拒绝而不是等到 400；**两入口**：粘贴与文件选择（全仓无 `on_drop` / `DragAndDrop`，未实现拖拽）；预览 192 KiB、图片 8 MiB 上限 | 对齐 |
 | 15 | 浏览器 / 工作面板 | 内嵌浏览器 + 页面读取 | 工作面板文件预览（文本 + 图片，`WORKSPACE_PREVIEW_MAX_BYTES` 与 `WORKSPACE_PREVIEW_MAX_IMAGE_BYTES` 双重上限）；**内嵌 WebView2 浏览器面板**（抽屉第三个 tab：真实 Microsoft WebView2 视图经 `SetParent` 嵌入工作台、专用 COM STA 线程 + Win32 消息泵、跟随抽屉显隐、关闭即回收 `msedgewebview2.exe`；地址归一与历史语义下沉到 GUI-free 的 `quench_core::browser`）；`web_fetch` 工具 | 超越 |
 | 16 | 快捷键 / 搜索 | 全量可自定义 + 文件搜索 | `shortcuts.rs` 8 条核心快捷键（3 个分组），**设置页可录制新键位**（非法键与冲突即时拒绝、逐行「恢复默认」、`AppSettings.keybindings` 持久化），覆盖旧键用 `Unbind`、恢复默认重新 `load_binding`（gpui keymap 不可移除绑定），F1 速查表读**生效键位**不再漂移；命令面板新增**文件命中区**（`quench_core::filesearch`，深度与节点预算受限，按活动会话 workspace 为根，点击直达抽屉预览） | 超越 |
-| 17 | 计划模式产物 | 计划产物列表、重开、执行 | `plans.rs` 持久化计划文档（`.quench/plans`、`MAX_PLAN_BYTES = 256 KiB`）；plan 模式只读生效；**产物面板已接**（`views/plans_panel.rs`：列表 + 原文预览 + 重开填入输入框 + 一键执行；列目录与读文件都走 bridge 后台线程并经 `WorkspaceRoot` 沙箱，`../` 逃逸被拒） | 对齐 |
+| 17 | 计划交付 | 独立计划文件与列表 | Quench 的只读 Plan 模式在对话中交付计划，不自动创建工作区文件。已有 Markdown 文件不受影响。 | 有意不做 |
 | 18 | 会话导入 | 导入外部会话 | `import.rs`：**6 种格式嗅探**（`sniff_format` → `Quench` / `ClaudeCode` / `Codex` / `Pi` / `OpenCode` / `Generic`，Quench 自身流优先命中），`parse_transcript` 容错缺失字段，`MAX_IMPORTED_TITLE_CHARS = 60`，`import_transcript` 直接落成 Quench 会话记录；侧栏「导入会话」入口已接（系统文件对话框 → 后台导入 → 侧栏刷新） | 对齐 |
 
 ---
@@ -122,7 +122,6 @@ Electron 外壳 + React 前端 + `crates/host-core`（Rust，经 napi 桥接）+
 | 计算机使用 6 工具 | `quench-tools/src/computer.rs` | `ScrollTool`、`UiTreeTool`、`MAX_SCROLL_TICKS = 15`、`MAX_UI_TREE_NODES = 400` |
 | 设置 → 运行时单入口 | `settings.rs` / `bridge.rs` | `AppSettings::to_agent_config(workspace)`（取代逐字段拷贝，修掉 headers/kind 等从未生效的缺陷） |
 | Windows-only PowerShell 包装 | `quench-tools/src/builtin/run_command.rs` | `build_shell`（`#[cfg(windows)]` 的 `powershell.exe` + `[Console]::OutputEncoding` 前缀）与 `#[cfg(windows)]` 的 `EXIT_CODE_EPILOGUE`，Linux 侧不编译，避免 clippy `-D warnings` 失败 |
-| 计划产物面板 | `quench-ui/src/views/plans_panel.rs`（新） | `PlanEntry`、`BridgeCommand::ListPlans` / `ReadPlan`、`BridgeEvent::PlansListed` / `PlanLoaded`、重开 / 执行 |
 | 会话导入入口 | `quench-ui/src/views/sidebar.rs` + `app.rs` | `import_transcript` + 系统文件对话框 + 侧栏刷新 |
 | 双 provider / 双传输的合并接线 | `quench-ui/src/bridge.rs` | `connect_mcp_servers(settings)`，只使用手动配置和确认导入的服务器 |
 

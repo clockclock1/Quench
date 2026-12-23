@@ -347,18 +347,6 @@ pub enum TextKey {
     ImportTranscriptTitle,
     ImportTranscriptFailed,
     ImportTranscriptEmpty,
-    /// Header of the plan-artifact panel.
-    PlansTitle,
-    /// Empty state of the plan-artifact panel.
-    PlansEmpty,
-    /// Placeholder shown in the plan preview column until a row is picked.
-    PlansSelectHint,
-    /// Fills the composer with the previewed plan body.
-    PlansReopen,
-    /// Starts a new session whose first message is the previewed plan body.
-    PlansExecute,
-    /// The plan artifact could not be read.
-    PlansFailed,
     /// Sidebar button that imports a transcript file as a new session.
     ImportSession,
     /// Approval button that grants the same tool for the rest of the session.
@@ -431,7 +419,6 @@ pub enum TextKey {
     MergeToBasePrefix,
     ConfirmMergePrefix,
     CopyGitCommand,
-    CloseDrawer,
     SwitchMergeStrategy,
     TouchRead,
     TouchEdit,
@@ -441,7 +428,6 @@ pub enum TextKey {
     TouchTool,
     CloseTip,
     DisplayTruncated,
-    PlanArtifactSaved,
     TodoStripTitle,
     TodoHidden,
     ConsoleLimitReached,
@@ -1034,12 +1020,6 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::ImportTranscriptTitle,
     TextKey::ImportTranscriptFailed,
     TextKey::ImportTranscriptEmpty,
-    TextKey::PlansTitle,
-    TextKey::PlansEmpty,
-    TextKey::PlansSelectHint,
-    TextKey::PlansReopen,
-    TextKey::PlansExecute,
-    TextKey::PlansFailed,
     TextKey::ImportSession,
     TextKey::MentionFilesHeader,
     TextKey::MentionNoMatches,
@@ -1058,7 +1038,6 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::ContextCompactedLabel,
     TextKey::CloseTip,
     TextKey::DisplayTruncated,
-    TextKey::PlanArtifactSaved,
     TextKey::TodoStripTitle,
     TextKey::TodoHidden,
     TextKey::ConsoleLimitReached,
@@ -1101,7 +1080,6 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::MergeToBasePrefix,
     TextKey::ConfirmMergePrefix,
     TextKey::CopyGitCommand,
-    TextKey::CloseDrawer,
     TextKey::SwitchMergeStrategy,
     TextKey::TouchRead,
     TextKey::TouchEdit,
@@ -3117,72 +3095,6 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Le fichier ne contient aucun message",
             Locale::PtBr => "O arquivo não contém mensagens",
         },
-        TextKey::PlansTitle => match locale {
-            Locale::En => "Plan artifacts",
-            Locale::ZhCn => "计划产物",
-            Locale::ZhTw => "計畫產物",
-            Locale::Ja => "プラン成果物",
-            Locale::Ko => "플랜 산출물",
-            Locale::De => "Plan-Artefakte",
-            Locale::Es => "Artefactos de plan",
-            Locale::Fr => "Artefacts de plan",
-            Locale::PtBr => "Artefatos de plano",
-        },
-        TextKey::PlansEmpty => match locale {
-            Locale::En => "No plan artifacts saved in this workspace yet",
-            Locale::ZhCn => "此工作区还没有保存的计划产物",
-            Locale::ZhTw => "此工作區尚未儲存計畫產物",
-            Locale::Ja => "このワークスペースにはまだプラン成果物がありません",
-            Locale::Ko => "이 워크스페이스에는 아직 저장된 플랜 산출물이 없습니다",
-            Locale::De => "In diesem Workspace sind noch keine Plan-Artefakte gespeichert",
-            Locale::Es => "Este espacio de trabajo aún no tiene artefactos de plan",
-            Locale::Fr => "Aucun artefact de plan enregistré dans cet espace de travail",
-            Locale::PtBr => "Nenhum artefato de plano salvo neste workspace ainda",
-        },
-        TextKey::PlansSelectHint => match locale {
-            Locale::En => "Pick a plan to preview it",
-            Locale::ZhCn => "选择一个计划以预览",
-            Locale::ZhTw => "選擇一個計畫以預覽",
-            Locale::Ja => "プランを選ぶと内容を表示します",
-            Locale::Ko => "플랜을 선택하면 내용을 미리 볼 수 있습니다",
-            Locale::De => "Wähle einen Plan für die Vorschau",
-            Locale::Es => "Elige un plan para previsualizarlo",
-            Locale::Fr => "Choisissez un plan pour l'aperçu",
-            Locale::PtBr => "Escolha um plano para pré-visualizar",
-        },
-        TextKey::PlansReopen => match locale {
-            Locale::En => "Reopen",
-            Locale::ZhCn => "重开",
-            Locale::ZhTw => "重新開啟",
-            Locale::Ja => "開き直す",
-            Locale::Ko => "다시 열기",
-            Locale::De => "Erneut öffnen",
-            Locale::Es => "Reabrir",
-            Locale::Fr => "Rouvrir",
-            Locale::PtBr => "Reabrir",
-        },
-        TextKey::PlansExecute => match locale {
-            Locale::En => "Execute",
-            Locale::ZhCn => "执行",
-            Locale::ZhTw => "執行",
-            Locale::Ja => "実行",
-            Locale::Ko => "실행",
-            Locale::De => "Ausführen",
-            Locale::Es => "Ejecutar",
-            Locale::Fr => "Exécuter",
-            Locale::PtBr => "Executar",
-        },
-        TextKey::PlansFailed => match locale {
-            Locale::En => "Could not read the plan artifact",
-            Locale::ZhCn => "无法读取计划产物",
-            Locale::ZhTw => "無法讀取計畫產物",
-            Locale::Ja => "プラン成果物を読み込めませんでした",
-            Locale::Ko => "플랜 산출물을 읽을 수 없습니다",
-            Locale::De => "Plan-Artefakt konnte nicht gelesen werden",
-            Locale::Es => "No se pudo leer el artefacto de plan",
-            Locale::Fr => "Impossible de lire l'artefact de plan",
-            Locale::PtBr => "Não foi possível ler o artefato de plano",
-        },
         TextKey::ImportSession => match locale {
             Locale::En => "Import session",
             Locale::ZhCn => "导入会话",
@@ -3380,17 +3292,6 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "[visualización truncada]",
             Locale::Fr => "[affichage tronqué]",
             Locale::PtBr => "[exibição truncada]",
-        },
-        TextKey::PlanArtifactSaved => match locale {
-            Locale::En => "Plan saved to",
-            Locale::ZhCn => "计划已保存到",
-            Locale::ZhTw => "計畫已儲存到",
-            Locale::Ja => "プランを保存しました:",
-            Locale::Ko => "계획을 저장했습니다:",
-            Locale::De => "Plan gespeichert unter",
-            Locale::Es => "Plan guardado en",
-            Locale::Fr => "Plan enregistré dans",
-            Locale::PtBr => "Plano salvo em",
         },
         TextKey::TodoStripTitle => match locale {
             Locale::En => "Plan checklist",
@@ -3871,17 +3772,6 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Copiar comando git",
             Locale::Fr => "Copier la commande git",
             Locale::PtBr => "Copiar comando git",
-        },
-        TextKey::CloseDrawer => match locale {
-            Locale::En => "Close drawer",
-            Locale::ZhCn => "关闭侧栏",
-            Locale::ZhTw => "關閉側欄",
-            Locale::Ja => "ドロワーを閉じる",
-            Locale::Ko => "서랍 닫기",
-            Locale::De => "Leiste schließen",
-            Locale::Es => "Cerrar panel",
-            Locale::Fr => "Fermer le panneau",
-            Locale::PtBr => "Fechar painel",
         },
         TextKey::SwitchMergeStrategy => match locale {
             Locale::En => "Switch merge strategy",
@@ -9002,16 +8892,6 @@ pub fn fmt_diff_omitted(locale: Locale, omitted: usize) -> String {
         Locale::Es => format!("… {omitted} líneas de diff más omitidas"),
         Locale::Fr => format!("… {omitted} lignes de diff supplémentaires omises"),
         Locale::PtBr => format!("… mais {omitted} linhas de diff omitidas"),
-    }
-}
-
-/// Formats the notice announcing a plan artifact written by a read-only mode.
-pub fn fmt_plan_artifact(locale: Locale, display: &str, truncated: bool) -> String {
-    let head = format!("{} `{display}`", t(locale, TextKey::PlanArtifactSaved));
-    if truncated {
-        format!("{head} {}", t(locale, TextKey::DisplayTruncated))
-    } else {
-        head
     }
 }
 

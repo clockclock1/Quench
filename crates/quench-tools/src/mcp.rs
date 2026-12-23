@@ -200,6 +200,58 @@ impl McpServerConfig {
         self.url.is_some()
     }
 
+    /// Apply a write-only JSON credential field. Blank preserves only the identical destination;
+    /// changing a program, argv or endpoint requires explicit replacement ({} clears the map).
+    pub fn apply_management_credentials(
+        &mut self,
+        previous: Option<&Self>,
+        text: &str,
+    ) -> Result<(), &'static str> {
+        let old = previous.map(|c| if c.is_http() { &c.headers } else { &c.env });
+        let same = previous.is_some_and(|c| {
+            self.url == c.url
+                && (self.is_http() || (self.command == c.command && self.args == c.args))
+        });
+        let map = if text.trim().is_empty() {
+            if !same && old.is_some_and(|map| !map.is_empty()) {
+                return Err("changed_target");
+            }
+            old.filter(|_| same).cloned().unwrap_or_default()
+        } else {
+            serde_json::from_str::<BTreeMap<String, String>>(text).map_err(|_| "invalid_map")?
+        };
+        if self.is_http() {
+            self.headers = map;
+        } else {
+            self.env = map;
+        }
+        Ok(())
+    }
+
+    /// Non-sensitive list/search label. Never expose paths, arguments, URL credentials or query.
+    pub fn management_target(&self) -> String {
+        if let Some(url) = &self.url {
+            return reqwest::Url::parse(url)
+                .ok()
+                .filter(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_else(|| "HTTP".into());
+        }
+        self.command
+            .trim()
+            .trim_matches('"')
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 80
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+            })
+            .unwrap_or("stdio")
+            .to_owned()
+    }
+
     /// Validates the name and the transport before anything is spawned or dialled.
     ///
     /// With a `url`, the endpoint must be an `http://` or `https://` URL and `command`
@@ -210,6 +262,27 @@ impl McpServerConfig {
                 "invalid MCP server name `{}`: use letters, digits, `-` and `_` (max {} chars)",
                 self.name, MAX_SERVER_NAME_LEN
             )));
+        }
+        if self.args.iter().any(|v| v.contains('\0'))
+            || self.command.contains(['\0', '\r', '\n'])
+            || self
+                .env
+                .iter()
+                .any(|(k, v)| k.is_empty() || k.contains(['\0', '=']) || v.contains('\0'))
+        {
+            return Err(ToolError::InvalidInput(
+                "Invalid executable, argument or environment entry".into(),
+            ));
+        }
+        let mut names = std::collections::HashSet::new();
+        if self.headers.iter().any(|(k, v)| {
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()).is_err()
+                || reqwest::header::HeaderValue::from_str(v).is_err()
+                || !names.insert(k.to_ascii_lowercase())
+        }) {
+            return Err(ToolError::InvalidInput(
+                "Invalid or duplicate HTTP header".into(),
+            ));
         }
         match self.url.as_deref() {
             Some(url) => validate_http_url(&self.name, url),
@@ -1328,7 +1401,10 @@ impl McpConnection {
 
 /// An MCP tool exposed through the [`Tool`] trait.
 pub struct McpTool {
-    connection: McpConnection,
+    connection: StdMutex<Option<McpConnection>>,
+    server: String,
+    transport: &'static str,
+    revoked: tokio_util::sync::CancellationToken,
     info: McpToolInfo,
     name: String,
 }
@@ -1337,8 +1413,8 @@ impl std::fmt::Debug for McpTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpTool")
             .field("name", &self.name)
-            .field("server", &self.connection.name())
-            .field("transport", &self.connection.transport())
+            .field("server", &self.server.as_str())
+            .field("transport", &self.transport)
             .finish()
     }
 }
@@ -1358,16 +1434,46 @@ impl McpTool {
     pub fn with_connection(connection: McpConnection, info: McpToolInfo) -> Self {
         let name = mcp_tool_name(connection.name(), &info.name);
         Self {
-            connection,
+            server: connection.name().to_owned(),
+            transport: connection.transport(),
+            connection: StdMutex::new(Some(connection)),
+            revoked: Default::default(),
             info,
             name,
         }
     }
 
+    /// Stable owner identity; qualified tool names are not reversible.
+    pub fn server_name(&self) -> &str {
+        &self.server
+    }
+
+    /// Fail closed for all registries, drop idle connections and cancel in-flight requests.
+    pub fn revoke(&self) {
+        self.revoked.cancel();
+        self.connection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    fn current_connection(&self) -> Result<McpConnection, ToolError> {
+        self.connection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                ToolError::Execution(
+                    "MCP server disabled or reconfigured; start a new session for updated tools"
+                        .into(),
+                )
+            })
+    }
+
     /// Model-facing description, prefixed with its origin so the model can tell two
     /// similarly named tools apart.
     fn described(&self) -> String {
-        let origin = format!("[MCP: {}] ", self.connection.name());
+        let origin = format!("[MCP: {}] ", self.server.as_str());
         if self.info.description.trim().is_empty() {
             origin.trim_end().to_string()
         } else {
@@ -1395,12 +1501,13 @@ impl Tool for McpTool {
         input: &Value,
         _ctx: &ToolContext,
     ) -> Result<ToolPreparation, ToolError> {
+        self.current_connection()?;
         // MCP servers are arbitrary third-party code, so every call is approved.
         Ok(ToolPreparation::NeedsExecutionApproval {
             summary: format!("{} `{}`", self.name, self.info.name),
             detail: json!({
-                "server": self.connection.name(),
-                "transport": self.connection.transport(),
+                "server": self.server.as_str(),
+                "transport": self.transport,
                 "tool": self.info.name,
                 "arguments": input,
             }),
@@ -1414,9 +1521,10 @@ impl Tool for McpTool {
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         let sent = AtomicU64::new(0);
+        let connection = self.current_connection()?;
         let params = json!({"name": self.info.name, "arguments":input});
         let call = async {
-            match &self.connection {
+            match &connection {
                 McpConnection::Stdio(server) => server.exchange("tools/call", params, &sent).await,
                 McpConnection::Http(server) => server.exchange("tools/call", params, &sent).await,
             }
@@ -1424,6 +1532,7 @@ impl Tool for McpTool {
         let outcome = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+            _ = self.revoked.cancelled() => Err(ToolError::Cancelled),
             result = timeout(MCP_REQUEST_TIMEOUT, call) => result.map_err(|_| ToolError::Execution(format!("MCP tool `{}` timed out", self.name))),
         };
         let result = match outcome {
@@ -1434,7 +1543,7 @@ impl Tool for McpTool {
                 if id != 0 {
                     let params = json!({"requestId":id});
                     let _ = timeout(Duration::from_millis(400), async {
-                        match &self.connection {
+                        match &connection {
                             McpConnection::Stdio(server) => {
                                 server.notify("notifications/cancelled", params).await
                             }
@@ -1458,9 +1567,9 @@ impl Tool for McpTool {
             content,
             is_error: result.is_error,
             metadata: Some(json!({
-                "mcp_server": self.connection.name(),
+                "mcp_server": self.server.as_str(),
                 "mcp_tool": self.info.name,
-                "mcp_transport": self.connection.transport(),
+                "mcp_transport": self.transport,
             })),
         })
     }
@@ -1662,6 +1771,80 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use crate::sandbox::WorkspaceRoot;
+
+    #[test]
+    fn management_metadata_and_write_only_credentials_never_copy_to_a_new_target() {
+        let old = McpServerConfig::http(
+            "docs",
+            "https://user:pass@example.invalid:8443/private/token?key=hidden",
+            [("Authorization", "private")],
+        );
+        assert_eq!(old.management_target(), "https://example.invalid:8443");
+        let mut same = old.clone();
+        same.headers.clear();
+        same.apply_management_credentials(Some(&old), "").unwrap();
+        assert_eq!(same.headers, old.headers);
+        let mut other = same.clone().with_url("https://elsewhere.invalid/");
+        assert_eq!(
+            other.apply_management_credentials(Some(&old), ""),
+            Err("changed_target")
+        );
+        other
+            .apply_management_credentials(Some(&old), "{}")
+            .unwrap();
+        assert!(other.headers.is_empty());
+        assert!(
+            other
+                .apply_management_credentials(Some(&old), "{bad")
+                .is_err()
+        );
+        let local =
+            McpServerConfig::new("local", "npx", ["fixture-1"]).with_env("TOKEN", "private");
+        let mut changed = McpServerConfig::new("local", "npx", ["fixture-2"]);
+        assert_eq!(
+            changed.apply_management_credentials(Some(&local), ""),
+            Err("changed_target")
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_existing_mcp_handle_rejects_prepared_call_without_contacting_server() {
+        // Deliberately never connect, resolve a hostname or start a process.
+        let server = Arc::new(McpHttpServer {
+            name: "dummy".into(),
+            url: String::new(),
+            headers: Default::default(),
+            client: reqwest::Client::new(),
+            oauth: None,
+            session_id: Default::default(),
+            revision: Default::default(),
+            next_id: AtomicU64::new(1),
+        });
+        let weak = Arc::downgrade(&server);
+        let tool = McpTool::from_http(
+            server,
+            McpToolInfo {
+                name: "echo".into(),
+                description: String::new(),
+                input_schema: json!({}),
+            },
+        );
+        let temp = TempDir::new().unwrap();
+        let ctx = ToolContext {
+            call_id: "test".into(),
+            workspace: WorkspaceRoot::new(temp.path()).unwrap(),
+            cancel: Default::default(),
+            output_tx: None,
+        };
+        let approval = tool.prepare(&json!({}), &ctx).await.unwrap();
+        tool.revoke();
+        assert!(
+            weak.upgrade().is_none(),
+            "idle connection retained after disable"
+        );
+        assert!(tool.prepare(&json!({}), &ctx).await.is_err());
+        assert!(tool.execute(json!({}), approval, &ctx).await.is_err());
+    }
 
     /// Path to the fake MCP server script written by [`fake_server`].
     struct FakeServer {
