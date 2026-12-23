@@ -490,15 +490,16 @@ fn section_header(label: impl Into<SharedString>, tokens: &ThemeTokens) -> impl 
 
 /// Renders the heading that introduces one repository's sessions.
 fn workspace_header(
-    workspace: &std::path::Path,
-    project: Option<&quench_core::projects::ProjectRecord>,
+    group: &RailProject<'_>,
     expansion: f32,
     folded: bool,
     compact: bool,
     locale: Locale,
     actions: &SidebarActions,
     tokens: &ThemeTokens,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
+    let workspace = group.workspace;
+    let project = group.record;
     let toggle = actions.project.clone();
     let path = workspace.to_owned();
     let pinned_project = project.is_some_and(|p| p.pinned);
@@ -1234,8 +1235,7 @@ pub fn render(
                 cx,
             );
             let header = workspace_header(
-                group.workspace,
-                group.record,
+                group,
                 group_motion.fraction,
                 folded,
                 rail_width < 240.,
