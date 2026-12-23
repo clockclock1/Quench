@@ -293,45 +293,87 @@ impl HostEnvironment {
             .find(|s| s.id.eq_ignore_ascii_case(&normalized))
     }
 
-    /// Formats a concise, authoritative `[Host Environment & Shell]` system prompt block so the
-    /// model knows the exact OS, PowerShell/shell versions, syntax rules, and installed tools.
-    pub fn render_system_prompt_block(&self) -> String {
-        let mut out = String::new();
-        out.push_str("[Host Environment & Shell]\n");
-        out.push_str(&format!("- OS: {}\n", self.os_label));
-
-        if let Some(default_shell) = self.default_tool_shell() {
-            out.push_str(&format!(
-                "- Default `run_command` shell: {} (`{}`)\n",
-                default_shell.name, default_shell.id
-            ));
-            if !default_shell.syntax_notes.is_empty() {
-                out.push_str(&format!(
-                    "- Shell syntax rules: {}\n",
-                    default_shell.syntax_notes
-                ));
+    /// Short one-shot command dialect; no environment values, user paths or scripts.
+    pub(crate) fn command_dialect(&self, shell: Option<&DetectedShell>) -> String {
+        let (kind, bin) = match shell {
+            Some(shell) => (
+                shell.kind,
+                shell
+                    .program
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| {
+                        n.len() <= 64
+                            && n.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    })
+                    .unwrap_or(shell.kind.id()),
+            ),
+            None if self.os == HostOs::Windows => (ShellKind::WindowsPowerShell, "powershell.exe"),
+            None => (ShellKind::Sh, "sh"),
+        };
+        let note = match kind {
+            ShellKind::WindowsPowerShell | ShellKind::PowerShellCore => {
+                if shell.is_some_and(|s| s.supports_logical_chaining && s.version.is_some()) {
+                    "PowerShell: Get-Location; use $env:NAME, not %NAME% or shell export."
+                } else {
+                    "PowerShell: Get-Location; use $env:NAME. Do not assume &&/||; use if ($?) for conditional chaining."
+                }
             }
-        }
+            ShellKind::Cmd => {
+                "cmd /D /S /C: use cd and %NAME%, not PowerShell cmdlets or $env:NAME."
+            }
+            ShellKind::Fish => "fish -c: use pwd; set variables with set, not POSIX NAME=value.",
+            ShellKind::Wsl => {
+                "wsl -- sh -c: use POSIX sh syntax and Linux paths, not PowerShell or Bash-only syntax."
+            }
+            ShellKind::Sh => "sh -c: use pwd and $NAME; avoid Bash-only [[ ... ]] and arrays.",
+            ShellKind::GitBash | ShellKind::Bash => {
+                "Bash -c: use pwd and $NAME, not PowerShell cmdlets."
+            }
+            ShellKind::Zsh => "zsh -c: use pwd and $NAME; do not assume Bash-specific behavior.",
+        };
+        let resolution = if shell.is_some_and(|s| !s.program.is_absolute() && s.version.is_none()) {
+            "; executable name only, availability unconfirmed"
+        } else {
+            ""
+        };
+        format!("{bin}{resolution} ({note})")
+    }
 
-        if !self.shells.is_empty() {
-            let list: Vec<String> = self
-                .shells
-                .iter()
-                .map(|s| {
-                    if s.is_default_for_tools {
-                        format!("`{}` ({} [default])", s.id, s.name)
-                    } else {
-                        format!("`{}` ({})", s.id, s.name)
-                    }
-                })
-                .collect();
-            out.push_str(&format!("- Available shells: {}\n", list.join(", ")));
-            out.push_str(
-                "- You may pass optional `shell` (e.g. `pwsh`, `powershell`, `cmd`, `git-bash`, \
-                 `zsh`, `bash`, `sh`) to `run_command` when a specific shell is required.\n",
-            );
-        }
+    pub(crate) fn shell_ids(&self) -> String {
+        self.shells
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 
+    /// Describe the same interpreter that run_command selects, independently of any terminal tab.
+    pub fn render_system_prompt_block(&self) -> String {
+        let mut out = format!("[Host Environment & Shell]\n- OS: {}\n", self.os_label);
+        let default = self.default_tool_shell();
+        if let Some(shell) = default {
+            out.push_str(&format!(
+                "- Default `run_command` shell when omitted: {} (id `{}`). {}\n",
+                shell.name,
+                shell.id,
+                self.command_dialect(Some(shell))
+            ));
+        } else {
+            out.push_str(&format!("- No shell was detected; omitting `shell` attempts the platform fallback: {}. Availability is unconfirmed.\n", self.command_dialect(None)));
+        }
+        for shell in &self.shells {
+            if default.is_some_and(|d| d.id == shell.id) {
+                continue;
+            }
+            out.push_str(&format!(
+                "- Explicit shell `{}`: {}\n",
+                shell.id,
+                self.command_dialect(Some(shell))
+            ));
+        }
+        out.push_str("- Write the command in the chosen interpreter's syntax. The interactive terminal tab is separate: selecting a tab does not change this tool's default. Set `shell` explicitly for a different listed interpreter; never infer the shell from OS alone.\n");
         if !self.tools.is_empty() {
             let tool_list: Vec<String> = self
                 .tools
@@ -531,12 +573,14 @@ fn probe_windows_shells() -> Vec<DetectedShell> {
     let mut shells = Vec::new();
 
     if let Some(pwsh) = pwsh_path {
-        let major = pwsh_tuple.0;
         let name = match &pwsh_ver {
             Some(v) => format!("PowerShell {v} (pwsh)"),
-            None => "PowerShell 7+ (pwsh)".to_string(),
+            None => "PowerShell (pwsh; version unconfirmed)".to_string(),
         };
-        let supports_chain = major >= 7;
+        let supports_chain = pwsh_ver
+            .as_deref()
+            .and_then(parse_version_tuple)
+            .is_some_and(|v| v.0 >= 7);
         shells.push(DetectedShell {
             id: ShellKind::PowerShellCore.id().to_string(),
             kind: ShellKind::PowerShellCore,
@@ -546,10 +590,11 @@ fn probe_windows_shells() -> Vec<DetectedShell> {
             is_default_for_tools: pwsh_is_newest,
             is_recommended_interactive: pwsh_is_newest,
             supports_logical_chaining: supports_chain,
-            syntax_notes:
-                "PowerShell 7+ (`pwsh`) supports `&&`/`||` pipeline chaining, ternary `?:`, \
-                           and UTF-8 output; prefer PowerShell cmdlets over POSIX flags."
-                    .to_string(),
+            syntax_notes: if supports_chain {
+                "PowerShell 7+; supports && and ||. Use $env:NAME for environment variables."
+            } else {
+                "PowerShell; do not assume &&/|| support. Use $env:NAME and if ($?) for conditional chaining."
+            }.to_string(),
         });
     }
 
@@ -557,7 +602,7 @@ fn probe_windows_shells() -> Vec<DetectedShell> {
         let major = ps5_tuple.0;
         let name = match &ps5_ver {
             Some(v) => format!("Windows PowerShell {v}"),
-            None => "Windows PowerShell 5.1".to_string(),
+            None => "Windows PowerShell (version unconfirmed)".to_string(),
         };
         let supports_chain = major >= 7;
         let syntax_notes = if supports_chain {

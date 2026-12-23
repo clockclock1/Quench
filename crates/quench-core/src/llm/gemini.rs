@@ -497,6 +497,19 @@ impl GeminiStream {
             match reason {
                 "STOP" => self.finished = true,
                 "MAX_TOKENS" if self.calls.is_empty() => self.finished = true,
+                "MAX_TOKENS" | "MALFORMED_FUNCTION_CALL"
+                    if !self
+                        .parts
+                        .iter()
+                        .any(|p| p.get("thoughtSignature").is_some())
+                        && !candidate["safetyRatings"]
+                            .as_array()
+                            .is_some_and(|rs| rs.iter().any(|r| r["blocked"] == true)) =>
+                {
+                    return Err(LlmError::InvalidToolBatch(
+                        "Incomplete Gemini tool batch".into(),
+                    ));
+                }
                 "FINISH_REASON_UNSPECIFIED" => {}
                 _ => {
                     return Err(LlmError::Api(
@@ -1145,6 +1158,26 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[test]
+    fn explicit_malformed_function_finish_is_not_a_safety_refusal() {
+        let (tx, _) = mpsc::unbounded_channel();
+        let mut p = GeminiStream::default();
+        assert!(matches!(
+            p.push(
+                b"data: {\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n",
+                &tx
+            ),
+            Err(LlmError::InvalidToolBatch(_))
+        ));
+        let mut p = GeminiStream::default();
+        assert!(!matches!(
+            p.push(
+                b"data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n",
+                &tx
+            ),
+            Err(LlmError::InvalidToolBatch(_))
+        ));
+    }
     #[test]
     fn endpoint_rejects_credentials_and_non_model_paths() {
         assert!(endpoint("https://user:secret@example.com/v1beta").is_err());

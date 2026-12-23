@@ -31,6 +31,9 @@ AppPublisherURL=https://github.com/clockclock1/Quench
 AppSupportURL=https://github.com/clockclock1/Quench/issues
 AppUpdatesURL=https://github.com/clockclock1/Quench/releases
 DefaultDirName={autopf}\Quench
+; A confirmed updater uses the matching install scope and reuses this installation.
+UsePreviousAppDir=yes
+UsePreviousTasks=yes
 DefaultGroupName=Quench
 AllowNoIcons=yes
 LicenseFile={#MyStageDir}\LICENSE
@@ -115,6 +118,9 @@ Name: "{autodesktop}\Quench"; Filename: "{app}\quench-ui.exe"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\quench-ui.exe"; Description: "{cm:LaunchProgram,Quench}"; Flags: nowait postinstall skipifsilent
+; Only a confirmed in-app update supplies a parent PID. This is not run by a
+; normal interactive or unattended installation. Do not relaunch elevated on behalf of Setup.
+Filename: "{app}\quench-ui.exe"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser; Check: IsConfirmedUpdate
 
 [Code]
 const
@@ -128,6 +134,36 @@ function OpenUpdateTarget(Name: string; Access, Share: LongWord; Security: THand
   external 'CreateFileW@kernel32.dll stdcall';
 function CloseUpdateHandle(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+
+// Synchronize-only wait: no process is terminated, restarted or elevated by this wait.
+function OpenUpdateProcess(Access, Inherit, ProcessId: LongWord): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitUpdateProcess(Handle: THandle; Milliseconds: LongWord): LongWord;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+
+function IsConfirmedUpdate: Boolean;
+begin
+  Result := WizardSilent and (StrToIntDef(ExpandConstant('{param:QUENCHWAITPID|0}'), 0) > 0);
+end;
+
+function WaitForInitiator: Boolean;
+var
+  Pid, Code: Integer;
+  H: THandle;
+begin
+  Result := True;
+  if not IsConfirmedUpdate then Exit;
+  Pid := StrToIntDef(ExpandConstant('{param:QUENCHWAITPID|0}'), 0);
+  H := OpenUpdateProcess($00100000, 0, Pid);
+  if H = 0 then begin
+    Code := DLLGetLastError;
+    // ERROR_INVALID_PARAMETER: the originating process already exited.
+    Result := Code = 87;
+    Exit;
+  end;
+  Result := WaitUpdateProcess(H, 30000) = 0;
+  CloseUpdateHandle(H);
+end;
 
 function ProbeUpdateTarget(const Name: string): Integer;
 var
@@ -154,6 +190,10 @@ var
   Files: array[0..6] of string;
   I, Attempt, Code: Integer;
 begin
+  if not WaitForInitiator then begin
+    Result := FmtMessage(CustomMessage('LockedTarget'), ['quench-ui.exe']);
+    Exit;
+  end;
   Files[0] := 'quench-ui.exe';
   Files[1] := 'quench.exe';
   Files[2] := 'README.md';

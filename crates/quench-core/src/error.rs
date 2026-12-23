@@ -45,6 +45,14 @@ pub enum CoreError {
 /// Failure while talking to an OpenAI-compatible chat completion endpoint.
 #[derive(Debug, Error)]
 pub enum LlmError {
+    /// Local protocol decoder rejected an incomplete tool batch before dispatch.
+    /// Not a generic transport retry: only the checkpoint-aware interactive driver may repair it.
+    #[error("{0}; no tools from this response were run")]
+    InvalidToolBatch(String),
+
+    /// Explicit provider stop; never a transient transport failure.
+    #[error("Provider content filter stopped the response; no tools were run")]
+    ContentFiltered,
     /// The request could not be sent or the response could not be read at the transport layer.
     #[error("http error: {0}")]
     Http(String),

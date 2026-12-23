@@ -228,13 +228,10 @@ async fn parallel_read_dispatch_does_not_bypass_deny_approval_or_cancellation() 
 }
 
 #[tokio::test]
-async fn preapproved_web_read_finishes_before_unrelated_search_prompt() {
+async fn full_auto_web_search_never_prompts_even_when_unrelated_to_the_request() {
     let (endpoint, rx) = search_fixture().await;
     let mut events = vec![];
-    for (id, q) in [
-        ("in-scope", "Pi agent AI coding agent"),
-        ("needs-review", "unrelated itinerary"),
-    ] {
+    for (id, q) in [("unrelated", "unrelated itinerary")] {
         events.push(LlmStreamEvent::ToolCall(ToolCall::new(
             id,
             "web_search",
@@ -254,21 +251,138 @@ async fn preapproved_web_read_finishes_before_unrelated_search_prompt() {
         content: "上网搜索pi这个agent是什么".into(),
         images: vec![],
     });
-    let ev = h
-        .until(Duration::from_secs(5), |e| {
+    let ev = h.wait_for_state(AgentState::Idle).await;
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, AgentEvent::ApprovalPending { .. })),
+        "full-auto must never prompt: {ev:?}"
+    );
+    assert!(ev.iter().any(|e|matches!(e,AgentEvent::ToolCallFinished{call_id,is_error:false,..} if call_id=="unrelated")));
+    let req = rx.await.unwrap();
+    assert!(req.contains("itinerary"));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_file_pipeline_returns_every_real_file_or_error_in_provider_order() {
+    const N: usize = 96;
+    let mut step = (0..N)
+        .map(|i| {
+            LlmStreamEvent::ToolCall(ToolCall::new(
+                format!("r{i}"),
+                "read_file",
+                json!({"path":format!("f{i}.txt")}).to_string(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    step.push(LlmStreamEvent::Done);
+    let provider = Arc::new(ScriptedProvider::new(vec![step, text_response("done")]));
+    let mut h = Harness::start(provider, 3);
+    for i in 0..N {
+        if i != 33 {
+            std::fs::write(
+                h.temp.path().join(format!("f{i}.txt")),
+                format!("record {i}"),
+            )
+            .unwrap();
+        }
+    }
+    send(&h);
+    let events = h.wait_for_state(AgentState::Idle).await;
+    let mut count = 0;
+    for e in events {
+        if let AgentEvent::ToolCallFinished {
+            call_id,
+            output,
+            is_error,
+            ..
+        } = e
+        {
+            assert_eq!(call_id, format!("r{count}"));
+            assert_eq!(is_error, count == 33);
+            if !is_error {
+                assert_eq!(output, format!("record {count}"));
+            }
+            count += 1;
+        }
+    }
+    assert_eq!(count, N);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_file_pipeline_keeps_an_approved_write_between_two_read_groups() {
+    let mut stream = Vec::new();
+    for i in 0..18 {
+        if i == 9 {
+            stream.push(LlmStreamEvent::ToolCall(ToolCall::new(
+                "write",
+                "write_file",
+                json!({"path":"mark.txt","content":"after"}).to_string(),
+            )));
+        }
+        stream.push(LlmStreamEvent::ToolCall(ToolCall::new(
+            format!("read-{i}"),
+            "read_file",
+            json!({"path":"mark.txt"}).to_string(),
+        )));
+    }
+    stream.push(LlmStreamEvent::Done);
+    let model = Arc::new(ScriptedProvider::new(vec![stream, text_response("done")]));
+    let mut h = Harness::start(model, 3);
+    std::fs::write(h.temp.path().join("mark.txt"), b"before").unwrap();
+    send(&h);
+    let first = h
+        .until(Duration::from_secs(20), |e| {
             matches!(e, AgentEvent::ApprovalPending { .. })
         })
         .await;
-    assert!(ev.iter().any(|e|matches!(e,AgentEvent::ToolCallFinished{call_id,is_error:false,..} if call_id=="in-scope")));
-    assert!(
-        matches!(ev.last(),Some(AgentEvent::ApprovalPending{request}) if request.call_id=="needs-review")
+    let mut count = 0;
+    for e in first {
+        if let AgentEvent::ToolCallFinished {
+            call_id,
+            output,
+            is_error,
+            ..
+        } = e
+        {
+            assert!(!is_error);
+            assert_eq!(call_id, format!("read-{count}"));
+            assert_eq!(output, "before");
+            count += 1;
+        }
+    }
+    assert_eq!(count, 9);
+    assert_eq!(
+        std::fs::read(h.temp.path().join("mark.txt")).unwrap(),
+        b"before"
     );
-    let req = rx.await.unwrap();
-    assert!(req.contains("Pi") && !req.contains("itinerary"));
     h.send(UserCommand::RespondApproval {
-        call_id: "needs-review".into(),
-        decision: ApprovalDecision::Reject { reason: None },
+        call_id: "write".into(),
+        decision: ApprovalDecision::Approve,
     });
-    h.wait_for_state(AgentState::Idle).await;
+    let next = h.wait_for_state(AgentState::Idle).await;
+    let mut results = next.into_iter().filter_map(|e| {
+        if let AgentEvent::ToolCallFinished {
+            call_id,
+            output,
+            is_error,
+            ..
+        } = e
+        {
+            assert!(!is_error);
+            Some((call_id, output))
+        } else {
+            None
+        }
+    });
+    assert_eq!(results.next().unwrap().0, "write");
+    for i in 9..18 {
+        assert_eq!(
+            results.next().unwrap(),
+            (format!("read-{i}"), "after".into())
+        );
+    }
+    assert!(results.next().is_none());
     h.shutdown().await;
 }

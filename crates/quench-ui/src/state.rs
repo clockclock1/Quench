@@ -818,7 +818,6 @@ pub struct AppState {
     /// Selected delegation only within this parent conversation.
     pub(crate) selected_work_run: Option<SessionId>,
     pub(crate) work_runs: std::collections::BTreeMap<TurnId, Vec<quench_core::WorkSnapshot>>,
-    pub(crate) work_expanded: Option<bool>,
     todo_min_turn: Option<TurnId>,
     todos_auto_folded: bool,
     /// Latest per-turn snapshot summary `(turn_id, files_changed, insertions, deletions)`.
@@ -877,7 +876,6 @@ impl AppState {
             todo_manual: None,
             selected_work_run: None,
             work_runs: Default::default(),
-            work_expanded: None,
             todo_min_turn: None,
             todos_auto_folded: false,
             latest_snapshot_summary: None,
@@ -1086,19 +1084,6 @@ impl AppState {
         }
     }
 
-    pub(crate) fn visible_work(&self) -> Vec<(TurnId, &quench_core::WorkSnapshot)> {
-        let current = self.todo_min_turn.unwrap_or(0);
-        self.work_runs
-            .iter()
-            .filter(|(id, jobs)| {
-                **id >= current
-                    || jobs.iter().any(|j| {
-                        !j.phase.settled() && j.phase != quench_core::WorkPhase::Unconfirmed
-                    })
-            })
-            .flat_map(|(id, jobs)| jobs.iter().map(move |j| (*id, j)))
-            .collect()
-    }
     fn apply_work(&mut self, turn: TurnId, job: quench_core::WorkSnapshot) {
         let rows = self.work_runs.entry(turn).or_default();
         if let Some(old) = rows.iter_mut().find(|j| j.id == job.id) {
@@ -1110,7 +1095,6 @@ impl AppState {
         }
     }
     fn start_todo_turn(&mut self, minimum: Option<TurnId>) {
-        self.work_expanded = None;
         // A new prompt owns the next write, not a new empty checklist.
         self.todo_min_turn = self.todo_min_turn.max(minimum);
     }
@@ -2492,6 +2476,14 @@ impl AppState {
     /// Approves the pending request for every later call to the same tool in this
     /// session, and returns the command to send.
     pub fn approve_pending_for_session(&mut self) -> Option<UserCommand> {
+        if self.pending_approval.as_ref().is_some_and(|r| {
+            matches!(
+                &r.kind,
+                quench_core::ApprovalKind::RecoveredToolBatch { .. }
+            )
+        }) {
+            return None;
+        }
         self.resolve_pending_approval(ApprovalDecision::ApproveForSession)
     }
 
@@ -2636,14 +2628,19 @@ struct PreviewScope {
     workspace: PathBuf,
 }
 
-/// One repository's slice of the sidebar: the sessions that started from it.
+/// Worker transcripts belong to their parent detail view, not the conversation rail.
+pub(crate) fn is_main_conversation(meta: &SessionMeta) -> bool {
+    meta.parent_session_id.is_none()
+}
+
+/// One repository's slice of the sidebar: the main conversations that started from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionGroup<'a> {
     /// The repository the group's sessions started from, shown as the heading.
     pub workspace: &'a Path,
     /// Whether this group holds pinned sessions.
     pub pinned: bool,
-    /// The group's sessions, nested workers-under-parent and newest first.
+    /// The group's main conversations, newest first.
     pub sessions: Vec<&'a SessionMeta>,
 }
 
@@ -2673,9 +2670,7 @@ pub(crate) fn project_card_contains_session(
     project: &ProjectRecord,
     session: &SessionMeta,
 ) -> bool {
-    session.primary_workspace == project.path
-        && session.parent_session_id.is_none()
-        && !session.archived
+    session.primary_workspace == project.path && is_main_conversation(session) && !session.archived
 }
 
 /// Settings can reveal metadata for an archived card, but cannot open it.
@@ -3863,7 +3858,7 @@ pub enum TerminalSubTab {
 }
 
 /// Active tab inside the collapsible right Work Panel drawer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum WorkDrawerTab {
     /// Workspace panel launcher; opening it does not scan files or Git.
     #[default]
@@ -4157,6 +4152,51 @@ fn supplement_command(
     }
 }
 
+/// A typed completion prevents a workspace filename from impersonating a chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MentionCandidate {
+    File(String),
+    Conversation { id: SessionId, title: String },
+}
+impl From<String> for MentionCandidate {
+    fn from(s: String) -> Self {
+        Self::File(s)
+    }
+}
+impl From<&str> for MentionCandidate {
+    fn from(s: &str) -> Self {
+        Self::File(s.to_owned())
+    }
+}
+impl MentionCandidate {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::File(s) => s,
+            Self::Conversation { title, .. } => title,
+        }
+    }
+    pub fn path_token(&self) -> String {
+        match self {
+            Self::File(s) => s.clone(),
+            Self::Conversation { id, title } => format!(
+                "chat:{} [{}]",
+                title
+                    .chars()
+                    .take(48)
+                    .map(
+                        |c| if c.is_control() || matches!(c, '"' | '@' | '[' | ']') {
+                            ' '
+                        } else {
+                            c
+                        }
+                    )
+                    .collect::<String>(),
+                id.as_str()
+            ),
+        }
+    }
+}
+
 /// Extracts the active `@query` token at the trailing end of `draft`, if any.
 ///
 /// Only triggers when `@` sits at position 0 or immediately follows whitespace.
@@ -4183,6 +4223,23 @@ pub fn extract_at_mention(draft: &str) -> Option<&str> {
         return None;
     }
     Some(rest)
+}
+
+/// Replace the active token immediately before the caret without touching the remainder.
+pub(crate) fn pick_mention_at(
+    draft: &str,
+    cursor: usize,
+    query: &str,
+    candidate: &MentionCandidate,
+) -> Option<(String, usize)> {
+    let prefix = draft.get(..cursor)?;
+    if extract_at_mention(prefix) != Some(query) {
+        return None;
+    }
+    let mut updated = apply_at_mention(prefix, &candidate.path_token());
+    let caret = updated.len();
+    updated.push_str(&draft[cursor..]);
+    Some((updated, caret))
 }
 
 /// Renders a mention token, quoting paths that contain whitespace.
@@ -4736,6 +4793,14 @@ pub enum BrowserTabCloseOutcome {
     ReplacedWithBlank { closed_id: u64, new_tab_id: u64 },
 }
 
+/// One startup receipt may navigate; explicit navigation always takes priority.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StartupNavigation {
+    Keep,
+    Welcome,
+    Open(SessionId),
+}
+
 #[derive(Debug)]
 pub struct WorkbenchState {
     /// Persisted metadata, newest first.
@@ -4791,6 +4856,10 @@ pub struct WorkbenchState {
     pub browser_host_hwnd: isize,
     /// Open tabs in the embedded browser (always contains at least one tab).
     pub browser_tabs: Vec<BrowserTabState>,
+    /// Only exact session IDs may reclaim tab state; never use project paths or titles.
+    pub(crate) browser_epoch: u64,
+    parked_browser_tabs: HashMap<SessionId, (Vec<BrowserTabState>, u64)>,
+    pub(crate) browser_archive: crate::browser_workspace::Archive,
     /// Currently selected tab ID in [`Self::browser_tabs`].
     pub active_browser_tab_id: u64,
     next_browser_tab_id: u64,
@@ -4834,6 +4903,7 @@ pub struct WorkbenchState {
     pub worktree_merge_confirm_pending: bool,
     /// Result of the latest merge request.
     pub worktree_merge_feedback: Option<WorktreeMergeFeedback>,
+    parked_worktree_feedback: HashMap<SessionId, (Option<WorktreeMergeFeedback>, Option<String>)>,
     /// Reason the last worktree diff query failed, shown in the drawer instead of `DiffPending`.
     pub worktree_diff_error: Option<String>,
     /// Session whose title is being edited inline.
@@ -4903,7 +4973,7 @@ pub struct WorkbenchState {
     /// Active `@query` token being autocompleted in the composer, if any.
     pub mention_query: Option<String>,
     /// Workspace relative file paths matching `mention_query`.
-    pub mention_candidates: Vec<String>,
+    pub mention_candidates: Vec<MentionCandidate>,
     /// Highlighted row inside the `@` mention popover.
     pub mention_selected: usize,
     /// Highlighted row inside the `/` slash command popover.
@@ -4940,10 +5010,6 @@ pub struct WorkbenchState {
     composer_model_settings: Option<AppSettings>,
     /// Whether assistant thinking blocks are shown in the timeline.
     pub show_thinking: bool,
-    /// Selected option labels per question index for the active `AskToolCard`.
-    pub ask_selections: BTreeMap<usize, Vec<String>>,
-    /// `call_id` of the `ask` form `ask_selections` currently belongs to.
-    pub ask_form_call_id: Option<String>,
     /// Whether a `FetchProviderModels` call is currently in flight.
     pub fetching_models: bool,
     /// Last error returned by `FetchProviderModels`, if any.
@@ -5082,7 +5148,13 @@ pub struct WorkbenchState {
     pub checking_updates: bool,
     /// Whether the current explicitly requested installer download is active.
     pub downloading_update: bool,
-    /// Verified installer cached during this run; not consent to launch, even on ordinary exit.
+    /// A previous handoff of this exact, reverified package was not confirmed installed.
+    pub(crate) update_install_failed: bool,
+    /// Capability of this *installation*, not just the host OS.
+    pub(crate) update_silent_supported: bool,
+    /// Invalidates cache-inspection receipts after a new request or explicit transfer.
+    update_cache_generation: u64,
+    /// Verified installer, including one revalidated after restart. Not consent to execute.
     pub(crate) staged_update: Option<(quench_core::ReleaseAsset, quench_core::DownloadedUpdate)>,
     /// Received and total bytes in the current download, including resumed bytes.
     pub update_download_bytes: Option<(u64, u64)>,
@@ -5126,6 +5198,9 @@ impl WorkbenchState {
             browser_error: None,
             browser_host_hwnd: 0,
             browser_tabs: vec![BrowserTabState::blank(1)],
+            browser_epoch: 0,
+            parked_browser_tabs: Default::default(),
+            browser_archive: Default::default(),
             active_browser_tab_id: 1,
             next_browser_tab_id: 2,
             browser_can_go_back: false,
@@ -5160,6 +5235,7 @@ impl WorkbenchState {
             worktree_cleanup_after_merge: true,
             worktree_merge_confirm_pending: false,
             worktree_merge_feedback: None,
+            parked_worktree_feedback: Default::default(),
             worktree_diff_error: None,
             renaming_session: None,
             hovered_session: None,
@@ -5216,8 +5292,6 @@ impl WorkbenchState {
             thinking_level: ThinkingLevel::default(),
             composer_model_settings: None,
             show_thinking: true,
-            ask_selections: BTreeMap::new(),
-            ask_form_call_id: None,
             fetching_models: false,
             fetched_models_error: None,
             workspace_git_status: None,
@@ -5296,6 +5370,9 @@ impl WorkbenchState {
             checking_updates: false,
             downloading_update: false,
             staged_update: None,
+            update_install_failed: false,
+            update_silent_supported: false,
+            update_cache_generation: 0,
             update_download_bytes: None,
             next_update_check: None,
             projects: Vec::new(),
@@ -5344,20 +5421,43 @@ impl WorkbenchState {
             return None;
         }
         self.downloading_update = true;
+        self.update_cache_generation = self.update_cache_generation.wrapping_add(1);
+        self.update_install_failed = false;
         self.staged_update = None;
-        self.update_download_bytes = None;
+        // Keep a disk-verified resume offset visible until the transfer reports its actual position.
         self.update_download_feedback = None;
         Some(BridgeCommand::DownloadAndInstallUpdate { asset })
     }
 
+    pub(crate) fn current_update_asset(&self) -> Option<&quench_core::ReleaseAsset> {
+        let release = self
+            .latest_release
+            .as_ref()
+            .filter(|r| r.verified_metadata && r.has_update)?;
+        quench_core::pick_platform_asset(&release.assets, std::env::consts::OS)
+            .filter(|a| a.has_checksum_source())
+    }
+
+    pub(crate) fn inspect_update_cache(&mut self) -> Option<BridgeCommand> {
+        if self.downloading_update {
+            return None;
+        }
+        let asset = self.current_update_asset()?.clone();
+        self.update_cache_generation = self.update_cache_generation.wrapping_add(1);
+        Some(BridgeCommand::InspectUpdateCache {
+            asset,
+            generation: self.update_cache_generation,
+        })
+    }
+
+    pub(crate) fn can_install_silently(&self, asset: &quench_core::ReleaseAsset) -> bool {
+        self.update_silent_supported
+            && asset.name.to_ascii_lowercase().ends_with(".exe")
+            && crate::update_handoff::needs_exit(std::path::Path::new(&asset.name), cfg!(windows))
+    }
+
     pub(crate) fn is_current_update(&self, asset: &quench_core::ReleaseAsset) -> bool {
-        asset.has_checksum_source()
-            && self.latest_release.as_ref().is_some_and(|release| {
-                release.has_update
-                    && release.verified_metadata
-                    && quench_core::pick_platform_asset(&release.assets, std::env::consts::OS)
-                        == Some(asset)
-            })
+        self.current_update_asset() == Some(asset)
     }
 
     /// Selects a new reasoning effort level and emits [`BridgeCommand::SetThinkingLevel`].
@@ -5367,66 +5467,38 @@ impl WorkbenchState {
             .map(|session_id| BridgeCommand::SetThinkingLevel { session_id, level })
     }
 
-    /// Toggles one option inside an interactive `ask` card.
-    pub fn toggle_ask_option(
+    /// Send an ask-card response literally, never as a composer shortcut or with its attachments.
+    pub(crate) fn submit_ask_answer(
         &mut self,
+        session: &SessionId,
         call_id: &str,
-        question_index: usize,
-        option: String,
-        multi_select: bool,
-    ) {
-        if self.ask_form_call_id.as_deref() != Some(call_id) {
-            self.ask_selections.clear();
-            self.ask_form_call_id = Some(call_id.to_string());
+        text: &str,
+        send: impl FnOnce(BridgeCommand) -> bool,
+    ) -> bool {
+        if text.trim().is_empty()
+            || self.execution_save_pending()
+            || self.active_session_id.as_ref() != Some(session)
+            || self
+                .active_state()
+                .and_then(AppState::active_ask_form)
+                .is_none_or(|f| f.call_id != call_id)
+        {
+            return false;
         }
-        let entry = self.ask_selections.entry(question_index).or_default();
-        if multi_select {
-            if let Some(pos) = entry.iter().position(|existing| existing == &option) {
-                entry.remove(pos);
-            } else {
-                entry.push(option);
-            }
-        } else if entry.len() == 1 && entry[0] == option {
-            entry.clear();
-        } else {
-            entry.clear();
-            entry.push(option);
+        // Do not optimistically dismiss the form if the backend channel is closed.
+        if !send(BridgeCommand::SendAgentCommand {
+            session_id: session.clone(),
+            command: UserCommand::SendMessage {
+                content: text.to_owned(),
+                images: vec![],
+            },
+            resume: Some(crate::bridge::DesktopResumeConfig { model: None }),
+        }) {
+            return false;
         }
-    }
-
-    /// Formats the user's current option selections on `form` into a clear answer prompt.
-    pub fn format_ask_answer(&self, form: &ActiveAskForm) -> Option<String> {
-        if self.ask_form_call_id.as_deref() != Some(form.call_id.as_str()) {
-            return None;
-        }
-        let mut lines = Vec::new();
-        for (idx, q) in form.questions.iter().enumerate() {
-            if let Some(picked) = self.ask_selections.get(&idx)
-                && !picked.is_empty()
-            {
-                if form.questions.len() == 1 {
-                    lines.push(picked.join(", "));
-                } else {
-                    lines.push(format!(
-                        "{}. {}: {}",
-                        idx + 1,
-                        q.question,
-                        picked.join(", ")
-                    ));
-                }
-            }
-        }
-        if lines.is_empty() {
-            None
-        } else {
-            Some(lines.join("\n"))
-        }
-    }
-
-    /// Clears staged `ask` selections after submitting an answer or switching sessions.
-    pub fn clear_ask_selections(&mut self) {
-        self.ask_selections.clear();
-        self.ask_form_call_id = None;
+        // The synchronous enqueue above cannot mutate this exclusively borrowed workbench.
+        // Mirror the accepted turn using the same timeline/title bookkeeping as chat.
+        self.submit_user_message(text).is_some()
     }
 
     /// Toggles whether a discovered skill id is enabled in `settings.disabled_skills`.
@@ -5603,6 +5675,23 @@ impl WorkbenchState {
         } else {
             self.collapsed_activity_groups.remove(&first_id);
             self.expanded_activity_groups.insert(first_id);
+        }
+    }
+
+    /// A late startup snapshot is informational after the user has chosen another target.
+    pub(crate) fn resolve_startup_selection(
+        &self,
+        handled: &mut bool,
+        initial: Option<SessionId>,
+    ) -> StartupNavigation {
+        if std::mem::replace(handled, true) || self.active_session_id.is_some() {
+            StartupNavigation::Keep
+        } else if let Some(id) =
+            initial.filter(|id| self.session_meta(id).is_some_and(|m| !m.archived))
+        {
+            StartupNavigation::Open(id)
+        } else {
+            StartupNavigation::Welcome
         }
     }
 
@@ -6261,7 +6350,53 @@ impl WorkbenchState {
             self.mention_selected = 0;
             self.mention_candidates.clear();
         }
+        let changed = self.mention_query != query;
         self.mention_query = query;
+        if changed && self.mention_query.is_some() {
+            self.update_mention_rows(Vec::new());
+        }
+    }
+
+    fn update_mention_rows(&mut self, mut files: Vec<String>) {
+        let raw = self.mention_query.as_deref().unwrap_or("");
+        let only = raw
+            .strip_prefix("chat:")
+            .or_else(|| raw.strip_prefix("会话:"));
+        let query = only.unwrap_or(raw).trim().to_lowercase();
+        let scope = self.active_meta().map(|m| m.primary_workspace.as_path());
+        let mut chats: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|m| {
+                Some(m.primary_workspace.as_path()) == scope
+                    && self.active_session_id.as_ref() != Some(&m.id)
+                    && m.parent_session_id.is_none()
+                    && !m.archived
+                    && (m.title.to_lowercase().contains(&query)
+                        || m.id.as_str().to_lowercase().contains(&query))
+            })
+            .collect();
+        chats.sort_by_key(|m| std::cmp::Reverse(m.updated_at_ms));
+        if only.is_some() {
+            files.clear();
+        }
+        if !chats.is_empty() {
+            files.truncate(8);
+        }
+        let keep = Self::MENTION_ROWS.saturating_sub(files.len());
+        self.mention_candidates = files
+            .into_iter()
+            .map(MentionCandidate::File)
+            .chain(
+                chats
+                    .into_iter()
+                    .take(keep)
+                    .map(|m| MentionCandidate::Conversation {
+                        id: m.id.clone(),
+                        title: m.title.clone(),
+                    }),
+            )
+            .collect();
     }
 
     /// Clears active `@` mention autocomplete state.
@@ -6354,10 +6489,8 @@ impl WorkbenchState {
     }
 
     /// The `@` path under the highlight, when the popover has rows.
-    pub fn selected_mention(&self) -> Option<&str> {
-        self.mention_candidates
-            .get(self.mention_selected)
-            .map(String::as_str)
+    pub fn selected_mention(&self) -> Option<&MentionCandidate> {
+        self.mention_candidates.get(self.mention_selected)
     }
 
     /// Updates the sidebar project filter query.
@@ -6370,13 +6503,16 @@ impl WorkbenchState {
     /// Archived sessions are hidden unless they are the active one, so archiving the
     /// conversation you are reading never makes it disappear from under you.
     ///
-    /// Worker sessions stay visible but are listed under their parent so one fan-out does not
-    /// scatter eight rows through the recents list.
+    /// Worker transcripts remain in `sessions` for their parent and direct navigation.
+    /// Pinning, archive visibility and an active child never promote one into the sidebar.
     pub fn filtered_ordered_sessions(&self) -> (Vec<&SessionMeta>, Vec<&SessionMeta>) {
         let (pinned, recents) = self.ordered_sessions();
         let needle = self.sidebar_filter.trim().to_ascii_lowercase();
         let active = self.active_session_id.as_ref();
         let matches = |meta: &&SessionMeta| -> bool {
+            if !is_main_conversation(meta) {
+                return false;
+            }
             if meta.archived
                 && !self.settings.sidebar_show_archived.unwrap_or(false)
                 && Some(&meta.id) != active
@@ -6398,30 +6534,9 @@ impl WorkbenchState {
                     .as_deref()
                     .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
         };
-        fn nested(list: Vec<&SessionMeta>) -> Vec<&SessionMeta> {
-            // A worker session is the persisted record of one `task` call, so it is listed
-            // directly under the session that spawned it instead of in creation order.
-            let position: std::collections::HashMap<&str, usize> = list
-                .iter()
-                .enumerate()
-                .map(|(index, meta)| (meta.id.as_str(), index))
-                .collect();
-            let mut ordered = list;
-            ordered.sort_by_key(|meta| {
-                match meta
-                    .parent_session_id
-                    .as_ref()
-                    .and_then(|parent| position.get(parent.as_str()))
-                {
-                    Some(parent_index) => (*parent_index, 1u8),
-                    None => (*position.get(meta.id.as_str()).unwrap_or(&0), 0u8),
-                }
-            });
-            ordered
-        }
         (
-            nested(pinned.into_iter().filter(matches).collect()),
-            nested(recents.into_iter().filter(matches).collect()),
+            pinned.into_iter().filter(matches).collect(),
+            recents.into_iter().filter(matches).collect(),
         )
     }
 
@@ -6430,7 +6545,7 @@ impl WorkbenchState {
     ///
     /// Each group is headed by its `primary_workspace` — the repository a session started from,
     /// so the worktrees of one repository stay together instead of each worktree claiming its own
-    /// heading — and carries the same nested order [`Self::filtered_ordered_sessions`] produces.
+    /// heading — and carries the same main-conversation order [`Self::filtered_ordered_sessions`] produces.
     /// Groups are ordered by their most recent session, so the repository you touched last is on
     /// top, and the pinned group always leads.
     pub fn session_groups(&self) -> Vec<SessionGroup<'_>> {
@@ -6758,7 +6873,28 @@ impl WorkbenchState {
             return;
         }
         let old_workspace = self.active_workspace_path();
+        self.switch_browser_workspace(id.as_ref());
+        if let Some(old) = self
+            .active_session_id
+            .clone()
+            .filter(|sid| self.session_meta(sid).is_some())
+            && (self.worktree_merge_feedback.is_some() || self.worktree_diff_error.is_some())
+        {
+            self.parked_worktree_feedback.insert(
+                old,
+                (
+                    self.worktree_merge_feedback.take(),
+                    self.worktree_diff_error.take(),
+                ),
+            );
+        }
         self.active_session_id = id;
+        if let Some(sid) = self.active_session_id.clone() {
+            self.restore_session_drawer_tab(&sid);
+        } else {
+            self.drawer_open = false;
+            self.sync_worktree_panel_flag();
+        }
         if self.active_workspace_path() != old_workspace {
             self.discovered_modes.clear();
         }
@@ -6775,8 +6911,11 @@ impl WorkbenchState {
         self.review_file_error = None;
         self.review_turn_filter = None;
         self.worktree_merge_confirm_pending = false;
-        self.worktree_merge_feedback = None;
-        self.worktree_diff_error = None;
+        (self.worktree_merge_feedback, self.worktree_diff_error) = self
+            .active_session_id
+            .as_ref()
+            .and_then(|id| self.parked_worktree_feedback.remove(id))
+            .unwrap_or_default();
         self.turn_snapshots.clear();
         self.pending_rewind = None;
         self.selected_snapshot_file = None;
@@ -6790,6 +6929,99 @@ impl WorkbenchState {
         self.discovered_skills.clear();
         self.close_plans();
         self.plans.clear();
+    }
+
+    fn set_merge_feedback(&mut self, owner: SessionId, feedback: WorktreeMergeFeedback) {
+        if self.active_session_id.as_ref() == Some(&owner) {
+            self.worktree_merge_confirm_pending = false;
+            self.worktree_merge_feedback = Some(feedback);
+        } else if self.session_meta(&owner).is_some() {
+            self.parked_worktree_feedback.entry(owner).or_default().0 = Some(feedback);
+        }
+    }
+
+    fn fresh_browser_tab(&mut self) -> BrowserTabState {
+        let id = self.next_browser_tab_id;
+        self.next_browser_tab_id += 1;
+        BrowserTabState::blank(id)
+    }
+    fn switch_browser_workspace(&mut self, next: Option<&SessionId>) {
+        self.browser_epoch = self.browser_epoch.wrapping_add(1);
+        if let Some(old) = self
+            .active_session_id
+            .as_ref()
+            .filter(|id| self.session_meta(id).is_some())
+            .cloned()
+        {
+            self.parked_browser_tabs.insert(
+                old,
+                (
+                    std::mem::take(&mut self.browser_tabs),
+                    self.active_browser_tab_id,
+                ),
+            );
+        }
+        let parked = next.and_then(|id| self.parked_browser_tabs.remove(id));
+        let (tabs, active) = if let Some(parked) = parked {
+            parked
+        } else if let Some((owner, snap)) = next.and_then(|id| {
+            self.browser_archive
+                .get(id)
+                .map(|s| (id.clone(), s.clone()))
+        }) {
+            self.session_drawer_tabs.entry(owner).or_insert(snap.drawer);
+            let tabs: Vec<_> = snap
+                .tabs
+                .into_iter()
+                .map(|(url, zoom)| {
+                    let mut tab = self.fresh_browser_tab();
+                    tab.url = url;
+                    tab.zoom = zoom;
+                    tab
+                })
+                .collect();
+            let active = tabs[snap.active].id;
+            (tabs, active)
+        } else {
+            let blank = self.fresh_browser_tab();
+            let active = blank.id;
+            (vec![blank], active)
+        };
+        self.browser_tabs = tabs;
+        self.active_browser_tab_id = active;
+        self.browser_host_hwnd = 0;
+        self.browser_error = None;
+        self.sync_active_browser_tab_mirrors();
+        self.drawer_tab = next
+            .and_then(|id| self.session_drawer_tabs.get(id))
+            .copied()
+            .unwrap_or_default();
+    }
+    pub(crate) fn owns_browser_tab(&self, owner: &SessionId, id: u64) -> bool {
+        if self.active_session_id.as_ref() == Some(owner) {
+            self.browser_tabs.iter().any(|t| t.id == id)
+        } else {
+            self.parked_browser_tabs
+                .get(owner)
+                .is_some_and(|s| s.0.iter().any(|t| t.id == id))
+        }
+    }
+    pub(crate) fn has_browser_work(&self, id: &SessionId) -> bool {
+        let tabs = if self.active_session_id.as_ref() == Some(id) {
+            Some(&self.browser_tabs)
+        } else {
+            self.parked_browser_tabs.get(id).map(|s| &s.0)
+        };
+        tabs.is_some_and(|t| t.len() > 1 || t.iter().any(|v| !v.is_blank()))
+            || self.browser_archive.get(id).is_some()
+    }
+    /// The sync is never a browser navigation; it only updates bounded local metadata.
+    pub(crate) fn browser_snapshot(&self) -> crate::browser_workspace::Snapshot {
+        crate::browser_workspace::Snapshot::capture(
+            &self.browser_tabs,
+            self.active_browser_tab_id,
+            self.drawer_tab,
+        )
     }
 
     /// Toggles the right Worktree & Files drawer.
@@ -6958,6 +7190,9 @@ impl WorkbenchState {
         self.file_revision = self.file_revision.wrapping_add(1);
         self.drawer_open = true;
         self.drawer_tab = tab;
+        if let Some(id) = self.active_session_id.clone() {
+            self.session_drawer_tabs.insert(id, tab);
+        }
         self.context_inspector_open = false;
         self.sync_worktree_panel_flag();
         if tab == WorkDrawerTab::Worktree {
@@ -6998,9 +7233,11 @@ impl WorkbenchState {
     /// Restores the remembered right-drawer tab, open state, and proportional width for
     /// `session_id` when available.
     pub fn restore_session_drawer_tab(&mut self, session_id: &SessionId) {
-        if let Some(&tab) = self.session_drawer_tabs.get(session_id) {
-            self.drawer_tab = tab;
-        }
+        self.drawer_tab = self
+            .session_drawer_tabs
+            .get(session_id)
+            .copied()
+            .unwrap_or_default();
         if let Some(saved) = self
             .settings
             .session_drawer_layouts
@@ -7878,6 +8115,16 @@ impl WorkbenchState {
     /// Reduces one bridge event, keeping background sessions out of the active timeline.
     pub fn apply_bridge_event(&mut self, event: BridgeEvent) -> WorkbenchEffect {
         match event {
+            BridgeEvent::BrowserScoped {
+                owner,
+                epoch,
+                event,
+            } => {
+                if owner == self.active_session_id && epoch == self.browser_epoch {
+                    return self.apply_bridge_event(*event);
+                }
+                WorkbenchEffect::NONE
+            }
             BridgeEvent::BrowserStarted { hwnd } => {
                 self.browser_host_hwnd = hwnd;
                 self.browser_error = None;
@@ -7944,6 +8191,18 @@ impl WorkbenchState {
                 }
                 WorkbenchEffect::REPAINT
             }
+            BridgeEvent::DesktopSessionsLoaded { mut sessions, .. } => {
+                // A user can open/create a session while the startup snapshot is in transit.
+                // The startup list must never clear their newer navigation.
+                if let Some(meta) = self.active_meta() {
+                    if let Some(stale) = sessions.iter_mut().find(|m| m.id == meta.id) {
+                        *stale = meta.clone();
+                    } else {
+                        sessions.push(meta.clone());
+                    }
+                }
+                self.apply_bridge_event(BridgeEvent::SessionsLoaded { sessions })
+            }
             BridgeEvent::SessionsLoaded { mut sessions } => {
                 for m in &mut sessions {
                     if let Some(current) = self.session_meta(&m.id) {
@@ -8007,7 +8266,6 @@ impl WorkbenchState {
                             state.apply_work(*turn, job.clone());
                         }
                     }
-                    state.work_expanded = live.work_expanded;
                 }
                 self.hydrate_session_budget(&mut state, Some(&meta));
                 let activate = self
@@ -8025,6 +8283,7 @@ impl WorkbenchState {
                     WorkbenchEffect::REPAINT
                 }
             }
+            BridgeEvent::ManualRetryAborted { .. } => WorkbenchEffect::NONE,
             BridgeEvent::TurnRewound {
                 session_id,
                 meta,
@@ -8081,6 +8340,9 @@ impl WorkbenchState {
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::SessionDeleted { session_id } => {
+                self.parked_worktree_feedback.remove(&session_id);
+                self.parked_browser_tabs.remove(&session_id);
+                self.browser_archive.set(&session_id, None);
                 self.sessions.retain(|meta| meta.id != session_id);
                 self.states.remove(&session_id);
                 self.keep_live_transcript(&session_id);
@@ -8110,7 +8372,7 @@ impl WorkbenchState {
                     self.activate(
                         self.sessions
                             .iter()
-                            .find(|meta| !meta.archived)
+                            .find(|meta| is_main_conversation(meta) && !meta.archived)
                             .map(|meta| meta.id.clone()),
                     );
                     return WorkbenchEffect::RESET;
@@ -8172,7 +8434,12 @@ impl WorkbenchState {
             } => {
                 if let Some(state) = self.states.get_mut(&session_id) {
                     state.worktree_diff = Some(summary);
-                    self.worktree_diff_error = None;
+                    if self.active_session_id.as_ref() == Some(&session_id) {
+                        self.worktree_diff_error = None;
+                    } else if let Some(parked) = self.parked_worktree_feedback.get_mut(&session_id)
+                    {
+                        parked.1 = None;
+                    }
                 }
                 WorkbenchEffect::REPAINT
             }
@@ -8183,8 +8450,13 @@ impl WorkbenchState {
                 if let Some(state) = self.states.get_mut(&session_id) {
                     state.worktree_diff = None;
                 }
-                if self.states.contains_key(&session_id) {
+                if self.active_session_id.as_ref() == Some(&session_id) {
                     self.worktree_diff_error = Some(message);
+                } else if self.session_meta(&session_id).is_some() {
+                    self.parked_worktree_feedback
+                        .entry(session_id)
+                        .or_default()
+                        .1 = Some(message);
                 }
                 WorkbenchEffect::REPAINT
             }
@@ -8260,9 +8532,8 @@ impl WorkbenchState {
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::WorktreeMerged { session_id, result } => {
-                self.worktree_merge_confirm_pending = false;
                 let cleaned_up = result.cleaned_up;
-                self.worktree_merge_feedback = Some(WorktreeMergeFeedback::Merged(result));
+                self.set_merge_feedback(session_id.clone(), WorktreeMergeFeedback::Merged(result));
                 if let Some(state) = self.states.get_mut(&session_id) {
                     state.worktree_diff = None;
                     if cleaned_up {
@@ -8271,34 +8542,48 @@ impl WorkbenchState {
                 }
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::WorktreeMergeMainDirty { path, status, .. } => {
-                self.worktree_merge_confirm_pending = false;
-                self.worktree_merge_feedback = Some(WorktreeMergeFeedback::MainDirty {
-                    path: path.display().to_string(),
-                    status,
-                });
+            BridgeEvent::WorktreeMergeMainDirty {
+                session_id,
+                path,
+                status,
+            } => {
+                self.set_merge_feedback(
+                    session_id,
+                    WorktreeMergeFeedback::MainDirty {
+                        path: path.display().to_string(),
+                        status,
+                    },
+                );
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::WorktreeMergeSourceDirty { path, status, .. } => {
-                self.worktree_merge_confirm_pending = false;
-                self.worktree_merge_feedback = Some(WorktreeMergeFeedback::SourceDirty {
-                    path: path.display().to_string(),
-                    status,
-                });
+            BridgeEvent::WorktreeMergeSourceDirty {
+                session_id,
+                path,
+                status,
+            } => {
+                self.set_merge_feedback(
+                    session_id,
+                    WorktreeMergeFeedback::SourceDirty {
+                        path: path.display().to_string(),
+                        status,
+                    },
+                );
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::WorktreeMergeConflict {
                 base_branch,
                 branch,
                 conflicts,
-                ..
+                session_id,
             } => {
-                self.worktree_merge_confirm_pending = false;
-                self.worktree_merge_feedback = Some(WorktreeMergeFeedback::Conflict {
-                    base_branch,
-                    branch,
-                    conflicts,
-                });
+                self.set_merge_feedback(
+                    session_id,
+                    WorktreeMergeFeedback::Conflict {
+                        base_branch,
+                        branch,
+                        conflicts,
+                    },
+                );
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::Agent { session_id, event } => {
@@ -8686,6 +8971,7 @@ impl WorkbenchState {
                 // Keep the last known release across transient failures. Mirrors can suggest
                 // a newer tag, but cannot displace a verified, available update or downgrade
                 // an authoritative version to a stale hint.
+                let previous = self.current_update_asset().cloned();
                 let verified = release.as_ref().is_some_and(|r| r.verified_metadata);
                 if let Some(new) = release
                     && (new.verified_metadata
@@ -8697,6 +8983,13 @@ impl WorkbenchState {
                 {
                     self.latest_release = Some(new);
                 }
+                if self.current_update_asset() != previous.as_ref() {
+                    self.staged_update = None;
+                    self.update_install_failed = false;
+                    self.update_download_bytes = None;
+                    self.update_download_feedback = None;
+                    self.update_cache_generation = self.update_cache_generation.wrapping_add(1);
+                }
                 let interval = if error.is_none() && verified {
                     Duration::from_secs(6 * 60 * 60)
                 } else {
@@ -8704,6 +8997,55 @@ impl WorkbenchState {
                 };
                 self.next_update_check = Some(Instant::now() + interval);
                 self.update_check_error = error;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::UpdateRevealFailed { path, message } => {
+                if self
+                    .staged_update
+                    .as_ref()
+                    .is_some_and(|(_, p)| p.file_path == path)
+                {
+                    self.update_download_feedback = Some((false, message));
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::UpdateInstallCapability { supported } => {
+                self.update_silent_supported = supported;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::UpdateCacheInspected {
+                asset,
+                generation,
+                cached,
+            } => {
+                use quench_core::updates::CachedDownload;
+                if self.downloading_update
+                    || generation != self.update_cache_generation
+                    || !self.is_current_update(&asset)
+                {
+                    return WorkbenchEffect::NONE;
+                }
+                self.update_download_bytes = None;
+                self.update_install_failed = false;
+                self.staged_update = None;
+                match cached {
+                    Some(CachedDownload::Partial { received })
+                        if received > 0 && received <= asset.size_bytes =>
+                    {
+                        self.update_download_bytes = Some((received, asset.size_bytes));
+                    }
+                    Some(CachedDownload::Verified {
+                        package,
+                        retry_install,
+                    }) if package.bytes == asset.size_bytes
+                        && package.file_path.file_name()
+                            == Some(std::ffi::OsStr::new(&asset.name)) =>
+                    {
+                        self.update_install_failed = retry_install;
+                        self.staged_update = Some((asset, package));
+                    }
+                    _ => {}
+                }
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::UpdateDownloadProgress { received, total } => {
@@ -8902,7 +9244,7 @@ impl WorkbenchState {
                 if workspace == self.active_workspace_path()
                     && self.mention_query.as_deref() == Some(query.as_str())
                 {
-                    self.mention_candidates = files;
+                    self.update_mention_rows(files);
                     self.mention_selected = 0;
                     WorkbenchEffect::REPAINT
                 } else {
@@ -9280,6 +9622,91 @@ mod tests {
         );
         assert!(work.begin_update_check(false, Instant::now()).is_some());
         assert!(work.begin_update_download(asset).is_none());
+    }
+
+    #[test]
+    fn updater_cached_state_restores_resume_and_retry_only_for_exact_release_and_generation() {
+        use quench_core::updates::CachedDownload;
+        let mut work = WorkbenchState::new("test", "test");
+        work.latest_release = Some(updater_release_fixture(false));
+        assert!(
+            work.inspect_update_cache().is_none(),
+            "mirror hint cannot validate an install"
+        );
+        let release = updater_release_fixture(true);
+        let asset = release.assets[0].clone();
+        work.apply_bridge_event(BridgeEvent::UpdateCheckFinished {
+            release: Some(release.clone()),
+            error: None,
+        });
+        let probe = |work: &mut WorkbenchState| {
+            let Some(BridgeCommand::InspectUpdateCache { generation, .. }) =
+                work.inspect_update_cache()
+            else {
+                panic!("no cache probe")
+            };
+            generation
+        };
+        let event = |generation, cached| BridgeEvent::UpdateCacheInspected {
+            generation,
+            asset: asset.clone(),
+            cached: Some(cached),
+        };
+        let first = probe(&mut work);
+        work.apply_bridge_event(event(first, CachedDownload::Partial { received: 42 }));
+        assert_eq!(work.update_download_bytes, Some((42, asset.size_bytes)));
+        assert!(
+            !work.downloading_update && work.staged_update.is_none(),
+            "restored partial does not initiate a transfer"
+        );
+        assert!(work.begin_update_download(asset.clone()).is_some());
+        work.apply_bridge_event(event(first, CachedDownload::Missing));
+        assert_eq!(
+            work.update_download_bytes,
+            Some((42, asset.size_bytes)),
+            "late inspection can't erase a resumed offset"
+        );
+        work.apply_bridge_event(BridgeEvent::UpdateDownloadFinished {
+            ok: false,
+            message: "network interrupted".into(),
+        });
+        let second = probe(&mut work);
+        let package = quench_core::DownloadedUpdate {
+            file_path: std::path::PathBuf::from("cache").join(&asset.name),
+            bytes: asset.size_bytes,
+            sha256: "ab".repeat(32),
+        };
+        work.apply_bridge_event(event(
+            second,
+            CachedDownload::Verified {
+                package: package.clone(),
+                retry_install: true,
+            },
+        ));
+        assert_eq!(work.staged_update.as_ref(), Some(&(asset.clone(), package)));
+        assert!(work.update_install_failed);
+        assert!(!work.downloading_update);
+        assert!(
+            !work.can_install_silently(&asset),
+            "portable ZIP must never request exit"
+        );
+        work.apply_bridge_event(event(first, CachedDownload::Missing));
+        assert!(
+            work.staged_update.is_some(),
+            "stale cache receipt cannot replace restored package"
+        );
+        let mut no_update = release;
+        no_update.has_update = false;
+        work.apply_bridge_event(BridgeEvent::UpdateCheckFinished {
+            release: Some(no_update),
+            error: None,
+        });
+        assert!(work.staged_update.is_none() && !work.update_install_failed);
+        work.apply_bridge_event(event(second, CachedDownload::Partial { received: 42 }));
+        assert!(
+            work.update_download_bytes.is_none(),
+            "another version's bytes are never displayed"
+        );
     }
 
     #[test]
@@ -9739,7 +10166,8 @@ mod tests {
         let mut archived = meta("hidden", "c", 2);
         archived.archived = true;
         let b = meta("b", "b", 1);
-        w.sessions = vec![a.clone(), archived, b.clone()];
+        let worker = meta("worker", "b", 9).with_parent(&b.id);
+        w.sessions = vec![a.clone(), worker, archived, b.clone()];
         w.select_session(&a.id);
         w.apply_bridge_event(BridgeEvent::SessionDeleted { session_id: a.id });
         assert_eq!(w.active_session_id.as_ref(), Some(&b.id));
@@ -12228,10 +12656,25 @@ mod workbench_tests {
                 cleaned_up: true,
             },
         });
+        // The background owner's successful merge must not replace the visible owner's conflict.
+        assert!(matches!(
+            workbench.worktree_merge_feedback,
+            Some(WorktreeMergeFeedback::Conflict { .. })
+        ));
+        workbench.apply_bridge_event(BridgeEvent::WorktreeDiffFailed {
+            session_id: merged.id.clone(),
+            message: "background path".into(),
+        });
+        assert!(workbench.worktree_diff_error.is_none());
+        workbench.select_session(&merged.id);
         assert!(matches!(
             workbench.worktree_merge_feedback,
             Some(WorktreeMergeFeedback::Merged(_))
         ));
+        assert_eq!(
+            workbench.worktree_diff_error.as_deref(),
+            Some("background path")
+        );
         assert_eq!(
             workbench
                 .states
@@ -12711,6 +13154,21 @@ mod workbench_tests {
             "inspect @Cargo.toml "
         );
         assert_eq!(apply_at_mention("@", "README.md"), "@README.md ");
+    }
+
+    #[test]
+    fn session_reference_mention_replaces_only_current_token_at_unicode_caret() {
+        let preceding = "第一行\n🙂 @de";
+        let draft = format!("{preceding} 等会检查");
+        let pick = MentionCandidate::Conversation {
+            id: SessionId::new("abc").unwrap(),
+            title: "方案".into(),
+        };
+        let (next, caret) = pick_mention_at(&draft, preceding.len(), "de", &pick).unwrap();
+        assert_eq!(&next[..caret], "第一行\n🙂 @\"chat:方案 [abc]\" ");
+        assert_eq!(&next[caret..], " 等会检查");
+        assert!(pick_mention_at(&draft, preceding.len(), "stale", &pick).is_none());
+        assert!(pick_mention_at(&draft, 1, "", &pick).is_none());
     }
 
     #[test]
@@ -13375,7 +13833,7 @@ mod workbench_tests {
     }
 
     #[test]
-    fn worker_sessions_are_listed_under_their_parent() {
+    fn sidebar_worker_sessions_stay_in_history_but_out_of_pinned_and_recent_groups() {
         let parent = SessionMeta::new(
             SessionId::new("s-parent").expect("id"),
             "fan out",
@@ -13404,16 +13862,24 @@ mod workbench_tests {
         );
 
         let mut workbench = WorkbenchState::new("C:/work/quench", "deepseek-chat");
+        let worker_id = first.id.clone();
+        workbench.pinned_sessions.push(second.id.clone());
         workbench.sessions = vec![later, second, first, parent];
+        assert!(workbench.select_session(&worker_id).is_some());
+        assert!(workbench.session_meta(&worker_id).is_some());
+        assert_eq!(workbench.sessions.len(), 4);
 
         let (pinned, recents) = workbench.filtered_ordered_sessions();
         assert!(pinned.is_empty());
         let ids: Vec<&str> = recents.iter().map(|meta| meta.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["s-later", "s-parent", "s-worker-b", "s-worker-a"],
-            "workers must follow their parent instead of scattering through the recents list"
+            ["s-later", "s-parent"],
+            "an active or pinned worker cannot occupy a main conversation row"
         );
+        workbench.sidebar_filter = "worker".into();
+        assert!(workbench.session_groups().is_empty());
+        assert!(workbench.session_meta(&worker_id).is_some());
     }
 }
 
@@ -13681,15 +14147,26 @@ mod plan_panel_tests {
         assert_eq!(form.header, "Database");
         assert_eq!(form.questions.len(), 2);
 
+        let owner = SessionId::new("ask-owner").unwrap();
         let mut wb = WorkbenchState::new("C:/work/quench", "deepseek-chat");
-        wb.toggle_ask_option("ask-1", 0, "SQLite".into(), false);
-        wb.toggle_ask_option("ask-1", 0, "Postgres".into(), false);
-        wb.toggle_ask_option("ask-1", 1, "FTS".into(), true);
-        wb.toggle_ask_option("ask-1", 1, "JSON".into(), true);
-        let answer = wb.format_ask_answer(&form).expect("formatted");
-        assert!(answer.contains("Postgres"));
-        assert!(!answer.contains("SQLite"));
-        assert!(answer.contains("FTS, JSON"));
+        wb.active_session_id = Some(owner.clone());
+        wb.states.insert(owner.clone(), state);
+        wb.save_draft_text(&owner, "keep this draft".into());
+        wb.attached_files
+            .insert(owner.clone(), vec!["keep.rs".into()]);
+        assert!(!wb.submit_ask_answer(&owner, "wrong-call", "stale", |_| panic!("stale")));
+        assert!(!wb.submit_ask_answer(&owner, "ask-1", "  ", |_| panic!("blank")));
+        assert!(!wb.submit_ask_answer(&owner, "ask-1", "/bg literal answer", |_| false));
+        assert!(wb.active_state().unwrap().active_ask_form().is_some());
+        assert!(
+            wb.submit_ask_answer(&owner, "ask-1", "/bg literal answer", |cmd| matches!(
+                cmd,
+                BridgeCommand::SendAgentCommand { .. }
+            ))
+        );
+        assert!(!wb.submit_ask_answer(&owner, "ask-1", "duplicate", |_| panic!("duplicate")));
+        assert_eq!(wb.draft_text_for(&owner), "keep this draft");
+        assert_eq!(wb.active_attachments(), ["keep.rs"]);
     }
 
     #[test]

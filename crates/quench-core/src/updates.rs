@@ -10,7 +10,15 @@ mod routes;
 #[cfg(windows)]
 mod windows_proxy;
 use http::{Client, update_http_client};
+mod cache;
+#[cfg(windows)]
+mod installed;
+#[cfg(windows)]
+pub use installed::confirm_installed_update_after_relaunch;
 mod transfer;
+#[cfg(test)]
+use cache::inspect_with_client;
+pub use cache::{CachedDownload, confirm_installed_update, inspect_cached_release};
 #[cfg(test)]
 mod transport_tests;
 
@@ -671,7 +679,11 @@ fn verify_cached_update(update: &DownloadedUpdate) -> Result<std::fs::File, Core
         use std::os::windows::fs::OpenOptionsExt;
         // The handle is retained through launch. No other handle can replace or
         // write this installer while we hash and start it.
-        options.share_mode(1); // FILE_SHARE_READ
+        // Pin the directory entry itself rather than following a replaceable link.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options
+            .share_mode(1)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT); // FILE_SHARE_READ
     }
     let mut file = {
         #[cfg(windows)]
@@ -687,7 +699,16 @@ fn verify_cached_update(update: &DownloadedUpdate) -> Result<std::fs::File, Core
     let metadata = file
         .metadata()
         .map_err(|err| update_error(format!("failed inspecting verified update: {err}")))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(update_error("update package must not be a reparse point"));
+        }
+    }
     if !metadata.is_file()
+        || update.bytes == 0
         || metadata.len() != update.bytes
         || update.bytes > MAX_UPDATE_ASSET_BYTES
     {
@@ -748,87 +769,60 @@ fn system_directory() -> Result<PathBuf, CoreError> {
     Ok(std::ffi::OsString::from_wide(&buffer[..len]).into())
 }
 
-#[cfg(windows)]
-fn start_setup(path: &Path) -> Result<(), CoreError> {
-    use std::os::windows::ffi::OsStrExt;
-    match retry_sharing(|| std::process::Command::new(path).spawn()) {
-        Ok(_) => Ok(()),
-        // CreateProcess cannot present elevation consent. Let Windows open the
-        // pinned installer interactively once, without shell interpolation.
-        Err(e) if e.raw_os_error() == Some(740) => {
-            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            let result = unsafe {
-                windows_sys::Win32::UI::Shell::ShellExecuteW(
-                    std::ptr::null_mut(),
-                    windows_sys::w!("open"),
-                    wide.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    1,
-                )
-            } as isize;
-            if result > 32 {
-                Ok(())
-            } else {
-                Err(update_error(format!(
-                    "Windows did not start the installer (shell status {result}); elevation may have been cancelled."
-                )))
-            }
-        }
-        Err(error) => Err(update_error(format!("failed to start installer: {error}"))),
+/// Whether this executable belongs to one registered Inno Setup installation.
+pub fn supports_silent_in_place() -> bool {
+    #[cfg(windows)]
+    {
+        installed::supported()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
-/// Rechecks the staged bytes before launching an installer or revealing an archive.
+/// Reveals a verified package in its folder; never runs it or quits the application.
+pub fn reveal_downloaded_update(update: &DownloadedUpdate) -> Result<(), CoreError> {
+    let _pin = verify_cached_update(update)?;
+    #[cfg(windows)]
+    let launched = {
+        let sys = system_directory()?;
+        let explorer = sys
+            .parent()
+            .ok_or_else(|| update_error("invalid system directory"))?
+            .join("explorer.exe");
+        std::process::Command::new(explorer)
+            .arg(format!("/select,{}", update.file_path.display()))
+            .spawn()
+    };
+    #[cfg(target_os = "macos")]
+    let launched = {
+        std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&update.file_path)
+            .spawn()
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let launched = {
+        std::process::Command::new("xdg-open")
+            .arg(update.file_path.parent().unwrap_or(&update.file_path))
+            .spawn()
+    };
+    launched
+        .map(|_| ())
+        .map_err(|e| update_error(format!("failed to reveal update package: {e}")))
+}
+
+/// Starts silent Setup only for an exact, confirmed, compatible Windows installation.
+/// Other platforms never execute an installer automatically.
 pub fn launch_downloaded_update(update: &DownloadedUpdate) -> Result<(), CoreError> {
-    let _verified_file = verify_cached_update(update)?;
-    let file_path = &update.file_path;
     #[cfg(windows)]
     {
-        let ext = file_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if ext == "exe" {
-            start_setup(file_path)?;
-        } else if ext == "msi" {
-            let msi = system_directory()?.join("msiexec.exe");
-            retry_sharing(|| {
-                std::process::Command::new(&msi)
-                    .arg("/i")
-                    .arg(file_path)
-                    .spawn()
-            })
-            .map_err(|e| update_error(format!("failed to start MSI installer: {e}")))?;
-        } else {
-            let sys = system_directory()?;
-            let explorer = sys
-                .parent()
-                .ok_or_else(|| update_error("invalid Windows system directory"))?
-                .join("explorer.exe");
-            std::process::Command::new(explorer)
-                .arg(format!("/select,{}", file_path.display()))
-                .spawn()
-                .map_err(|e| CoreError::Config(format!("failed to reveal update archive: {e}")))?;
-        }
-        Ok(())
+        installed::apply(update)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     {
-        std::process::Command::new("open")
-            .arg(file_path)
-            .spawn()
-            .map_err(|e| CoreError::Config(format!("failed to open update: {e}")))?;
-        Ok(())
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(file_path.parent().unwrap_or(file_path))
-            .spawn()
-            .map_err(|e| CoreError::Config(format!("failed to open update dir: {e}")))?;
-        Ok(())
+        reveal_downloaded_update(update)
     }
 }
 
@@ -941,7 +935,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn update_handoff_opens_a_verified_inert_windows_exe_through_the_real_launcher() {
+    fn inert_setup_failure_then_retry_keeps_same_bytes_until_target_application_opens() {
         // Use rustc (already required to build this test) for a tiny fixture: no
         // installed Quench, third-party installer, shell or UAC prompt is touched.
         let dir = tempfile::tempdir().unwrap();
@@ -951,11 +945,15 @@ mod tests {
             r#"#![windows_subsystem = "windows"]
 fn main() {
     let exe = std::env::current_exe().unwrap();
-    std::fs::write(exe.with_extension("started"), b"fixture started").unwrap();
+    let flags: Vec<_> = std::env::args().skip(1).collect();
+    assert!(flags.iter().any(|v|v=="/VERYSILENT") && flags.iter().any(|v|v.starts_with("/QUENCHWAITPID=")));
+    let failed=exe.with_extension("failed");
+    if !failed.exists(){std::fs::write(failed,b"attempt one").unwrap();std::process::exit(7)}
+    std::fs::write(exe.with_extension("started"),b"fixture installed").unwrap();
 }"#,
         )
         .unwrap();
-        let exe = dir.path().join("quench verified fixture.exe");
+        let exe = dir.path().join("quench-v9.1.0-windows-x86_64-setup.exe");
         let status =
             std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
                 .current_dir(dir.path())
@@ -976,12 +974,35 @@ fn main() {
         };
         let marker = exe.with_extension("started");
         assert!(!marker.exists());
-        launch_downloaded_update(&package).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        // The production entry refuses unknown/portable installations. A scoped test
+        // entry runs the identical verified, pinned process spawn with fixed silent arguments.
+        assert!(launch_downloaded_update(&package).is_err());
+        let desktop = dir.path().join("installation/quench-ui.exe");
+        cache::record(dir.path(), &package, &desktop).unwrap();
+        installed::fixture_launch(&package).unwrap();
+        let mut deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !exe.with_extension("failed").is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(exe.with_extension("failed").is_file() && !marker.exists());
+        assert!(!confirm_installed_update(dir.path(), "9.0.0", &desktop).unwrap());
+        verify_cached_update(&package).unwrap(); // the same cached package, no network
+        installed::fixture_launch(&package).unwrap();
+        deadline = std::time::Instant::now() + Duration::from_secs(8);
         while !marker.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(std::fs::read(marker).unwrap(), b"fixture started");
+        assert_eq!(std::fs::read(marker).unwrap(), b"fixture installed");
+        // Allow the inert child to release its own image after it wrote the marker.
+        deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            if confirm_installed_update(dir.path(), "9.1.0", &desktop).unwrap_or(false) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!package.file_path.exists());
     }
 
     #[cfg(windows)]

@@ -89,6 +89,22 @@ pub(crate) fn settle_opacity(progress: f32) -> f32 {
     lerp(0.62, 1.0, progress)
 }
 
+/// Stationary entrance for a keyed presentation. No hit boxes move and the
+/// editor remains focusable even on the first frame. Do not key on live text.
+pub(crate) fn enter_in_place<E: IntoElement + Styled + 'static>(
+    content: E,
+    id: &'static str,
+    reduced: bool,
+) -> AnyElement {
+    if reduced {
+        content.into_any_element()
+    } else {
+        content
+            .with_animation(id, pop_in(), |el, p| el.opacity(settle_opacity(p)))
+            .into_any_element()
+    }
+}
+
 /// Vertical offset in pixels for a surface that slides up while entering.
 pub fn slide_up(progress: f32, distance: f32) -> f32 {
     (1.0 - progress.clamp(0.0, 1.0)) * distance

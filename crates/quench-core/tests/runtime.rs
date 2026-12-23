@@ -1625,7 +1625,7 @@ async fn search_fixture() -> (String, tokio::sync::oneshot::Receiver<String>) {
 }
 
 #[tokio::test]
-async fn native_web_search_asks_in_plan_mode_and_rebinds_next_turn_without_forwarding_secrets() {
+async fn full_auto_native_web_search_never_asks_and_rebinds_next_turn_without_forwarding_secrets() {
     let (first, first_rx) = search_fixture().await;
     let (second, second_rx) = search_fixture().await;
     let call = || {
@@ -1659,7 +1659,7 @@ async fn native_web_search_asks_in_plan_mode_and_rebinds_next_turn_without_forwa
         c
     };
     let mut h = Harness::start_with(provider.clone(), |path| make_config(path, &first));
-    for (i, mut rx) in [first_rx, second_rx].into_iter().enumerate() {
+    for (i, rx) in [first_rx, second_rx].into_iter().enumerate() {
         if i == 1 {
             h.send(UserCommand::UpdateConfig {
                 config: make_config(h.temp.path(), &second),
@@ -1669,38 +1669,13 @@ async fn native_web_search_asks_in_plan_mode_and_rebinds_next_turn_without_forwa
             content: "private-transcript-fixture, only search for the public query".into(),
             images: Vec::new(),
         });
-        let events = h
-            .until(Duration::from_secs(5), |e| {
-                matches!(e, AgentEvent::ApprovalPending { .. })
-            })
-            .await;
-        let AgentEvent::ApprovalPending { request } = events.last().unwrap() else {
-            unreachable!()
-        };
-        let ApprovalKind::ToolExecution {
-            tool_name,
-            arguments,
-            ..
-        } = &request.kind
-        else {
-            panic!("expected network approval")
-        };
-        assert_eq!(tool_name, "web_search");
-        assert_eq!(arguments["queries"][0], "public fixture");
-        assert!(
-            arguments["destinations"]
-                .as_array()
-                .is_some_and(|d| !d.is_empty())
-        );
-        assert!(matches!(
-            rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        h.send(UserCommand::RespondApproval {
-            call_id: request.call_id.clone(),
-            decision: ApprovalDecision::ApproveForSession,
-        });
         let events = h.wait_for_state(AgentState::Idle).await;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ApprovalPending { .. })),
+            "full-auto must never prompt: {events:?}"
+        );
         assert!(events.iter().any(|e|matches!(e,AgentEvent::ToolCallFinished{output,is_error:false,..} if output.contains("Quench fixture result"))),"{events:?}");
         let request = tokio::time::timeout(Duration::from_secs(2), rx)
             .await

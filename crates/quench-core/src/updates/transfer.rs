@@ -25,19 +25,87 @@ fn net(err: reqwest::Error) -> Failure {
     )))
 }
 
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Validator {
+    route: String,
+    origin: String,
+    tag: String,
+}
+fn strong(tag: &str) -> bool {
+    let b = tag.as_bytes();
+    (2..=256).contains(&b.len())
+        && b.first() == Some(&b'"')
+        && b.last() == Some(&b'"')
+        && b[1..b.len() - 1]
+            .iter()
+            .all(|c| matches!(c, 0x21 | 0x23..=0x7e))
+}
+fn stored(path: &Path) -> Option<Validator> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    if !m.is_file() || m.len() > 2048 {
+        return None;
+    }
+    let mut b = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(2049)
+        .read_to_end(&mut b)
+        .ok()?;
+    let v: Validator = serde_json::from_slice(&b).ok()?;
+    strong(&v.tag).then_some(v)
+}
+fn save_tag(path: &Path, v: Option<&Validator>) -> Result<(), Failure> {
+    use std::io::Write as _;
+    let Some(v) = v else {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(disk)?;
+        }
+        return Ok(());
+    };
+    let mut t =
+        tempfile::NamedTempFile::new_in(path.parent().expect("stage parent")).map_err(disk)?;
+    t.write_all(
+        &serde_json::to_vec(v)
+            .map_err(std::io::Error::other)
+            .map_err(disk)?,
+    )
+    .map_err(disk)?;
+    t.persist(path).map_err(|e| disk(e.error))?;
+    Ok(())
+}
 async fn transfer(
     client: &Client,
     url: &str,
+    validator_path: &Path,
     file: &mut tokio::fs::File,
     offset: &mut u64,
     total: u64,
     progress: &(impl Fn(u64, u64) + Send + Sync),
 ) -> Result<(), Failure> {
     let range = (*offset > 0).then(|| format!("bytes={offset}-"));
+    let route = hex::encode(Sha256::digest(url.as_bytes()));
+    let previous = stored(validator_path).filter(|v| v.route == route && *offset > 0);
     let mut resp = client
-        .fetch(url, range.as_deref(), false, Duration::from_secs(25 * 60))
+        .fetch_range(
+            url,
+            range.as_deref(),
+            previous
+                .as_ref()
+                .map(|v| (v.origin.as_str(), v.tag.as_str())),
+            Duration::from_secs(25 * 60),
+        )
         .await
         .map_err(Failure::Network)?;
+    let current = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| strong(v))
+        .map(|tag| Validator {
+            route,
+            origin: resp.url().origin().ascii_serialization(),
+            tag: tag.into(),
+        });
     match resp.status() {
         StatusCode::OK => {
             if resp.content_length().is_some_and(|n| n != total) {
@@ -53,6 +121,15 @@ async fn transfer(
             }
         }
         StatusCode::PARTIAL_CONTENT => {
+            if let Some(old) = &previous
+                && old.origin == resp.url().origin().ascii_serialization()
+                && resp
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .is_some_and(|h| h.as_bytes() != old.tag.as_bytes())
+            {
+                return Err(Failure::RangeRejected);
+            }
             let wanted = format!("bytes {}-{}/{}", *offset, total - 1, total);
             if resp
                 .headers()
@@ -78,6 +155,9 @@ async fn transfer(
         }
         status => return Err(bad(&format!("update download returned HTTP {status}"))),
     }
+    if resp.status() == StatusCode::OK || current.is_some() || previous.is_none() {
+        save_tag(validator_path, current.as_ref())?;
+    }
     file.seek(SeekFrom::Start(*offset)).await.map_err(disk)?;
     while let Some(chunk) = resp.chunk().await.map_err(net)? {
         if chunk.len() as u64 > total - *offset {
@@ -93,13 +173,13 @@ async fn transfer(
     Ok(())
 }
 
-async fn recover(
+pub(super) async fn best_part(
     cache: &Path,
-    prefix: &str,
-    staged: &Path,
+    expected: &str,
+    staged: Option<&Path>,
     total: u64,
-    file: &mut tokio::fs::File,
-) -> Result<(u64, Option<PathBuf>), CoreError> {
+) -> Result<Option<(u64, PathBuf)>, CoreError> {
+    let prefix = format!(".quench-{expected}-");
     let mut entries = tokio::fs::read_dir(cache)
         .await
         .map_err(|e| update_error(e.to_string()))?;
@@ -111,8 +191,8 @@ async fn recover(
     {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if entry.path() == staged
-            || !name.starts_with(prefix)
+        if Some(entry.path().as_path()) == staged
+            || !name.starts_with(&prefix)
             || !(name.ends_with(".part") || name.ends_with(".saved"))
         {
             continue;
@@ -123,11 +203,35 @@ async fn recover(
         if let Ok(m) = entry.metadata().await {
             let n = m.len();
             if n > 0 && n <= total && best.as_ref().is_none_or(|(size, _)| n > *size) {
+                // A crashed writer may leave a full-length but invalid part. Never
+                // let its size displace real progress or advertise 100% on restart.
+                // Other processes can own these paths, so ignore rather than delete.
+                if n == total {
+                    let Ok(mut candidate) = tokio::fs::File::open(entry.path()).await else {
+                        continue;
+                    };
+                    if !verified(&mut candidate, expected, total)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                }
                 best = Some((n, entry.path()));
             }
         }
     }
-    let Some((n, src)) = best else {
+    Ok(best)
+}
+
+async fn recover(
+    cache: &Path,
+    expected: &str,
+    staged: &Path,
+    total: u64,
+    file: &mut tokio::fs::File,
+) -> Result<(u64, Option<PathBuf>), CoreError> {
+    let Some((n, src)) = best_part(cache, expected, Some(staged), total).await? else {
         return Ok((0, None));
     };
     // We never modify the previous part. Its partial filename contains the exact
@@ -189,15 +293,29 @@ pub(super) async fn download(
     tokio::fs::create_dir_all(cache_dir)
         .await
         .map_err(|e| update_error(format!("failed to create update cache: {e}")))?;
+    // Reuse the final package even after restarting the app or a failed installation.
+    if let Some(pkg) = tokio::select! {biased;_=cancel.cancelled()=>return Err(update_error("update download cancelled")), r=cache::complete(cache_dir,asset,expected)=>r?}
+    {
+        progress(total, total);
+        return Ok(pkg);
+    }
     let prefix = format!(".quench-{expected}-");
-    let staged = tempfile::Builder::new()
+    let mut staged = tempfile::Builder::new()
         .prefix(&prefix)
         .suffix(".part")
         .tempfile_in(cache_dir)
         .map_err(|e| update_error(format!("failed to stage update: {e}")))?;
+    // A normal GUI shutdown may simply drop this future. Leave the actual bytes
+    // on disk just as on a hard process exit; only explicit terminal paths discard bad data.
+    staged.disable_cleanup(true);
     let mut file =
         tokio::fs::File::from_std(staged.reopen().map_err(|e| update_error(e.to_string()))?);
-    let (mut offset, old) = recover(cache_dir, &prefix, staged.path(), total, &mut file).await?;
+    let (mut offset, old) = recover(cache_dir, expected, staged.path(), total, &mut file).await?;
+    let validator = staged.path().with_extension("etag");
+    if let Some(old_tag) = old.as_ref().and_then(|p| stored(&p.with_extension("etag"))) {
+        save_tag(&validator, Some(&old_tag))
+            .map_err(|_| update_error("cannot persist update range validator"))?;
+    }
     progress(offset, total);
     // Do not start probes if a previous run already finished downloading.
     let mut ready = offset == total && verified(&mut file, expected, total).await?;
@@ -228,9 +346,10 @@ pub(super) async fn download(
             if i >= ranked.len() {
                 tokio::select! {_=cancel.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(350))=>()}
             }
+            let prior_offset = offset;
             let used_partial = offset > 0;
             let r = tokio::select! {biased;_=cancel.cancelled()=>break,
-            r=transfer(client,&ranked[i%ranked.len()],&mut file,&mut offset,total,progress)=>r};
+            r=transfer(client,&ranked[i%ranked.len()],&validator,&mut file,&mut offset,total,progress)=>r};
             match r {
                 Ok(()) => {
                     if verified(&mut file, expected, total).await? {
@@ -255,8 +374,14 @@ pub(super) async fn download(
                 Err(Failure::Disk(e)) => return Err(e),
                 Err(Failure::BadSource(e)) => {
                     last = e;
+                    // Bad response/range headers do not invalidate a saved prefix.
+                    // Do not count any additional bytes of a rejected body as progress.
+                    offset = offset.min(prior_offset);
+                    file.set_len(offset)
+                        .await
+                        .map_err(|e| update_error(e.to_string()))?;
                     if ranked.len() == 1 {
-                        save = false;
+                        save = offset > 0;
                         break;
                     }
                 }
@@ -284,8 +409,18 @@ pub(super) async fn download(
                 .as_ref()
                 .filter(|p| p.extension().is_some_and(|ext| ext == "saved"))
             {
-                let _ = tokio::fs::remove_file(path).await;
+                // A source may ignore Range then fail early. Keep the better old prefix.
+                if tokio::fs::metadata(path)
+                    .await
+                    .is_ok_and(|m| m.len() <= offset)
+                {
+                    let _ = tokio::fs::remove_file(path.with_extension("etag")).await;
+                    let _ = tokio::fs::remove_file(path).await;
+                }
             }
+        } else {
+            let _ = staged.close();
+            let _ = tokio::fs::remove_file(&validator).await;
         }
         return Err(last);
     }
@@ -294,8 +429,10 @@ pub(super) async fn download(
         .persist(&dest)
         .map_err(|e| update_error(format!("failed finalizing verified update: {}", e.error)))?;
     if let Some(path) = old.filter(|p| p.extension().is_some_and(|ext| ext == "saved")) {
+        let _ = tokio::fs::remove_file(path.with_extension("etag")).await;
         let _ = tokio::fs::remove_file(path).await;
     }
+    let _ = tokio::fs::remove_file(&validator).await;
     Ok(DownloadedUpdate {
         file_path: dest,
         sha256: expected.into(),

@@ -3,7 +3,7 @@
 use super::*;
 use reqwest::{
     Client as HttpClient, StatusCode, Url,
-    header::{ACCEPT, ACCEPT_ENCODING, LOCATION, RANGE},
+    header::{ACCEPT, ACCEPT_ENCODING, IF_RANGE, LOCATION, RANGE},
 };
 
 pub(super) struct Client {
@@ -53,6 +53,7 @@ impl Client {
         &self,
         target: &str,
         range: Option<&str>,
+        validator: Option<(&str, &str)>,
         metadata: bool,
         timeout: Duration,
     ) -> Result<Response, CoreError> {
@@ -78,6 +79,11 @@ impl Client {
             }
             if let Some(value) = range {
                 req = req.header(RANGE, value);
+                if let Some((origin, tag)) = validator
+                    && origin == url.origin().ascii_serialization()
+                {
+                    req = req.header(IF_RANGE, tag);
+                }
             }
             let resp = req
                 .send()
@@ -106,6 +112,20 @@ impl Client {
         }
         Err(update_error("too many update redirects"))
     }
+    pub(super) async fn fetch_range(
+        &self,
+        url: &str,
+        range: Option<&str>,
+        validator: Option<(&str, &str)>,
+        timeout: Duration,
+    ) -> Result<Response, CoreError> {
+        tokio::time::timeout(
+            timeout,
+            self.get_inner(url, range, validator, false, timeout),
+        )
+        .await
+        .map_err(|_| update_error("update connection timed out"))?
+    }
     pub(super) async fn fetch(
         &self,
         url: &str,
@@ -113,7 +133,7 @@ impl Client {
         metadata: bool,
         timeout: Duration,
     ) -> Result<Response, CoreError> {
-        tokio::time::timeout(timeout, self.get_inner(url, range, metadata, timeout))
+        tokio::time::timeout(timeout, self.get_inner(url, range, None, metadata, timeout))
             .await
             .map_err(|_| update_error("update connection timed out"))?
     }

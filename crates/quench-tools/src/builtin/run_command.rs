@@ -37,29 +37,44 @@ const KILL_HELPER_TIMEOUT: Duration = Duration::from_millis(800);
 /// Runs a shell command inside the workspace and streams its output.
 pub struct RunCommandTool;
 
+fn shell_choice<'a>(
+    env: &'a HostEnvironment,
+    requested: Option<&str>,
+) -> Result<Option<&'a crate::shell_env::DetectedShell>, ToolError> {
+    match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(env.default_tool_shell()),
+        Some(id) if id.eq_ignore_ascii_case("auto") || id.eq_ignore_ascii_case("default") => Ok(env.default_tool_shell()),
+        Some(id) => env.find_shell(id).map(Some).ok_or_else(|| {
+            ToolError::InvalidInput(format!("unknown or unavailable shell; omit shell for the default ({}) or pass a detected id: [{}]", env.command_dialect(env.default_tool_shell()), env.shell_ids()))
+        }),
+    }
+}
+
+fn spec_for_host(env: &HostEnvironment) -> ToolSpec {
+    ToolSpec {
+        name: "run_command".into(),
+        description: format!(
+            "Run one command in a fresh shell in the workspace, independent of terminal tabs. Default when shell is omitted: {}. The command must already use that shell's syntax. Returns combined stdout/stderr (64 KiB). Default timeout 60s.",
+            env.command_dialect(env.default_tool_shell())
+        ),
+        parameters_schema: json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string", "description": "Command line to execute" },
+                "cwd": { "type": "string", "description": "Workspace-relative working directory (default workspace root)" },
+                "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds (default 60000, max 600000)" },
+                "shell": { "type": "string", "description": format!("Optional shell ID. Omit for the tool default. Detected IDs on this host: [{}].",env.shell_ids()) }
+            },
+            "required": ["command"],
+            "additionalProperties": false
+        }),
+    }
+}
+
 #[async_trait]
 impl Tool for RunCommandTool {
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "run_command".to_string(),
-            description: "Run a command inside Quench's built-in hidden terminal engine (PowerShell \
-                          on Windows, `sh -c` elsewhere, or an explicit detected `shell` such as \
-                          `pwsh`, `powershell`, `cmd`, `git-bash`, `zsh`, `bash`). Returns combined \
-                          stdout/stderr, truncated at 64 KiB. Default timeout is 60s; the run is \
-                          killed when it times out or the turn is cancelled."
-                .to_string(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string", "description": "Command line to execute" },
-                    "cwd": { "type": "string", "description": "Workspace-relative working directory (default workspace root)" },
-                    "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds (default 60000, max 600000)" },
-                    "shell": { "type": "string", "description": "Optional detected shell id (e.g. `powershell`, `pwsh`, `cmd`, `git-bash`, `zsh`, `bash`, `sh`)" }
-                },
-                "required": ["command"],
-                "additionalProperties": false
-            }),
-        }
+        spec_for_host(HostEnvironment::detect())
     }
 
     fn needs_cancel_cleanup(&self) -> bool {
@@ -89,18 +104,7 @@ impl Tool for RunCommandTool {
             optional_u64_or(input, "timeout_ms", DEFAULT_TIMEOUT_MS)?.min(MAX_TIMEOUT_MS);
         let shell_req = optional_str(input, "shell")?;
         let env = HostEnvironment::detect();
-        let resolved_shell = match shell_req {
-            Some(name) if !name.trim().is_empty() => {
-                Some(env.find_shell(name).ok_or_else(|| {
-                    let avail: Vec<&str> = env.shells.iter().map(|s| s.id.as_str()).collect();
-                    ToolError::InvalidInput(format!(
-                        "unknown or unavailable shell `{name}`; available: {}",
-                        avail.join(", ")
-                    ))
-                })?)
-            }
-            _ => env.default_tool_shell(),
-        };
+        let resolved_shell = shell_choice(env, shell_req)?;
         let shell_label = resolved_shell
             .map(|s| s.name.clone())
             .unwrap_or_else(|| "default".to_string());
@@ -137,14 +141,7 @@ impl Tool for RunCommandTool {
         }
 
         let env = HostEnvironment::detect();
-        let selected_shell = match shell_req {
-            Some(name) if !name.trim().is_empty() => {
-                Some(env.find_shell(name).ok_or_else(|| {
-                    ToolError::InvalidInput(format!("unknown or unavailable shell `{name}`"))
-                })?)
-            }
-            _ => env.default_tool_shell(),
-        };
+        let selected_shell = shell_choice(env, shell_req)?;
         let shell_label = selected_shell
             .map(|s| s.name.clone())
             .unwrap_or_else(|| "default".to_string());
@@ -162,9 +159,12 @@ impl Tool for RunCommandTool {
             cmd.process_group(0);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| ToolError::Execution(format!("failed to spawn `{command}`: {e}")))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            ToolError::Execution(format!(
+                "failed to start selected shell {}: {e}",
+                env.command_dialect(selected_shell)
+            ))
+        })?;
         let pid = child.id();
 
         let stdout = child
@@ -250,6 +250,10 @@ impl Tool for RunCommandTool {
             code.map(|c| c.to_string())
                 .unwrap_or_else(|| "terminated by signal".to_string())
         ));
+
+        if !success {
+            content.push_str(&format!("\n[Interpreter used: {}. Inspect stderr before retrying; no automatic shell switch.]", env.command_dialect(selected_shell)));
+        }
 
         tracing::debug!(command = %command, ?code, "run_command finished");
 
@@ -504,5 +508,93 @@ mod tests {
     #[tokio::test]
     async fn a_failing_command_still_reports_its_own_exit_code() {
         assert_eq!(run("cmd /c exit 3").await, 3);
+    }
+}
+
+#[cfg(test)]
+mod model_shell_contract {
+    use super::*;
+    use crate::shell_env::{DetectedShell, HostOs, ShellKind};
+    use std::path::PathBuf;
+
+    fn fixture(os: HostOs, choices: &[(ShellKind, &str)]) -> HostEnvironment {
+        HostEnvironment {
+            os,
+            os_label: os.display_name().into(),
+            arch: "fixture".into(),
+            tools: Vec::new(),
+            shells: choices
+                .iter()
+                .enumerate()
+                .map(|(i, (kind, exe))| DetectedShell {
+                    id: kind.id().into(),
+                    name: kind.short_label().into(),
+                    kind: *kind,
+                    program: PathBuf::from("private-install-location").join(exe),
+                    version: None,
+                    supports_logical_chaining: false,
+                    syntax_notes: String::new(),
+                    is_default_for_tools: i == 0,
+                    is_recommended_interactive: i != 0,
+                })
+                .collect(),
+        }
+    }
+    #[test]
+    fn windows_shell_schema_prompt_and_builder_agree_without_rewriting_commands() {
+        let env = fixture(
+            HostOs::Windows,
+            &[
+                (ShellKind::WindowsPowerShell, "powershell.exe"),
+                (ShellKind::Cmd, "cmd.exe"),
+                (ShellKind::Wsl, "wsl.exe"),
+            ],
+        );
+        let spec = spec_for_host(&env);
+        let prompt = env.render_system_prompt_block();
+        let ids = spec.parameters_schema["properties"]["shell"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            spec.description.contains("powershell.exe") && spec.description.contains("if ($?)")
+        );
+        assert!(ids.contains("[powershell, cmd, wsl]") && !ids.contains("zsh"));
+        assert!(prompt.contains("wsl -- sh -c") && prompt.contains("%NAME%"));
+        assert!(prompt.contains("interactive terminal tab is separate"));
+        assert!(!prompt.contains("private-install-location"));
+        let default = shell_choice(&env, None).unwrap().unwrap();
+        assert_eq!(default.kind, ShellKind::WindowsPowerShell);
+        let cmd = shell_choice(&env, Some("cmd.exe")).unwrap().unwrap();
+        assert_eq!(cmd.kind, ShellKind::Cmd);
+        let line = build_one_shot_command(cmd, std::path::Path::new("."), "echo %OS%");
+        assert_eq!(line.as_std().get_program(), cmd.program.as_os_str());
+        let err = shell_choice(&env, Some("not-a-shell"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("powershell, cmd, wsl"));
+    }
+    #[test]
+    fn declared_shell_is_not_guessed_from_unix_or_missing_detection() {
+        let fish = fixture(
+            HostOs::Linux,
+            &[(ShellKind::Fish, "fish"), (ShellKind::Bash, "bash")],
+        );
+        assert!(spec_for_host(&fish).description.contains("fish -c"));
+        assert!(!spec_for_host(&fish).description.contains("sh -c elsewhere"));
+        assert_eq!(
+            shell_choice(&fish, Some("bash")).unwrap().unwrap().kind,
+            ShellKind::Bash
+        );
+        for (os, bin) in [(HostOs::Linux, "sh"), (HostOs::Windows, "powershell.exe")] {
+            let empty = fixture(os, &[]);
+            assert!(shell_choice(&empty, Some("auto")).unwrap().is_none());
+            assert!(shell_choice(&empty, Some("not-installed")).is_err());
+            assert!(
+                empty
+                    .render_system_prompt_block()
+                    .contains("Availability is unconfirmed")
+            );
+            assert!(spec_for_host(&empty).description.contains(bin));
+        }
     }
 }

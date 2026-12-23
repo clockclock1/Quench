@@ -23,8 +23,12 @@ impl Render for Sessions {
                 "fixture",
                 RowView {
                     active,
-                    worker: false,
-                    animate_running: !cx.reduce_motion(),
+                    animate_running: !cx.reduce_motion()
+                        && self
+                            .workbench
+                            .settings
+                            .sidebar_running_indicators
+                            .unwrap_or(true),
                     show_updated: false,
                     status,
                     renaming: false,
@@ -66,6 +70,71 @@ fn fixture_workbench() -> WorkbenchState {
     wb
 }
 
+/// Mount the production project rail, not the isolated row fixture below. A busy,
+/// pinned or explicitly inspected worker must not displace a normal row on page one.
+#[gpui_kit::test]
+fn sidebar_workers_do_not_displace_main_rows_in_the_mounted_rail(cx: &mut TestAppContext) {
+    struct Rail {
+        wb: WorkbenchState,
+        actions: SidebarActions,
+        rename: Entity<InputState>,
+        filter: Entity<InputState>,
+    }
+    impl Render for Rail {
+        fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            super::render(
+                &self.wb,
+                "test",
+                self.rename.clone(),
+                self.filter.clone(),
+                self.actions.clone(),
+                &ThemeTokens::for_mode(UiThemeMode::PiDark),
+                260.,
+                w,
+                cx,
+            )
+        }
+    }
+    cx.update(gpui_kit::init);
+    let (_, v) = cx.add_window_view(|w, cx| {
+        cx.set_reduce_motion(true);
+        let rail = cx.new(|cx| {
+            let mut wb = WorkbenchState::new("test22", "test");
+            let root = fixture_session("human", "test22", "子任务", 1, false);
+            for i in 0..30 {
+                let mut child = fixture_session(
+                    &format!("child-{i}"),
+                    "test22",
+                    "Direct reading",
+                    10 + i,
+                    false,
+                )
+                .with_parent(&root.id);
+                child.pinned = true;
+                wb.sessions.push(child);
+            }
+            wb.active_session_id = Some(wb.sessions[0].id.clone());
+            wb.sessions.push(root);
+            Rail {
+                wb,
+                actions: noop_actions(cx.new(|cx| InputState::new(w, cx))),
+                rename: cx.new(|cx| InputState::new(w, cx)),
+                filter: cx.new(|cx| InputState::new(w, cx)),
+            }
+        });
+        gpui_kit::base::Root::new(rail, w, cx)
+    });
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(v.debug_bounds("session-title-preview-human").is_some());
+    for selector in [
+        "session-title-preview-child-0",
+        "session-title-preview-child-15",
+        "session-title-preview-child-29",
+    ] {
+        assert!(v.debug_bounds(selector).is_none());
+    }
+}
+
 #[gpui_kit::test]
 fn switching_sessions_restores_saved_pane_geometry_in_a_mounted_window(cx: &mut TestAppContext) {
     // Use the real session rows as a switcher. The production workbench computes dock
@@ -90,8 +159,13 @@ fn switching_sessions_restores_saved_pane_geometry_in_a_mounted_window(cx: &mut 
                     "fixture",
                     RowView {
                         active: self.0.workbench.active_session_id.as_ref() == Some(&meta.id),
-                        worker: false,
-                        animate_running: !cx.reduce_motion(),
+                        animate_running: !cx.reduce_motion()
+                            && self
+                                .0
+                                .workbench
+                                .settings
+                                .sidebar_running_indicators
+                                .unwrap_or(true),
                         show_updated: false,
                         status: SidebarStatus::Idle,
                         renaming: false,
@@ -164,6 +238,66 @@ fn switching_sessions_restores_saved_pane_geometry_in_a_mounted_window(cx: &mut 
     }
 }
 
+#[gpui_kit::test]
+fn desktop_navigation_mounted_sidebar_click_wins_over_delayed_startup(cx: &mut TestAppContext) {
+    use crate::bridge::BridgeEvent;
+    use crate::state::StartupNavigation;
+    use crate::window_placement::{Tracker, load_viewed_session};
+    let dir = tempfile::tempdir().unwrap();
+    let tracker = Rc::new(Tracker::start(dir.path().into(), true).unwrap());
+    cx.update(gpui_kit::init);
+    let (_, v) = cx.add_window_view(|w, cx| {
+        let tracker = tracker.clone();
+        let rows = cx.new(|cx: &mut Context<Sessions>| {
+            let view = cx.weak_entity();
+            let mut actions = noop_actions(cx.new(|cx| InputState::new(w, cx)));
+            actions.select = Rc::new(move |id, _, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.workbench.select_session(&id).unwrap();
+                    tracker.viewed_session(this.workbench.active_session_id.clone());
+                    let stale = this.workbench.sessions[0].id.clone();
+                    this.workbench
+                        .apply_bridge_event(BridgeEvent::DesktopSessionsLoaded {
+                            sessions: this.workbench.sessions[..1].to_vec(),
+                            initial: Some(stale.clone()),
+                        });
+                    assert_eq!(
+                        this.workbench
+                            .resolve_startup_selection(&mut false, Some(stale)),
+                        StartupNavigation::Keep
+                    );
+                    assert_eq!(this.workbench.active_session_id.as_ref(), Some(&id));
+                    cx.notify();
+                });
+            });
+            Sessions {
+                workbench: fixture_workbench(),
+                actions,
+                mode: UiThemeMode::PiDark,
+                width: 220.,
+            }
+        });
+        gpui_kit::base::Root::new(rows, w, cx)
+    });
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    let p = v
+        .debug_bounds("session-title-preview-idle")
+        .unwrap()
+        .center();
+    v.simulate_click(p, Default::default());
+    let id = SessionId::new("idle").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while load_viewed_session(dir.path()).as_ref() != Some(&id) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let fresh = fixture_workbench();
+    assert_eq!(
+        fresh.resolve_startup_selection(&mut false, load_viewed_session(dir.path())),
+        StartupNavigation::Open(id)
+    );
+}
+
 #[test]
 fn status_icons_expose_localized_noninteractive_image_names() {
     use gpui_kit::{Element as _, Role, accesskit};
@@ -175,7 +309,7 @@ fn status_icons_expose_localized_noninteractive_image_names() {
     for (status, label) in [
         (SidebarStatus::Running, "正在运行"),
         (SidebarStatus::Completed, "已完成"),
-        (SidebarStatus::AwaitingApproval, "正在运行"),
+        (SidebarStatus::AwaitingApproval, "等待审批"),
     ] {
         let el = session_status_badge(Locale::ZhCn, &id, status, false, &tokens)
             .expect("visible badge")
@@ -285,7 +419,7 @@ fn idle_rows_reclaim_badge_space_and_opening_an_unread_session_removes_its_mark(
                 "session-title-preview-unread",
             ),
             (
-                "sidebar-status-approval-正在运行",
+                "sidebar-status-approval-等待审批",
                 "session-title-preview-approval",
             ),
         ] {
@@ -332,4 +466,124 @@ fn idle_rows_reclaim_badge_space_and_opening_an_unread_session_removes_its_mark(
         vcx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(vcx.debug_bounds("sidebar-status-tip-未运行").is_none());
     }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires native Windows graphics and the bundled icon assets"]
+fn sidebar_spinner_native_frames_without_state_changes() {
+    use gpui_kit::{Bounds, WindowBounds, WindowOptions, point, size};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        time::Duration,
+    };
+    struct Badge {
+        state: SidebarStatus,
+        enabled: bool,
+    }
+    impl Render for Badge {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui_kit::white())
+                .children(session_status_badge(
+                    Locale::En,
+                    &quench_core::SessionId::new("fixture").unwrap(),
+                    self.state,
+                    self.enabled && !cx.reduce_motion(),
+                    &ThemeTokens::for_mode(UiThemeMode::PureWhite),
+                ))
+        }
+    }
+    let succeeded = Rc::new(Cell::new(false));
+    let observed = succeeded.clone();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(false);
+            let keep = Rc::new(RefCell::new(None));
+            let holder = keep.clone();
+            let h = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(180.), px(120.)),
+                        ))),
+                        focus: false,
+                        show: false,
+                        ..Default::default()
+                    },
+                    move |w, cx| {
+                        let v = cx.new(|_| Badge {
+                            state: SidebarStatus::Running,
+                            enabled: true,
+                        });
+                        holder.replace(Some(v.clone()));
+                        cx.new(|cx| gpui_kit::base::Root::new(v, w, cx))
+                    },
+                )
+                .unwrap();
+            cx.update_window(h.into(), |_, w, _| w.resize(size(px(180.),px(120.)))).unwrap();
+            let badge = keep.take().unwrap();
+            cx.spawn(async move |cx| {
+                let mut valid = true;
+                for (reduce, enabled, state, moving) in [
+                    (false, true, SidebarStatus::Running, true),
+                    (true, true, SidebarStatus::Running, false),
+                    (false, false, SidebarStatus::Running, false),
+                    (false, true, SidebarStatus::AwaitingApproval, false),
+                    (false, true, SidebarStatus::Idle, false),
+                ] {
+                    cx.update_window(h.into(), |_, w, cx| {
+                        cx.set_reduce_motion(reduce);
+                        badge.update(cx, |b, cx| {
+                            b.state = state;
+                            b.enabled = enabled;
+                            cx.notify();
+                        });
+                        w.draw(cx).clear(cx);
+                    })
+                    .unwrap();
+                    let sample = |w: &Window| {
+                        let bmp = w.render_to_image().unwrap();
+                        bmp.pixels().map(|p|p.0).collect::<Vec<_>>()
+                    };
+                    let first = cx.update_window(h.into(), |_, w, _| sample(w)).unwrap();
+                    let mut changed = false;let mut ticks=0;
+                    for _ in 0..4 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(120))
+                            .await;
+                        // No native VSYNC for an invisible test window. Consume only frames the
+                        // mounted view requested, never manufacture an unconditional redraw.
+                        let callbacks = cx.update_window(h.into(), |_, w, cx| w.simulate_next_frame(cx)).unwrap();
+                        if callbacks > 0 {
+                            ticks += 1;
+                            cx.update_window(h.into(), |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+                        }
+                        // Read the compositor output; no redraw, mouse input or view state event here.
+                        let pixels = cx.update_window(h.into(), |_, w, _| sample(w)).unwrap();
+                        changed |= pixels != first;
+                    }
+                    eprintln!("native badge {state:?} motion={moving} changed={changed} scheduled_frames={ticks} pixels={} ink={}",first.len(),first.iter().filter(|p|p[..3]!=[255,255,255]).count());
+                    valid &= changed == moving && (!moving || ticks>=2);
+                    if state != SidebarStatus::Idle {
+                        valid &= first.iter().any(|p| p[..3] != [255, 255, 255]);
+                    }
+                }
+                observed.set(valid);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(
+        succeeded.get(),
+        "unexpected native badge pixels across presentation frames"
+    );
 }

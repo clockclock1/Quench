@@ -516,6 +516,9 @@ pub enum TextKey {
     ShowThinkingDesc,
     AskSubmit,
     AskCustomPlaceholder,
+    AskSingle,
+    AskMultiple,
+    AskRetry,
     PlanReadyBanner,
     PlanExecuteNow,
     PlanEditInComposer,
@@ -724,9 +727,19 @@ pub enum TextKey {
     UpdateDownloading,
     UpdateVerifyHint,
     UpdateVerifying,
+    UpdateShowPackage,
+    UpdateManualPackageHint,
+    UpdateResume,
+    UpdateSavedProgress,
+    UpdateRetryInstall,
+    UpdateCachedReady,
+    UpdateInstallNotConfirmed,
     UpdateExitInstall,
     UpdateInstallReady,
     UpdateInstallBusy,
+    UpdateWhenIdle,
+    UpdateCancelQueued,
+    UpdateQueuedHint,
     UpdateLater,
     UpdateLaunchFallback,
     UpdateOpened,
@@ -1160,6 +1173,9 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::ShowThinkingDesc,
     TextKey::AskSubmit,
     TextKey::AskCustomPlaceholder,
+    TextKey::AskSingle,
+    TextKey::AskMultiple,
+    TextKey::AskRetry,
     TextKey::PlanReadyBanner,
     TextKey::PlanExecuteNow,
     TextKey::PlanEditInComposer,
@@ -1360,9 +1376,19 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::UpdateDownloading,
     TextKey::UpdateVerifyHint,
     TextKey::UpdateVerifying,
+    TextKey::UpdateShowPackage,
+    TextKey::UpdateManualPackageHint,
+    TextKey::UpdateResume,
+    TextKey::UpdateSavedProgress,
+    TextKey::UpdateRetryInstall,
+    TextKey::UpdateCachedReady,
+    TextKey::UpdateInstallNotConfirmed,
     TextKey::UpdateExitInstall,
     TextKey::UpdateInstallReady,
     TextKey::UpdateInstallBusy,
+    TextKey::UpdateWhenIdle,
+    TextKey::UpdateCancelQueued,
+    TextKey::UpdateQueuedHint,
     TextKey::UpdateLater,
     TextKey::UpdateLaunchFallback,
     TextKey::UpdateOpened,
@@ -2845,31 +2871,31 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
         },
         TextKey::PermAutoDesc => match locale {
             Locale::En => {
-                "Auto-approve permitted edits, commands, eligible unmetered searches and public docs links you provide. Other web requests may prompt. Deny rules and sandbox limits still apply."
+                "Permitted edits and commands run automatically. For web access, Auto covers unmetered public searches on the topic you asked about and public documentation links you supplied. Other outbound requests and regenerated tool calls may need review. Deny rules and sandbox limits still apply."
             }
             Locale::ZhCn => {
-                "自动批准允许的编辑、命令、符合条件的非计费搜索，以及你提供的公开文档链接。其他联网请求仍可能询问；工具禁用和沙箱限制不变。"
+                "允许的编辑和命令会自动执行。联网时，可自动进行与你本次提问相关的非计费公开搜索，并读取你提供的公开文档链接。其他联网请求和重新生成的工具调用仍可能需要确认。禁用规则和沙箱限制不变。"
             }
             Locale::ZhTw => {
-                "自動核准允許的編輯、命令、符合條件的非計費搜尋，以及你提供的公開文件連結。其他連網請求仍可能要求確認；工具禁用與沙盒限制不變。"
+                "允許的編輯和命令會自動執行。連網時，可自動進行與你這次提問有關的非計費公開搜尋，並讀取你提供的公開文件連結。其他連網請求和重新產生的工具呼叫仍可能需要確認。停用規則與沙箱限制不變。"
             }
             Locale::Ja => {
-                "許可された編集・コマンド、条件を満たす非従量課金の検索、指定した公開ドキュメントの閲覧を自動承認します。その他のウェブアクセスは確認する場合があります。禁止設定とサンドボックス制限は有効です。"
+                "許可された編集とコマンドは自動で実行します。今回の依頼に沿った従量課金のない公開検索と、指定された公開ドキュメントのリンクが対象です。その他の外部通信や再生成されたツール呼び出しは確認が必要な場合があります。禁止ルールとサンドボックスの制限は引き続き適用されます。"
             }
             Locale::Ko => {
-                "허용된 편집·명령, 조건을 충족하는 비과금 검색, 직접 제공한 공개 문서 링크 읽기를 자동 승인합니다. 다른 웹 요청에는 확인이 필요할 수 있습니다. 차단 및 샌드박스 제한은 유지됩니다."
+                "허용된 편집과 명령은 자동으로 실행됩니다. 이번 요청의 주제에 맞는 비종량제 공개 검색과 직접 제공한 공개 문서 링크가 대상입니다. 다른 외부 요청이나 다시 생성된 도구 호출은 확인이 필요할 수 있습니다. 차단 규칙과 샌드박스 제한은 그대로 유지됩니다."
             }
             Locale::De => {
-                "Erlaubte Änderungen, Befehle, geeignete unberechnete Suchanfragen und von dir angegebene öffentliche Doku-Links automatisch genehmigen. Andere Webanfragen können eine Bestätigung erfordern. Verbote und Sandbox-Grenzen bleiben wirksam."
+                "Erlaubte Änderungen und Befehle laufen automatisch. Dies gilt auch für öffentliche Suchen ohne nutzungsabhängige Kosten zum Thema Ihrer aktuellen Anfrage und für von Ihnen angegebene öffentliche Dokumentationslinks. Andere externe Anfragen und neu erzeugte Werkzeugaufrufe können eine Bestätigung erfordern. Verbote und Sandbox-Grenzen bleiben bestehen."
             }
             Locale::Es => {
-                "Aprobar las ediciones y comandos permitidos, las búsquedas sin coste que cumplan los requisitos y la lectura de enlaces a documentación pública que proporciones. Otras solicitudes web pueden requerir confirmación. Se mantienen los bloqueos y límites del entorno aislado."
+                "Las ediciones y los comandos permitidos se ejecutan automáticamente. Se incluyen las búsquedas públicas sin coste por uso sobre el tema de tu solicitud y los enlaces de documentación pública que proporciones. Otras solicitudes externas y las llamadas regeneradas pueden requerir confirmación. Se mantienen los bloqueos y los límites del entorno aislado."
             }
             Locale::Fr => {
-                "Approuver les modifications et commandes permises, les recherches non facturées admissibles et la lecture des liens de documentation publique fournis. D’autres requêtes web peuvent nécessiter une confirmation. Les interdictions et limites du bac à sable restent en vigueur."
+                "Les modifications et commandes autorisées sont automatiques, tout comme les recherches publiques sans facturation à l’usage sur le sujet de votre demande et la lecture des liens de documentation publique que vous fournissez. Les autres requêtes externes et les appels d’outils régénérés peuvent nécessiter une confirmation. Les interdictions et les limites du bac à sable restent en vigueur."
             }
             Locale::PtBr => {
-                "Aprovar as edições e os comandos permitidos, as pesquisas não tarifadas que atendam aos critérios e a leitura dos links de documentação pública fornecidos. Outras solicitações web podem exigir confirmação. Os bloqueios e limites da sandbox continuam válidos."
+                "Edições e comandos permitidos são executados automaticamente. Isso inclui pesquisas públicas sem cobrança por uso sobre o tema do seu pedido e os links de documentação pública que você indicar. Outras solicitações externas e chamadas de ferramentas regeneradas podem exigir confirmação. Os bloqueios e limites do ambiente isolado continuam valendo."
             }
         },
         TextKey::PermPlanReadOnly => match locale {
@@ -3169,26 +3195,26 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Importar sessão",
         },
         TextKey::MentionFilesHeader => match locale {
-            Locale::En => "Workspace files",
-            Locale::ZhCn => "引用工作区文件",
-            Locale::ZhTw => "引用工作區檔案",
-            Locale::Ja => "ワークスペースファイル",
-            Locale::Ko => "워크스페이스 파일",
-            Locale::De => "Workspace-Dateien",
-            Locale::Es => "Archivos del workspace",
-            Locale::Fr => "Fichiers du workspace",
-            Locale::PtBr => "Arquivos do workspace",
+            Locale::En => "Files and conversations",
+            Locale::ZhCn => "文件和历史会话",
+            Locale::ZhTw => "檔案與歷史對話",
+            Locale::Ja => "ファイルと過去の会話",
+            Locale::Ko => "파일 및 이전 대화",
+            Locale::De => "Dateien und Unterhaltungen",
+            Locale::Es => "Archivos y conversaciones",
+            Locale::Fr => "Fichiers et conversations",
+            Locale::PtBr => "Arquivos e conversas",
         },
         TextKey::MentionNoMatches => match locale {
-            Locale::En => "No matching files",
-            Locale::ZhCn => "未找到匹配文件",
-            Locale::ZhTw => "找不到符合的檔案",
-            Locale::Ja => "一致するファイルがありません",
-            Locale::Ko => "일치하는 파일 없음",
-            Locale::De => "Keine passenden Dateien",
-            Locale::Es => "No hay archivos coincidentes",
-            Locale::Fr => "Aucun fichier correspondant",
-            Locale::PtBr => "Nenhum arquivo encontrado",
+            Locale::En => "No matching files or conversations",
+            Locale::ZhCn => "没有匹配的文件或会话",
+            Locale::ZhTw => "沒有相符的檔案或對話",
+            Locale::Ja => "該当するファイルや会話はありません",
+            Locale::Ko => "일치하는 파일 또는 대화 없음",
+            Locale::De => "Keine passenden Dateien oder Unterhaltungen",
+            Locale::Es => "No hay archivos ni conversaciones coincidentes",
+            Locale::Fr => "Aucun fichier ni conversation correspondants",
+            Locale::PtBr => "Nenhum arquivo ou conversa correspondente",
         },
         TextKey::SuggestionHint => match locale {
             Locale::En => "Tab to accept · Esc to ignore",
@@ -5490,15 +5516,48 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Enviar resposta",
         },
         TextKey::AskCustomPlaceholder => match locale {
-            Locale::En => "Or type your own answer in the composer...",
-            Locale::ZhCn => "或在下方输入框直接输入自定义回答…",
-            Locale::ZhTw => "或在下方輸入框直接輸入自訂回答…",
-            Locale::Ja => "または下の入力欄に自由回答を入力…",
-            Locale::Ko => "또는 아래 입력창에 직접 답변을 입력하세요…",
-            Locale::De => "Oder eigene Antwort unten eingeben…",
-            Locale::Es => "O escribe tu respuesta abajo…",
-            Locale::Fr => "Ou saisissez votre réponse ci-dessous…",
-            Locale::PtBr => "Ou digite sua resposta abaixo…",
+            Locale::En => "Your own answer",
+            Locale::ZhCn => "自定义回答",
+            Locale::ZhTw => "自訂回答",
+            Locale::Ja => "自由回答",
+            Locale::Ko => "직접 입력",
+            Locale::De => "Eigene Antwort",
+            Locale::Es => "Respuesta propia",
+            Locale::Fr => "Votre réponse",
+            Locale::PtBr => "Sua resposta",
+        },
+        TextKey::AskSingle => match locale {
+            Locale::En => "Choose one or write your own answer.",
+            Locale::ZhCn => "单选，也可直接填写自己的回答。",
+            Locale::ZhTw => "單選，也可直接填寫自己的回答。",
+            Locale::Ja => "1 つ選ぶか、回答を入力してください。",
+            Locale::Ko => "하나를 선택하거나 직접 입력하세요.",
+            Locale::De => "Eine Option wählen oder selbst antworten.",
+            Locale::Es => "Elige una opción o escribe tu respuesta.",
+            Locale::Fr => "Choisissez une option ou rédigez votre réponse.",
+            Locale::PtBr => "Escolha uma opção ou escreva sua resposta.",
+        },
+        TextKey::AskMultiple => match locale {
+            Locale::En => "Choose any that apply, or add your own answer.",
+            Locale::ZhCn => "可多选，也可补充自己的回答。",
+            Locale::ZhTw => "可複選，也可補充自己的回答。",
+            Locale::Ja => "複数選択や自由回答の追加ができます。",
+            Locale::Ko => "여러 항목을 선택하거나 답을 추가하세요.",
+            Locale::De => "Mehrfachauswahl und eigene Ergänzungen möglich.",
+            Locale::Es => "Elige varias opciones o añade tu respuesta.",
+            Locale::Fr => "Choisissez plusieurs options ou ajoutez votre réponse.",
+            Locale::PtBr => "Escolha várias opções ou acrescente sua resposta.",
+        },
+        TextKey::AskRetry => match locale {
+            Locale::En => "Couldn’t submit. Your answers are still here.",
+            Locale::ZhCn => "未能提交，已保留填写的回答。",
+            Locale::ZhTw => "未能提交，已保留填寫的回答。",
+            Locale::Ja => "送信できませんでした。回答は保持されています。",
+            Locale::Ko => "제출하지 못했습니다. 답변은 유지됩니다.",
+            Locale::De => "Senden fehlgeschlagen. Ihre Antworten bleiben erhalten.",
+            Locale::Es => "No se pudo enviar. Se conservan tus respuestas.",
+            Locale::Fr => "Envoi impossible. Vos réponses sont conservées.",
+            Locale::PtBr => "Falha ao enviar. Suas respostas foram mantidas.",
         },
         TextKey::PlanReadyBanner => match locale {
             Locale::En => "Plan ready — switch to Agent mode to execute",
@@ -6959,73 +7018,229 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Vérification du paquet…",
             Locale::PtBr => "Verificando pacote…",
         },
+        TextKey::UpdateShowPackage => match locale {
+            Locale::En => "Show in folder",
+            Locale::ZhCn => "在文件夹中显示",
+            Locale::ZhTw => "在資料夾中顯示",
+            Locale::Ja => "フォルダーに表示",
+            Locale::Ko => "폴더에서 보기",
+            Locale::De => "Im Ordner anzeigen",
+            Locale::Es => "Ver en la carpeta",
+            Locale::Fr => "Afficher dans le dossier",
+            Locale::PtBr => "Mostrar na pasta",
+        },
+        TextKey::UpdateManualPackageHint => match locale {
+            Locale::En => {
+                "Package verified and saved. This installation cannot be replaced in place; select the matching package on the official release page."
+            }
+            Locale::ZhCn => {
+                "更新包已校验并保留。当前安装方式不支持原位替换，可在官方发布页选择匹配的安装包。"
+            }
+            Locale::ZhTw => {
+                "更新套件已驗證並保留。目前的安裝方式不支援原位替換，請到官方版本頁選擇相符的套件。"
+            }
+            Locale::Ja => {
+                "検証済みのパッケージは保存されています。この環境では直接更新できません。公式リリースから対応する形式を選んでください。"
+            }
+            Locale::Ko => {
+                "검증된 패키지를 저장했습니다. 현재 설치 방식은 자동 교체를 지원하지 않습니다. 공식 릴리스에서 맞는 패키지를 선택하세요."
+            }
+            Locale::De => {
+                "Paket geprüft und gespeichert. Diese Installation lässt sich nicht direkt ersetzen. Wählen Sie das passende Paket auf der offiziellen Release-Seite."
+            }
+            Locale::Es => {
+                "Paquete verificado y guardado. Esta instalación no se puede reemplazar directamente; elige el paquete adecuado en la página oficial."
+            }
+            Locale::Fr => {
+                "Paquet vérifié et conservé. Cette installation ne peut pas être remplacée directement. Choisissez le bon paquet sur la page officielle."
+            }
+            Locale::PtBr => {
+                "Pacote verificado e salvo. Esta instalação não pode ser substituída diretamente. Escolha o pacote correto na página oficial."
+            }
+        },
+        TextKey::UpdateResume => match locale {
+            Locale::En => "Resume download",
+            Locale::ZhCn => "继续下载",
+            Locale::ZhTw => "繼續下載",
+            Locale::Ja => "ダウンロードを再開",
+            Locale::Ko => "다운로드 이어받기",
+            Locale::De => "Download fortsetzen",
+            Locale::Es => "Reanudar descarga",
+            Locale::Fr => "Reprendre le téléchargement",
+            Locale::PtBr => "Retomar download",
+        },
+        TextKey::UpdateSavedProgress => match locale {
+            Locale::En => "Saved download",
+            Locale::ZhCn => "已保存进度",
+            Locale::ZhTw => "已儲存進度",
+            Locale::Ja => "保存済み",
+            Locale::Ko => "저장된 진행률",
+            Locale::De => "Gespeichert",
+            Locale::Es => "Descarga guardada",
+            Locale::Fr => "Téléchargement conservé",
+            Locale::PtBr => "Progresso salvo",
+        },
+        TextKey::UpdateRetryInstall => match locale {
+            Locale::En => "Retry installation",
+            Locale::ZhCn => "重试安装",
+            Locale::ZhTw => "重試安裝",
+            Locale::Ja => "インストールを再試行",
+            Locale::Ko => "설치 다시 시도",
+            Locale::De => "Installation erneut versuchen",
+            Locale::Es => "Reintentar instalación",
+            Locale::Fr => "Réessayer l’installation",
+            Locale::PtBr => "Tentar instalar novamente",
+        },
+        TextKey::UpdateCachedReady => match locale {
+            Locale::En => "Package verified and saved. No need to download it again.",
+            Locale::ZhCn => "更新包已校验并保留，无需重新下载。",
+            Locale::ZhTw => "更新套件已驗證並保留，無須重新下載。",
+            Locale::Ja => "検証済みのパッケージを保存しました。再ダウンロードは不要です。",
+            Locale::Ko => "검증된 패키지를 보관했습니다. 다시 다운로드할 필요가 없습니다.",
+            Locale::De => "Geprüftes Paket gespeichert. Kein erneuter Download nötig.",
+            Locale::Es => "Paquete verificado y guardado. No hace falta volver a descargarlo.",
+            Locale::Fr => "Paquet vérifié et conservé. Inutile de le télécharger de nouveau.",
+            Locale::PtBr => "Pacote verificado e salvo. Não é necessário baixá-lo novamente.",
+        },
+        TextKey::UpdateInstallNotConfirmed => match locale {
+            Locale::En => {
+                "The update did not complete. Your verified package is available to retry."
+            }
+            Locale::ZhCn => "更新未完成，已保留校验通过的安装包，可以直接重试安装。",
+            Locale::ZhTw => "更新未完成。已保留驗證過的安裝檔，可直接重試。",
+            Locale::Ja => "更新は完了していません。保存した検証済みパッケージで再試行できます。",
+            Locale::Ko => {
+                "업데이트가 완료되지 않았습니다. 저장된 검증 패키지로 다시 설치할 수 있습니다."
+            }
+            Locale::De => {
+                "Update nicht abgeschlossen. Das geprüfte Paket steht für einen neuen Versuch bereit."
+            }
+            Locale::Es => {
+                "La actualización no se completó. Puedes reintentar con el paquete verificado."
+            }
+            Locale::Fr => "Mise à jour non terminée. Réessayez avec le paquet vérifié conservé.",
+            Locale::PtBr => {
+                "A atualização não terminou. Tente novamente com o pacote verificado que foi salvo."
+            }
+        },
         TextKey::UpdateExitInstall => match locale {
-            Locale::En => "Exit and install",
-            Locale::ZhCn => "退出并安装",
-            Locale::ZhTw => "結束並安裝",
-            Locale::Ja => "終了してインストール",
-            Locale::Ko => "종료 후 설치",
-            Locale::De => "Beenden und installieren",
-            Locale::Es => "Salir e instalar",
-            Locale::Fr => "Quitter et installer",
-            Locale::PtBr => "Sair e instalar",
+            Locale::En => "Exit and update silently",
+            Locale::ZhCn => "退出并静默更新",
+            Locale::ZhTw => "結束並靜默更新",
+            Locale::Ja => "終了して自動更新",
+            Locale::Ko => "종료 후 자동 업데이트",
+            Locale::De => "Beenden und still aktualisieren",
+            Locale::Es => "Salir y actualizar en silencio",
+            Locale::Fr => "Quitter et mettre à jour sans assistant",
+            Locale::PtBr => "Sair e atualizar silenciosamente",
         },
         TextKey::UpdateInstallReady => match locale {
             Locale::En => {
-                "The update is downloaded and verified. Save any open edits. Setup will open after Quench exits."
+                "The package is verified. Save your edits before exiting. Setup will update this installation without the wizard; Windows may still request permission."
             }
             Locale::ZhCn => {
-                "更新包已下载并校验。请先保存正在编辑的内容。Quench 退出后才会打开安装程序。"
+                "安装包已校验。请先保存编辑。确认退出后将静默更新当前安装，不会打开安装向导；Windows 仍可能请求授权。"
             }
             Locale::ZhTw => {
-                "更新檔已下載並驗證。請先儲存正在編輯的內容。Quench 結束後才會開啟安裝程式。"
+                "安裝檔已驗證。請先儲存編輯。確認結束後將無安裝精靈更新目前的安裝；Windows 仍可能要求授權。"
             }
             Locale::Ja => {
-                "更新をダウンロードして検証しました。編集中の内容を保存してください。Quench の終了後にセットアップを開きます。"
+                "検証済みです。編集を保存してください。終了後、ウィザードを開かずに更新します。Windows の許可が求められる場合があります。"
             }
             Locale::Ko => {
-                "업데이트를 다운로드하고 확인했습니다. 편집 내용을 저장하세요. Quench가 종료되면 설치 프로그램이 열립니다."
+                "패키지를 확인했습니다. 편집 내용을 저장하세요. 종료 후 설치 마법사 없이 업데이트합니다. Windows가 권한을 요청할 수 있습니다."
             }
             Locale::De => {
-                "Das Update wurde heruntergeladen und geprüft. Speichern Sie Ihre Änderungen. Setup startet nach dem Beenden von Quench."
+                "Paket geprüft. Speichern Sie Ihre Änderungen. Nach dem Beenden wird ohne Assistent aktualisiert. Windows kann um Erlaubnis bitten."
             }
             Locale::Es => {
-                "La actualización se descargó y verificó. Guarda tus cambios. El instalador se abrirá cuando salgas de Quench."
+                "Paquete verificado. Guarda los cambios. Al salir se actualizará sin asistente; Windows puede pedir permiso."
             }
             Locale::Fr => {
-                "La mise à jour a été téléchargée et vérifiée. Enregistrez vos modifications. L’installation s’ouvrira après la fermeture de Quench."
+                "Paquet vérifié. Enregistrez vos modifications. La mise à jour se fera sans assistant après la fermeture. Windows peut demander une autorisation."
             }
             Locale::PtBr => {
-                "A atualização foi baixada e verificada. Salve suas alterações. O instalador abrirá após o encerramento do Quench."
+                "Pacote verificado. Salve suas alterações. Após sair, a instalação será atualizada sem assistente. O Windows pode pedir permissão."
+            }
+        },
+        TextKey::UpdateWhenIdle => match locale {
+            Locale::En => "Update when idle",
+            Locale::ZhCn => "空闲后更新",
+            Locale::ZhTw => "閒置後更新",
+            Locale::Ja => "作業終了後に更新",
+            Locale::Ko => "유휴 상태에서 업데이트",
+            Locale::De => "Im Leerlauf aktualisieren",
+            Locale::Es => "Actualizar al quedar libre",
+            Locale::Fr => "Mettre à jour une fois inactif",
+            Locale::PtBr => "Atualizar quando ocioso",
+        },
+        TextKey::UpdateCancelQueued => match locale {
+            Locale::En => "Cancel queued update",
+            Locale::ZhCn => "取消待安装更新",
+            Locale::ZhTw => "取消待安裝更新",
+            Locale::Ja => "更新予約を取り消す",
+            Locale::Ko => "예약된 업데이트 취소",
+            Locale::De => "Vorgemerkte Aktualisierung abbrechen",
+            Locale::Es => "Cancelar actualización pendiente",
+            Locale::Fr => "Annuler la mise à jour en attente",
+            Locale::PtBr => "Cancelar atualização agendada",
+        },
+        TextKey::UpdateQueuedHint => match locale {
+            Locale::En => {
+                "Update queued. Quench will exit after tasks finish, terminals close and unsent drafts are cleared. Cancel here to keep working."
+            }
+            Locale::ZhCn => {
+                "已安排更新。任务结束、内置终端关闭且没有待发送草稿后，Quench 会自动退出并更新。可在此取消。"
+            }
+            Locale::ZhTw => {
+                "已排定更新。工作結束、內建終端機關閉且沒有待傳送草稿後，Quench 會自動結束並更新。可在此取消。"
+            }
+            Locale::Ja => {
+                "作業が終了し、ターミナルを閉じ、未送信の下書きがなくなると自動終了して更新します。ここで取り消せます。"
+            }
+            Locale::Ko => {
+                "작업이 끝나고 터미널을 닫고 미전송 초안이 없어지면 Quench가 종료되어 업데이트됩니다. 여기서 취소할 수 있습니다."
+            }
+            Locale::De => {
+                "Nach Abschluss der Aufgaben und Schließen der Terminals beendet sich Quench zum Aktualisieren, sofern keine Entwürfe offen sind. Hier abbrechbar."
+            }
+            Locale::Es => {
+                "Quench se cerrará para actualizar cuando terminen las tareas, se cierren las terminales y no queden borradores sin enviar. Puedes cancelarlo aquí."
+            }
+            Locale::Fr => {
+                "Quench se fermera pour la mise à jour après les tâches, la fermeture des terminaux et l’envoi ou l’effacement des brouillons. Annulation possible ici."
+            }
+            Locale::PtBr => {
+                "O Quench será fechado para atualizar quando as tarefas terminarem, os terminais forem fechados e não houver rascunhos pendentes. Você pode cancelar aqui."
             }
         },
         TextKey::UpdateInstallBusy => match locale {
             Locale::En => {
-                "Tasks or integrated terminals are still open. The verified update is saved. Finish the tasks, close their terminals, then choose “Exit and install” again."
+                "Save your edits. You can have Quench exit and update automatically once tasks finish, terminals close and no unsent drafts remain. No running work will be stopped. You can cancel in Settings."
             }
             Locale::ZhCn => {
-                "仍有任务在运行或内置终端尚未关闭。已保留更新包；请先完成任务、关闭相关终端，再点「退出并安装」。"
+                "请先保存编辑。你可以选择「空闲后更新」：任务结束、内置终端关闭且没有待发送草稿后，Quench 会自动退出并静默更新，不会强停任务。可在设置中取消。"
             }
             Locale::ZhTw => {
-                "仍有工作執行中，或內建終端機尚未關閉。已保留更新檔；請先完成工作、關閉終端機，再點選「結束並安裝」。"
+                "請先儲存編輯。選擇「閒置後更新」，工作結束、內建終端機關閉且沒有待傳送草稿後，Quench 將自動結束並更新。可在設定中取消。"
             }
             Locale::Ja => {
-                "タスクを実行中です。検証済みの更新は保存されています。タスクの完了後に「終了してインストール」を選んでください。"
+                "編集内容を保存してください。作業終了・ターミナルの終了・下書きの解消後に自動終了して更新できます。実行中の作業は停止しません。設定で取り消せます。"
             }
             Locale::Ko => {
-                "작업이 실행 중입니다. 확인된 업데이트는 저장되었습니다. 작업이 끝나면 다시 설치하세요."
+                "편집 내용을 저장하세요. 작업이 끝나고 터미널을 닫고 미전송 초안이 없으면 자동으로 종료해 업데이트할 수 있습니다. 설정에서 취소할 수 있습니다."
             }
             Locale::De => {
-                "Es laufen noch Aufgaben. Das geprüfte Update bleibt gespeichert. Beenden Sie die Aufgaben und starten Sie die Installation erneut."
+                "Speichern Sie Ihre Änderungen. Nach Abschluss der Aufgaben und Schließen der Terminals kann Quench sich ohne offene Entwürfe automatisch beenden und aktualisieren. In den Einstellungen abbrechbar."
             }
             Locale::Es => {
-                "Quedan tareas en curso. La actualización verificada está guardada. Finaliza las tareas y vuelve a iniciar la instalación."
+                "Guarda los cambios. Quench puede cerrarse y actualizar cuando terminen las tareas, se cierren las terminales y no haya borradores sin enviar. Puedes cancelarlo en Ajustes."
             }
             Locale::Fr => {
-                "Des tâches sont en cours. La mise à jour vérifiée est conservée. Terminez les tâches, puis relancez l’installation."
+                "Enregistrez vos modifications. Quench peut quitter et se mettre à jour après les tâches, la fermeture des terminaux et l’envoi ou la suppression des brouillons. Annulation possible dans les paramètres."
             }
             Locale::PtBr => {
-                "Ainda há tarefas em andamento. A atualização verificada foi salva. Termine as tarefas e inicie a instalação novamente."
+                "Salve suas alterações. O Quench pode sair e atualizar quando as tarefas terminarem, os terminais forem fechados e não houver rascunhos pendentes. Você pode cancelar nas configurações."
             }
         },
         TextKey::UpdateLater => match locale {
@@ -7041,31 +7256,31 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
         },
         TextKey::UpdateLaunchFallback => match locale {
             Locale::En => {
-                "Setup could not start. Reopen Quench and retry in Settings → About. Quench did not install this update."
+                "The update could not be confirmed. Your verified package is kept. Reopen Quench and retry in Settings → About; no new package download is needed."
             }
             Locale::ZhCn => {
-                "未能启动安装程序，本次未安装更新。请重新打开 Quench，在「设置 → 信息」重试。"
+                "未能确认更新完成，已保留校验通过的安装包。请重新打开 Quench，在「设置 → 信息」重试安装，无需重新下载。"
             }
             Locale::ZhTw => {
-                "無法啟動安裝程式，本次未安裝更新。請重新開啟 Quench，在「設定 → 資訊」重試。"
+                "無法確認更新已完成，已保留驗證過的安裝檔。請重新開啟 Quench，至「設定 → 資訊」重試安裝，無須重新下載。"
             }
             Locale::Ja => {
-                "セットアップを起動できず、更新されませんでした。Quench を開き、設定からもう一度お試しください。"
+                "更新の完了を確認できません。検証済みパッケージは保存されています。Quench を開き直し、設定の情報画面から再試行してください。再ダウンロードは不要です。"
             }
             Locale::Ko => {
-                "설치 프로그램을 시작하지 못했습니다. Quench를 다시 열고 설정에서 재시도하세요."
+                "업데이트 완료를 확인하지 못했습니다. 검증된 패키지는 보관되어 있습니다. Quench를 다시 열고 설정의 정보 페이지에서 다시 설치하세요. 다시 다운로드할 필요가 없습니다."
             }
             Locale::De => {
-                "Setup konnte nicht starten. Öffnen Sie Quench erneut und versuchen Sie es in den Einstellungen noch einmal."
+                "Update nicht bestätigt. Das geprüfte Paket bleibt gespeichert. Öffnen Sie Quench und versuchen Sie es unter Einstellungen → Info erneut. Kein neuer Download erforderlich."
             }
             Locale::Es => {
-                "El instalador no pudo iniciarse. Abre Quench de nuevo y vuelve a intentarlo en los ajustes."
+                "No se pudo confirmar la actualización. El paquete verificado se conserva. Abre Quench y vuelve a intentarlo en Ajustes → Acerca de, sin descargarlo otra vez."
             }
             Locale::Fr => {
-                "Échec du lancement de l’installation. Rouvrez Quench et réessayez depuis les paramètres."
+                "Mise à jour non confirmée. Le paquet vérifié est conservé. Rouvrez Quench et réessayez dans Paramètres → À propos sans le télécharger à nouveau."
             }
             Locale::PtBr => {
-                "Não foi possível iniciar o instalador. Reabra o Quench e tente novamente nos ajustes."
+                "Não foi possível confirmar a atualização. O pacote verificado foi mantido. Reabra o Quench e tente novamente em Configurações → Sobre, sem baixar de novo."
             }
         },
         TextKey::UpdateOpened => match locale {
@@ -7509,9 +7724,9 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             _ => "Sidebar",
         },
         TextKey::SettingsSidebarIndicators => match locale {
-            Locale::ZhCn => "运行状态指示",
-            Locale::ZhTw => "執行狀態指示",
-            _ => "Running indicators",
+            Locale::ZhCn => "会话运行图标动画",
+            Locale::ZhTw => "對話執行圖示動畫",
+            _ => "Animate running session icons",
         },
         TextKey::SettingsSidebarTimestamps => match locale {
             Locale::ZhCn => "会话时间",

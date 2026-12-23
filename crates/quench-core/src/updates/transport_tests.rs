@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "transport_tests_restart.rs"]
+mod restart;
 use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

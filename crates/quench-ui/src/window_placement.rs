@@ -14,6 +14,32 @@ use std::{
 };
 
 const FILE: &str = "window-placement.json";
+const SESSION_FILE: &str = "last-viewed-session.json";
+
+/// A UI-only pointer, not a request to restart any model, tool, or worker.
+pub(crate) fn load_viewed_session(root: &Path) -> Option<quench_core::SessionId> {
+    let mut bytes = Vec::new();
+    fs::File::open(root.join(SESSION_FILE))
+        .ok()?
+        .take(257)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 256 {
+        return None;
+    }
+    let name: Option<String> = serde_json::from_slice(&bytes).ok()?;
+    quench_core::SessionId::new(name?).ok()
+}
+
+enum Observation {
+    Geometry(Placement),
+    Browser(
+        quench_core::SessionId,
+        Option<crate::browser_workspace::Snapshot>,
+    ),
+    Selection(Option<quench_core::SessionId>),
+}
+
 const SETTLE: Duration = Duration::from_millis(400);
 
 #[cfg(windows)]
@@ -208,9 +234,27 @@ fn save(root: &Path, placement: &Placement) -> io::Result<()> {
     }
     fs::create_dir_all(root)?;
     let bytes = serde_json::to_vec(placement)?;
-    let tmp = root.join(format!(".window-placement-{}.tmp", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    let result = fs::rename(&tmp, root.join(FILE));
+    replace_local(root, FILE, &bytes)
+}
+
+pub(crate) fn replace_local(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    fs::create_dir_all(root)?;
+    let tmp = root.join(format!(".{name}-{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, root.join(name))
+    })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -245,7 +289,7 @@ pub fn restore(mut options: WindowOptions, saved: Option<Placement>, cx: &App) -
 /// events, serializes atomic replacements and flushes the final value on orderly exit.
 pub(crate) struct Tracker {
     observed: Option<Placement>,
-    sender: Option<mpsc::Sender<Placement>>,
+    sender: Option<mpsc::Sender<Observation>>,
     writer: Option<thread::JoinHandle<()>>,
 }
 
@@ -270,7 +314,7 @@ impl Tracker {
         if !primary {
             return None;
         }
-        let (tx, rx) = mpsc::channel::<Placement>();
+        let (tx, rx) = mpsc::channel::<Observation>();
         let writer = thread::Builder::new()
             .name("quench-window-placement".into())
             .spawn(move || {
@@ -278,12 +322,43 @@ impl Tracker {
                 let Ok(_guard) = acquire_lock(&root) else {
                     return;
                 };
-                while let Ok(mut last) = rx.recv() {
-                    while let Ok(next) = rx.recv_timeout(SETTLE) {
-                        last = next;
-                    }
-                    if let Err(error) = save(&root, &last) {
-                        tracing::debug!(%error,"could not save main window placement");
+                // Geometry updates may wait for drag settling. Navigation never waits
+                // for a resize debounce; FIFO delivery also flushes the last click on exit.
+                let mut browser = crate::browser_workspace::Archive::load(&root);
+                let mut pending: Option<Placement> = None;
+                loop {
+                    let msg = if pending.is_some() {
+                        rx.recv_timeout(SETTLE)
+                    } else {
+                        rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                    };
+                    match msg {
+                        Ok(Observation::Selection(id)) => {
+                            if let Err(error) = serde_json::to_vec(&id)
+                                .map_err(io::Error::from)
+                                .and_then(|bytes| replace_local(&root, SESSION_FILE, &bytes))
+                            {
+                                tracing::warn!(%error,"could not remember viewed session");
+                            }
+                        }
+                        Ok(Observation::Browser(id, snap)) => {
+                            if browser.set(&id, snap)
+                                && let Err(error) = browser.save(&root)
+                            {
+                                tracing::warn!(%error,"could not save browser workspace");
+                            }
+                        }
+                        Ok(Observation::Geometry(p)) => pending = Some(p),
+                        Err(e) => {
+                            if let Some(last) = pending.take()
+                                && let Err(error) = save(&root, &last)
+                            {
+                                tracing::debug!(%error,"could not save main window placement");
+                            }
+                            if e == mpsc::RecvTimeoutError::Disconnected {
+                                break;
+                            }
+                        }
                     }
                 }
             })
@@ -295,12 +370,28 @@ impl Tracker {
         })
     }
 
+    pub(crate) fn browser(
+        &self,
+        id: quench_core::SessionId,
+        snap: Option<crate::browser_workspace::Snapshot>,
+    ) {
+        if let Some(tx) = &self.sender {
+            let _ = tx.send(Observation::Browser(id, snap));
+        }
+    }
+
+    pub(crate) fn viewed_session(&self, id: Option<quench_core::SessionId>) {
+        if let Some(tx) = &self.sender {
+            let _ = tx.send(Observation::Selection(id));
+        }
+    }
+
     fn observe(&mut self, value: Option<Placement>) {
         if let Some(value) = value
             && self.observed.as_ref() != Some(&value)
         {
             if let Some(tx) = &self.sender {
-                let _ = tx.send(value.clone());
+                let _ = tx.send(Observation::Geometry(value.clone()));
             }
             self.observed = Some(value);
         }
@@ -534,6 +625,37 @@ mod tests {
         assert!(resolve(None, rect(0., 0., 0., 0.), false).is_none());
         assert!(Placement::record(rect(-32000., -32000., 120., 90.), work, None, false).is_none());
     }
+    #[test]
+    fn desktop_navigation_writer_persists_while_open_and_rejects_invalid_markers() {
+        use quench_core::SessionId;
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(SESSION_FILE);
+        assert!(load_viewed_session(dir.path()).is_none());
+        for malformed in [br#""../escape""#.to_vec(), b"{".to_vec(), vec![b' '; 300]] {
+            fs::write(&marker, malformed).unwrap();
+            assert!(load_viewed_session(dir.path()).is_none());
+        }
+        let mut tracker = Tracker::start(dir.path().into(), true).unwrap();
+        let placement = recorded();
+        tracker.observe(Some(placement.clone()));
+        let target = SessionId::new("last-viewed").unwrap();
+        tracker.viewed_session(Some(SessionId::new("earlier").unwrap()));
+        tracker.viewed_session(Some(target.clone()));
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while load_viewed_session(dir.path()).as_ref() != Some(&target) {
+            assert!(
+                Instant::now() < deadline,
+                "navigation not durable while still running"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        tracker.viewed_session(None);
+        drop(tracker);
+        assert!(load_viewed_session(dir.path()).is_none());
+        assert_eq!(load(dir.path()), Some(placement));
+    }
+
     #[test]
     fn primary_writer_flushes_final_move_on_close_and_preserves_user_settings() {
         let dir = tempfile::tempdir().unwrap();

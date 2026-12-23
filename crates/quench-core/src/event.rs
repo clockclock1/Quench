@@ -28,6 +28,11 @@ pub enum AgentState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApprovalKind {
+    /// One-shot review of a newly generated batch, before ordinary per-tool checks. No session grant.
+    RecoveredToolBatch {
+        /// Bounded complete names, call IDs, and arguments from this batch, never malformed fragments.
+        proposals: Value,
+    },
     /// Approval to execute a command-like tool.
     ToolExecution {
         /// Tool name.
@@ -253,12 +258,34 @@ pub enum AgentEvent {
     },
 }
 
+/// A read-only, process-local idle barrier. It sits behind already enqueued commands
+/// and never cancels, restarts, or otherwise changes a turn.
+#[derive(Clone, Debug)]
+pub struct IdleProbe(tokio::sync::watch::Sender<Option<bool>>);
+impl PartialEq for IdleProbe {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+impl IdleProbe {
+    /// Create an inquiry and a receiver for this runtime's authoritative answer.
+    pub fn channel() -> (UserCommand, tokio::sync::watch::Receiver<Option<bool>>) {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        (UserCommand::CheckIdle(Self(tx)), rx)
+    }
+    pub(crate) fn answer(self, idle: bool) {
+        self.0.send_replace(Some(idle));
+    }
+}
+
 /// Commands the front-end sends into the runtime.
 #[derive(Debug, Clone, PartialEq)]
 // The largest variant carries a whole `ModeDefinition`; boxing it would add an
 // allocation to a channel that is written once per user action.
 #[allow(clippy::large_enum_variant)]
 pub enum UserCommand {
+    /// Check whether this runtime can exit without interrupting current or queued work.
+    CheckIdle(IdleProbe),
     /// Start a new turn with a user message.
     SendMessage {
         /// Message text.

@@ -126,6 +126,10 @@ fn run_workbench() -> anyhow::Result<()> {
         "quench-ui launch configuration"
     );
 
+    let browser_archive = quench_core::data_root()
+        .ok()
+        .map(|root| quench_ui::browser_workspace::Archive::load(&root))
+        .unwrap_or_default();
     let saved_placement = quench_core::data_root()
         .ok()
         .and_then(|root| quench_ui::window_placement::load(&root));
@@ -142,7 +146,15 @@ fn run_workbench() -> anyhow::Result<()> {
                 app,
             );
             if let Err(error) = gpui_kit::open_window(options, app, move |window, cx| {
-                cx.new(|cx| QuenchApp::new(window_config, owns_data_directory, window, cx))
+                cx.new(|cx| {
+                    QuenchApp::new(
+                        window_config,
+                        owns_data_directory,
+                        browser_archive,
+                        window,
+                        cx,
+                    )
+                })
             }) {
                 tracing::error!(%error, "failed to open quench-ui window");
             }

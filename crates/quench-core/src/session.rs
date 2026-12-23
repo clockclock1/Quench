@@ -1085,6 +1085,13 @@ pub trait SessionStore: Send + Sync {
     /// Loads a session's transcript in append order.
     fn load_records(&self, id: &SessionId) -> Result<Vec<SessionRecord>, CoreError>;
 
+    /// Read a bounded, text-only tail for an explicitly referenced conversation.
+    fn reference_tail(&self, _id: &SessionId) -> Result<Vec<(String, String)>, CoreError> {
+        Err(CoreError::Session(
+            "This session store does not support bounded transcript references.".into(),
+        ))
+    }
+
     /// Loads a transcript while the caller still wants it; cancellation is not an error.
     /// File-backed storage checks at JSONL record boundaries. Other stores opt into the
     /// cancellation granularity they can provide.
@@ -1109,6 +1116,27 @@ pub trait SessionStore: Send + Sync {
     /// workspace. Stores without an atomic registry update leave them intact.
     fn prune_pristine_placeholders(&self) -> Result<(), CoreError> {
         Ok(())
+    }
+
+    /// Preserve the explicitly viewed placeholder, if any, during startup maintenance.
+    fn prune_pristine_placeholders_preserving(
+        &self,
+        preferred: Option<&SessionId>,
+    ) -> Result<(), CoreError> {
+        if preferred.is_none() {
+            self.prune_pristine_placeholders()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Preserve any conversations with independent desktop UI state during placeholder cleanup.
+    fn prune_pristine_placeholders_except(&self, protected: &[SessionId]) -> Result<(), CoreError> {
+        if protected.len() <= 1 {
+            self.prune_pristine_placeholders_preserving(protected.first())
+        } else {
+            Ok(())
+        }
     }
 
     /// Renames a session and returns the refreshed metadata.
@@ -1772,6 +1800,28 @@ impl SessionStore for FileSessionStore {
         Ok(updated)
     }
 
+    fn reference_tail(&self, id: &SessionId) -> Result<Vec<(String, String)>, CoreError> {
+        validate_session_id(id.as_str())?;
+        let snapshot = {
+            let _guard = self.guard()?;
+            match fs::symlink_metadata(self.records_path(id)) {
+                Ok(m) if !m.file_type().is_file() => {
+                    return Err(CoreError::Session(
+                        "Reference history is not a regular file.".into(),
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(io_error(e)),
+                _ => {}
+            }
+            self.open_record_snapshot(id)?
+        };
+        match snapshot {
+            Some((_, file, size)) => crate::session_reference::tail(file, size),
+            None => Ok(Vec::new()),
+        }
+    }
+
     fn load_records(&self, id: &SessionId) -> Result<Vec<SessionRecord>, CoreError> {
         validate_session_id(id.as_str())?;
         let _guard = self.guard()?;
@@ -1806,6 +1856,19 @@ impl SessionStore for FileSessionStore {
     }
 
     fn prune_pristine_placeholders(&self) -> Result<(), CoreError> {
+        self.prune_pristine_placeholders_preserving(None)
+    }
+
+    fn prune_pristine_placeholders_preserving(
+        &self,
+        preferred: Option<&SessionId>,
+    ) -> Result<(), CoreError> {
+        self.prune_pristine_placeholders_except(
+            preferred.map(std::slice::from_ref).unwrap_or_default(),
+        )
+    }
+    fn prune_pristine_placeholders_except(&self, protected: &[SessionId]) -> Result<(), CoreError> {
+        let protected: HashSet<_> = protected.iter().collect();
         let _guard = self.guard()?;
         let mut sessions = self.read_index()?;
         let parents: HashSet<_> = sessions
@@ -1814,8 +1877,11 @@ impl SessionStore for FileSessionStore {
             .collect();
         let mut order: Vec<_> = sessions.iter().collect();
         order.sort_unstable_by(|a, b| {
-            b.created_at_ms
-                .cmp(&a.created_at_ms)
+            // A deliberately selected, still-empty chat owns its workspace's spare slot.
+            protected
+                .contains(&b.id)
+                .cmp(&protected.contains(&a.id))
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
                 .then_with(|| a.id.as_str().cmp(b.id.as_str()))
         });
         let mut workspace_seen = HashSet::new();
@@ -1827,7 +1893,9 @@ impl SessionStore for FileSessionStore {
             {
                 continue;
             }
-            if !workspace_seen.insert(meta.primary_workspace.clone()) {
+            if !workspace_seen.insert(meta.primary_workspace.clone())
+                && !protected.contains(&meta.id)
+            {
                 redundant.insert(meta.id.clone());
             }
         }
@@ -2133,6 +2201,55 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FileSessionStore::open(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn desktop_navigation_prune_preserves_the_selected_blank_session() {
+        let (_dir, store) = temp_store();
+        let selected = SessionId::new("older-selected").unwrap();
+        for (id, time) in [
+            (selected.clone(), 5),
+            (SessionId::new("newer-empty").unwrap(), 10),
+        ] {
+            let mut meta = SessionMeta::new(id, DEFAULT_SESSION_TITLE, "workspace", "m");
+            meta.created_at_ms = time;
+            meta.updated_at_ms = time;
+            store.save_meta(&meta).unwrap();
+        }
+        store
+            .prune_pristine_placeholders_preserving(Some(&selected))
+            .unwrap();
+        assert_eq!(
+            store
+                .list_sessions()
+                .unwrap()
+                .iter()
+                .map(|m| &m.id)
+                .collect::<Vec<_>>(),
+            vec![&selected]
+        );
+    }
+
+    #[test]
+    fn browser_workspace_multiple_blank_conversations_are_protected_from_cleanup() {
+        let (_dir, store) = temp_store();
+        let a = SessionId::new("browser-a").unwrap();
+        let b = SessionId::new("browser-b").unwrap();
+        for id in [&a, &b, &SessionId::new("unused").unwrap()] {
+            store
+                .save_meta(&SessionMeta::new(
+                    id.clone(),
+                    DEFAULT_SESSION_TITLE,
+                    "project",
+                    "model",
+                ))
+                .unwrap();
+        }
+        store
+            .prune_pristine_placeholders_except(&[a.clone(), b.clone()])
+            .unwrap();
+        assert!(store.load_meta(&a).unwrap().is_some() && store.load_meta(&b).unwrap().is_some());
+        assert_eq!(store.list_sessions().unwrap().len(), 2);
     }
 
     #[test]

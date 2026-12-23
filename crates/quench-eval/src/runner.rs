@@ -193,9 +193,10 @@ where
                 match event {
                     AgentEvent::ApprovalPending { request, .. } => {
                         tracker.approvals += 1;
+                        let decision=if matches!(request.kind, quench_core::ApprovalKind::RecoveredToolBatch{..}) {ApprovalDecision::Reject {reason:Some("Regenerated tools require a human reviewer".into())}}else{ApprovalDecision::Approve};
                         let _ = cmd_tx.send(UserCommand::RespondApproval {
                             call_id: request.call_id,
-                            decision: ApprovalDecision::Approve,
+                            decision,
                         });
                     }
                     AgentEvent::StateChanged { state } => {

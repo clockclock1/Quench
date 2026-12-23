@@ -75,6 +75,9 @@ pub fn render_diff(preview: &DiffPreview) -> String {
 /// Renders an [`ApprovalRequest`] for the terminal.
 pub fn render_approval(request: &ApprovalRequest) -> String {
     match &request.kind {
+        ApprovalKind::RecoveredToolBatch { proposals } => format!(
+            "{BOLD}{YELLOW}Review regenerated tool proposals (not executed){RESET}\n{proposals:#}"
+        ),
         ApprovalKind::Diff { tool_name, preview } => format!(
             "{BOLD}{YELLOW}diff proposed by `{tool_name}`{RESET}\n{}",
             render_diff(preview)

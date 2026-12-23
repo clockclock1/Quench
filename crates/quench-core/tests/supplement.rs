@@ -12,6 +12,61 @@ use std::{
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+#[tokio::test]
+async fn updater_idle_probe_respects_queued_commands_and_never_interrupts_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (events, mut ev) = mpsc::unbounded_channel();
+    let gated = Arc::new(Provider {
+        kind: Boundary::Cancel,
+        release: Notify::new(),
+        requests: Mutex::new(vec![]),
+    });
+    let run = tokio::spawn(
+        AgentRuntime::new_with_session(
+            AgentConfig::new(dir.path()).with_model("mock"),
+            ToolRegistry::with_builtin(),
+            gated,
+            rx,
+            events,
+            Conversation::new("idle barrier fixture"),
+            None,
+        )
+        .run(),
+    );
+    let probe = || async {
+        let (cmd, mut reply) = quench_core::event::IdleProbe::channel();
+        tx.send(cmd).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), reply.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        (*reply.borrow()).unwrap()
+    };
+    assert!(probe().await);
+    tx.send(UserCommand::SendMessage {
+        content: "running".into(),
+        images: vec![],
+    })
+    .unwrap();
+    assert!(
+        !probe().await,
+        "FIFO probe must see work before the UI paints"
+    );
+    assert!(!probe().await, "inquiry must not cancel the stream");
+    tx.send(UserCommand::CancelCurrentTurn).unwrap();
+    while !matches!(ev.recv().await, Some(AgentEvent::TurnCancelled { .. })) {}
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !probe().await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tx.send(UserCommand::Shutdown).unwrap();
+    run.await.unwrap().unwrap();
+}
+
 const START: &str = "original instruction";
 const A: &str = "also include a summary";
 const B: &str = "include a suggested next step";

@@ -119,16 +119,7 @@ impl Render for Fixture {
         t.column_width = layout.column();
         let view = cx.weak_entity();
         let card = super::render(
-            TodoStrip {
-                locale: Locale::ZhCn,
-                todos: &self.state.todos,
-                expanded: self.state.todos_expanded,
-                summary_only: self.state.todo_summary_only(),
-                context: self.state.checklist_context(),
-                turn_id: self.state.todo_turn_id,
-                scope: 119,
-                height: f.height,
-            },
+            TodoStrip::for_parent(Some(&self.state), Locale::ZhCn, 119, f.height),
             &t,
             move |_, cx| {
                 let _ = view.update(cx, |v, cx| {
@@ -625,95 +616,86 @@ fn capture_native_todo_strip_scenes() {
 }
 
 #[gpui_kit::test]
-fn delegated_jobs_restore_truthful_states_and_expand_without_a_model_checklist(
-    cx: &mut TestAppContext,
-) {
-    use quench_core::{SessionId, SessionMeta, SessionRecord, WorkPhase as P, WorkSnapshot};
-    struct Scene(AppState);
-    impl Render for Scene {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let jobs = self.0.visible_work();
-            let view = cx.weak_entity();
-            let open = self
-                .0
-                .work_expanded
-                .unwrap_or_else(|| jobs.iter().any(|(_, j)| !j.phase.settled()));
-            let panel = work_panel(
-                Locale::ZhCn,
-                &jobs,
-                open,
-                &ThemeTokens::for_mode(UiThemeMode::PiDark),
-                move |_, cx| {
-                    let _ = view.update(cx, |s, cx| {
-                        s.0.work_expanded = Some(!open);
-                        cx.notify();
-                    });
-                },
-            );
-            div().size_full().children(panel)
-        }
-    }
-    let meta = SessionMeta::new(SessionId::generate(), "parent", "C:/synthetic", "test");
-    let make = |id: &str, phase| WorkSnapshot {
-        id: SessionId::new(id).unwrap(),
-        worker: None,
-        title: id.into(),
-        details: Default::default(),
-        phase,
-    };
-    let records: Vec<_> = [
-        ("returned", P::Returned),
-        ("limited", P::Limited),
-        ("failed", P::Failed),
-        ("cancelled", P::Cancelled),
-        ("pending", P::Running),
-    ]
-    .into_iter()
-    .map(|(id, phase)| SessionRecord::WorkUpdated {
-        timestamp_ms: 3,
-        turn_id: 2,
-        job: make(id, phase),
-    })
-    .collect();
-    let state = AppState::from_meta_and_records(&meta, &records);
-    assert!(state.todos.is_empty());
-    let jobs = state.visible_work();
-    assert_eq!(jobs.iter().filter(|(_, j)| j.phase.settled()).count(), 4);
-    assert_eq!(jobs.last().unwrap().1.phase, P::Unconfirmed);
+fn delegated_runs_do_not_add_a_second_strip_above_the_checklist(cx: &mut TestAppContext) {
+    use quench_core::{SessionId, WorkPhase, WorkSnapshot};
     cx.update(gpui_kit::init);
     let keep = Rc::new(RefCell::new(None));
-    let retained = keep.clone();
-    let (_, v) = cx.add_window_view(|w, cx| {
-        let scene = cx.new(|_| Scene(state));
-        retained.replace(Some(scene.clone()));
-        gpui_kit::base::Root::new(scene, w, cx)
+    let slot = keep.clone();
+    let (_, v) = cx.add_window_view(|window, cx| {
+        let fixture = cx.new(|cx| Fixture::new(PLAIN, window, cx));
+        slot.replace(Some(fixture.clone()));
+        gpui_kit::base::Root::new(fixture, window, cx)
     });
-    let scene = keep.borrow_mut().take().unwrap();
-    v.simulate_resize(gpui_kit::size(px(800.), px(580.)));
-    macro_rules! paint {
-        () => {{
-            v.run_until_parked();
-            v.update(|w, cx| w.draw(cx).clear(cx));
-        }};
-    }
-    paint!();
-    assert!(v.debug_bounds("work-row-pending").is_some());
-    for phase in [P::Blocked, P::Cancelled, P::Running] {
-        scene.update(v, |s, cx| {
-            s.0.apply_event(AgentEvent::WorkUpdated {
-                turn_id: 2,
-                job: make("pending", phase),
-            });
+    let fixture = keep.borrow_mut().take().unwrap();
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    let checklist = v.debug_bounds("todo-card").unwrap();
+    let composer = v.debug_bounds("chat-composer-capsule").unwrap();
+    for phase in [WorkPhase::Running, WorkPhase::Returned] {
+        fixture.update(v, |f, cx| {
+            for n in 0..4 {
+                f.state.apply_event(AgentEvent::WorkUpdated {
+                    turn_id: 1,
+                    job: WorkSnapshot {
+                        id: SessionId::new(format!("job-{n}")).unwrap(),
+                        worker: None,
+                        title: format!("Task {n}"),
+                        phase,
+                        details: Default::default(),
+                    },
+                });
+            }
+            assert_eq!(f.state.work_runs[&1].len(), 4);
             cx.notify();
         });
-        paint!();
-        assert_eq!(
-            v.debug_bounds("work-row-pending").is_some(),
-            phase == P::Blocked
-        );
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("delegated-work-toggle").is_none());
+        assert!(v.debug_bounds("work-row-job-0").is_none());
+        assert_eq!(v.debug_bounds("todo-card").unwrap(), checklist);
+        assert_eq!(v.debug_bounds("chat-composer-capsule").unwrap(), composer);
+        assert!(v.debug_bounds("todo-disclosure").is_some());
     }
-    let center = v.debug_bounds("delegated-work-toggle").unwrap().center();
-    v.simulate_click(center, Default::default());
-    paint!();
-    assert!(v.debug_bounds("work-row-failed").is_some());
+    fixture.update(v, |f, cx| {
+        f.state.todos.clear();
+        cx.notify();
+    });
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(v.debug_bounds("todo-card").is_none());
+    assert!(v.debug_bounds("delegated-work-toggle").is_none());
+    assert_eq!(v.debug_bounds("chat-composer-capsule").unwrap(), composer);
+}
+
+#[test]
+fn delegated_history_remains_truthful_without_a_composer_summary() {
+    use quench_core::{SessionId, SessionMeta, SessionRecord, WorkPhase as P, WorkSnapshot};
+    let meta = SessionMeta::new(SessionId::generate(), "parent", "C:/synthetic", "test");
+    let records: Vec<_> = [P::Returned, P::Limited, P::Failed, P::Cancelled, P::Running]
+        .into_iter()
+        .enumerate()
+        .map(|(n, phase)| SessionRecord::WorkUpdated {
+            timestamp_ms: 3,
+            turn_id: 2,
+            job: WorkSnapshot {
+                id: SessionId::new(format!("job-{n}")).unwrap(),
+                worker: None,
+                title: "fixture".into(),
+                phase,
+                details: Default::default(),
+            },
+        })
+        .collect();
+    let recovered = AppState::from_meta_and_records(&meta, &records);
+    assert!(recovered.todos.is_empty());
+    assert_eq!(
+        recovered.work_runs[&2]
+            .iter()
+            .map(|job| job.phase)
+            .collect::<Vec<_>>(),
+        [
+            P::Returned,
+            P::Limited,
+            P::Failed,
+            P::Cancelled,
+            P::Unconfirmed
+        ]
+    );
 }

@@ -16,6 +16,7 @@ pub mod bridge;
 pub mod browser_host;
 #[cfg(not(windows))]
 pub mod browser_host;
+pub mod browser_workspace;
 pub mod i18n;
 pub mod icons;
 pub mod motion;

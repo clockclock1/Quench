@@ -23,6 +23,102 @@ use std::{
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
+#[gpui_kit::test]
+fn agent_attention_and_related_runs_navigate_without_changing_conversations(
+    cx: &mut TestAppContext,
+) {
+    use quench_core::{WorkDetails, WorkSnapshot};
+    let sid = |s: &str| SessionId::new(s).unwrap();
+    let job =
+        |id: &str, phase, parent: Option<&str>, worker: Option<&str>, report: Option<&str>| {
+            WorkSnapshot {
+                id: sid(id),
+                title: "Identical display name".into(),
+                phase,
+                worker: worker.map(sid),
+                details: WorkDetails {
+                    parent_job: parent.map(sid),
+                    report: report.map(str::to_owned),
+                    ..Default::default()
+                },
+            }
+        };
+    let mut wb = WorkbenchState::new("project", "fixture");
+    let owner = sid("owner");
+    wb.active_session_id = Some(owner.clone());
+    let mut state = crate::state::AppState::new("project", "fixture");
+    state.work_runs.insert(
+        1,
+        vec![
+            job(
+                "root",
+                WorkPhase::Returned,
+                None,
+                Some("worker-1"),
+                Some("Initial report"),
+            ),
+            job(
+                "child",
+                WorkPhase::Blocked,
+                Some("root"),
+                Some("worker-2"),
+                None,
+            ),
+            job("unrelated", WorkPhase::Unconfirmed, None, None, None),
+        ],
+    );
+    state.work_runs.insert(
+        2,
+        vec![job(
+            "follow",
+            WorkPhase::Failed,
+            None,
+            Some("worker-1"),
+            Some("Retry report"),
+        )],
+    );
+    wb.states.insert(owner.clone(), state);
+    cx.update(gpui_kit::init);
+    let keep = Rc::new(RefCell::new(None));
+    let save = keep.clone();
+    let (_, v) = cx.add_window_view(move |win, c| {
+        let scene = c.new(|_| Scene(wb));
+        save.replace(Some(scene.clone()));
+        gpui_kit::base::Root::new(scene, win, c)
+    });
+    let scene = keep.borrow_mut().take().unwrap();
+    v.simulate_resize(gpui_kit::size(px(500.), px(800.)));
+    v.update(|win, c| win.draw(c).clear(c));
+    macro_rules! click {
+        ($name:literal) => {{
+            let hit = v.debug_bounds($name).expect($name).center();
+            v.simulate_click(hit, Default::default());
+            v.update(|w, c| w.draw(c).clear(c));
+        }};
+    }
+    assert!(
+        v.debug_bounds("agent-group-attention").is_some()
+            && v.debug_bounds("agent-group-history").is_some()
+    );
+    assert!(v.debug_bounds("agent-group-live").is_none());
+    assert!(v.debug_bounds("agent-preview-follow").is_some());
+    click!("agent-run-child");
+    click!("agent-link-parent-root");
+    assert!(v.debug_bounds("agent-link-child-child").is_some());
+    assert!(
+        v.debug_bounds("agent-link-worker-unrelated").is_none(),
+        "titles never imply a relationship"
+    );
+    click!("agent-link-worker-follow");
+    assert!(v.debug_bounds("agent-detail-follow").is_some());
+    assert!(v.debug_bounds("agent-result").is_some());
+    scene.read_with(v, |s, _| {
+        assert_eq!(s.0.active_session_id.as_ref(), Some(&owner))
+    });
+    click!("agent-back");
+    assert!(v.debug_bounds("agent-group-attention").is_some());
+}
+
 const ROOT: &str = "run four independent fixture jobs";
 const MODEL: &str = "fixture-effective-model";
 const ROLES: [&str; 4] = [

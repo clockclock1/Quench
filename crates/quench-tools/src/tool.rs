@@ -129,7 +129,7 @@ pub struct ToolOutput {
 
 /// A two-phase tool: `prepare` must not mutate anything, `execute` performs the effect.
 #[async_trait]
-pub trait Tool: Send + Sync {
+pub trait Tool: Send + Sync + std::any::Any {
     /// Static description of the tool.
     fn spec(&self) -> ToolSpec;
 

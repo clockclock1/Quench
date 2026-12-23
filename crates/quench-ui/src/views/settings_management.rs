@@ -1106,6 +1106,10 @@ pub(super) fn render_update_installer(
     release: Option<&ReleaseInfo>,
     feedback: Option<&(bool, String)>,
     staged_asset: Option<&quench_core::ReleaseAsset>,
+    install_failed: bool,
+    work_busy: bool,
+    queued: bool,
+    silent_supported: bool,
     checking: bool,
     downloading: bool,
     bytes: Option<(u64, u64)>,
@@ -1116,23 +1120,34 @@ pub(super) fn render_update_installer(
     let asset = verified_update
         .and_then(|rel| pick_platform_asset(&rel.assets, std::env::consts::OS))
         .filter(|item| item.has_checksum_source());
-    let busy = checking || downloading;
+    let ready = asset.is_some() && staged_asset == asset;
+    let paused = !downloading
+        && !ready
+        && asset.is_some_and(|a| {
+            bytes.is_some_and(|(done, total)| total == a.size_bytes && done > 0 && done <= total)
+        });
+    let busy = !queued && (checking || downloading);
     let mut panel = div().flex().flex_col().gap(px(6.)).min_w(px(0.));
     if let Some(target) = asset {
         let install = actions.download_install_update.clone();
         let asset_info = format!("{} · {}", target.name, transfer_size(target.size_bytes));
         let target = target.clone();
-        let key = if downloading {
+        let key = if queued {
+            TextKey::UpdateCancelQueued
+        } else if downloading {
             TextKey::UpdateDownloading
-        } else if staged_asset == Some(&target) {
+        } else if ready && !silent_supported {
+            TextKey::UpdateShowPackage
+        } else if ready && work_busy {
+            TextKey::UpdateWhenIdle
+        } else if ready && install_failed {
+            TextKey::UpdateRetryInstall
+        } else if ready {
             TextKey::UpdateExitInstall
+        } else if paused {
+            TextKey::UpdateResume
         } else if feedback.is_some_and(|(ok, _)| !ok) {
             TextKey::UpdateRetry
-        } else if cfg!(windows)
-            && (target.name.to_ascii_lowercase().ends_with(".exe")
-                || target.name.to_ascii_lowercase().ends_with(".msi"))
-        {
-            TextKey::UpdateInstall
         } else {
             TextKey::UpdateGetPackage
         };
@@ -1145,6 +1160,8 @@ pub(super) fn render_update_installer(
                     .gap(px(8.))
                     .child(
                         Button::new("settings-download-update")
+                            .debug_selector(move || format!("settings-update-action-{key:?}"))
+                            .accessibility_label(t(locale, key))
                             .small()
                             .primary()
                             .tab_stop(true)
@@ -1163,7 +1180,22 @@ pub(super) fn render_update_installer(
                             .min_w(px(0.))
                             .text_size(tokens.ui_text(TEXT_SMALL_PX))
                             .text_color(tokens.text_muted)
-                            .child(t(locale, TextKey::UpdateVerifyHint)),
+                            .child(t(
+                                locale,
+                                if queued {
+                                    TextKey::UpdateQueuedHint
+                                } else if ready && !silent_supported {
+                                    TextKey::UpdateManualPackageHint
+                                } else if ready && work_busy {
+                                    TextKey::UpdateInstallBusy
+                                } else if ready && install_failed {
+                                    TextKey::UpdateInstallNotConfirmed
+                                } else if ready {
+                                    TextKey::UpdateCachedReady
+                                } else {
+                                    TextKey::UpdateVerifyHint
+                                },
+                            )),
                     ),
             )
             .child(
@@ -1184,35 +1216,47 @@ pub(super) fn render_update_installer(
                 .child(t(locale, TextKey::UpdateNoPackage)),
         );
     }
-    if downloading {
+    if downloading || paused {
         let fraction = bytes.and_then(|(done, total)| progress_fraction(done, total));
-        let status = if bytes.is_some_and(|(done, total)| total > 0 && done >= total) {
+        let caption = if paused {
+            TextKey::UpdateSavedProgress
+        } else {
+            TextKey::UpdateDownloading
+        };
+        let status = if downloading && bytes.is_some_and(|(done, total)| total > 0 && done >= total)
+        {
             t(locale, TextKey::UpdateVerifying).to_owned()
         } else if let Some((done, total)) = bytes {
             if total != 0 {
                 format!(
                     "{} · {}% · {} / {}",
-                    t(locale, TextKey::UpdateDownloading),
+                    t(locale, caption),
                     u128::from(done.min(total)) * 100 / u128::from(total),
                     transfer_size(done),
                     transfer_size(total)
                 )
             } else {
-                format!(
-                    "{} · {}",
-                    t(locale, TextKey::UpdateDownloading),
-                    transfer_size(done)
-                )
+                format!("{} · {}", t(locale, caption), transfer_size(done))
             }
         } else {
             format!("{}…", t(locale, TextKey::UpdateDownloading))
         };
         panel = panel
             .child(
-                Label::new(status)
-                    .id("settings-update-progress")
-                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                    .text_color(tokens.accent),
+                div()
+                    .debug_selector(move || {
+                        format!(
+                            "settings-update-bytes-{}-{}",
+                            bytes.map(|b| b.0).unwrap_or(0),
+                            bytes.map(|b| b.1).unwrap_or(0)
+                        )
+                    })
+                    .child(
+                        Label::new(status)
+                            .id("settings-update-progress")
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tokens.accent),
+                    ),
             )
             .children(fraction.map(|ratio| {
                 div()
@@ -1247,6 +1291,10 @@ pub(super) fn render_update_installer(
     }
     panel
 }
+
+#[cfg(all(test, feature = "ui-test-support"))]
+#[path = "settings_update_window_tests.rs"]
+mod settings_update_window_tests;
 
 #[cfg(test)]
 mod update_installer_view_tests {

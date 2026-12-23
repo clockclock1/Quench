@@ -593,7 +593,7 @@ pub struct AppSettings {
     /// Route clicked transcript web links into the embedded Windows browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_links_embedded: Option<bool>,
-    /// Whether ordinary running status dots appear in the sidebar (legacy default: true).
+    /// Whether the sidebar running status icon spins (a static mark remains when off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_running_indicators: Option<bool>,
     /// Whether sidebar session rows display the last update date.
@@ -876,7 +876,7 @@ impl AppSettings {
     /// fields absent keeps its previous display behavior.
     pub fn apply_fresh_desktop_display_defaults(&mut self) {
         self.context_usage_remaining.get_or_insert(true);
-        self.sidebar_running_indicators.get_or_insert(false);
+        self.sidebar_running_indicators.get_or_insert(true);
         self.transcript_links_embedded.get_or_insert(cfg!(windows));
     }
     pub fn sidebar_module_enabled(&self, module: SidebarModule) -> bool {
@@ -1988,10 +1988,12 @@ mod tests {
         assert_eq!(settings.sidebar_running_indicators, None);
         settings.apply_fresh_desktop_display_defaults();
         assert_eq!(settings.context_usage_remaining, Some(true));
-        assert_eq!(settings.sidebar_running_indicators, Some(false));
+        assert_eq!(settings.sidebar_running_indicators, Some(true));
+        settings.sidebar_running_indicators = Some(false);
         settings.context_usage_remaining = Some(false);
         settings.apply_fresh_desktop_display_defaults();
         assert_eq!(settings.context_usage_remaining, Some(false));
+        assert_eq!(settings.sidebar_running_indicators, Some(false));
     }
 
     #[test]

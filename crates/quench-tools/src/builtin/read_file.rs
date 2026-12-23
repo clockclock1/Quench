@@ -7,6 +7,74 @@ use super::{optional_u64, required_str, truncate_bytes};
 use crate::error::ToolError;
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolPreparation, ToolSpec};
 
+use std::{
+    io::Read,
+    sync::{Arc, OnceLock},
+};
+
+/// Process-wide maximum for bounded local file reads, independent of chat count.
+pub fn local_file_read_parallelism() -> usize {
+    static WIDTH: OnceLock<usize> = OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .saturating_mul(2)
+            .clamp(4, 32)
+    })
+}
+fn file_slots() -> Arc<tokio::sync::Semaphore> {
+    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SLOTS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(local_file_read_parallelism())))
+        .clone()
+}
+/// Count the complete file, but retain only an output-sized prefix of the requested
+/// range. Normalizing CRLF may remove up to one byte per retained line.
+fn read_window(
+    reader: &mut impl Read,
+    start: usize,
+    end: Option<usize>,
+    cancel: &tokio_util::sync::CancellationToken,
+    path: &std::path::Path,
+) -> Result<(usize, Vec<u8>, bool), ToolError> {
+    let last = end
+        .unwrap_or(usize::MAX)
+        .min(start.saturating_add(MAX_LINES - 1));
+    let cap = MAX_BYTES + MAX_LINES + 4;
+    let mut chunk = vec![0; 64 * 1024];
+    let mut retained = Vec::new();
+    let mut lines = 0usize;
+    let mut unterminated = false;
+    let mut clipped = false;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| ToolError::io(path, e))?;
+        if n == 0 {
+            break;
+        }
+        for part in chunk[..n].split_inclusive(|b| *b == b'\n') {
+            if (start..=last).contains(&lines.saturating_add(1)) {
+                let take = part.len().min(cap - retained.len());
+                retained.extend_from_slice(&part[..take]);
+                clipped |= take < part.len();
+            }
+            unterminated = part.last() != Some(&b'\n');
+            if !unterminated {
+                lines = lines.saturating_add(1);
+            }
+        }
+    }
+    Ok((
+        lines.saturating_add(usize::from(unterminated)),
+        retained,
+        clipped,
+    ))
+}
+
 /// Maximum bytes handed back to the model.
 const MAX_BYTES: usize = 64 * 1024;
 /// Maximum lines handed back to the model.
@@ -55,22 +123,31 @@ impl Tool for ReadFileTool {
         _preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let raw_path = required_str(&input, "path")?;
-        let resolved = ctx.workspace.resolve_existing(raw_path)?;
-        if resolved.is_dir() {
-            return Err(ToolError::InvalidInput(format!(
-                "`{}` is a directory, not a file",
-                ctx.workspace.display_path(&resolved)
-            )));
-        }
-
-        let bytes = tokio::fs::read(&resolved)
-            .await
-            .map_err(|e| ToolError::io(&resolved, e))?;
-        let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<&str> = text.lines().collect();
-        let total_lines = lines.len();
-
+        let raw_path = required_str(&input, "path")?.to_owned();
+        let start_line = optional_u64(&input, "start_line")?.unwrap_or(1).max(1) as usize;
+        let requested_end = optional_u64(&input, "end_line")?.map(|v| v as usize);
+        let slots = file_slots();
+        let permit = tokio::select! {biased;_=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),r=slots.acquire_owned()=>r.map_err(|_|ToolError::Cancelled)?};
+        let workspace = ctx.workspace.clone();
+        let cancel = ctx.cancel.clone();
+        let (resolved, total_lines, bytes, clipped) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            let path = workspace.resolve_existing(&raw_path)?;
+            if !path.is_file() {
+                return Err(ToolError::InvalidInput(format!(
+                    "not a regular file: {}",
+                    workspace.display_path(&path)
+                )));
+            }
+            let mut file = std::fs::File::open(&path).map_err(|e| ToolError::io(&path, e))?;
+            let (n, buf, cut) = read_window(&mut file, start_line, requested_end, &cancel, &path)?;
+            Ok((path, n, buf, cut))
+        })
+        .await
+        .map_err(|e| ToolError::Execution(e.to_string()))??;
         if total_lines == 0 {
             return Ok(ToolOutput {
                 content: String::new(),
@@ -83,11 +160,7 @@ impl Tool for ReadFileTool {
             });
         }
 
-        let start_line = optional_u64(&input, "start_line")?.unwrap_or(1).max(1) as usize;
-        let end_line = optional_u64(&input, "end_line")?
-            .map(|value| value as usize)
-            .unwrap_or(total_lines);
-
+        let end_line = requested_end.unwrap_or(total_lines);
         if end_line < start_line {
             return Err(ToolError::InvalidInput(
                 "`end_line` must be greater than or equal to `start_line`".to_string(),
@@ -113,11 +186,13 @@ impl Tool for ReadFileTool {
             truncated = true;
         }
 
-        let slice = &lines[start_line - 1..start_line - 1 + count];
-        let mut content = slice.join("\n");
+        let mut content = String::from_utf8_lossy(&bytes)
+            .lines()
+            .collect::<Vec<_>>()
+            .join("\n");
         let (capped, byte_truncated) = truncate_bytes(&content, MAX_BYTES);
         content = capped;
-        truncated |= byte_truncated;
+        truncated |= clipped || byte_truncated;
 
         if truncated {
             content.push_str(&format!(
@@ -139,5 +214,39 @@ impl Tool for ReadFileTool {
                 "truncated": truncated,
             })),
         })
+    }
+}
+
+#[cfg(test)]
+mod local_file_window_tests {
+    use super::*;
+    #[test]
+    fn local_file_window_keeps_bounded_storage_for_giant_lines_and_late_ranges() {
+        let mut data = vec![b'x'; 2 * 1024 * 1024];
+        data.extend_from_slice(b"\r\nb\r\nc\n\n");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let p = std::path::Path::new("fixture");
+        let (n, prefix, cut) = read_window(&mut &data[..], 1, None, &cancel, p).unwrap();
+        assert_eq!(n, 4);
+        assert!(cut);
+        assert_eq!(prefix.len(), MAX_BYTES + MAX_LINES + 4);
+        let (n, selected, cut) = read_window(&mut &data[..], 2, Some(4), &cancel, p).unwrap();
+        assert_eq!(n, 4);
+        assert!(!cut);
+        assert_eq!(
+            String::from_utf8_lossy(&selected)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["b", "c", ""]
+        );
+        cancel.cancel();
+        assert!(matches!(
+            read_window(&mut &data[..], 1, None, &cancel, p),
+            Err(ToolError::Cancelled)
+        ));
+        assert!(
+            Arc::ptr_eq(&file_slots(), &file_slots()),
+            "sessions share the same file budget"
+        );
     }
 }

@@ -183,9 +183,15 @@ async fn explicit_length_or_bad_json_cannot_dispatch_a_truncated_call_even_with_
         let body = sse(
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"read_file","arguments":args}}]},"finish_reason":reason}]}),
         ) + "data: [DONE]\n\n";
-        let (hits, events) = run(ProviderKind::OpenAi, vec![(200, body)]).await;
-        assert_eq!(hits, 1);
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+        let (hits, events) = run(
+            ProviderKind::OpenAi,
+            vec![(200, body), (200, ok(ProviderKind::OpenAi))],
+        )
+        .await;
+        assert_eq!(hits, 2);
+        assert!(events.iter().any(
+            |e| matches!(e, AgentEvent::TurnCompleted { final_text, .. } if final_text == "ok")
+        ));
         assert!(
             !events
                 .iter()

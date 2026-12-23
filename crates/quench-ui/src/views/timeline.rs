@@ -722,10 +722,12 @@ struct RichCache {
     scope: u64,
     cost: usize,
     entries: VecDeque<CachedDocument>,
+    last_row_count: Option<usize>,
+    first_live_chunk: Option<crate::state::ItemId>,
 }
 
-// Animate only appended glyphs in the stable Markdown document. Peers in one network
-// chunk arrive together rather than waiting for a word-by-word staircase.
+// Animate only appended glyphs. Small network bursts resolve word by word (glyph by
+// glyph for CJK); the native renderer drops staggering for larger pastes/paragraphs.
 fn reply_stream_motion(
     streaming: bool,
     reduced: bool,
@@ -733,7 +735,8 @@ fn reply_stream_motion(
     let motion = gpui_kit::component::text::TextViewMotion::default();
     if streaming && !reduced {
         motion
-            .with_stream_fade(std::time::Duration::from_millis(210))
+            .with_stream_fade(std::time::Duration::from_millis(160))
+            .with_stream_fade_stagger(std::time::Duration::from_millis(9))
             .with_stream_fade_easing(gpui_kit::base::Easing::EaseOut)
     } else {
         motion
@@ -774,6 +777,32 @@ impl CachedDocument {
 }
 
 impl RichCache {
+    fn observe_frame(&mut self, scope: u64, rows: &crate::state::TimelineItems) {
+        if self.scope != scope {
+            *self = Self {
+                scope,
+                ..Self::default()
+            };
+        }
+        // A cache miss can just be a scroll or session switch. Only a row
+        // newly appended since a previous frame may animate its initial text.
+        // A large initial snapshot (e.g. catching up to a background stream)
+        // is already readable history; only its later deltas should fade.
+        let grew = self
+            .last_row_count
+            .replace(rows.len())
+            .is_some_and(|n| n < rows.len());
+        self.first_live_chunk = match rows.len().checked_sub(1).and_then(|i| rows.get(i)) {
+            Some(TimelineItem::AssistantMessage {
+                id,
+                text,
+                streaming: true,
+                ..
+            }) if grew && text.len() <= 512 => Some(*id),
+            _ => None,
+        };
+    }
+
     fn document(
         &mut self,
         scope: u64,
@@ -805,14 +834,37 @@ impl RichCache {
         }
 
         let prepared = linkify_artifact_markdown(text, artifacts);
+        let live = matches!(
+            row.as_ref(),
+            TimelineItem::AssistantMessage {
+                streaming: true,
+                ..
+            }
+        );
+        let motion = reply_stream_motion(live, cx.reduce_motion());
+        let animate = !motion.stream_fade().is_zero();
         let state = if let Some(entry) = previous {
             self.cost -= entry.budget_cost();
             // set_text appends growing Markdown to the existing parser, preserving its
             // painted blocks, selection and focus. Sealing a row is a no-op on equal text.
-            entry
-                .state
-                .update(cx, |state, cx| state.set_text(prepared.as_ref(), cx));
+            entry.state.update(cx, |state, cx| {
+                state.set_motion(motion);
+                if animate && entry.source_cost == 0 {
+                    // A reasoning-only row has never mounted the text element;
+                    // set_text on an empty parser is replacement, not append.
+                    state.push_str(prepared.as_ref(), cx);
+                } else {
+                    state.set_text(prepared.as_ref(), cx);
+                }
+            });
             entry.state
+        } else if animate && self.first_live_chunk == Some(id) {
+            self.first_live_chunk = None;
+            cx.new(|cx| {
+                let mut state = TextViewState::markdown("", cx).motion(motion);
+                state.push_str(prepared.as_ref(), cx);
+                state
+            })
         } else {
             cx.new(|cx| TextViewState::markdown(prepared.as_ref(), cx))
         };
@@ -1150,6 +1202,9 @@ pub(crate) fn render(
         .read(cx)
         .clone();
 
+    rich_cache
+        .borrow_mut()
+        .observe_frame(motion_scope, &snapshot);
     div()
         .flex()
         .flex_col()
@@ -3033,6 +3088,7 @@ fn render_item(
             let toggle = ctx.toggle_group.clone();
             let line_height = px(16. * ASSISTANT_LINE_HEIGHT_REMS * ctx.typography.prompt);
             let bubble = div()
+                .debug_selector(move || format!("user-bubble-{index}"))
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -3133,6 +3189,7 @@ fn render_item(
                 .flex()
                 .flex_col()
                 .items_start()
+                .when(!supplement, |el| el.items_end())
                 .gap(px(4.0))
                 .max_w_full()
                 .when(preview.is_some(), |el| {
@@ -3143,6 +3200,7 @@ fn render_item(
                 .child(bubble)
                 .child(
                     message_actions(index, "user-tools", tokens)
+                        .debug_selector(move || format!("user-actions-{index}"))
                         .child({
                             let msg_key = format!("user-msg-{id}");
                             let is_copied = copied_code_key.as_deref() == Some(msg_key.as_str());
@@ -3350,6 +3408,7 @@ fn render_item(
 
             let mut body = div()
                 .id(("assistant-message", index))
+                .debug_selector(move || format!("reply-text-body-{index}"))
                 .group("timeline-message")
                 .flex()
                 .flex_col()
@@ -5760,6 +5819,9 @@ mod process_window_test {
             _ => unreachable!(),
         });
         let collapsed = vcx.debug_bounds("user-prompt-preview-1").unwrap();
+        let bubble = vcx.debug_bounds("user-bubble-0").unwrap();
+        let actions = vcx.debug_bounds("user-actions-0").unwrap();
+        assert!((bubble.right() - actions.right()).abs() < px(1.));
         assert!(
             collapsed.size.height <= px(4. * 16. * ASSISTANT_LINE_HEIGHT_REMS + 1.)
                 && collapsed.size.width <= px(410.),
@@ -5899,7 +5961,9 @@ mod process_window_test {
     }
 
     #[gpui_kit::test]
-    fn assistant_footer_places_its_intact_actions_at_the_trailing_edge(cx: &mut TestAppContext) {
+    fn user_and_assistant_footers_place_their_intact_actions_at_the_trailing_edge(
+        cx: &mut TestAppContext,
+    ) {
         cx.update(gpui_kit::init);
         for (width, model) in [
             (680., "fixture"),
@@ -5912,7 +5976,8 @@ mod process_window_test {
             let (_, cx) = cx.add_window_view(move |window, cx| {
                 let view = cx.new(|cx| {
                     let mut state = AppState::new("C:/fixture", model);
-                    state.submit_user_message("User prompt").unwrap();
+                    let prompt = if width == 440. { "Hi" } else { "This user prompt wraps in a narrow reading column and is wider than the control group." };
+                    state.submit_user_message(prompt).unwrap();
                     state.apply_event(AgentEvent::TextDelta {
                         turn_id: 1,
                         delta: "Final answer".into(),
@@ -5945,6 +6010,23 @@ mod process_window_test {
                     "copy should be first in the row"
                 );
             }
+            let bubble = cx.debug_bounds("user-bubble-0").unwrap();
+            let group = cx.debug_bounds("user-actions-0").unwrap();
+            let a = cx.debug_bounds("copy-user-0").unwrap();
+            let b = cx.debug_bounds("turn-Edit-0").unwrap();
+            let c = cx.debug_bounds("turn-Branch-0").unwrap();
+            assert!(
+                (group.right() - bubble.right()).abs() < px(1.),
+                "user actions align to bubble at {width}px"
+            );
+            assert!((group.top() - bubble.bottom() - px(4.)).abs() < px(1.));
+            assert_eq!(a.size, b.size);
+            assert_eq!(b.size, c.size);
+            assert_eq!(a.center().y, b.center().y);
+            assert_eq!(b.center().y, c.center().y);
+            assert!((b.left() - a.right() - px(2.)).abs() < px(1.));
+            assert!((c.left() - b.right() - px(2.)).abs() < px(1.));
+            assert!((group.right() - c.right() - px(3.)).abs() < px(1.));
             let footer = cx.debug_bounds("assistant-footer-1").unwrap();
             let metadata = cx.debug_bounds("assistant-footer-metadata-1").unwrap();
             let group = cx.debug_bounds("assistant-footer-actions-1").unwrap();
@@ -6173,20 +6255,120 @@ mod process_window_test {
     }
 
     #[gpui_kit::test]
+    fn first_live_chunk_excludes_initial_history_repaints_and_session_switches(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(false);
+            let mut state = AppState::new("fixture", "model");
+            let mut cache = RichCache::default();
+            cache.observe_frame(4, &state.items);
+            state.apply_event(AgentEvent::TextDelta {
+                turn_id: 3,
+                delta: "First".into(),
+            });
+            cache.observe_frame(4, &state.items);
+            let id = cache.first_live_chunk.expect("newly appended live message");
+            let row = state.items.row_handle(0).unwrap();
+            let links = ArtifactLinkIndex::build(std::path::Path::new("fixture"), &[], &[]);
+            let doc = cache.document(4, id, row, "First", &links, cx);
+            assert!(cache.first_live_chunk.is_none());
+            state.apply_event(AgentEvent::TextDelta {
+                turn_id: 3,
+                delta: " words.".into(),
+            });
+            cache.observe_frame(4, &state.items);
+            assert!(
+                cache.first_live_chunk.is_none(),
+                "next token cannot replay the first chunk"
+            );
+            assert_eq!(
+                doc.entity_id(),
+                cache
+                    .document(
+                        4,
+                        id,
+                        state.items.row_handle(0).unwrap(),
+                        "First words.",
+                        &links,
+                        cx
+                    )
+                    .entity_id()
+            );
+            cache.observe_frame(5, &state.items);
+            assert!(
+                cache.first_live_chunk.is_none(),
+                "already visible at session entry"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn mounted_reply_fade_keeps_text_in_place_through_append_and_seal(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for reduced in [false, true] {
+            cx.update(|cx| cx.set_reduce_motion(reduced));
+            let capture = Rc::new(RefCell::new(None));
+            let out = capture.clone();
+            let (_, v) = cx.add_window_view(move |w, cx| {
+                let entity = cx.new(|cx| TimelineHarness {
+                    scene: None,
+                    display: Default::default(),
+                    state: AppState::new("fixture", "model"),
+                    scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
+                });
+                out.replace(Some(entity.clone()));
+                gpui_kit::base::Root::new(entity, w, cx)
+            });
+            let harness = capture.borrow().clone().unwrap();
+            v.update(|w, cx| w.draw(cx).clear(cx));
+            let mut origins = Vec::new();
+            for event in [
+                AgentEvent::TextDelta {
+                    turn_id: 1,
+                    delta: "Hello".into(),
+                },
+                AgentEvent::TextDelta {
+                    turn_id: 1,
+                    delta: " **world**.".into(),
+                },
+                AgentEvent::TurnCompleted {
+                    turn_id: 1,
+                    final_text: "Hello **world**.".into(),
+                },
+            ] {
+                harness.update(v, |h, cx| {
+                    h.state.apply_event(event);
+                    let n = h.state.items.blocks().len();
+                    h.scroller.update(cx, |s, cx| s.reset(n, cx));
+                    cx.notify();
+                });
+                v.run_until_parked();
+                v.update(|w, cx| w.draw(cx).clear(cx));
+                origins.push(
+                    v.debug_bounds("reply-text-body-0")
+                        .expect("reply mounted")
+                        .origin,
+                );
+            }
+            assert_eq!(origins[0], origins[1], "streaming moved the existing words");
+            assert!(
+                v.debug_bounds("copy-assistant-0").is_some(),
+                "sealed Markdown keeps its copy action"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
     fn long_final_stream_and_seal_keep_document_selection_and_history_entities(
         cx: &mut TestAppContext,
     ) {
         cx.update(gpui_kit::init);
         cx.update(|cx| {
-            assert_eq!(
-                reply_stream_motion(true, false).stream_fade().as_millis(),
-                210
-            );
-            assert!(
-                reply_stream_motion(true, false)
-                    .stream_fade_stagger()
-                    .is_zero()
-            );
+            let live_motion = reply_stream_motion(true, false);
+            assert!(live_motion.stream_fade_stagger() > std::time::Duration::ZERO);
+            assert!(live_motion.stream_fade_stagger() < live_motion.stream_fade());
             for (live, reduced) in [(false, false), (true, true), (false, true)] {
                 assert!(reply_stream_motion(live, reduced).stream_fade().is_zero());
             }

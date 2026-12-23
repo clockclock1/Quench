@@ -86,7 +86,19 @@ impl Render for Fixture {
         let model = v.clone();
         let effort = v.clone();
         let direct = v.clone();
+        let mention_view = cx.weak_entity();
         let acts = ComposerActions {
+            pick_mention: Some(Rc::new(move |candidate, window, cx| {
+                let _ = mention_view.update(cx, |f, cx| {
+                    let text = crate::state::apply_at_mention(
+                        &f.textarea.read(cx).value(),
+                        &candidate.path_token(),
+                    );
+                    f.textarea.update(cx, |t, cx| t.set_value(text, window, cx));
+                    f.wb.clear_mentions();
+                    cx.notify();
+                });
+            })),
             send_queued_now: Some(Rc::new(move |id, _, cx| {
                 direct
                     .update(cx, |f, cx| {
@@ -198,8 +210,8 @@ impl Render for Fixture {
             attachments: &[],
             image_count: 0,
             queued_prompts: self.wb.active_queued_prompts(),
-            mention_query: None,
-            mention_candidates: &[],
+            mention_query: self.wb.mention_query.as_deref(),
+            mention_candidates: &self.wb.mention_candidates,
             mention_selected: 0,
             slash_selected: 0,
             show_context_pill: false,
@@ -220,6 +232,68 @@ impl Render for Fixture {
             .child(super::render(props, acts, &tokens, w, cx))
     }
 }
+#[gpui_kit::test]
+fn session_reference_mention_picker_selects_other_same_project_chat_without_switching(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = FileSessionStore::open(tmp.path()).unwrap();
+    let mut ids = Vec::new();
+    for (name, scope, archived, child) in [
+        ("Owner", tmp.path(), false, false),
+        ("Archive", tmp.path(), true, false),
+        ("Worker", tmp.path(), false, true),
+        ("Other", Path::new("elsewhere"), false, false),
+        ("Design", tmp.path(), false, false),
+    ] {
+        let mut m = SessionMeta::new(SessionId::generate(), name, scope, "fixture-model");
+        m.archived = archived;
+        if child {
+            m.parent_session_id = ids.first().cloned();
+        }
+        disk.save_meta(&m).unwrap();
+        ids.push(m.id);
+    }
+    let holder = Rc::new(std::cell::RefCell::new(None));
+    let capture = holder.clone();
+    let (_, v) = cx.add_window_view(|w, cx| {
+        let f = cx.new(|cx| {
+            let mut wb = Fixture::restore(tmp.path(), &ids[0]);
+            wb.set_mention_query(Some("chat:".into()));
+            assert_eq!(wb.mention_candidates.len(), 1);
+            Fixture {
+                wb,
+                root: tmp.path().into(),
+                textarea: cx.new(|cx| {
+                    let mut t = TextareaState::new(w, cx);
+                    t.set_value("问 @chat:", w, cx);
+                    t
+                }),
+                search: cx.new(|cx| InputState::new(w, cx)),
+                slider: cx.new(|_| SliderState::new()),
+                supplements: Vec::new(),
+            }
+        });
+        capture.replace(Some(f.clone()));
+        gpui_kit::base::Root::new(f, w, cx)
+    });
+    v.simulate_resize(gpui_kit::size(px(420.), px(580.)));
+    v.run_until_parked();
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    let row = v.debug_bounds("mention-row-0").expect("session result");
+    v.simulate_click(row.center(), Default::default());
+    v.run_until_parked();
+    holder.borrow().as_ref().unwrap().update(v, |f, cx| {
+        assert_eq!(f.wb.active_session_id.as_ref(), Some(&ids[0]));
+        assert_eq!(
+            f.textarea.read(cx).value().as_str(),
+            format!("问 @\"chat:Design [{}]\" ", ids[4])
+        );
+        assert!(f.wb.mention_query.is_none());
+    });
+}
+
 #[gpui_kit::test]
 fn narrow_composer_clicks_persist_without_sending_and_restore_after_reopen(
     cx: &mut TestAppContext,

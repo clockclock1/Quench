@@ -57,7 +57,12 @@ fn session_indicator(
             status,
             sidebar_status_label(locale, status),
         )),
-        SidebarStatus::Running | SidebarStatus::AwaitingApproval => Some((
+        SidebarStatus::AwaitingApproval => Some((
+            IconName::Clock,
+            status,
+            sidebar_status_label(locale, status),
+        )),
+        SidebarStatus::Running => Some((
             IconName::LoaderCircle,
             SidebarStatus::Running,
             match locale {
@@ -148,7 +153,10 @@ fn rail_projects<'a>(
             )
         })
         .collect();
-    for session in sessions {
+    for session in sessions
+        .iter()
+        .filter(|meta| crate::state::is_main_conversation(meta))
+    {
         let workspace = session.primary_workspace.as_path();
         let is_active = active == Some(&session.id);
         if session.archived && !show_archived && !is_active {
@@ -320,6 +328,76 @@ fn sidebar_status_tooltip(
     .build(window, cx)
 }
 
+/// A tiny view owns the display-frame invalidation; the conversation list itself
+/// doesn't need to render at display frequency. Its identity follows the session.
+#[derive(IntoElement)]
+struct RunningGlyph {
+    key: SharedString,
+    color: Hsla,
+}
+struct RunningGlyphView {
+    epoch: std::time::Instant,
+    color: Hsla,
+}
+
+impl gpui_kit::RenderOnce for RunningGlyph {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        let view = w.use_keyed_state(self.key, cx, |_, cx| RunningGlyphView {
+            epoch: cx.background_executor().now(),
+            color: self.color,
+        });
+        if view.read(cx).color != self.color {
+            view.update(cx, |view, cx| {
+                view.color = self.color;
+                cx.notify();
+            });
+        }
+        view
+    }
+}
+impl gpui_kit::Render for RunningGlyphView {
+    fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+        let (epoch, color) = (self.epoch, self.color);
+        gpui_kit::canvas(
+            |_, _, _| (),
+            move |bounds, (), w, cx| {
+                if bounds.intersect(&w.content_mask().bounds).is_empty() {
+                    return;
+                }
+                let elapsed = cx
+                    .background_executor()
+                    .now()
+                    .saturating_duration_since(epoch);
+                let moving = !cx.reduce_motion();
+                let angle = if moving {
+                    (elapsed.as_secs_f64() % 1.4 / 1.4) as f32 * std::f32::consts::TAU
+                } else {
+                    0.
+                };
+                let center = bounds.center();
+                let scale = w.scale_factor();
+                let matrix = gpui_kit::TransformationMatrix::unit()
+                    .translate(center.scale(scale))
+                    .rotate(gpui_kit::radians(angle))
+                    .translate(center.scale(-scale));
+                let _ = w.paint_svg(
+                    bounds,
+                    IconName::LoaderCircle.path(),
+                    None,
+                    matrix,
+                    color,
+                    cx,
+                );
+                if moving {
+                    w.request_animation_frame();
+                }
+            },
+        )
+        .size(px(14.))
+        .flex_none()
+    }
+}
+
 /// Visible marks share a fixed footprint. Idle rows get the space back for their title.
 fn session_status_badge(
     locale: Locale,
@@ -329,21 +407,20 @@ fn session_status_badge(
     tokens: &ThemeTokens,
 ) -> Option<impl IntoElement + use<>> {
     let (shape, primary, label) = session_indicator(locale, status)?;
-    let glyph = Icon::new(shape)
-        .size(px(14.))
-        .text_color(sidebar_status_color(primary, tokens));
+    let color = sidebar_status_color(primary, tokens);
     let row_id = SharedString::from(format!("sidebar-status-{}", id.as_str()));
     let debug_id = row_id.clone();
     let glyph = if animate && status == SidebarStatus::Running {
-        glyph
-            .with_animation(
-                SharedString::from(format!("sidebar-run-spin-{}", id.as_str())),
-                gpui_kit::Animation::new(std::time::Duration::from_millis(1400)).repeat_synced(),
-                |glyph, phase| glyph.rotate(gpui_kit::radians(phase * std::f32::consts::TAU)),
-            )
-            .into_any_element()
+        RunningGlyph {
+            key: SharedString::from(format!("sidebar-spin-{}", id.as_str())),
+            color,
+        }
+        .into_any_element()
     } else {
-        glyph.into_any_element()
+        Icon::new(shape)
+            .size(px(14.))
+            .text_color(color)
+            .into_any_element()
     };
     Some(
         div()
@@ -1030,7 +1107,6 @@ pub fn render(
         for meta in rows {
             let row_view = RowView {
                 active: active.as_ref() == Some(&meta.id),
-                worker: meta.parent_session_id.is_some(),
                 animate_running,
                 show_updated: workbench
                     .settings
@@ -1577,7 +1653,6 @@ pub fn render(
 
 struct RowView {
     active: bool,
-    worker: bool,
     animate_running: bool,
     show_updated: bool,
     status: SidebarStatus,
@@ -1650,7 +1725,6 @@ fn session_row(
         renaming,
         menu_open,
         dirty,
-        worker,
         animate_running,
         show_updated,
     } = row_view;
@@ -1815,17 +1889,6 @@ fn session_row(
         } else {
             tokens.text_secondary
         };
-        if worker {
-            line = line.child(
-                Label::new(t(locale, TextKey::WorkerBadge))
-                    .id(SharedString::from(format!(
-                        "sidebar-worker-{}",
-                        meta.id.as_str()
-                    )))
-                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                    .text_color(tokens.text_muted),
-            );
-        }
         line = line.child(
             div()
                 .id(SharedString::from(format!(
@@ -2585,6 +2648,49 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_workers_never_contribute_rows_order_or_ghost_projects() {
+        let parent = fixture_session("main", "A", "Subagent notes", 1, false);
+        let mut child = fixture_session("child", "A", "Plain conversation title", 50, true)
+            .with_parent(&parent.id);
+        child.pinned = true;
+        let grandchild = fixture_session("deep", "orphan-project", "Deep task", 100, false)
+            .with_parent(&child.id);
+        let recent = fixture_session("recent", "B", "Newer project", 5, false);
+        let registered = [ProjectRecord::new("empty", "Registered empty", "empty")];
+        let sessions = [grandchild, child, recent, parent];
+        for archived in [false, true] {
+            let groups = rail_projects(&registered, &sessions, Some(&sessions[1].id), "", archived);
+            let actual: Vec<_> = groups
+                .iter()
+                .map(|g| {
+                    (
+                        g.workspace,
+                        g.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                [
+                    (Path::new("B"), vec!["recent"]),
+                    (Path::new("A"), vec!["main"]),
+                    (Path::new("empty"), vec![])
+                ]
+            );
+            assert!(
+                rail_projects(
+                    &registered,
+                    &sessions,
+                    Some(&sessions[0].id),
+                    "orphan-project",
+                    archived
+                )
+                .is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn project_search_allows_registry_names_and_paths_but_never_session_titles() {
         let projects = [ProjectRecord::new(
             "fixture",
@@ -2618,7 +2724,7 @@ mod tests {
             (SidebarStatus::Idle, None),
             (SidebarStatus::Error, None),
             (SidebarStatus::Running, Some("正在运行")),
-            (SidebarStatus::AwaitingApproval, Some("正在运行")),
+            (SidebarStatus::AwaitingApproval, Some("等待审批")),
             (SidebarStatus::Completed, Some("已完成")),
         ] {
             assert_eq!(

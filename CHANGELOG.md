@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Auto mode understands conversational public-search requests such as “去网上找 MCP，开源项目的”. An immediately preceding, directly typed project topic can carry into that lookup; search terms from files, tool output or model reasoning alone cannot. This does not change paid-service, unrelated-domain, or non-Auto approvals.
+
+- If an OpenAI-compatible provider cuts off a tool call, Quench discards the entire response batch and retries only that model step up to twice. Earlier tool results stay in place. A corrected text answer can finish immediately; regenerated actions require one-time review before normal tool permissions apply, except for already-requested, scoped public searches in Auto mode. Cancellation, filtering and permanent API errors do not restart the turn.
+
+- The browser drawer now belongs to its conversation. New chats start blank, returning restores that conversation’s tabs, and delayed browser events or background-agent commands cannot take over the current chat’s page. Browser account sign-ins stay shared as before.
+
+- Question cards now put each choice on its own row and accept custom answers directly on the card. Submitting an answer leaves the main composer draft and its attachments alone.
+
+- The project sidebar lists main conversations only. Worker transcripts stay available from their parent conversation without taking up a pinned or recent row.
+
+- On restart, Quench reopens the last conversation you viewed, even if a different project had newer activity. Restoring a session does not send a message or resume an interrupted task.
+- The desktop updater can resume an interrupted download and reuse a verified package after restart. A registered Windows Inno Setup installation can be updated in place without its wizard after you explicitly confirm. While work is running, choose **Update when idle** to wait for tasks, terminals and unsent drafts instead of stopping them. This one-time request is cancellable and does not survive an ordinary restart. Other installation types can reveal the package for manual installation. Failed or cancelled installation does not discard the verified package; Quench clears it when the target version starts at the same installed location.
+
 ## [0.13.0] - 2026-12-23
 
 ### Running conversations

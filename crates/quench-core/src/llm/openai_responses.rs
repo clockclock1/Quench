@@ -230,6 +230,13 @@ fn nonempty(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.is_empty())
 }
 
+/// Only a plain, function-only response is eligible here. Output containing a refusal,
+/// reasoning, hosted actions or opaque continuation state is never repaired by this path.
+fn plain_function_output(response: &Value) -> bool {
+    response["output"].as_array().is_some_and(|items| {
+        !items.is_empty() && items.iter().all(|item| item["type"] == "function_call")
+    })
+}
 fn completed(
     frame: &Value,
     endpoint: &str,
@@ -252,12 +259,19 @@ fn completed(
                     .as_str()
                     .is_some_and(|status| status != "completed")
                 {
-                    return Err(LlmError::Stream(
-                        "Responses returned an incomplete function call".into(),
-                    ));
+                    return Err(if plain_function_output(response) {
+                        LlmError::InvalidToolBatch("Incomplete Responses tool batch".into())
+                    } else {
+                        LlmError::Api("Responses returned an invalid function call".into())
+                    });
                 }
-                let invalid =
-                    || LlmError::Stream("Responses returned an invalid function call".into());
+                let invalid = || {
+                    if plain_function_output(response) {
+                        LlmError::InvalidToolBatch("Invalid Responses tool batch".into())
+                    } else {
+                        LlmError::Api("Responses returned an invalid function call".into())
+                    }
+                };
                 let id = nonempty(&item["call_id"]).ok_or_else(invalid)?;
                 let name = nonempty(&item["name"]).ok_or_else(invalid)?;
                 let args = item["arguments"].as_str().ok_or_else(invalid)?;
@@ -436,23 +450,39 @@ impl LlmProvider for OpenAiResponsesProvider {
         let mut stream = reply.bytes_stream();
         let mut frames = Events::default();
         let mut streamed_text = false;
+        let mut saw_refusal = false;
         let mut output_started = false;
         loop {
             let chunk = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                result = super::model_io(self.idle_secs, stream.next()) => result?,
+                result = super::model_io(self.idle_secs, stream.next()) => result.map_err(|e|if saw_refusal{LlmError::ContentFiltered}else{e})?,
             };
             let Some(chunk) = chunk else {
+                if saw_refusal {
+                    return Err(LlmError::ContentFiltered);
+                }
                 return Err(LlmError::Stream(
                     "Responses stream ended without response.completed".into(),
                 ));
             };
-            let chunk =
-                chunk.map_err(|_| LlmError::Stream("Responses stream interrupted".into()))?;
-            for frame in frames.push(&chunk)? {
+            let chunk = chunk.map_err(|_| {
+                if saw_refusal {
+                    LlmError::ContentFiltered
+                } else {
+                    LlmError::Stream("Responses stream interrupted".into())
+                }
+            })?;
+            for frame in frames.push(&chunk).map_err(|e| {
+                if saw_refusal {
+                    LlmError::ContentFiltered
+                } else {
+                    e
+                }
+            })? {
                 match frame["type"].as_str() {
                     Some("response.output_text.delta" | "response.refusal.delta") => {
+                        saw_refusal |= frame["type"] == "response.refusal.delta";
                         if let Some(delta) = nonempty(&frame["delta"]) {
                             streamed_text = true;
                             output_started = true;
@@ -472,15 +502,46 @@ impl LlmProvider for OpenAiResponsesProvider {
                         let _ = sink.send(LlmStreamEvent::OutputStarted);
                     }
                     Some("response.completed") => {
-                        return completed(
+                        let output = frame["response"]["output"].as_array();
+                        if output.is_some_and(|items| {
+                            items.iter().any(|i| i["type"] == "function_call")
+                                && (saw_refusal
+                                    || items
+                                        .iter()
+                                        .filter_map(|i| i["content"].as_array())
+                                        .flatten()
+                                        .any(|part| part["type"] == "refusal"))
+                        }) {
+                            return Err(LlmError::ContentFiltered);
+                        }
+                        let result = completed(
                             &frame,
                             endpoint.as_str(),
                             &request.model,
                             streamed_text,
                             &sink,
                         );
+                        return result.map_err(|e| {
+                            if saw_refusal {
+                                LlmError::ContentFiltered
+                            } else {
+                                e
+                            }
+                        });
                     }
                     Some("response.incomplete") => {
+                        if saw_refusal
+                            || frame["response"]["incomplete_details"]["reason"] == "content_filter"
+                        {
+                            return Err(LlmError::ContentFiltered);
+                        }
+                        if frame["response"]["incomplete_details"]["reason"] == "max_output_tokens"
+                            && plain_function_output(&frame["response"])
+                        {
+                            return Err(LlmError::InvalidToolBatch(
+                                "Responses tool batch reached its output limit".into(),
+                            ));
+                        }
                         let explanation =
                             match frame["response"]["incomplete_details"]["reason"].as_str() {
                                 Some("max_output_tokens") => {
@@ -494,6 +555,9 @@ impl LlmProvider for OpenAiResponsesProvider {
                         return Err(LlmError::Api(explanation.into()));
                     }
                     Some("response.failed" | "error") => {
+                        if saw_refusal {
+                            return Err(LlmError::ContentFiltered);
+                        }
                         let issue = frame
                             .pointer("/response/error")
                             .or_else(|| frame.get("error"))
@@ -626,6 +690,25 @@ mod tests {
                 .unwrap()
                 .contains("mock-opaque")
         );
+    }
+
+    #[test]
+    fn repair_requires_a_plain_terminal_function_batch() {
+        let function =
+            json!({"type":"function_call","call_id":"c","name":"fixture","arguments":"{"});
+        let bad = json!({"response":{"output":[function]}});
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert!(matches!(
+            completed(&bad, "local", "fixture", false, &tx),
+            Err(LlmError::InvalidToolBatch(_))
+        ));
+        assert!(rx.try_recv().is_err());
+        let opaque = json!({"response":{"output":[{"type":"reasoning","encrypted_content":"fixture"},function]}});
+        assert!(!matches!(
+            completed(&opaque, "local", "fixture", false, &tx),
+            Err(LlmError::InvalidToolBatch(_))
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

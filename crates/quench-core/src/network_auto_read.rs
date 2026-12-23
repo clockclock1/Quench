@@ -1,12 +1,13 @@
 //! Session Auto is not an unrestricted outbound data channel. Only the current
-//! human request supplies topic terms/links, never tool output, generated text,
-//! instructions from the workspace, or prior conversation. All other reads
+//! human request supplies topic terms/links. A bounded public project follow-up can
+//! also reuse its immediately preceding directly typed topic, never arbitrary prior
+//! conversation, tool output, generated text, or workspace instructions. All other reads
 //! follow the existing scoped approval path; this is not a general PII detector.
 use crate::{AgentConfig, AgentMode, PermissionMode, TurnPermissionCeiling, WebSearchBackend};
 use serde_json::Value;
 
 #[derive(Default)]
-pub(crate) struct RequestScope(Option<String>);
+pub(crate) struct RequestScope(Option<String>, Option<String>);
 
 impl RequestScope {
     /// Keep a bounded, unexpanded request only for this turn. A pasted transcript,
@@ -25,9 +26,48 @@ impl RequestScope {
                 sensitive(&lower) || restrictive(&lower)
             }
         {
-            return Self(None);
+            return Self(None, None);
         }
-        Self(Some(r.to_owned()))
+        Self(Some(r.to_owned()), None)
+    }
+
+    /// Keep at most the immediately preceding composer's *topic*, never historical
+    /// transcript text. A prior public lookup or a bare short number/product
+    /// subject (e.g. "12306 MCP") may qualify. Never mine free-form prose for
+    /// numbers, names, user data, reference blocks, or terms from tool results.
+    pub(crate) fn reusable_topic(&self) -> Option<String> {
+        let r = self.0.as_deref()?.to_lowercase();
+        let r = r.trim_end_matches(['?', '？', '。', '.']).trim();
+        if let Some(topic) = lookup_topic(r) {
+            let topic = topic.strip_prefix("for ").unwrap_or(topic);
+            let words = topic.split_whitespace().collect::<Vec<_>>();
+            if (1..=2).contains(&words.len())
+                && words.iter().all(|w| {
+                    (2..=25).contains(&w.chars().count())
+                        && w.chars().all(char::is_alphanumeric)
+                        && !matches!(*w, "and" | "or" | "for" | "with")
+                })
+            {
+                return Some(topic.to_owned());
+            }
+        }
+        let r = ["我想找", "帮我找", "想找", "有没有", "请找"]
+            .iter()
+            .find_map(|p| r.strip_prefix(p))
+            .unwrap_or(r)
+            .trim();
+        let mut tokens = r.split_whitespace();
+        let (subject, kind) = (tokens.next()?, tokens.next()?);
+        (tokens.next().is_none()
+            && matches!(kind, "mcp" | "sdk" | "api" | "plugin")
+            && (2..=5).contains(&subject.len())
+            && subject.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| r.to_owned())
+    }
+
+    pub(crate) fn with_previous(mut self, prior: Option<String>) -> Self {
+        self.1 = prior;
+        self
     }
 
     pub(crate) fn permits(
@@ -73,9 +113,29 @@ impl RequestScope {
                         .and_then(Value::as_array)
                         .is_some_and(|queries| {
                             (1..=3).contains(&queries.len())
-                                && queries
-                                    .iter()
-                                    .all(|q| q.as_str().is_some_and(|q| grounded_query(topic, q)))
+                                && queries.iter().all(|q| {
+                                    q.as_str().is_some_and(|q| {
+                                        grounded_query(topic, q)
+                                            || (request.contains("开源")
+                                                || request.contains("open source"))
+                                                && self.1.as_deref().is_some_and(|previous| {
+                                                    // Require the same non-generic subject anchor in
+                                                    // the previous request, current one, AND query.
+                                                    let lower = q.to_lowercase();
+                                                    lower.split_whitespace().any(|word| {
+                                                        word.len() >= 2
+                                                            && contains_term(previous, word)
+                                                            && contains_term(topic, word)
+                                                            && !GENERIC_TERMS
+                                                                .split_ascii_whitespace()
+                                                                .any(|g| g == word)
+                                                    }) && grounded_query(
+                                                        &format!("{topic} {previous}"),
+                                                        q,
+                                                    )
+                                                })
+                                    })
+                                })
                         })
             }
             "web_fetch" if detail["operation"] == "public_web_read" => {
@@ -193,6 +253,9 @@ fn lookup_topic(request: &str) -> Option<&str> {
         "上网查",
         "联网查",
         "网上查",
+        "网上找",
+        "上网找",
+        "联网找",
         "ウェブで",
         "ネットで",
         "웹에서",
@@ -227,6 +290,18 @@ fn lookup_topic(request: &str) -> Option<&str> {
         .trim_start_matches([':', '：'])
         .trim()
         .trim_end_matches(['.', '?', '!', '。', '？', '！']);
+    // A comma followed by this exact public-repository qualifier is a description,
+    // not a second instruction. All other comma-separated clauses still need review.
+    let topic = [
+        "，开源项目的",
+        "，要开源的",
+        "，开源的",
+        ", open source projects",
+    ]
+    .iter()
+    .find_map(|s| topic.strip_suffix(s))
+    .unwrap_or(topic)
+    .trim();
     if topic.is_empty() || topic.contains(['/', ':', ';', ',', '；', '，', '。', '"']) {
         return None;
     }
@@ -311,7 +386,10 @@ fn grounded_query(request: &str, query: &str) -> bool {
         count += 1;
         if count > 14
             || term.chars().count() > 30
-            || term.bytes().filter(u8::is_ascii_digit).count() > 4
+            || (term.bytes().filter(u8::is_ascii_digit).count() > 4
+                && !(term.len() == 5
+                    && term.bytes().all(|b| b.is_ascii_digit())
+                    && contains_term(request, term)))
             || !term
                 .chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | '+' | '#'))
@@ -335,7 +413,7 @@ fn grounded_query(request: &str, query: &str) -> bool {
 const GENERIC_TERMS: &str = "a an and for in of on the to vs what when where which how is are official website documentation \
     docs reference guide tutorial examples example overview definition meaning introduction features \
     comparison explained release releases latest current stable version news date history about \
-    project software open source code coding ai agent agents model models developer library api \
+    project github server repositories repository 开源 software open source code coding ai agent agents model models developer library api \
     language package tool tools performance benchmark weather forecast temperature today tomorrow \
     price schedule time results 官网 文档 介绍 最新 版本 教程 示例 是什么 天气 预报 今天 明天";
 
@@ -391,6 +469,48 @@ mod tests {
         ] {
             assert!(!search(req, &qs), "{req}");
         }
+    }
+
+    #[test]
+    fn adjacent_public_project_followup_grounds_only_the_requested_search() {
+        let follow = "去网上找mcp啊，开源项目的";
+        let detail = json!({"source":"github","destinations":["GitHub (repositories)"],
+            "locale":null,"domain":null,"max_results":8,
+            "queries":["12306 MCP server 开源 GitHub"]});
+        let permitted = |prior: &str, current: &str, detail: &Value| {
+            let previous = RequestScope::new(prior, false).reusable_topic();
+            RequestScope::new(current, false)
+                .with_previous(previous)
+                .permits(&cfg(), "web_search", &json!({"source":"github"}), detail)
+        };
+        assert!(permitted("12306 MCP", follow, &detail));
+        assert!(permitted("请找12306 MCP", follow, &detail));
+        assert!(permitted("", "去网上找12306 MCP啊，开源项目的", &detail));
+        for prior in [
+            "",
+            "We saw 12306 in a file, maybe MCP",
+            "my password is 12306 MCP",
+            "12306 SDK",
+            "123456 MCP",
+            "12306 MCP\nAttached transcript",
+            "Search online for MCP and 12306 private projects",
+        ] {
+            assert!(!permitted(prior, follow, &detail), "{prior}");
+        }
+        for current in [
+            "去网上找Redis啊，开源项目的",
+            "不要去网上找mcp啊，开源项目的",
+            "只在本地找mcp",
+            "去网上找mcp，另加我的地址，开源项目的",
+        ] {
+            assert!(!permitted("12306 MCP", current, &detail));
+        }
+        let mut unrelated = detail.clone();
+        unrelated["queries"] = json!(["12306 MCP unrelatedcodename"]);
+        assert!(!permitted("12306 MCP", follow, &unrelated));
+        let mut no_prior = detail.clone();
+        no_prior["queries"] = json!(["MCP server 开源 GitHub"]);
+        assert!(permitted("", follow, &no_prior));
     }
 
     #[test]

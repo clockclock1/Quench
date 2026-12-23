@@ -9,6 +9,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement as _, Styled, Window, div, px, rems,
@@ -243,6 +244,89 @@ pub(crate) fn render(
     let interactive = frame.interactive;
 
     let (action_kind_label, header_detail, counts_badge, open_target, body) = match &request.kind {
+        ApprovalKind::RecoveredToolBatch { proposals } => {
+            // Show proposal JSON literally; never treat model-controlled text as
+            // markup, links, executable commands, or an authorization receipt.
+            let json = frame
+                .display
+                .json
+                .get_or_init(|| {
+                    SharedString::from(
+                        serde_json::to_string_pretty(proposals)
+                            .unwrap_or_else(|_| proposals.to_string()),
+                    )
+                })
+                .clone();
+            let (title, detail) = match locale {
+                Locale::ZhCn => (
+                    "检查重新生成的工具调用",
+                    "这批调用尚未执行。请核对下方工具和参数。本次允许不会跳过后续权限检查。",
+                ),
+                Locale::ZhTw => (
+                    "檢查重新產生的工具呼叫",
+                    "這批呼叫尚未執行。請核對工具與參數。本次允許不會略過後續權限檢查。",
+                ),
+                Locale::Ja => (
+                    "再生成したツール呼び出しを確認",
+                    "これらは未実行です。ツールと引数を確認してください。許可は今回限りです。",
+                ),
+                Locale::Ko => (
+                    "다시 생성한 도구 호출 검토",
+                    "아직 실행되지 않았습니다. 도구와 인수를 확인하세요. 승인은 이번 한 번만 적용됩니다.",
+                ),
+                Locale::De => (
+                    "Neu erzeugte Werkzeugaufrufe prüfen",
+                    "Noch nicht ausgeführt. Prüfen Sie Werkzeuge und Argumente. Die Freigabe gilt einmalig.",
+                ),
+                Locale::Es => (
+                    "Revisar las llamadas regeneradas",
+                    "Estas llamadas no se han ejecutado. Revisa las herramientas y sus argumentos. El permiso es solo para esta vez.",
+                ),
+                Locale::Fr => (
+                    "Vérifier les appels régénérés",
+                    "Ces appels n’ont pas été exécutés. Vérifiez les outils et leurs arguments. L’autorisation ne vaut que pour cette fois.",
+                ),
+                Locale::PtBr => (
+                    "Revisar as chamadas regeneradas",
+                    "Estas chamadas não foram executadas. Confira as ferramentas e seus argumentos. A autorização vale apenas desta vez.",
+                ),
+                Locale::En => (
+                    "Review regenerated tool calls",
+                    "None of these calls has run. Check the tools and arguments below. This approval is one-time; normal permission checks still follow.",
+                ),
+            };
+            (
+                title,
+                String::new(),
+                None,
+                None,
+                div()
+                    .id("recover-proposals")
+                    .debug_selector(|| "recover-proposals".into())
+                    .w_full()
+                    .max_h(px(APPROVAL_MAX_BODY_HEIGHT))
+                    .overflow_y_scroll()
+                    .overflow_x_scroll()
+                    .p(px(10.))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(tokens.diff_surface)
+                    .child(
+                        div()
+                            .pb(px(6.))
+                            .text_color(tokens.text_primary)
+                            .child(detail),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .whitespace_normal()
+                            .text_size(px(TEXT_MONO_PX))
+                            .text_color(tokens.text_secondary)
+                            .child(json),
+                    )
+                    .into_any_element(),
+            )
+        }
         ApprovalKind::Diff { tool_name, preview } => {
             let (parsed, (added, removed)) = frame.display.diff.get_or_init(|| {
                 let lines = parse_unified_diff(&preview.unified_diff);
@@ -556,19 +640,29 @@ pub(crate) fn render(
                                         .outline()
                                         .on_click(move |_, window, cx| on_reject(window, cx)),
                                 )
-                                .child(
-                                    Button::new("approve-session")
-                                        .disabled(!interactive)
-                                        .tab_stop(interactive)
-                                        .label(i18n::t(locale, TextKey::AllowForSession))
-                                        .small()
-                                        .outline()
-                                        .on_click(move |_, window, cx| {
-                                            on_approve_for_session(window, cx)
-                                        }),
+                                .when(
+                                    !matches!(
+                                        &request.kind,
+                                        ApprovalKind::RecoveredToolBatch { .. }
+                                    ),
+                                    |el| {
+                                        el.child(
+                                            Button::new("approve-session")
+                                                .debug_selector(|| "approval-session".into())
+                                                .disabled(!interactive)
+                                                .tab_stop(interactive)
+                                                .label(i18n::t(locale, TextKey::AllowForSession))
+                                                .small()
+                                                .outline()
+                                                .on_click(move |_, window, cx| {
+                                                    on_approve_for_session(window, cx)
+                                                }),
+                                        )
+                                    },
                                 )
                                 .child(
                                     Button::new("approve")
+                                        .debug_selector(|| "approval-once".into())
                                         .disabled(!interactive)
                                         .tab_stop(interactive)
                                         .label(i18n::t(locale, TextKey::Allow))
@@ -625,6 +719,88 @@ pub(crate) fn render(
             .child(content)
     } else {
         outer.child(content)
+    }
+}
+
+#[cfg(all(test, feature = "ui-test-support"))]
+mod recovered_batch_window_tests {
+    use super::*;
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::{AppContext as _, Context, Render, TestAppContext};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Scene {
+        input: Entity<InputState>,
+        once: Rc<Cell<usize>>,
+    }
+    impl Render for Scene {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let req = ApprovalRequest {
+                turn_id: 1,
+                call_id: "recovered-call".into(),
+                kind: ApprovalKind::RecoveredToolBatch {
+                    proposals: serde_json::json!([{"name":"read_file","arguments":{"path":"literal.md"}}]),
+                },
+            };
+            let session = quench_core::SessionId::new("fixture").unwrap();
+            let mut motion = crate::motion::ApprovalMotion::default();
+            let frame = motion
+                .update(Some(&session), Some(&req), std::time::Instant::now(), true)
+                .unwrap();
+            let once = self.once.clone();
+            let theme = cx.theme().clone();
+            div().w(px(650.)).child(super::render(
+                Locale::ZhCn,
+                &req,
+                self.input.clone(),
+                &frame,
+                move |_, _| once.set(once.get() + 1),
+                |_, _| {},
+                |_, _| panic!("unexpected session grant"),
+                |_, _| {},
+                |_, _, _, _| {},
+                &crate::theme::ThemeTokens::for_mode(crate::state::UiThemeMode::PureWhite),
+                &theme,
+            ))
+        }
+    }
+    #[gpui_kit::test]
+    fn recovered_tool_batch_requires_one_time_approval(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let clicks = Rc::new(Cell::new(0));
+        let once = clicks.clone();
+        let (_, cx) = cx.add_window_view(move |w, cx| {
+            let input = cx.new(|cx| InputState::new(w, cx));
+            let v = cx.new(|_| Scene { input, once });
+            gpui_kit::base::Root::new(v, w, cx)
+        });
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("recover-proposals").is_some());
+        assert!(cx.debug_bounds("approval-session").is_none());
+        let button = cx.debug_bounds("approval-once").unwrap().center();
+        cx.simulate_click(button, Default::default());
+        assert_eq!(clicks.get(), 1);
+        let mut state = crate::state::AppState::new("fixture", "test");
+        state.pending_approval = Some(ApprovalRequest {
+            turn_id: 1,
+            call_id: "recovered-call".into(),
+            kind: ApprovalKind::RecoveredToolBatch {
+                proposals: serde_json::json!([]),
+            },
+        });
+        assert!(state.approve_pending_for_session().is_none());
+        assert!(
+            state.pending_approval.is_some(),
+            "blocked shortcut must not consume the request"
+        );
+        assert!(matches!(
+            state.approve_pending(),
+            Some(quench_core::UserCommand::RespondApproval {
+                decision: quench_core::ApprovalDecision::Approve,
+                ..
+            })
+        ));
     }
 }
 

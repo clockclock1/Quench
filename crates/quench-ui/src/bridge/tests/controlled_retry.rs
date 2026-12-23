@@ -400,7 +400,7 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
                 (
                     turn,
                     (i + 1) as u32,
-                    11,
+                    if case == Case::PartialArgs { 3 } else { 11 },
                     if case == Case::Exhausted && i > 0 {
                         0
                     } else {
@@ -434,7 +434,7 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
         );
         let is_interrupted = matches!(
             case,
-            Case::Exhausted | Case::PartialText | Case::PartialReason
+            Case::Exhausted | Case::PartialText | Case::PartialReason | Case::Permanent
         );
         assert_eq!(interrupts.len(), usize::from(is_interrupted), "{case:?}");
         assert_eq!(
@@ -497,8 +497,16 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
         };
         assert_eq!(logs.len(), expected, "{case:?}");
         for i in 1..logs.len() {
+            let mut expected_messages = logs[0].1["messages"].clone();
+            if case == Case::PartialArgs {
+                // The correction hint is request-local; no existing tool or user history changes.
+                let system = expected_messages[0]["content"].as_str().unwrap();
+                expected_messages[0]["content"] = json!(format!(
+                    "{system}\nProvider format correction: return a complete response. Do not repeat completed operations. Any new action outside the user's current public search requires review."
+                ));
+            }
             assert_eq!(
-                logs[i].1["messages"], logs[0].1["messages"],
+                logs[i].1["messages"], expected_messages,
                 "retry duplicated/rewrote completed tools"
             );
             // HTTP Retry-After can explicitly request no delay. SSE retries wait their real backoff.

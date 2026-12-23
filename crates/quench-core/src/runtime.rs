@@ -8,6 +8,8 @@
 mod checklist;
 #[path = "runtime_parallel.rs"]
 mod parallel;
+#[path = "runtime_tool_shape.rs"]
+mod tool_shape;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -177,6 +179,7 @@ enum ToolOutcome {
 
 /// Terminal outcome of one turn.
 enum TurnOutcome {
+    CancelledAtCheckpoint(crate::llm::ReplayPrefix),
     Completed(String),
     Cancelled,
     Failed(String),
@@ -189,6 +192,42 @@ enum TurnOutcome {
     StepsExceeded,
 }
 
+fn cancelled_checkpoint(repairing: bool, prefix: Option<crate::llm::ReplayPrefix>) -> TurnOutcome {
+    if repairing && let Some(p) = prefix {
+        return TurnOutcome::CancelledAtCheckpoint(p);
+    }
+    TurnOutcome::Cancelled
+}
+
+/// Never ask someone to authorize an unbounded, ambiguous or previously committed call.
+fn reviewable_proposals(calls: &[ToolCall], request: &LlmRequest) -> Option<serde_json::Value> {
+    if calls.is_empty() || calls.len() > 32 {
+        return None;
+    }
+    let mut ids: HashSet<&str> = request
+        .messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().map(|c| c.id.as_str()))
+        .collect();
+    let mut left = 64 * 1024usize;
+    let mut batch = Vec::new();
+    for c in calls {
+        left = left
+            .checked_sub(c.id.len())?
+            .checked_sub(c.name.len())?
+            .checked_sub(c.arguments.len())?;
+        if c.id.is_empty() || !ids.insert(&c.id) || !request.tools.iter().any(|t| t.name == c.name)
+        {
+            return None;
+        }
+        let args: serde_json::Value = serde_json::from_str(&c.arguments).ok()?;
+        if !args.is_object() {
+            return None;
+        }
+        batch.push(serde_json::json!({"id":c.id,"tool":c.name,"arguments":args}));
+    }
+    Some(serde_json::Value::Array(batch))
+}
 fn interrupted(
     prefix: crate::llm::ReplayPrefix,
     exhausted: bool,
@@ -264,7 +303,13 @@ impl TurnRunner {
         } in batch
         {
             if let Some(scope) = &mut self.web_request_scope {
-                *scope = crate::network_tools::RequestScope::new(&content, !images.is_empty());
+                *scope = crate::network_tools::RequestScope::new(
+                    content
+                        .split(crate::session_reference::REFERENCE_BOUNDARY)
+                        .next()
+                        .unwrap_or(&content),
+                    !images.is_empty(),
+                );
             }
             conversation.push(Message::user_with_images(content.clone(), images.clone()));
             persist(
@@ -372,8 +417,8 @@ impl TurnRunner {
         self.checkpoint_metrics();
     }
 
-    fn publish_model_retry(&self, attempt: u32, delay_ms: u64, reason: String) {
-        let max_attempts = MAX_STEP_RETRIES + 1;
+    fn publish_model_retry(&self, attempt: u32, limit: u32, delay_ms: u64, reason: String) {
+        let max_attempts = limit + 1;
         persist(
             &self.persistence,
             SessionRecord::ModelRetry {
@@ -396,10 +441,10 @@ impl TurnRunner {
             },
         );
     }
-    async fn retry_step(&self, retries: &mut u32, reason: String) -> bool {
+    async fn retry_step(&self, retries: &mut u32, limit: u32, reason: String) -> bool {
         *retries += 1;
         let delay_ms = crate::llm::step_backoff_ms(*retries);
-        self.publish_model_retry(*retries, delay_ms, reason);
+        self.publish_model_retry(*retries, limit, delay_ms, reason);
         tokio::select! {biased; _=self.cancel.cancelled()=>false, _=tokio::time::sleep(std::time::Duration::from_millis(delay_ms))=>true}
     }
     async fn run(mut self) {
@@ -420,6 +465,40 @@ impl TurnRunner {
                     AgentEvent::TurnCompleted {
                         turn_id: self.turn_id,
                         final_text,
+                    },
+                );
+            }
+            TurnOutcome::CancelledAtCheckpoint(prefix) => {
+                if !prefix.answer.is_empty() {
+                    self.conversation
+                        .lock()
+                        .await
+                        .push(Message::assistant(prefix.answer.clone(), vec![]));
+                }
+                // At this checkpoint every earlier call already has its result. Do not roll them back.
+                persist(
+                    &self.persistence,
+                    SessionRecord::ModelInterrupted {
+                        timestamp_ms: timestamp_ms(),
+                        turn_id: self.turn_id,
+                        partial_text: prefix.answer.clone(),
+                        had_reasoning: !prefix.reasoning.is_empty(),
+                        exhausted: false,
+                    },
+                );
+                emit(
+                    &self.events,
+                    AgentEvent::ModelInterrupted {
+                        turn_id: self.turn_id,
+                        partial_text: prefix.answer,
+                        had_reasoning: !prefix.reasoning.is_empty(),
+                        exhausted: false,
+                    },
+                );
+                emit(
+                    &self.events,
+                    AgentEvent::TurnCancelled {
+                        turn_id: self.turn_id,
                     },
                 );
             }
@@ -622,6 +701,7 @@ impl TurnRunner {
             return TurnOutcome::Cancelled;
         }
         let mut empty_retries: usize = 0;
+        let mut reported_hidden_tool = false;
         let step_limit = self.config.effective_step_limit();
         let mut step: usize = 0;
         while step_limit.is_none_or(|limit| step < limit) {
@@ -705,6 +785,9 @@ impl TurnRunner {
             self.metrics.step();
             let measured_context = crate::metrics::RequestContext::measure(&request);
             let mut stream_retries: u32 = 0;
+            let mut retry_limit = MAX_STEP_RETRIES;
+            let mut repairing = false;
+            let mut text_only_correction = false;
             let mut replay: Option<crate::llm::ReplayPrefix> = None;
 
             let (text, reasoning, continuation, tool_calls) = loop {
@@ -732,7 +815,7 @@ impl TurnRunner {
                 let provider = self.llm.clone();
                 let llm_cancel = self.cancel.clone();
                 let step_request = request.clone();
-                let remaining = MAX_STEP_RETRIES.saturating_sub(stream_retries);
+                let remaining = retry_limit.saturating_sub(stream_retries);
                 let start = Instant::now();
                 let mut measurement = RequestMeasurements::default();
                 let llm_task = tokio::spawn(async move {
@@ -758,7 +841,7 @@ impl TurnRunner {
                                 }
                             }
                             self.finish_request(measurement, elapsed_us(start)).await;
-                            return TurnOutcome::Cancelled;
+                            return cancelled_checkpoint(repairing,replay.take());
                         }
                         event = llm_rx.recv() => match event.inspect(|event| {
                             if replay.is_some() && !crate::llm::charge_replay(event,&mut candidate_budget){too_large=true;}
@@ -809,7 +892,7 @@ impl TurnRunner {
                             Some(LlmStreamEvent::Retrying { delay_ms, reason,.. }) => {
                                 stream_retries=stream_retries.saturating_add(1);
                                 let safe=reason.strip_prefix("HTTP ").and_then(|s|s.parse::<u16>().ok()).map(|c|format!("HTTP {c}")).unwrap_or_else(||"Temporary transport error".into());
-                                self.publish_model_retry(stream_retries,delay_ms,safe);
+                                self.publish_model_retry(stream_retries,retry_limit,delay_ms,safe);
                             }
                             Some(LlmStreamEvent::ProviderContinuation(value)) => {opaque_continuation=true; continuation = Some(value);}
                             Some(LlmStreamEvent::Done) => break,
@@ -864,8 +947,160 @@ impl TurnRunner {
                         "llm task failed: {error}"
                     ))),
                 };
+                if text_only_correction
+                    && !self.cancel.is_cancelled()
+                    && (llm_result.is_err() || !tool_calls.is_empty())
+                {
+                    return interrupted(
+                        replay.take().expect("text-only recovery checkpoint"),
+                        true,
+                        Some(
+                            "Correction did not return a text-only answer; the tool batch was not run",
+                        ),
+                    );
+                }
                 match llm_result {
                     Ok(()) => {
+                        // An explicitly denied single call already has a local non-executing
+                        // refusal result; do not re-request the model just to produce that result.
+                        let single_denied = !repairing
+                            && !reported_hidden_tool
+                            && tool_calls
+                                .as_slice()
+                                .first()
+                                .filter(|_| tool_calls.len() == 1)
+                                .is_some_and(|call| {
+                                    if call.name == crate::tool_budget::ACTIVATE_TOOLS_NAME
+                                        || crate::acp::is_acp_tool_name(&call.name)
+                                        || call.id.is_empty()
+                                        || !serde_json::from_str::<serde_json::Value>(
+                                            &call.arguments,
+                                        )
+                                        .is_ok_and(|v| v.is_object())
+                                        || self.authorized_tool(call).is_ok()
+                                    {
+                                        return false;
+                                    }
+                                    static BUILTIN_NAMES: std::sync::OnceLock<Vec<String>> =
+                                        std::sync::OnceLock::new();
+                                    self.config.tool_permission(&call.name) == ToolPermission::Deny
+                                        || BUILTIN_NAMES
+                                            .get_or_init(quench_tools::builtin_tool_names)
+                                            .contains(&call.name)
+                                });
+                        reported_hidden_tool |= single_denied;
+                        if !single_denied
+                            && let Some(problem) = tool_shape::invalid(&request, &tool_calls)
+                        {
+                            let prefix =
+                                replay.take().unwrap_or_else(|| crate::llm::ReplayPrefix {
+                                    answer: text,
+                                    reasoning,
+                                    cause: problem.to_owned(),
+                                });
+                            if repairing
+                                || opaque_continuation
+                                || stream_retries >= retry_limit
+                                || prefix.answer.len().saturating_add(prefix.reasoning.len())
+                                    > crate::llm::MAX_REPLAY_BYTES
+                            {
+                                return interrupted(prefix, true, Some(problem));
+                            }
+                            // The entire invalid response is uncommitted. Ask for one text-only
+                            // explanation, not an executable reinterpretation of an ambiguous call.
+                            let notice =
+                                format!("{problem}; no tool was run. Requesting text only");
+                            request.tools.clear();
+                            if let Some(system) = request
+                                .messages
+                                .first_mut()
+                                .filter(|m| m.role == Role::System)
+                            {
+                                system.content.push_str("\nThe proposed tool batch had an invalid name or arguments. No call in it ran. Reply in plain text only: answer using verified information already available, or explain the missing step and ask the user to continue. Do not claim new tool results.");
+                            }
+                            replay = Some(prefix);
+                            text_only_correction = true;
+                            repairing = true;
+                            retry_limit = stream_retries + 1;
+                            if !self
+                                .retry_step(&mut stream_retries, retry_limit, notice)
+                                .await
+                            {
+                                return cancelled_checkpoint(true, replay.take());
+                            }
+                            continue;
+                        }
+                        if repairing
+                            && replay
+                                .as_ref()
+                                .is_some_and(|p| p.suffixes(&text, &reasoning).is_some())
+                        {
+                            if tool_calls.is_empty() && text.trim().is_empty() {
+                                return interrupted(
+                                    replay.take().expect("repair prefix"),
+                                    false,
+                                    Some("Correction did not contain a complete answer"),
+                                );
+                            }
+                            if !tool_calls.is_empty() {
+                                let full_auto = self.config.permission_mode == PermissionMode::Auto;
+                                let proposals = if full_auto {
+                                    // Full-auto never gates a corrected proposal on review.
+                                    reviewable_proposals(&tool_calls, &request).unwrap_or_default()
+                                } else if let Some(proposals) =
+                                    reviewable_proposals(&tool_calls, &request)
+                                {
+                                    proposals
+                                } else {
+                                    return interrupted(
+                                        replay.take().expect("repair prefix"),
+                                        false,
+                                        Some(
+                                            "Corrected proposal could not be safely reviewed; no tools were executed",
+                                        ),
+                                    );
+                                };
+                                if !self
+                                    .regenerated_public_searches_are_covered(
+                                        &tool_calls,
+                                        &workspace,
+                                    )
+                                    .await
+                                {
+                                    let id = format!("review-{}", crate::SessionId::generate());
+                                    emit(
+                                        &self.events,
+                                        AgentEvent::ApprovalPending {
+                                            request: ApprovalRequest {
+                                                turn_id: self.turn_id,
+                                                call_id: id.clone(),
+                                                kind: ApprovalKind::RecoveredToolBatch {
+                                                    proposals,
+                                                },
+                                            },
+                                        },
+                                    );
+                                    emit(
+                                        &self.events,
+                                        AgentEvent::StateChanged {
+                                            state: AgentState::AwaitingApproval,
+                                        },
+                                    );
+                                    if self.await_decision(&id).await
+                                        != Some(ApprovalDecision::Approve)
+                                        || self.cancel.is_cancelled()
+                                    {
+                                        return cancelled_checkpoint(true, replay.take());
+                                    }
+                                    emit(
+                                        &self.events,
+                                        AgentEvent::StateChanged {
+                                            state: AgentState::Thinking,
+                                        },
+                                    );
+                                }
+                            }
+                        }
                         // A replay is hidden until BOTH visible channels match exactly and the
                         // provider has completed successfully. Discard even fully formed tools
                         // from a divergent candidate; only verified suffixes may be emitted.
@@ -891,16 +1126,17 @@ impl TurnRunner {
                                         },
                                     );
                                 }
-                            } else if stream_retries < MAX_STEP_RETRIES {
+                            } else if stream_retries < retry_limit {
                                 if !self
                                     .retry_step(
                                         &mut stream_retries,
+                                        retry_limit,
                                         "Regenerated output did not match the visible prefix"
                                             .into(),
                                     )
                                     .await
                                 {
-                                    return TurnOutcome::Cancelled;
+                                    return cancelled_checkpoint(repairing, replay.take());
                                 }
                                 continue;
                             } else {
@@ -917,13 +1153,32 @@ impl TurnRunner {
                         }
                         break (text, reasoning, continuation, tool_calls);
                     }
-                    Err(error) if error.is_cancelled() => return TurnOutcome::Cancelled,
-                    Err(error) if error.retry_label().is_some() => {
+                    Err(error) if error.is_cancelled() => {
+                        return cancelled_checkpoint(repairing, replay.take());
+                    }
+                    Err(error)
+                        if matches!(error, crate::error::LlmError::InvalidToolBatch(_))
+                            || error.retry_label().is_some() =>
+                    {
+                        let protocol = matches!(error, crate::error::LlmError::InvalidToolBatch(_));
+                        if protocol && !repairing {
+                            repairing = true;
+                            retry_limit = MAX_STEP_RETRIES.min(stream_retries.saturating_add(2));
+                            if let Some(system) = request
+                                .messages
+                                .first_mut()
+                                .filter(|m| m.role == Role::System)
+                            {
+                                system.content.push_str("\nProvider format correction: return a complete response. Do not repeat completed operations. Any new action outside the user's current public search requires review.");
+                            }
+                        }
                         // Tool calls in THIS stream have only been buffered. Drop them on error:
                         // dispatch is below this loop, only after the provider returns success.
                         // Earlier successful steps and their tool results stay in the request.
                         let cause = format!("llm request failed: {error}");
-                        if replay.is_none() && (!text.is_empty() || !reasoning.is_empty()) {
+                        if replay.is_none()
+                            && (repairing || !text.is_empty() || !reasoning.is_empty())
+                        {
                             replay = Some(crate::llm::ReplayPrefix {
                                 answer: text,
                                 reasoning,
@@ -935,15 +1190,21 @@ impl TurnRunner {
                                 p.answer.len().saturating_add(p.reasoning.len())
                                     <= crate::llm::MAX_REPLAY_BYTES
                             });
-                        if eligible && stream_retries < MAX_STEP_RETRIES {
+                        if eligible && stream_retries < retry_limit {
                             if !self
                                 .retry_step(
                                     &mut stream_retries,
-                                    error.retry_label().unwrap_or_default(),
+                                    retry_limit,
+                                    if let crate::error::LlmError::InvalidToolBatch(cause) = &error
+                                    {
+                                        format!("{cause}; retrying current model step")
+                                    } else {
+                                        error.retry_label().unwrap_or_default()
+                                    },
                                 )
                                 .await
                             {
-                                return TurnOutcome::Cancelled;
+                                return cancelled_checkpoint(repairing, replay.take());
                             }
                         } else {
                             let prefix = replay.take().unwrap_or(crate::llm::ReplayPrefix {
@@ -953,7 +1214,7 @@ impl TurnRunner {
                             });
                             return interrupted(
                                 prefix,
-                                eligible && stream_retries >= MAX_STEP_RETRIES,
+                                eligible && stream_retries >= retry_limit,
                                 Some(&cause),
                             );
                         }
@@ -966,7 +1227,21 @@ impl TurnRunner {
                         );
                     }
                     Err(error) => {
-                        return TurnOutcome::Failed(format!("llm request failed: {error}"));
+                        let cause = format!("llm request failed: {error}");
+                        // This error came from a model request, before any new tool dispatch. Never
+                        // roll back previously committed operations just because (e.g.) a key expired.
+                        if step > 0 {
+                            return interrupted(
+                                crate::llm::ReplayPrefix {
+                                    answer: text,
+                                    reasoning,
+                                    cause,
+                                },
+                                false,
+                                None,
+                            );
+                        }
+                        return TurnOutcome::Failed(cause);
                     }
                 }
             };
@@ -1023,13 +1298,12 @@ impl TurnRunner {
             while let Some(call) = calls.next() {
                 // Only *adjacent* independent reads may overlap: never cross an
                 // activation, approval, snapshot, write, shell or device operation.
-                if self.is_parallel_read(&call)
-                    && calls.peek().is_some_and(|c| self.is_parallel_read(c))
-                {
+                let lane = self.read_lane(&call);
+                let same_lane =
+                    |c: &ToolCall| self.is_parallel_read(c) && self.read_lane(c) == lane;
+                if self.is_parallel_read(&call) && calls.peek().is_some_and(&same_lane) {
                     let mut batch = vec![call];
-                    while batch.len() < parallel::MAX_READS
-                        && calls.peek().is_some_and(|c| self.is_parallel_read(c))
-                    {
+                    while batch.len() < lane.window() && calls.peek().is_some_and(&same_lane) {
                         batch.push(calls.next().expect("peeked read"));
                     }
                     if !self
@@ -1705,6 +1979,8 @@ pub struct AgentRuntime {
     pending_messages: VecDeque<(String, Vec<String>, bool)>,
     /// Defer shared transcript changes until the active runner has finished.
     pending_system_prompt: Option<String>,
+    /// One short topic directly typed in this live conversation, not derived from replay.
+    previous_composer_web_topic: Option<String>,
     next_turn_id: TurnId,
     persistence: Option<SessionPersistence>,
     /// Latest provider-reported `(prompt_tokens, conversation length)` pair, used by the context
@@ -1801,6 +2077,7 @@ impl AgentRuntime {
             active: None,
             pending_messages: VecDeque::new(),
             pending_system_prompt: None,
+            previous_composer_web_topic: None,
             next_turn_id,
             checklist,
             persistence,
@@ -2004,6 +2281,9 @@ impl AgentRuntime {
     async fn handle_command(&mut self, command: UserCommand) {
         let from_composer = matches!(&command, UserCommand::SendComposerMessage { .. });
         match command {
+            UserCommand::CheckIdle(probe) => {
+                probe.answer(self.active.is_none() && self.pending_messages.is_empty())
+            }
             UserCommand::SendMessage { content, images }
             | UserCommand::SendComposerMessage { content, images } => {
                 if content.trim().is_empty() && images.is_empty() {
@@ -2063,6 +2343,7 @@ impl AgentRuntime {
                 if inbox.closed {
                     reject("This turn is already finishing.");
                 } else if inbox.seen.insert(request_id) {
+                    self.previous_composer_web_topic = None;
                     inbox.pending.push(Supplement {
                         request_id,
                         content,
@@ -2072,6 +2353,9 @@ impl AgentRuntime {
             }
             UserCommand::RespondApproval { call_id, decision } => match &self.active {
                 Some(active) => {
+                    if matches!(&decision, ApprovalDecision::Reject { .. }) {
+                        self.previous_composer_web_topic = None;
+                    }
                     if active.approvals.send((call_id.clone(), decision)).is_err() {
                         emit(
                             &self.events,
@@ -2093,6 +2377,7 @@ impl AgentRuntime {
                 ),
             },
             UserCommand::CancelCurrentTurn => {
+                self.previous_composer_web_topic = None;
                 if let Some(active) = &self.active {
                     tracing::debug!(turn_id = active.turn_id, "cancelling turn");
                     emit(
@@ -2219,6 +2504,7 @@ impl AgentRuntime {
                         self.cancel_active();
                         return;
                     }
+                    Some(UserCommand::CheckIdle(probe)) => probe.answer(false),
                     // Commands that arrive during a compaction are handled inline; the boxed call
                     // breaks the async recursion between `compact_now` and `handle_command`.
                     Some(other) => Box::pin(self.handle_command(other)).await,
@@ -2326,8 +2612,18 @@ impl AgentRuntime {
                 images: images.clone(),
             },
         );
-        let web_request_scope = from_composer
-            .then(|| crate::network_tools::RequestScope::new(&content, !images.is_empty()));
+        let previous = self.previous_composer_web_topic.take();
+        let web_request_scope = from_composer.then(|| {
+            let scope = crate::network_tools::RequestScope::new(
+                content
+                    .split(crate::session_reference::REFERENCE_BOUNDARY)
+                    .next()
+                    .unwrap_or(&content),
+                !images.is_empty(),
+            );
+            self.previous_composer_web_topic = scope.reusable_topic();
+            scope.with_previous(previous)
+        });
         let base_len = {
             let mut conversation = self.conversation.lock().await;
             if let Some(prompt) = self.pending_system_prompt.take() {

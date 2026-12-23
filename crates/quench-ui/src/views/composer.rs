@@ -357,6 +357,7 @@ pub(super) fn context_inspector_trigger(
 }
 
 type SlashHandler = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
+type MentionHandler = Rc<dyn Fn(crate::state::MentionCandidate, &mut Window, &mut App)>;
 type StringHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type AgentModeHandler = Rc<dyn Fn(AgentMode, &mut Window, &mut App)>;
 type PermissionModeHandler = Rc<dyn Fn(PermissionMode, &mut Window, &mut App)>;
@@ -408,7 +409,7 @@ pub struct ComposerActions {
     /// Runs a slash command chosen from the `/` autocomplete popup.
     pub run_slash_command: Option<SlashHandler>,
     /// Inserts one `@path` picked from the file mention popup.
-    pub pick_mention: Option<StringHandler>,
+    pub pick_mention: Option<MentionHandler>,
     /// Promotes a queued prompt one position closer to the front.
     pub promote_queued: Option<QueueHandler>,
     /// Restores a queued prompt back into the draft textarea.
@@ -470,7 +471,7 @@ pub struct ComposerProps<'a> {
     pub image_count: usize,
     pub queued_prompts: &'a [QueuedPrompt],
     pub mention_query: Option<&'a str>,
-    pub mention_candidates: &'a [String],
+    pub mention_candidates: &'a [crate::state::MentionCandidate],
     /// Highlighted row in the `@` mention popover.
     pub mention_selected: usize,
     /// Highlighted row in the `/` slash command popover.
@@ -1186,17 +1187,35 @@ fn render_capsule(
             for (idx, rel_path) in mention_candidates.iter().take(12).enumerate() {
                 let actions_ref = actions.clone();
                 let picked = rel_path.clone();
+                let display = match rel_path {
+                    crate::state::MentionCandidate::File(s) => s.clone(),
+                    crate::state::MentionCandidate::Conversation { title, id } => {
+                        let kind = match locale {
+                            Locale::ZhCn => "会话",
+                            Locale::ZhTw => "對話",
+                            Locale::Ja => "会話",
+                            Locale::Ko => "대화",
+                            Locale::De => "Gespräch",
+                            Locale::Es => "Conversación",
+                            Locale::Fr => "Conversation",
+                            Locale::PtBr => "Conversa",
+                            Locale::En => "Conversation",
+                        };
+                        format!("{kind}: {title}  ·  {}", id.as_str())
+                    }
+                };
                 let selected = idx == highlighted;
                 let row = Button::new(("mention-row", idx))
+                    .debug_selector(move || format!("mention-row-{idx}"))
                     .ghost()
                     .small()
                     .tab_stop(false) // Arrow/Enter navigation remains in the composer.
                     .toggled(selected)
                     .accessibility_label(SharedString::from(format!(
-                        "{}: {rel_path}",
+                        "{}: {display}",
                         t(locale, TextKey::MentionFilesHeader)
                     )))
-                    .tooltip(SharedString::from(rel_path.clone()))
+                    .tooltip(SharedString::from(display.clone()))
                     .w_full()
                     .flex()
                     .flex_row()
@@ -1213,9 +1232,19 @@ fn render_capsule(
                         }
                     });
                 menu = menu.child(
-                    row.child(Icons::file(12.0, tokens.text_secondary)).child(
+                    row.child(
+                        if matches!(
+                            rel_path,
+                            crate::state::MentionCandidate::Conversation { .. }
+                        ) {
+                            Icons::layers(12.0, tokens.accent)
+                        } else {
+                            Icons::file(12.0, tokens.text_secondary)
+                        },
+                    )
+                    .child(
                         div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                            Label::new(SharedString::from(rel_path.clone()))
+                            Label::new(SharedString::from(display))
                                 .id(SharedString::from(format!("mention-path-{idx}")))
                                 .whitespace_nowrap()
                                 .overflow_hidden()

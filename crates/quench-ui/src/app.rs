@@ -48,11 +48,11 @@ use crate::icons::Icons;
 use crate::state::PaletteTarget as Target;
 use crate::state::{
     CommandAction, ComposerCompletion, NoticeLevel, SettingsTab, UiThemeMode, WorkDrawerTab,
-    WorkbenchEffect, WorkbenchState, apply_at_mention, extract_at_mention,
-    matching_slash_commands_for_locale, welcome_suggestions_for_locale,
+    WorkbenchEffect, WorkbenchState, extract_at_mention, matching_slash_commands_for_locale,
+    welcome_suggestions_for_locale,
 };
 use crate::theme::{
-    AppearanceTypography, FontScale, PILL_RADIUS, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens,
+    AppearanceTypography, FontScale, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens,
     apply_native_type_scale, apply_to_gpui,
 };
 use crate::views::composer::{ComposerActions, ComposerIntent, ComposerProps};
@@ -298,14 +298,14 @@ fn tool_may_change_workspace_files(tool_name: &str) -> bool {
 /// `true` when `event` reports the outcome of a merge attempt. Those events rewrite the base branch
 /// and can delete the worktree, so the cached diff summary must be refetched even though no tool
 /// ran.
-fn worktree_event_invalidates_diff(event: &BridgeEvent) -> bool {
-    matches!(
-        event,
-        BridgeEvent::WorktreeMerged { .. }
-            | BridgeEvent::WorktreeMergeConflict { .. }
-            | BridgeEvent::WorktreeMergeMainDirty { .. }
-            | BridgeEvent::WorktreeMergeSourceDirty { .. }
-    )
+fn worktree_event_invalidates_diff(event: &BridgeEvent, active: Option<&SessionId>) -> bool {
+    match event {
+        BridgeEvent::WorktreeMerged { session_id, .. }
+        | BridgeEvent::WorktreeMergeConflict { session_id, .. }
+        | BridgeEvent::WorktreeMergeMainDirty { session_id, .. }
+        | BridgeEvent::WorktreeMergeSourceDirty { session_id, .. } => Some(session_id) == active,
+        _ => false,
+    }
 }
 
 /// MIME type of an image handed over by the OS clipboard.
@@ -532,6 +532,66 @@ impl ExitConfirmation {
     }
 }
 
+/// Only the exact bridge response can consume a manual retry. A session switch
+/// invalidates automatic resubmission even when the user switches back.
+#[derive(Default)]
+struct ManualRerun {
+    serial: u64,
+    pending: Option<(SessionId, u64, u64, crate::state::ItemId)>,
+}
+impl ManualRerun {
+    fn begin(&mut self, session: SessionId, epoch: u64, card: crate::state::ItemId) -> Option<u64> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.serial = self.serial.checked_add(1)?;
+        self.pending = Some((session, self.serial, epoch, card));
+        Some(self.serial)
+    }
+    fn finish(
+        &mut self,
+        session: &SessionId,
+        ticket: Option<u64>,
+        epoch: u64,
+    ) -> Option<crate::state::ItemId> {
+        if !self
+            .pending
+            .as_ref()
+            .is_some_and(|(id, n, _, _)| id == session && Some(*n) == ticket)
+        {
+            return None;
+        }
+        self.pending
+            .take()
+            .and_then(|(_, _, at, card)| (at == epoch).then_some(card))
+    }
+}
+
+#[cfg(test)]
+mod manual_rerun_tests {
+    use super::*;
+    #[test]
+    fn double_click_stale_receipt_and_reentered_session_never_replay() {
+        let a = SessionId::new("a").unwrap();
+        let b = SessionId::new("b").unwrap();
+        let mut gate = ManualRerun::default();
+        let first = gate.begin(a.clone(), 1, 17).unwrap();
+        assert_eq!(gate.begin(a.clone(), 1, 17), None);
+        assert_eq!(gate.begin(b.clone(), 2, 17), None);
+        assert!(gate.finish(&a, None, 1).is_none());
+        assert!(gate.finish(&b, Some(first), 1).is_none());
+        assert!(
+            gate.finish(&a, Some(first), 3).is_none(),
+            "switch away and back"
+        );
+        let next = gate.begin(a.clone(), 3, 17).unwrap();
+        assert_ne!(first, next);
+        assert!(gate.finish(&a, Some(first), 3).is_none());
+        assert_eq!(gate.finish(&a, Some(next), 3), Some(17));
+        assert!(gate.finish(&a, Some(next), 3).is_none());
+    }
+}
+
 /// The root view of the workbench.
 pub struct QuenchApp {
     /// GPUI-free multi-session state.
@@ -588,6 +648,10 @@ pub struct QuenchApp {
     pending_file_prompt: Option<crate::bridge::FileChange>,
     update_prompt_requested: bool,
     update_prompt_open: bool,
+    /// Dropping this process-local one-package consent cancels the pending idle check.
+    deferred_update: Option<Task<()>>,
+    /// Keep dispatch paused until the preceding bridge field is dropped during teardown.
+    update_exit_lease: Option<tokio::sync::watch::Sender<()>>,
     /// Coalesce repeated X, Alt+F4 and tray quit requests into one confirmation.
     exit_confirmation: ExitConfirmation,
     unavailable_workspace: Option<(PathBuf, PathBuf)>,
@@ -674,6 +738,10 @@ pub struct QuenchApp {
     browser_synced_url: Option<String>,
     /// Text last filled by the host or explicitly submitted, not an unsent draft.
     browser_address_baseline: String,
+    browser_input_tab: Option<(SessionId, u64)>,
+    browser_input_drafts: std::collections::HashMap<(SessionId, u64), String>,
+    browser_input_reset: bool,
+    browser_restore_requested: bool,
     /// Horizontal scroll handle for the embedded browser multi-tab strip.
     browser_tabs_scroll: gpui_kit::ScrollHandle,
     /// Pending URL requested by a page (`target="_blank"` / `window.open`) to open in a new tab.
@@ -692,7 +760,7 @@ pub struct QuenchApp {
     scroller_session: Option<SessionId>,
     /// Startup failure rendered above the timeline, if any.
     startup_error: Option<String>,
-    /// Whether the initial `SessionsLoaded` was already turned into an open session.
+    /// Set on startup restore or explicit navigation, including a pending new-chat request.
     initial_sessions_loaded: bool,
     /// Deferred sync of settings inputs when settings arrive before a `Window` is in hand.
     pending_settings_sync: bool,
@@ -703,7 +771,7 @@ pub struct QuenchApp {
     /// Images the user attached to the composer with a paste, not sent yet.
     pending_images: Vec<String>,
     /// Session currently awaiting a `TurnRewound` response so the failed turn can be auto-retried.
-    pending_retry_session: Option<SessionId>,
+    manual_rerun: ManualRerun,
     image_drafts: std::collections::HashMap<SessionId, Vec<String>>,
     draft_owner: Option<SessionId>,
     sync_draft: bool,
@@ -732,12 +800,15 @@ impl QuenchApp {
     pub fn new(
         config: AgentConfig,
         owns_data_directory: bool,
+        browser_archive: crate::browser_workspace::Archive,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut workbench = WorkbenchState::new(config.workspace.clone(), config.model.clone());
+        workbench.browser_archive = browser_archive;
         workbench.active_context_window_tokens = config.effective_context_window_tokens();
         apply_to_gpui(workbench.theme_mode, cx);
+        let desktop_root = quench_core::data_root().ok();
         let (bridge, events, startup_error) = match TokioAgentBridge::start(config.clone()) {
             Ok((bridge, events)) => {
                 if let Err(error) = bridge.send(BridgeCommand::LoadSettings) {
@@ -746,10 +817,9 @@ impl QuenchApp {
                 if let Err(error) = bridge.send(BridgeCommand::LoadProjects) {
                     tracing::warn!(%error, "failed to request projects");
                 }
-                let load_sessions = if owns_data_directory {
-                    BridgeCommand::LoadDesktopSessions
-                } else {
-                    BridgeCommand::LoadSessions
+                let load_sessions = BridgeCommand::LoadDesktopSessions {
+                    marker_root: desktop_root.clone(),
+                    prune: owns_data_directory,
                 };
                 if let Err(error) = bridge.send(load_sessions) {
                     tracing::warn!(%error, "failed to request the session list");
@@ -882,7 +952,7 @@ impl QuenchApp {
                 _ => "Type a command and press Enter…",
             })
         });
-        let window_placement = quench_core::data_root().ok().and_then(|root| {
+        let window_placement = desktop_root.and_then(|root| {
             crate::window_placement::Tracker::start(root, !cfg!(windows) || owns_data_directory)
         });
         let placement_bounds_subscription = cx
@@ -919,7 +989,7 @@ impl QuenchApp {
             |this: &mut Self, state, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => {
                     let typed = state.read(cx).value().to_string();
-                    if !typed.trim().is_empty() {
+                    if !this.browser_input_reset && !typed.trim().is_empty() {
                         let parent = window_parent_hwnd(window);
                         this.navigate_browser(&typed, parent, cx);
                     }
@@ -1215,6 +1285,8 @@ impl QuenchApp {
             pending_file_prompt: None,
             update_prompt_requested: false,
             update_prompt_open: false,
+            deferred_update: None,
+            update_exit_lease: None,
             exit_confirmation: ExitConfirmation::default(),
             unavailable_workspace: None,
             filter_input,
@@ -1283,6 +1355,10 @@ impl QuenchApp {
             browser_host_theme: None,
             browser_synced_url: None,
             browser_address_baseline: String::new(),
+            browser_input_tab: None,
+            browser_input_drafts: Default::default(),
+            browser_input_reset: true,
+            browser_restore_requested: false,
             browser_tabs_scroll: gpui_kit::ScrollHandle::new(),
             pending_browser_new_tab_url: None,
             pending_settings_sync: false,
@@ -1292,7 +1368,7 @@ impl QuenchApp {
             pending_memory_sync: false,
             pending_preview_url: None,
             pending_images: Vec::new(),
-            pending_retry_session: None,
+            manual_rerun: Default::default(),
             image_drafts: Default::default(),
             draft_owner: None,
             sync_draft: false,
@@ -1320,6 +1396,15 @@ impl QuenchApp {
         }
         if let Some(events) = events {
             app.spawn_pump(events, cx);
+            // Check installation identity after initialization; never launch anything on startup.
+            cx.on_next_frame(window, move |app, _window, cx| {
+                app.dispatch(
+                    BridgeCommand::InitializeUpdateCache {
+                        primary: owns_data_directory,
+                    },
+                    cx,
+                );
+            });
             // Windows supports multiple open windows sharing one data directory. Only the
             // owner schedules network checks; manual checks remain available everywhere.
             // SingleInstanceGuard is currently Windows-only.
@@ -1389,6 +1474,7 @@ impl QuenchApp {
     /// Records that the kernel runtime went away.
     fn on_runtime_closed(&mut self, cx: &mut Context<Self>) {
         self.pump = None;
+        self.deferred_update = None;
         self.automatic_update_task = None;
         let locale = self.workbench.locale;
         let disconnected = || i18n::t(locale, TextKey::RuntimeDisconnected).to_owned();
@@ -1437,6 +1523,28 @@ impl QuenchApp {
 
     /// Reduces one bridge event into the workbench and keeps the scroller in step.
     pub fn apply_bridge_event(&mut self, mut event: BridgeEvent, cx: &mut Context<Self>) {
+        if let BridgeEvent::BrowserScoped {
+            owner,
+            epoch,
+            event: inner,
+        } = event
+        {
+            if owner != self.workbench.active_session_id || epoch != self.workbench.browser_epoch {
+                return;
+            }
+            event = *inner;
+        }
+        let browser_nav = matches!(
+            &event,
+            BridgeEvent::BrowserState { .. } | BridgeEvent::BrowserReveal
+        );
+        if let BridgeEvent::SessionDeleted { session_id } = &event {
+            self.browser_input_drafts
+                .retain(|(id, _), _| id != session_id);
+            if let Some(t) = self.window_placement.as_ref() {
+                t.browser(session_id.clone(), None);
+            }
+        }
         if let BridgeEvent::Agent { session_id, event } = &event {
             match event {
                 AgentEvent::SupplementApplied {
@@ -1463,7 +1571,7 @@ impl QuenchApp {
             }
         }
         if self.workbench.downloading_update
-            && matches!(&event, BridgeEvent::UpdateInstallerReady { .. })
+            && matches!(&event, BridgeEvent::UpdateInstallerReady { asset,.. } if self.workbench.is_current_update(asset) && self.workbench.can_install_silently(asset))
         {
             self.update_prompt_requested = true;
         }
@@ -1722,7 +1830,7 @@ impl QuenchApp {
                 {
                     self.workbench.save_draft_text(&session_id, body);
                 } else if self.workbench.select_session(&session_id).is_some() {
-                    self.sync_draft_owner();
+                    self.sync_draft_owner(cx);
                     self.sync_scroller(WorkbenchEffect::RESET, cx);
                     if let Some(command) = self.workbench.submit_user_message(&body) {
                         self.dispatch(command, cx);
@@ -1747,7 +1855,7 @@ impl QuenchApp {
                 }
                 // The bridge opened the new runtime before emitting TurnForked.
                 let _ = self.workbench.select_session(&session_id);
-                self.sync_draft_owner();
+                self.sync_draft_owner(cx);
                 self.sync_scroller(WorkbenchEffect::RESET, cx);
                 if action != TurnAction::Branch {
                     if !images.is_empty() && !self.active_profile_accepts_images() {
@@ -1766,6 +1874,7 @@ impl QuenchApp {
                 return;
             }
             BridgeEvent::TurnRewound {
+                retry_ticket,
                 session_id,
                 meta,
                 records,
@@ -1776,7 +1885,17 @@ impl QuenchApp {
                 snapshots,
             } => {
                 let locale = self.workbench.locale;
+                let replay = self
+                    .manual_rerun
+                    .finish(&session_id, retry_ticket, self.session_epoch)
+                    .is_some_and(|id| {
+                        self.workbench
+                            .active_state()
+                            .and_then(crate::state::AppState::continuable_failure)
+                            == Some(id)
+                    });
                 let effect = self.workbench.apply_bridge_event(BridgeEvent::TurnRewound {
+                    retry_ticket,
                     session_id: session_id.clone(),
                     meta,
                     records,
@@ -1788,15 +1907,21 @@ impl QuenchApp {
                 });
                 if self.workbench.active_session_id.as_ref() == Some(&session_id) {
                     self.sync_scroller(effect, cx);
-                    if self.pending_retry_session.as_ref() == Some(&session_id) {
-                        self.pending_retry_session = None;
+                    if replay {
                         if !images.is_empty() && !self.active_profile_accepts_images() {
                             self.workbench.save_draft_text(&session_id, prompt);
                             self.sync_draft = true;
                             self.notify_error(TextKey::AttachImageUnsupported, cx);
                         } else {
-                            self.pending_images = images;
-                            self.submit_or_queue(prompt, cx);
+                            let Some(command) = self
+                                .workbench
+                                .submit_user_message_with_images(&prompt, images)
+                            else {
+                                cx.notify();
+                                return;
+                            };
+                            self.dispatch(command, cx);
+                            self.sync_scroller(APPENDED, cx);
                             let retry_toast = match locale {
                                 Locale::ZhCn => "正在重试本轮任务…",
                                 Locale::ZhTw => "正在重試本輪任務…",
@@ -1867,8 +1992,6 @@ impl QuenchApp {
                         (_, false, _) => "Conversation history rewound".to_string(),
                     };
                     self.show_toast(toast_msg, cx);
-                } else if self.pending_retry_session.as_ref() == Some(&session_id) {
-                    self.pending_retry_session = None;
                 }
                 cx.notify();
                 return;
@@ -1883,6 +2006,9 @@ impl QuenchApp {
                 && self.workbench.active_session_id.as_ref() != Some(session_id) =>
             {
                 let target = match &request.kind {
+                    quench_core::ApprovalKind::RecoveredToolBatch { .. } => {
+                        "regenerated tool calls"
+                    }
                     quench_core::ApprovalKind::Diff { preview, .. } => {
                         preview.display_path.as_str()
                     }
@@ -1988,15 +2114,21 @@ impl QuenchApp {
                     );
                 }
             }
-            BridgeEvent::Error { ref session_id, .. }
-                if session_id.is_none()
-                    || self.pending_retry_session.as_ref() == session_id.as_ref() =>
-            {
-                self.pending_retry_session = None;
+            BridgeEvent::ManualRetryAborted {
+                ref session_id,
+                ticket,
+            } => {
+                self.manual_rerun
+                    .finish(session_id, Some(ticket), self.session_epoch);
+                cx.notify();
+                return;
             }
             _ => {}
         }
-        let loaded = matches!(&event, BridgeEvent::SessionsLoaded { .. });
+        let initial = match &event {
+            BridgeEvent::DesktopSessionsLoaded { initial, .. } => Some(initial.clone()),
+            _ => None,
+        };
         let created = matches!(&event, BridgeEvent::SessionCreated { .. });
         if created {
             self.remember_session_scroll(cx);
@@ -2103,7 +2235,8 @@ impl QuenchApp {
         // A merge attempt rewrites the base branch and may delete the worktree, so the cached diff
         // summary no longer describes anything. `WorktreeMerged` also clears it outright, which
         // leaves the panel spinning on `DiffPending` unless the query is re-dispatched here.
-        let worktree_changed = worktree_event_invalidates_diff(&event);
+        let worktree_changed =
+            worktree_event_invalidates_diff(&event, self.workbench.active_session_id.as_ref());
         let activity = match &event {
             BridgeEvent::Agent { session_id, .. } => Some((
                 session_id.clone(),
@@ -2148,7 +2281,18 @@ impl QuenchApp {
             } if self.execute_plan_after_save.as_ref() == Some(id) => Some(false),
             _ => None,
         };
+        let inspect_update = matches!(&event, BridgeEvent::UpdateCheckFinished { release:Some(release),.. } if release.verified_metadata)
+            || matches!(
+                &event,
+                BridgeEvent::UpdateDownloadFinished { ok: false, .. }
+            );
         let effect = self.workbench.apply_bridge_event(event);
+        if browser_nav {
+            self.remember_browser();
+        }
+        if inspect_update && let Some(cmd) = self.workbench.inspect_update_cache() {
+            self.dispatch(cmd, cx);
+        }
         self.persist_completion_receipts(cx);
         if let Some(ok) = execution_result {
             let target = self.execute_plan_after_save.take();
@@ -2192,7 +2336,7 @@ impl QuenchApp {
         if project_context_loaded {
             self.pending_memory_sync = true;
         }
-        self.sync_draft_owner();
+        self.sync_draft_owner(cx);
         if let Some((id, was_busy)) = activity {
             let busy = self.workbench.states.get(&id).is_some_and(|s| s.is_busy());
             if was_busy && !busy {
@@ -2205,8 +2349,8 @@ impl QuenchApp {
                 self.apply_power_preferences();
             }
         }
-        if loaded {
-            self.open_initial_session(cx);
+        if let Some(initial) = initial {
+            self.open_initial_session(initial, cx);
         }
         if deleted_active && let Some(id) = self.workbench.active_session_id.clone() {
             self.select_session(id, cx);
@@ -2292,23 +2436,21 @@ impl QuenchApp {
         }
     }
 
-    /// Turns the first `SessionsLoaded` into an open session when prior sessions exist.
-    ///
-    /// On a fresh install with no saved sessions or projects, leave the workbench completely empty
-    /// instead of auto-creating a placeholder project in the application launch directory.
-    fn open_initial_session(&mut self, cx: &mut Context<Self>) {
-        if self.initial_sessions_loaded {
-            return;
-        }
-        self.initial_sessions_loaded = true;
-        if let Some(id) = self
+    /// Navigate once through the same cancellable preview path as a sidebar click.
+    /// A startup receipt can never send a prompt or take focus back from the user.
+    fn open_initial_session(&mut self, initial: Option<SessionId>, cx: &mut Context<Self>) {
+        use crate::state::StartupNavigation;
+        match self
             .workbench
-            .sessions
-            .iter()
-            .find(|m| !m.archived)
-            .map(|meta| meta.id.clone())
+            .resolve_startup_selection(&mut self.initial_sessions_loaded, initial)
         {
-            self.select_session(id, cx);
+            StartupNavigation::Keep => {}
+            StartupNavigation::Welcome => {
+                if let Some(tracker) = &self.window_placement {
+                    tracker.viewed_session(None);
+                }
+            }
+            StartupNavigation::Open(id) => self.select_session(id, cx),
         }
     }
 
@@ -2456,12 +2598,34 @@ impl QuenchApp {
     }
 
     fn dispatch(&mut self, command: BridgeCommand, _cx: &mut Context<Self>) {
+        if matches!(
+            command,
+            BridgeCommand::CreateSession { .. }
+                | BridgeCommand::CreateOrReuseDesktopSession { .. }
+                | BridgeCommand::ForkSession { .. }
+                | BridgeCommand::ForkTurn { .. }
+        ) {
+            self.initial_sessions_loaded = true;
+        }
+        let retry_owner = match &command {
+            BridgeCommand::RewindTurn {
+                session_id,
+                retry_ticket: Some(ticket),
+                ..
+            } => Some((session_id.clone(), *ticket)),
+            BridgeCommand::RewindTurn { .. } if self.manual_rerun.pending.is_some() => return,
+            _ => None,
+        };
         let execution_owner = match &command {
             BridgeCommand::UpdateSessionModes { session_id, .. }
             | BridgeCommand::SelectCustomMode { session_id, .. } => Some(session_id.clone()),
             _ => None,
         };
         let Some(bridge) = self.bridge.as_ref() else {
+            if let Some((id, ticket)) = retry_owner {
+                self.manual_rerun
+                    .finish(&id, Some(ticket), self.session_epoch);
+            }
             if let Some(id) = execution_owner {
                 self.workbench.cancel_execution_save(&id);
             }
@@ -2475,6 +2639,10 @@ impl QuenchApp {
             return;
         };
         if let Err(error) = bridge.send(command) {
+            if let Some((id, ticket)) = retry_owner {
+                self.manual_rerun
+                    .finish(&id, Some(ticket), self.session_epoch);
+            }
             if let Some(id) = execution_owner {
                 self.workbench.cancel_execution_save(&id);
             }
@@ -2506,7 +2674,13 @@ impl QuenchApp {
                 .iter()
                 .filter_map(|meta| {
                     let id = &meta.id;
-                    let local = !self.workbench.draft_text_for(id).is_empty()
+                    let local = self.workbench.has_browser_work(id)
+                        || self.browser_input_drafts.keys().any(|(sid, _)| sid == id)
+                        || (self.workbench.active_session_id.as_ref() == Some(id)
+                            && !self.browser_input_reset
+                            && self.browser_address_input.read(cx).value().as_str()
+                                != self.browser_address_baseline)
+                        || !self.workbench.draft_text_for(id).is_empty()
                         || self
                             .workbench
                             .attached_files
@@ -2562,6 +2736,9 @@ impl QuenchApp {
     }
 
     fn continuable_failure(&self) -> Option<crate::state::ItemId> {
+        if self.manual_rerun.pending.is_some() {
+            return None;
+        }
         self.workbench.active_session_id.as_ref()?;
         self.bridge.as_ref()?;
         if !self.pending_images.is_empty()
@@ -2595,9 +2772,16 @@ impl QuenchApp {
                     .active_state()
                     .and_then(|state| state.failure_user_turn_index(id))
             {
-                self.pending_retry_session = Some(session_id.clone());
+                let Some(ticket) =
+                    self.manual_rerun
+                        .begin(session_id.clone(), self.session_epoch, id)
+                else {
+                    return;
+                };
+                cx.notify();
                 self.dispatch(
                     BridgeCommand::RewindTurn {
+                        retry_ticket: Some(ticket),
                         session_id,
                         turn,
                         rollback_files: false,
@@ -2900,10 +3084,16 @@ impl QuenchApp {
             self.workbench
                 .save_draft_text(&session_id, text.to_string());
         }
-        let query = extract_at_mention(text).map(str::to_string);
+        let cursor = self.textarea.read(cx).cursor();
+        let query = text
+            .get(..cursor)
+            .and_then(extract_at_mention)
+            .map(str::to_string);
         let changed = query != self.workbench.mention_query;
         self.workbench.set_mention_query(query.clone());
-        if let Some(query) = query.filter(|_| changed) {
+        if let Some(query) =
+            query.filter(|q| changed && !q.starts_with("chat:") && !q.starts_with("会话:"))
+        {
             let workspace = self.workbench.active_workspace_path();
             self.dispatch(BridgeCommand::ListWorkspaceFiles { workspace, query }, cx);
         }
@@ -2911,12 +3101,46 @@ impl QuenchApp {
     }
 
     /// Replaces the in-progress `@` query with the picked workspace path.
-    fn pick_mention(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_mention(
+        &mut self,
+        candidate: crate::state::MentionCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let draft = self.textarea.read(cx).value().to_string();
-        let next = apply_at_mention(&draft, &path);
+        let cursor = self.textarea.read(cx).cursor();
+        if !self.workbench.mention_candidates.contains(&candidate) {
+            return;
+        }
+        let Some(query) = self.workbench.mention_query.as_deref() else {
+            return;
+        };
+        let Some((next, caret)) = crate::state::pick_mention_at(&draft, cursor, query, &candidate)
+        else {
+            return;
+        };
+        let prefix = &next[..caret];
+        let position = gpui_kit::component::input::Position::new(
+            prefix.bytes().filter(|b| *b == b'\n').count() as u32,
+            prefix.rsplit('\n').next().unwrap_or("").chars().count() as u32,
+        );
+        let path = candidate.path_token();
+        if let crate::state::MentionCandidate::Conversation { id, .. } = candidate {
+            let Some(owner) = self.workbench.active_session_id.clone() else {
+                return;
+            };
+            self.dispatch(
+                BridgeCommand::RegisterConversationReference {
+                    owner,
+                    source: id,
+                    token: format!("@\"{path}\""),
+                },
+                cx,
+            );
+        }
         self.textarea.update(cx, |state, cx| {
             state.set_value(next.clone(), window, cx);
-            state.focus(window, cx);
+            state.set_cursor_position(position, window, cx);
         });
         self.workbench.clear_mentions();
         self.on_composer_text_changed(&next, cx);
@@ -3320,7 +3544,7 @@ impl QuenchApp {
             })),
             pick_mention: Some(std::rc::Rc::new({
                 let weak = weak.clone();
-                move |path: String, window: &mut Window, cx: &mut App| {
+                move |path: crate::state::MentionCandidate, window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| app.pick_mention(path, window, cx));
                 }
             })),
@@ -3794,7 +4018,7 @@ impl QuenchApp {
                 }
             }
             ComposerCompletion::Mention { .. } => {
-                if let Some(path) = self.workbench.selected_mention().map(str::to_string) {
+                if let Some(path) = self.workbench.selected_mention().cloned() {
                     self.pick_mention(path, window, cx);
                 }
             }
@@ -6149,13 +6373,14 @@ impl QuenchApp {
         if self.update_prompt_open {
             return true;
         }
-        if !std::mem::take(&mut self.update_prompt_requested) {
+        if !std::mem::take(&mut self.update_prompt_requested) || self.deferred_update.is_some() {
             return false;
         }
         let Some((asset, package)) = self.workbench.staged_update.clone() else {
             return false;
         };
-        if !self.workbench.is_current_update(&asset) {
+        if !self.workbench.is_current_update(&asset) || !self.workbench.can_install_silently(&asset)
+        {
             return false;
         }
         let locale = self.workbench.locale;
@@ -6164,12 +6389,14 @@ impl QuenchApp {
             locale,
             TextKey::UpdateLater,
         ))];
-        if !busy {
-            buttons.push(gpui_kit::PromptButton::new(t(
-                locale,
-                TextKey::UpdateExitInstall,
-            )));
-        }
+        buttons.push(gpui_kit::PromptButton::new(t(
+            locale,
+            if busy {
+                TextKey::UpdateWhenIdle
+            } else {
+                TextKey::UpdateExitInstall
+            },
+        )));
         self.update_prompt_open = true;
         let detail = format!(
             "{}\n\n{}",
@@ -6192,18 +6419,56 @@ impl QuenchApp {
         );
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await.ok();
+            if busy && answer == Some(1) {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.update_prompt_open = false;
+                    if app.matches_update(&asset, &package) {
+                        app.defer_confirmed_install(asset, package, window, cx);
+                    }
+                    cx.notify();
+                });
+                return;
+            }
+            let guard = if !busy && answer == Some(1) {
+                this.update(cx, |app, _| {
+                    app.bridge
+                        .as_ref()
+                        .and_then(TokioAgentBridge::request_update_exit_guard)
+                })
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            // Arm nothing while we wait. Closing, cancelling, or losing the window drops
+            // this lease; backend failure is treated as busy, never as consent to exit.
+            let lease = if let Some(guard) = guard {
+                guard.wait().await
+            } else {
+                None
+            };
             let _ = this.update_in(cx, |app, window, cx| {
                 app.update_prompt_open = false;
-                if !busy && answer == Some(1) && app.workbench.is_current_update(&asset) {
-                    let busy_now = app.install_would_interrupt();
+                if !busy
+                    && answer == Some(1)
+                    && app.workbench.is_current_update(&asset)
+                    && app.workbench.can_install_silently(&asset)
+                    && app
+                        .workbench
+                        .staged_update
+                        .as_ref()
+                        .is_some_and(|(a, p)| a == &asset && p == &package)
+                {
+                    let busy_now = lease.is_none() || app.install_would_interrupt();
                     if crate::update_handoff::confirm(answer, busy_now, package, locale) {
+                        app.update_exit_lease = lease;
                         // Bypass hide-to-tray; use ordinary window and runtime teardown.
                         app.finish_window_placement(window, cx);
                         window.remove_window();
                         cx.quit();
                     } else if busy_now {
-                        // Show why we stayed open rather than silently terminating that task.
-                        app.update_prompt_requested = true;
+                        app.workbench.update_download_feedback =
+                            Some((false, t(locale, TextKey::UpdateInstallBusy).to_owned()));
                     }
                 }
                 cx.notify();
@@ -6211,6 +6476,102 @@ impl QuenchApp {
         })
         .detach();
         true
+    }
+
+    fn matches_update(
+        &self,
+        asset: &quench_core::ReleaseAsset,
+        package: &quench_core::DownloadedUpdate,
+    ) -> bool {
+        self.workbench.can_install_silently(asset)
+            && self.workbench.is_current_update(asset)
+            && self
+                .workbench
+                .staged_update
+                .as_ref()
+                .is_some_and(|(a, p)| a == asset && p == package)
+    }
+
+    fn deferred_exit_busy(&self, cx: &App) -> bool {
+        self.install_would_interrupt()
+            || self.workbench.checking_updates
+            || self.workbench.downloading_update
+            || !self.textarea.read(cx).value().is_empty()
+            || self.workbench.draft_texts.values().any(|s| !s.is_empty())
+            || self
+                .workbench
+                .queued_prompts
+                .values()
+                .any(|q| !q.is_empty())
+            || self
+                .workbench
+                .attached_files
+                .values()
+                .any(|v| !v.is_empty())
+            || !self.pending_images.is_empty()
+            || self.image_drafts.values().any(|v| !v.is_empty())
+    }
+
+    /// Only an explicit "update when idle" schedules a check. Cancelling or closing the
+    /// workbench drops its task and any pending backend guard. Nothing is armed on disk.
+    fn defer_confirmed_install(
+        &mut self,
+        asset: quench_core::ReleaseAsset,
+        package: quench_core::DownloadedUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.deferred_update = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let Ok(Some(probe)) = this.update(cx, |app, cx| {
+                    if !app.matches_update(&asset, &package) || app.bridge.is_none() {
+                        app.deferred_update = None;
+                        cx.notify();
+                        return None;
+                    }
+                    Some(
+                        (!app.deferred_exit_busy(cx))
+                            .then(|| app.bridge.as_ref()?.request_update_exit_guard())
+                            .flatten(),
+                    )
+                }) else {
+                    return;
+                };
+                let Some(probe) = probe else { continue };
+                let Some(lease) = probe.wait().await else {
+                    continue;
+                };
+                if this
+                    .update_in(cx, |app, window, cx| {
+                        if !app.matches_update(&asset, &package) || app.deferred_update.is_none() {
+                            app.deferred_update = None;
+                            cx.notify();
+                            return true;
+                        }
+                        if app.deferred_exit_busy(cx) {
+                            return false;
+                        }
+                        if crate::update_handoff::confirm(
+                            Some(1),
+                            false,
+                            package.clone(),
+                            app.workbench.locale,
+                        ) {
+                            app.update_exit_lease = Some(lease);
+                            app.finish_window_placement(window, cx);
+                            window.remove_window();
+                            cx.quit();
+                        }
+                        app.deferred_update = None;
+                        true
+                    })
+                    .unwrap_or(true)
+                {
+                    return;
+                }
+            }
+        }));
     }
 
     fn show_pending_prompts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6419,7 +6780,18 @@ impl QuenchApp {
         }
     }
 
+    fn remember_browser(&mut self) {
+        if let Some(id) = self.workbench.active_session_id.clone() {
+            let snap = self.workbench.browser_snapshot();
+            if self.workbench.browser_archive.set(&id, Some(snap.clone()))
+                && let Some(t) = self.window_placement.as_ref()
+            {
+                t.browser(id, Some(snap));
+            }
+        }
+    }
     fn persist_layout(&mut self, cx: &mut Context<Self>) {
+        self.remember_browser();
         let settings = &self.workbench.settings;
         self.dispatch(
             BridgeCommand::SaveLayout {
@@ -6435,7 +6807,7 @@ impl QuenchApp {
         );
     }
 
-    fn sync_draft_owner(&mut self) {
+    fn sync_draft_owner(&mut self, cx: &mut Context<Self>) {
         if self.draft_owner == self.workbench.active_session_id {
             return;
         }
@@ -6449,6 +6821,32 @@ impl QuenchApp {
                 .insert(old, std::mem::take(&mut self.pending_images));
         }
         self.draft_owner = self.workbench.active_session_id.clone();
+        self.pending_preview_url = None;
+        self.pending_browser_new_tab_url = None;
+        self.browser_input_reset = true;
+        self.browser_restore_requested = false;
+        self.browser_host_bounds = None;
+        self.browser_host_visible = None;
+        self.browser_host_passthrough = None;
+        self.browser_host_theme = None;
+        self.browser_tabs_scroll = Default::default();
+        self.dispatch(
+            BridgeCommand::SwitchBrowserSession {
+                owner: self.draft_owner.clone(),
+                epoch: self.workbench.browser_epoch,
+                active: self.workbench.active_browser_tab_id,
+                tabs: self
+                    .workbench
+                    .browser_tabs
+                    .iter()
+                    .map(|t| (t.id, t.url.clone(), t.zoom))
+                    .collect(),
+            },
+            cx,
+        );
+        if let Some(tracker) = self.window_placement.as_ref() {
+            tracker.viewed_session(self.draft_owner.clone());
+        }
         self.pending_images = self
             .draft_owner
             .as_ref()
@@ -6589,6 +6987,7 @@ impl QuenchApp {
         if self.workbench.session_meta(&session_id).is_none() {
             return;
         }
+        self.initial_sessions_loaded = true;
         self.workbench.scheduled_page_open = false;
         self.scheduled_create_open = false;
         if self.workbench.active_session_id.as_ref() == Some(&session_id)
@@ -6622,7 +7021,7 @@ impl QuenchApp {
         }
         let _ = self.workbench.select_session(&session_id);
         self.persist_completion_receipts(cx);
-        self.sync_draft_owner();
+        self.sync_draft_owner(cx);
         let retired = self.workbench.prune_browsed_transcripts();
         self.release_transcripts(retired, cx);
         let workspace = self.workbench.active_workspace_path();
@@ -7136,6 +7535,7 @@ impl QuenchApp {
         let workspace = self.workbench.active_workspace_path();
         self.dispatch(
             BridgeCommand::PreviewWorkspaceFileInBrowser {
+                owner: self.workbench.active_session_id.clone(),
                 workspace,
                 rel_path: rel_path.to_string(),
             },
@@ -7206,8 +7606,23 @@ impl QuenchApp {
     }
     /// Synchronizes the omnibox text to match the currently active browser tab.
     fn sync_browser_address_for_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.workbench.browser_current.clone().unwrap_or_default();
-        self.browser_address_baseline.clone_from(&next);
+        let key = self
+            .workbench
+            .active_session_id
+            .clone()
+            .map(|sid| (sid, self.workbench.active_browser_tab_id));
+        let next = crate::browser_workspace::switch_address_draft(
+            &mut self.browser_input_drafts,
+            self.browser_input_tab
+                .take()
+                .filter(|(owner, id)| self.workbench.owns_browser_tab(owner, *id)),
+            key.as_ref(),
+            self.browser_address_input.read(cx).value().as_str(),
+            &self.browser_address_baseline,
+            self.workbench.browser_current.as_deref().unwrap_or(""),
+        );
+        self.browser_input_tab = key;
+        self.browser_address_baseline = self.workbench.browser_current.clone().unwrap_or_default();
         self.browser_synced_url = self.workbench.browser_current.clone();
         self.browser_address_input
             .update(cx, |input, cx| input.set_value(next, window, cx));
@@ -7254,7 +7669,7 @@ impl QuenchApp {
             self.sync_browser_address_for_active_tab(window, cx);
             self.browser_address_input
                 .update(cx, |input, cx| input.focus(window, cx));
-            if self.workbench.browser_host_hwnd != 0 {
+            {
                 self.dispatch(
                     BridgeCommand::BrowserOpenTab {
                         tab_id,
@@ -7265,6 +7680,7 @@ impl QuenchApp {
                     cx,
                 );
             }
+            self.remember_browser();
             cx.notify();
         }
     }
@@ -7288,6 +7704,7 @@ impl QuenchApp {
                 .clone()
                 .unwrap_or_else(|| "unsupported browser address".to_string());
             self.notify_error_text(message, cx);
+            self.remember_browser();
             cx.notify();
             return;
         };
@@ -7315,7 +7732,7 @@ impl QuenchApp {
                 cx,
             );
         } else {
-            if self.workbench.browser_host_hwnd != 0 {
+            {
                 self.dispatch(BridgeCommand::BrowserSelectTab { tab_id, parent }, cx);
             }
             self.dispatch(
@@ -7327,6 +7744,7 @@ impl QuenchApp {
                 cx,
             );
         }
+        self.remember_browser();
         cx.notify();
     }
 
@@ -7336,10 +7754,11 @@ impl QuenchApp {
             return;
         }
         self.sync_browser_address_for_active_tab(window, cx);
-        if self.workbench.browser_host_hwnd != 0 {
+        {
             let parent = window_parent_hwnd(window);
             self.dispatch(BridgeCommand::BrowserSelectTab { tab_id, parent }, cx);
         }
+        self.remember_browser();
         cx.notify();
     }
 
@@ -7348,6 +7767,9 @@ impl QuenchApp {
         let Some(outcome) = self.workbench.close_browser_tab(tab_id) else {
             return;
         };
+        if let Some(sid) = self.workbench.active_session_id.as_ref() {
+            self.browser_input_drafts.remove(&(sid.clone(), tab_id));
+        }
         let parent = window_parent_hwnd(window);
         match outcome {
             crate::state::BrowserTabCloseOutcome::Closed {
@@ -7358,7 +7780,7 @@ impl QuenchApp {
                 if switched {
                     self.sync_browser_address_for_active_tab(window, cx);
                 }
-                if self.workbench.browser_host_hwnd != 0 {
+                {
                     self.dispatch(
                         BridgeCommand::BrowserCloseTab {
                             tab_id: closed_id,
@@ -7373,7 +7795,7 @@ impl QuenchApp {
                 new_tab_id,
             } => {
                 self.sync_browser_address_for_active_tab(window, cx);
-                if self.workbench.browser_host_hwnd != 0 {
+                {
                     self.dispatch(
                         BridgeCommand::BrowserOpenTab {
                             tab_id: new_tab_id,
@@ -7393,6 +7815,7 @@ impl QuenchApp {
                 }
             }
         }
+        self.remember_browser();
         cx.notify();
     }
 
@@ -7443,6 +7866,7 @@ impl QuenchApp {
         }
         .clamp(0.5, 2.0);
         self.workbench.set_active_browser_zoom(next);
+        self.remember_browser();
         self.dispatch(BridgeCommand::BrowserSetZoom { factor: next }, cx);
         cx.notify();
     }
@@ -7473,7 +7897,27 @@ impl QuenchApp {
     /// is never a black screen or stalled drag.
     fn sync_browser_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hwnd = self.workbench.browser_host_hwnd;
+        if !self.workbench.browser_panel_visible() {
+            self.browser_restore_requested = false;
+        }
         if hwnd == 0 {
+            if self.workbench.browser_panel_visible()
+                && !self.workbench.settings_open
+                && !self.workbench.search_open
+                && !self.workbench.shortcuts_open
+                && self.layout.right >= 120.
+                && !self.browser_restore_requested
+                && self
+                    .workbench
+                    .active_browser_tab()
+                    .is_some_and(|t| !t.is_blank())
+            {
+                self.browser_restore_requested = true;
+                if let Some(parent) = window_parent_hwnd(window) {
+                    self.dispatch(BridgeCommand::BrowserReparent { parent }, cx);
+                }
+                self.dispatch(BridgeCommand::BrowserSetVisible { visible: true }, cx);
+            }
             self.browser_host_visible = None;
             self.browser_host_bounds = None;
             self.browser_host_passthrough = None;
@@ -10274,6 +10718,10 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |asset: quench_core::ReleaseAsset, _window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
+                        if app.deferred_update.take().is_some() {
+                            cx.notify();
+                            return;
+                        }
                         if app.workbench.is_current_update(&asset)
                             && app
                                 .workbench
@@ -10281,7 +10729,16 @@ impl QuenchApp {
                                 .as_ref()
                                 .is_some_and(|(staged, _)| staged == &asset)
                         {
-                            app.update_prompt_requested = !app.update_prompt_open;
+                            if app.workbench.can_install_silently(&asset) {
+                                app.update_prompt_requested = !app.update_prompt_open;
+                            } else if let Some((_, package)) = &app.workbench.staged_update {
+                                app.dispatch(
+                                    BridgeCommand::RevealUpdatePackage {
+                                        package: package.clone(),
+                                    },
+                                    cx,
+                                );
+                            }
                             cx.notify();
                         } else if let Some(cmd) = app.workbench.begin_update_download(asset) {
                             app.dispatch_update_operation(cmd, cx);
@@ -10957,6 +11414,13 @@ impl QuenchApp {
                     relocate_feedback: self.workbench.relocate_feedback.as_ref(),
                     relocate_destination: self.relocate_destination.as_deref(),
                     update_download_feedback: self.workbench.update_download_feedback.as_ref(),
+                    update_install_failed: self.workbench.update_install_failed,
+                    update_work_busy: self.install_would_interrupt(),
+                    update_queued: self.deferred_update.is_some(),
+                    update_silent_supported: self
+                        .workbench
+                        .current_update_asset()
+                        .is_some_and(|asset| self.workbench.can_install_silently(asset)),
                     staged_update_asset: self
                         .workbench
                         .staged_update
@@ -11462,6 +11926,9 @@ impl Render for QuenchApp {
             self.pending_placeholder_sync = false;
             self.sync_input_placeholders(window, cx);
         }
+        if std::mem::take(&mut self.browser_input_reset) {
+            self.sync_browser_address_for_active_tab(window, cx);
+        }
         if self.browser_synced_url != self.workbench.browser_current
             && let Some(current) = self.workbench.browser_current.clone()
         {
@@ -11801,31 +12268,6 @@ impl Render for QuenchApp {
             );
         // The todo strip sits directly above the composer so a long plan never pushes the
         // conversation out of view the way a full timeline card would.
-        let jobs_strip = self.workbench.active_state().and_then(|s| {
-            let owner = self.workbench.active_session_id.clone();
-            let view = weak.clone();
-            let jobs = s.visible_work();
-            let open = s.work_expanded.unwrap_or_else(|| {
-                jobs.iter().any(|(_, j)| {
-                    matches!(
-                        j.phase,
-                        quench_core::WorkPhase::Queued
-                            | quench_core::WorkPhase::Running
-                            | quench_core::WorkPhase::Blocked
-                    )
-                })
-            });
-            crate::views::todo_strip::work_panel(locale, &jobs, open, &tokens, move |_, cx| {
-                let _ = view.update(cx, |app, cx| {
-                    if app.workbench.active_session_id == owner
-                        && let Some(s) = app.workbench.active_state_mut()
-                    {
-                        s.work_expanded = Some(!open);
-                        cx.notify();
-                    }
-                });
-            })
-        });
         let todo_strip = {
             use crate::views::todo_strip::{TodoStrip, render};
             let owner = self.workbench.active_session_id.clone();
@@ -11834,16 +12276,7 @@ impl Render for QuenchApp {
             let revision = plan.map_or(0, |s| s.todo_revision);
             let view = weak.clone();
             render(
-                TodoStrip {
-                    locale,
-                    todos: self.workbench.active_todos(),
-                    expanded: plan.is_some_and(|s| s.todos_expanded),
-                    summary_only: plan.is_some_and(|s| s.todo_summary_only()),
-                    context: plan.map(|s| s.checklist_context()).unwrap_or_default(),
-                    turn_id,
-                    scope: self.session_epoch,
-                    height,
-                },
+                TodoStrip::for_parent(plan, locale, self.session_epoch, height),
                 &tokens,
                 move |_, cx| {
                     let _ = view.update(cx, |app, cx| {
@@ -12026,6 +12459,7 @@ impl Render for QuenchApp {
                             app.workbench.close_rewind_prompt();
                             app.dispatch(
                                 BridgeCommand::RewindTurn {
+                                    retry_ticket: None,
                                     session_id: target_session.clone(),
                                     turn: target_turn,
                                     rollback_files,
@@ -12391,6 +12825,7 @@ impl Render for QuenchApp {
                     )
                 })
                 .unwrap_or_default();
+            let generated_preview_owner = self.workbench.active_session_id.clone();
             let live_activity = self
                 .workbench
                 .active_state()
@@ -12398,10 +12833,58 @@ impl Render for QuenchApp {
             let ask_card = active_state.and_then(|s| s.active_ask_form()).map(|form| {
                 let session = self.workbench.active_session_id.clone();
                 let key = SharedString::from(format!("ask-dock-{:?}-{}", session, form.call_id));
-                window.use_keyed_state(key, cx, |_, _| ask_card::AskChoiceDock {
-                    app: weak.clone(),
-                    session,
-                    form,
+                let view = weak.clone();
+                let submit_owner = weak.clone();
+                let call_id = form.call_id.clone();
+                window.use_keyed_state(key, cx, move |window, cx| {
+                    ask_card::AskChoiceDock::new(
+                        form,
+                        Rc::new(move |cx| {
+                            if let Some(app) = view.upgrade() {
+                                let wb = &app.read(cx).workbench;
+                                let mut tokens = ThemeTokens::for_mode(wb.theme_mode);
+                                tokens.reading_width = wb
+                                    .settings
+                                    .reading_width
+                                    .map(f32::from)
+                                    .unwrap_or(crate::theme::CONTENT_MAX_WIDTH)
+                                    .clamp(480., 1400.);
+                                (wb.locale, tokens)
+                            } else {
+                                (Locale::En, ThemeTokens::for_mode(UiThemeMode::PiDark))
+                            }
+                        }),
+                        Rc::new(move |text, cx| {
+                            submit_owner
+                                .update(cx, |app, cx| {
+                                    let Some(id) = session.as_ref() else {
+                                        return false;
+                                    };
+                                    let Some(bridge) = app.bridge.as_ref() else {
+                                        return false;
+                                    };
+                                    if app.startup_error.is_some()
+                                        || app.failed_session_previews.contains(id)
+                                        || !app.workbench.submit_ask_answer(
+                                            id,
+                                            &call_id,
+                                            &text,
+                                            |cmd| bridge.send(cmd).is_ok(),
+                                        )
+                                    {
+                                        return false;
+                                    }
+                                    app.sync_scroller(APPENDED, cx);
+                                    app.scroller
+                                        .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+                                    cx.notify();
+                                    true
+                                })
+                                .unwrap_or(false)
+                        }),
+                        window,
+                        cx,
+                    )
                 })
             });
 
@@ -12569,7 +13052,11 @@ impl Render for QuenchApp {
                 move |lang: String, src: String, _window: &mut Window, cx: &mut App| {
                     let _ = mermaid_handle.update(cx, |app, cx| {
                         app.dispatch(
-                            BridgeCommand::OpenGenerativePreview { lang, snippet: src },
+                            BridgeCommand::OpenGenerativePreview {
+                                owner: generated_preview_owner.clone(),
+                                lang,
+                                snippet: src,
+                            },
                             cx,
                         );
                     });
@@ -12843,7 +13330,6 @@ impl Render for QuenchApp {
                 .children(approval)
                 .children(ask_card)
                 .children(plan_bar)
-                .children(jobs_strip)
                 .children(todo_strip)
                 .into_any_element()
         };
@@ -13945,10 +14431,18 @@ mod tests {
             },
         ];
         for event in events {
-            assert!(worktree_event_invalidates_diff(&event));
+            assert!(worktree_event_invalidates_diff(
+                &event,
+                Some(&SessionId("s-1".into()))
+            ));
+            assert!(!worktree_event_invalidates_diff(
+                &event,
+                Some(&SessionId("other".into()))
+            ));
         }
         assert!(!worktree_event_invalidates_diff(
-            &BridgeEvent::SessionsLoaded { sessions: vec![] }
+            &BridgeEvent::SessionsLoaded { sessions: vec![] },
+            None
         ));
     }
 

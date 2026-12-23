@@ -118,6 +118,14 @@ pub struct ExtendedSettingsView<'a> {
     pub relocate_destination: Option<&'a std::path::Path>,
     pub update_download_feedback: Option<&'a (bool, String)>,
     pub staged_update_asset: Option<&'a quench_core::ReleaseAsset>,
+    /// Last local install did not complete; retained package must still match this release.
+    pub update_install_failed: bool,
+    /// Mirrors the workbench exit guard. Downloading remains possible during work.
+    pub update_work_busy: bool,
+    /// One confirmed, process-local installation is waiting for idle.
+    pub update_queued: bool,
+    /// True only for this installed application and its supported installer type.
+    pub update_silent_supported: bool,
     pub downloading_update: bool,
     pub update_download_bytes: Option<(u64, u64)>,
 }
@@ -2053,6 +2061,10 @@ pub fn render(
                     bytes: extended.update_download_bytes,
                     feedback: extended.update_download_feedback,
                     staged_asset: extended.staged_update_asset,
+                    install_failed: extended.update_install_failed,
+                    work_busy: extended.update_work_busy,
+                    queued: extended.update_queued,
+                    silent_supported: extended.update_silent_supported,
                 },
                 &actions,
                 tokens,
@@ -9502,6 +9514,10 @@ fn release_note_excerpt(body: &str) -> Vec<String> {
 }
 
 struct UpdateView<'a> {
+    silent_supported: bool,
+    install_failed: bool,
+    work_busy: bool,
+    queued: bool,
     staged_asset: Option<&'a quench_core::ReleaseAsset>,
     release: Option<&'a ReleaseInfo>,
     error: Option<&'a str>,
@@ -9738,6 +9754,10 @@ fn render_info(
         view.release,
         view.feedback,
         view.staged_asset,
+        view.install_failed,
+        view.work_busy,
+        view.queued,
+        view.silent_supported,
         view.checking,
         view.downloading,
         view.bytes,

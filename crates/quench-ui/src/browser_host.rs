@@ -160,6 +160,8 @@ mod imp {
         Reparent(isize),
         /// Show or hide the active web view without destroying it.
         SetVisible(bool),
+        ReplayState,
+        Park(mpsc::Sender<()>),
         /// Temporarily disable mouse hit-testing on the active WebView HWND so splitter drags glide smoothly.
         SetMousePassthrough(bool),
         /// Open WebView2 DevTools inspector window for a tab.
@@ -188,6 +190,7 @@ mod imp {
         hwnd: AtomicIsize,
         commands: Sender<HostCommand>,
         worker: Option<JoinHandle<()>>,
+        accepting_events: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl BrowserHost {
@@ -199,8 +202,12 @@ mod imp {
         pub(crate) fn spawn(
             initial_tab_id: u64,
             initial_address: &str,
+            #[cfg(test)] fixture_profile: &std::path::Path,
             on_event: impl Fn(BrowserHostEvent) + Send + Sync + 'static,
         ) -> Result<Self, String> {
+            #[cfg(test)]
+            let profile = fixture_profile.to_path_buf();
+            #[cfg(not(test))]
             let profile = quench_core::data_root()
                 .map_err(|error| format!("Could not choose an isolated browser profile: {error}"))?
                 .join("browser-profile");
@@ -213,6 +220,14 @@ mod imp {
             profile: PathBuf,
             on_event: EventSink,
         ) -> Result<Self, String> {
+            let accepting_events = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let live = accepting_events.clone();
+            let upstream = on_event;
+            let on_event: EventSink = Arc::new(move |e| {
+                if live.load(Ordering::Acquire) {
+                    upstream(e);
+                }
+            });
             let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
             let (cmd_tx, cmd_rx) = mpsc::channel::<HostCommand>();
             let address = initial_address.to_string();
@@ -236,6 +251,7 @@ mod imp {
                     hwnd: AtomicIsize::new(hwnd),
                     commands: cmd_tx,
                     worker: Some(worker),
+                    accepting_events,
                 }),
                 Ok(Err(error)) => {
                     let _ = worker.join();
@@ -326,6 +342,15 @@ mod imp {
         }
 
         /// Shows or hides the active web view without tearing down any tab.
+        pub fn replay_state(&self) {
+            let _ = self.commands.send(HostCommand::ReplayState);
+        }
+        pub fn park(&self) {
+            let (tx, rx) = mpsc::channel();
+            if self.commands.send(HostCommand::Park(tx)).is_ok() {
+                let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
+            }
+        }
         pub fn set_visible(&self, visible: bool) {
             let _ = self.commands.send(HostCommand::SetVisible(visible));
         }
@@ -355,6 +380,7 @@ mod imp {
 
     impl Drop for BrowserHost {
         fn drop(&mut self) {
+            self.accepting_events.store(false, Ordering::Release);
             let _ = self.commands.send(HostCommand::Close);
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
@@ -370,6 +396,8 @@ mod imp {
         core_webview: ICoreWebView2,
         pending: PendingNavigation,
         history: SharedHistory,
+        loading: Arc<std::sync::atomic::AtomicBool>,
+        popup_enabled: Arc<std::sync::atomic::AtomicBool>,
         parent: Option<HWND>,
         visible: bool,
         mouse_passthrough: bool,
@@ -404,6 +432,7 @@ mod imp {
         }
 
         fn set_visible(&mut self, visible: bool) {
+            self.popup_enabled.store(visible, Ordering::Release);
             self.visible = visible;
             unsafe {
                 let _ = self.webview.controller().SetIsVisible(visible);
@@ -513,7 +542,11 @@ mod imp {
         ) -> Result<(), String> {
             let emit_title = self.emit.clone();
             let emit_load = self.emit.clone();
+            let loading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let page_loading = loading.clone();
             let emit_popup = self.emit.clone();
+            let popup_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let popup_visible = popup_enabled.clone();
             let raw_parent = RawHwnd(self.placeholder_hwnd);
             let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
                 .with_visible(false)
@@ -527,13 +560,14 @@ mod imp {
                     emit_title(BrowserHostEvent::Title { tab_id, title });
                 })
                 .with_on_page_load_handler(move |event, _url| {
+                    page_loading.store(matches!(event, PageLoadEvent::Started), Ordering::Release);
                     emit_load(BrowserHostEvent::Loading {
                         tab_id,
                         loading: matches!(event, PageLoadEvent::Started),
                     });
                 })
                 .with_new_window_req_handler(move |url, _features| {
-                    if is_browser_address(&url) {
+                    if popup_visible.load(Ordering::Acquire) && is_browser_address(&url) {
                         emit_popup(BrowserHostEvent::NewTabRequested { url });
                     }
                     NewWindowResponse::Deny
@@ -550,6 +584,8 @@ mod imp {
             bind_navigation_events(tab_id, &core_webview, &self.emit, &pending, &history)?;
 
             let mut slot = TabSlot {
+                loading,
+                popup_enabled,
                 id: tab_id,
                 webview,
                 core_webview,
@@ -1553,6 +1589,26 @@ mod imp {
                     host.reparent(HWND(parent as *mut _));
                 }
                 Ok(HostCommand::SetVisible(visible)) => host.set_visible(visible),
+                Ok(HostCommand::ReplayState) => {
+                    for tab in &host.tabs {
+                        report_state(tab.id, &tab.core_webview, &host.emit, &tab.history.borrow());
+                        let mut raw = PWSTR::null();
+                        if unsafe { tab.core_webview.DocumentTitle(&mut raw) }.is_ok() {
+                            (host.emit)(BrowserHostEvent::Title {
+                                tab_id: tab.id,
+                                title: take_pwstr(raw),
+                            });
+                        }
+                        (host.emit)(BrowserHostEvent::Loading {
+                            tab_id: tab.id,
+                            loading: tab.loading.load(Ordering::Acquire),
+                        });
+                    }
+                }
+                Ok(HostCommand::Park(done)) => {
+                    host.set_visible(false);
+                    let _ = done.send(());
+                }
                 Ok(HostCommand::SetMousePassthrough(enabled)) => {
                     host.set_mouse_passthrough(enabled);
                 }
@@ -1833,6 +1889,7 @@ impl BrowserHost {
     pub(crate) fn spawn(
         _initial_tab_id: u64,
         _initial_address: &str,
+        #[cfg(test)] _fixture_profile: &std::path::Path,
         _on_event: impl Fn(BrowserHostEvent) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         Err("the embedded browser panel needs WebView2, which is Windows only".to_string())
@@ -1875,6 +1932,8 @@ impl BrowserHost {
     pub fn reparent(&self, _parent: isize) {}
 
     /// Ignored on this platform.
+    pub fn replay_state(&self) {}
+    pub fn park(&self) {}
     pub fn set_visible(&self, _visible: bool) {}
 
     /// Ignored on this platform.

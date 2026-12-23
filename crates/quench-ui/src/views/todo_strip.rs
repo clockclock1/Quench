@@ -138,82 +138,6 @@ pub(super) fn work_words(locale: Locale) -> [&'static str; 10] {
     }
 }
 
-pub(crate) fn work_panel(
-    locale: Locale,
-    jobs: &[(u64, &quench_core::WorkSnapshot)],
-    expanded: bool,
-    tokens: &ThemeTokens,
-    toggle: impl Fn(&mut Window, &mut App) + 'static,
-) -> Option<gpui_kit::AnyElement> {
-    use quench_core::WorkPhase::*;
-    if jobs.is_empty() {
-        return None;
-    }
-    let words = work_words(locale);
-    let n = jobs.iter().filter(|(_, j)| j.phase.settled()).count();
-    let header = format!("{} · {}/{} {}", words[0], n, jobs.len(), words[1]);
-    let mut v = div()
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .rounded(px(CARD_RADIUS))
-        .bg(tokens.tile_deep)
-        .child(
-            Button::new("delegated-work-header")
-                .small()
-                .ghost()
-                .tab_stop(true)
-                .aria_expanded(expanded)
-                .accessibility_label(header.clone())
-                .label(header)
-                .debug_selector(|| "delegated-work-toggle".into())
-                .on_click(move |_, w, c| toggle(w, c)),
-        );
-    if expanded {
-        let mut list = div()
-            .id("delegated-work-rows")
-            .max_h(px(128.))
-            .overflow_y_scroll()
-            .w_full()
-            .px(px(10.))
-            .pb(px(4.));
-        for (turn, job) in jobs {
-            let idx = match job.phase {
-                Queued => 2,
-                Running => 3,
-                Blocked => 4,
-                Returned => 5,
-                Limited => 6,
-                Failed => 7,
-                Cancelled => 8,
-                Unconfirmed => 9,
-            };
-            let label = format!("#{turn} · {} · {}", words[idx], job.title);
-            let id = job.id.clone();
-            list = list.child(
-                div()
-                    .debug_selector(move || format!("work-row-{}", id.as_str()))
-                    .min_w(px(0.))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                    .text_color(tokens.text_secondary)
-                    .child(label),
-            );
-        }
-        v = v.child(list);
-    }
-    Some(
-        super::composer_lane()
-            .flex_none()
-            .pb(px(2.))
-            .child(super::composer_column(tokens).child(v))
-            .into_any_element(),
-    )
-}
-
 /// How many todo rows the strip shows before it collapses into "+N more".
 pub const MAX_VISIBLE_TODOS: usize = 3;
 
@@ -533,6 +457,26 @@ pub(crate) struct TodoStrip<'a> {
     pub height: f32,
 }
 
+impl<'a> TodoStrip<'a> {
+    /// The composer dock is only a model checklist; delegated jobs are presented in their inspector.
+    pub(crate) fn for_parent(
+        plan: Option<&'a crate::state::AppState>,
+        locale: Locale,
+        scope: u64,
+        height: f32,
+    ) -> Self {
+        Self {
+            locale,
+            scope,
+            height,
+            todos: plan.map_or(&[], |s| s.todos.as_slice()),
+            expanded: plan.is_some_and(|s| s.todos_expanded),
+            summary_only: plan.is_some_and(|s| s.todo_summary_only()),
+            context: plan.map(|s| s.checklist_context()).unwrap_or_default(),
+            turn_id: plan.and_then(|s| s.todo_turn_id),
+        }
+    }
+}
 fn disclosure_label(locale: Locale, expanded: bool) -> &'static str {
     let (open, close) = match locale {
         Locale::ZhCn => ("展开任务明细", "收起任务明细"),
@@ -631,6 +575,13 @@ pub(crate) fn render(
         i18n::fmt_todo_summary(locale, done, total)
     };
     let accessible = format!("{title}, {summary}, {phase_text}, {label}");
+    let chevron = gpui_kit::base::motion::transition(
+        (crate::motion::scoped_id("checklist", scope), "chevron"),
+        if expanded { 1.0_f32 } else { 0.0 },
+        crate::motion::focus_transition(),
+        window,
+        cx,
+    );
     let header_toggle = toggle.clone();
     let header = Button::new("todo-header")
         .ghost()
@@ -694,11 +645,12 @@ pub(crate) fn render(
                         })
                         .child(SharedString::from(counter)),
                 )
-                .child(div().flex_none().flex().items_center().child(if expanded {
-                    Icons::chevron_up(12., tokens.text_secondary)
-                } else {
-                    Icons::chevron_down(12., tokens.text_secondary)
-                })),
+                .child(
+                    div().flex_none().flex().items_center().child(
+                        Icons::chevron_down(12., tokens.text_secondary)
+                            .rotate(gpui_kit::radians(-std::f32::consts::PI * chevron)),
+                    ),
+                ),
         );
     let mut list = div()
         .id(("todo-list", scope))
@@ -883,7 +835,7 @@ pub(crate) fn render(
             )
             .read(cx)
             .clone();
-        card = card.child(
+        card = card.child(crate::motion::enter_in_place(
             div()
                 .relative()
                 .w_full()
@@ -922,9 +874,15 @@ pub(crate) fn render(
                         .id(("todo-scrollbar", scope))
                         .mode(gpui_kit::base::ScrollbarMode::Always),
                 ),
-        );
+            "checklist-expanded-in",
+            cx.reduce_motion(),
+        ));
     } else if max > 0 {
-        card = card.child(list);
+        card = card.child(crate::motion::enter_in_place(
+            list,
+            "checklist-summary-in",
+            cx.reduce_motion(),
+        ));
         if hidden > 0 {
             let hint = SharedString::from(i18n::fmt_todo_hidden(locale, hidden));
             card = card.child(

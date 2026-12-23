@@ -26,7 +26,7 @@ pub use ask::{
 pub use edit_file::EditFileTool;
 pub use glob::GlobTool;
 pub use grep_search::GrepSearchTool;
-pub use read_file::ReadFileTool;
+pub use read_file::{ReadFileTool, local_file_read_parallelism};
 pub use run_command::RunCommandTool;
 pub use todo::{
     MAX_TODO_ITEMS, TodoItem, TodoStatus, TodoTool, parse_todo_items, render_todo_list,

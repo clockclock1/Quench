@@ -19,6 +19,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[path = "agent_run_index.rs"]
+mod run_index;
+use run_index::{Related, Section};
+
 type Select = Rc<dyn Fn(Option<SessionId>, &mut Window, &mut App)>;
 type Manage = Rc<dyn Fn(&mut Window, &mut App)>;
 #[derive(Clone, Default)]
@@ -375,15 +379,7 @@ fn row(
     let ph = format!("agent-phase-{key}-{:?}", j.phase);
     let trail = duration(j, now).map_or_else(|| p.to_owned(), |d| format!("{p} · {d}"));
     let subtitle = meta(j);
-    let brief = if j.phase == WorkPhase::Running {
-        j.details
-            .trace
-            .last()
-            .filter(|e| matches!(e.kind, WorkTraceKind::ToolStarted))
-            .and_then(|e| e.label.as_deref())
-    } else {
-        None
-    };
+    let brief = run_index::preview(j, w);
     let badge = match j.phase {
         WorkPhase::Running => Icons::play(11., color),
         WorkPhase::Queued => Icons::clock(11., color),
@@ -423,15 +419,20 @@ fn row(
             .debug_selector(move || format!("agent-model-{model_key}")),
         )
         .child(clipped(trail.clone(), color, TEXT_MICRO_PX).debug_selector(move || ph.clone()));
-    if let Some(tool) = brief {
-        body = body.child(clipped(tool.into(), t.text_muted, TEXT_MICRO_PX));
+    let expanded_row = brief.is_some();
+    if let Some(preview) = brief {
+        let preview_id = j.id.clone();
+        body = body.child(
+            clipped(preview, t.text_muted, TEXT_MICRO_PX)
+                .debug_selector(move || format!("agent-preview-{}", preview_id.as_str())),
+        );
     }
     Button::new(SharedString::from(format!("agent-run:{key}")))
         .debug_selector(move || format!("agent-run-{sel}"))
         .ghost()
         .tab_stop(true)
         .w_full()
-        .h(px(if brief.is_some() { 84. } else { 67. }))
+        .h(px(if expanded_row { 84. } else { 67. }))
         .px(px(9.))
         .rounded(px(ITEM_RADIUS))
         .bg(t.surface)
@@ -450,7 +451,7 @@ fn detail(
     locale: Locale,
     w: &Words,
     (turn, j): (u64, &WorkSnapshot),
-    parent: Option<&WorkSnapshot>,
+    related: Related<'_>,
     now: u64,
     actions: &AgentRunActions,
     t: &ThemeTokens,
@@ -497,25 +498,7 @@ fn detail(
             t.text_muted,
         ));
     }
-    if let Some(parent) = parent {
-        let jump = actions.select.clone();
-        let id = parent.id.clone();
-        summary = summary.child(
-            Button::new("agent-parent")
-                .small()
-                .ghost()
-                .tab_stop(true)
-                .icon(Icons::branch(12., t.text_muted))
-                .accessibility_label(parent.title.clone())
-                .tooltip(parent.title.clone())
-                .label(parent.title.clone())
-                .on_click(move |_, w, c| {
-                    if let Some(f) = &jump {
-                        f(Some(id.clone()), w, c)
-                    }
-                }),
-        );
-    }
+    let rel_labels = run_index::labels(locale);
     body = body.child(summary);
     // Keep the report above the trace; no whole-child transcript or other follow-up's result.
     if let Some(result) = d.report.as_deref().filter(|s| !s.is_empty()) {
@@ -534,6 +517,61 @@ fn detail(
         );
     } else if !active(j.phase) {
         body = body.child(heading(format!("{} · {}", w[8], w[12]), t.text_muted));
+    }
+    for (title, tag, entries) in [
+        (
+            rel_labels[1],
+            "parent",
+            related.parent.into_iter().collect::<Vec<_>>(),
+        ),
+        (rel_labels[2], "child", related.children),
+        (rel_labels[3], "worker", related.other_runs),
+    ] {
+        if entries.is_empty() {
+            continue;
+        }
+        body = body.child(heading(
+            format!("{title} · {}", entries.len()),
+            t.text_secondary,
+        ));
+        for (other_turn, other) in entries {
+            let id = other.id.clone();
+            let selector = format!("agent-link-{tag}-{}", id.as_str());
+            let (status, tone) = phase(other.phase, locale, t);
+            let caption = format!("{} {} · {status}", w[21], other_turn);
+            let jump = actions.select.clone();
+            body = body.child(
+                Button::new(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .w_full()
+                    .h(px(40.))
+                    .flex_none()
+                    .small()
+                    .ghost()
+                    .tab_stop(true)
+                    .accessibility_label(format!("{title}: {} · {caption}", other.title))
+                    .tooltip(other.title.clone())
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(Icons::branch(12., t.text_muted))
+                            .child(
+                                clipped(other.title.clone(), t.text_primary, TEXT_SMALL_PX)
+                                    .flex_1(),
+                            )
+                            .child(clipped(caption, tone, TEXT_MICRO_PX)),
+                    )
+                    .on_click(move |_, window, cx| {
+                        if let Some(f) = &jump {
+                            f(Some(id.clone()), window, cx)
+                        }
+                    }),
+            );
+        }
     }
     body = body.child(heading(w[7].into(), t.text_primary));
     if d.dropped > 0 {
@@ -635,27 +673,38 @@ pub(crate) fn render_with_legacy(
     if let Some(id) = state.and_then(|s| s.selected_work_run.as_ref())
         && let Some(&(turn, j)) = all.iter().find(|(_, j)| &j.id == id)
     {
-        let parent = j
-            .details
-            .parent_job
-            .as_ref()
-            .and_then(|id| all.iter().find_map(|(_, p)| (&p.id == id).then_some(*p)));
-        return detail(locale, &w, (turn, j), parent, now, &actions, t);
+        return detail(
+            locale,
+            &w,
+            (turn, j),
+            Related::find(j, &all),
+            now,
+            &actions,
+            t,
+        );
     }
-    let n = |p| all.iter().filter(|(_, j)| j.phase == p).count();
-    let f = super::todo_strip::work_words(locale);
-    let settled = all.iter().filter(|(_, j)| j.phase.settled()).count();
-    let mut counts = vec![
-        format!("{} {}", n(WorkPhase::Running), f[3]),
-        format!("{} {}", n(WorkPhase::Blocked), f[4]),
-        format!("{} {}", settled, f[1]),
-    ];
-    if n(WorkPhase::Queued) > 0 {
-        counts.push(format!("{} {}", n(WorkPhase::Queued), f[2]));
-    }
-    if n(WorkPhase::Unconfirmed) > 0 {
-        counts.push(format!("{} {}", n(WorkPhase::Unconfirmed), f[9]));
-    }
+    let buckets = [
+        (
+            Section::Attention,
+            run_index::labels(locale)[0],
+            "agent-group-attention",
+        ),
+        (Section::Active, w[1], "agent-group-live"),
+        (Section::History, w[2], "agent-group-history"),
+    ]
+    .map(|(section, title, selector)| {
+        let jobs = all
+            .iter()
+            .copied()
+            .filter(|(_, j)| Section::from(j.phase) == section)
+            .collect::<Vec<_>>();
+        (title, selector, jobs)
+    });
+    let counts = buckets
+        .iter()
+        .filter(|(_, _, g)| !g.is_empty())
+        .map(|(title, _, g)| format!("{title} {}", g.len()))
+        .collect::<Vec<_>>();
     let mut list = div()
         .id("agent-runs-scroll")
         .size_full()
@@ -673,14 +722,7 @@ pub(crate) fn render_with_legacy(
                 .bg(t.surface),
         );
     }
-    for (live, title, selector) in [
-        (true, w[1], "agent-group-live"),
-        (false, w[2], "agent-group-history"),
-    ] {
-        let group = all
-            .iter()
-            .filter(|(_, j)| active(j.phase) == live)
-            .collect::<Vec<_>>();
+    for (title, selector, group) in buckets {
         if group.is_empty() {
             continue;
         }
@@ -689,7 +731,7 @@ pub(crate) fn render_with_legacy(
                 .debug_selector(move || selector.into())
                 .pt(px(4.)),
         );
-        for &&(turn, j) in &group {
+        for (turn, j) in group {
             list = list.child(row(locale, &w, turn, j, now, actions.select.clone(), t));
         }
     }
@@ -721,7 +763,7 @@ pub(crate) fn render_with_legacy(
                         .child(Icons::bot(16., t.accent))
                         .child(clipped(w[0].into(), t.text_primary, TEXT_UI_PX)),
                 )
-                .child(heading(counts.join(" · "), t.text_muted)),
+                .children((!counts.is_empty()).then(|| heading(counts.join(" · "), t.text_muted))),
         )
         .child(list.flex_1())
         .child(

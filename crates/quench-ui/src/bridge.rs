@@ -31,11 +31,10 @@ use quench_core::{
     WebUiServer, WebUiStatus, WorkspacePreview, WorkspaceRoot, WorktreeDiffSummary, WorktreeInfo,
     WorktreeMergeOptions, WorktreeMergeResult, WorktreeRecord, build_generative_preview_html,
     check_latest_release, clone_git_repository, delete_workspace_mode, delete_workspace_skill,
-    discover_external_sessions, export_session_markdown, import_external_tool_configs,
-    launch_downloaded_update, load_modes, mask_api_key, now_epoch_ms, probe_remote_host,
-    read_project_memory, rebuild_conversation, relocate_data_directory, s3_sync_pull, s3_sync_push,
-    save_project_memory, save_workspace_mode, save_workspace_skill, sync_pull_file, sync_push_file,
-    workspace_fs, worktree,
+    discover_external_sessions, export_session_markdown, import_external_tool_configs, load_modes,
+    mask_api_key, now_epoch_ms, probe_remote_host, read_project_memory, rebuild_conversation,
+    relocate_data_directory, s3_sync_pull, s3_sync_push, save_project_memory, save_workspace_mode,
+    save_workspace_skill, sync_pull_file, sync_push_file, workspace_fs, worktree,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch};
@@ -199,6 +198,19 @@ impl FileChange {
 /// Commands the GPUI layer sends to the background thread.
 #[derive(Debug, Clone)]
 pub enum BridgeCommand {
+    /// Bind the right-hand browser to the foreground chat; an empty chat starts with a fresh tab.
+    SwitchBrowserSession {
+        owner: Option<SessionId>,
+        epoch: u64,
+        tabs: Vec<(u64, Option<String>, f64)>,
+        active: u64,
+    },
+    /// An explicit autocomplete pick; typed or pasted lookalikes do not grant access.
+    RegisterConversationReference {
+        owner: SessionId,
+        source: SessionId,
+        token: String,
+    },
     /// Bind the plan to the exact session created for it.
     CreatePlanSession {
         source: SessionId,
@@ -215,6 +227,8 @@ pub enum BridgeCommand {
     /// optionally rolling back file changes from that turn and all later turns.
     RewindTurn {
         session_id: SessionId,
+        /// Present only for an explicit whole-turn rerun, never automatic recovery.
+        retry_ticket: Option<u64>,
         /// Zero-based user message index to rewind before.
         turn: usize,
         /// When `true`, restore/delete files captured in snapshots from `turn` onward.
@@ -231,8 +245,11 @@ pub enum BridgeCommand {
     },
     /// List persisted sessions and probe the primary workspace git status.
     LoadSessions,
-    /// First local desktop load: prune legacy pristine duplicate placeholders.
-    LoadDesktopSessions,
+    /// Startup list and read-only navigation target. Only the data-directory owner prunes.
+    LoadDesktopSessions {
+        marker_root: Option<PathBuf>,
+        prune: bool,
+    },
     /// Keep at most one available blank conversation per workspace without
     /// consuming any UI-owned draft, queued prompt or active turn.
     CreateOrReuseDesktopSession {
@@ -619,6 +636,8 @@ pub enum BridgeCommand {
     },
     /// Register a local HTML/SVG/Mermaid snippet on the local preview server for WebView2.
     OpenGenerativePreview {
+        /// Session that requested this local preview.
+        owner: Option<SessionId>,
         /// Fenced code language (`mermaid`, `html`, `svg`).
         lang: String,
         /// Raw diagram or markup body.
@@ -626,7 +645,32 @@ pub enum BridgeCommand {
     },
     /// Query GitHub Releases for a newer Quench version and release notes.
     CheckForUpdates,
-    /// Download, SHA-256 verify, and launch a platform release asset.
+    /// Idle gate requested only *after* an explicit installer confirmation. The actor
+    /// holds dispatch while a granted lease exists, so scheduled/remote jobs cannot race exit.
+    GuardUpdateExit {
+        /// The result of the authoritative runtime checks.
+        grant: watch::Sender<Option<bool>>,
+        /// Dropping the UI sender releases the dispatch hold.
+        hold: watch::Receiver<()>,
+    },
+    /// Probe install compatibility. Only the primary window may acknowledge an installed build.
+    InitializeUpdateCache {
+        /// Whether this window owns the data directory.
+        primary: bool,
+    },
+    /// Inspect bytes only for the current official asset, never run a cached executable.
+    InspectUpdateCache {
+        /// Asset obtained from verified release metadata.
+        asset: ReleaseAsset,
+        /// UI generation invalidated by a newer check or download.
+        generation: u64,
+    },
+    /// Reveal a verified package for manual handling; never execute the package.
+    RevealUpdatePackage {
+        /// Independently verified local package.
+        package: quench_core::DownloadedUpdate,
+    },
+    /// Download and verify a platform release asset; opening or installing is a separate action.
     DownloadAndInstallUpdate {
         /// Selected release asset for this platform.
         asset: ReleaseAsset,
@@ -764,6 +808,8 @@ pub enum BridgeCommand {
     },
     /// Serve a workspace HTML/SVG artifact on the local preview server for the right Browser tab.
     PreviewWorkspaceFileInBrowser {
+        /// Session that requested the file preview.
+        owner: Option<SessionId>,
         /// Workspace root.
         workspace: PathBuf,
         /// Relative path to preview.
@@ -954,6 +1000,12 @@ pub enum BridgeCommand {
 /// Events the background thread sends to the GPUI layer.
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
+    /// Native receipts retain their immutable session owner even when delivered after a switch.
+    BrowserScoped {
+        owner: Option<SessionId>,
+        epoch: u64,
+        event: Box<BridgeEvent>,
+    },
     /// The new runtime and transcript are ready to receive this plan.
     PlanSessionReady {
         source: SessionId,
@@ -980,6 +1032,7 @@ pub enum BridgeEvent {
     /// An existing session was rewound in-place before a user turn.
     TurnRewound {
         session_id: SessionId,
+        retry_ticket: Option<u64>,
         meta: SessionMeta,
         records: Vec<SessionRecord>,
         prompt: String,
@@ -988,12 +1041,18 @@ pub enum BridgeEvent {
         rollback_outcome: Option<RollbackOutcome>,
         snapshots: Vec<TurnSnapshot>,
     },
+    /// The explicitly requested rerun failed; a generic background error cannot release this latch.
+    ManualRetryAborted { session_id: SessionId, ticket: u64 },
     /// Validated paths and image payloads from one picker or file drop.
     AttachmentsReady {
         session_id: SessionId,
         files: Vec<String>,
         images: Vec<String>,
         rejected: bool,
+    },
+    DesktopSessionsLoaded {
+        sessions: Vec<SessionMeta>,
+        initial: Option<SessionId>,
     },
     SessionsLoaded {
         /// Persisted sessions.
@@ -1376,6 +1435,27 @@ pub enum BridgeEvent {
         /// Error message on failure.
         error: Option<String>,
     },
+    /// Silent in-place installation is available for the currently running installation.
+    UpdateInstallCapability {
+        /// False for portable, mismatched or unsupported installations.
+        supported: bool,
+    },
+    /// Revalidated disk state for a current release. Does not imply consent to install.
+    UpdateCacheInspected {
+        /// Exact official release asset inspected.
+        asset: ReleaseAsset,
+        /// Original request generation.
+        generation: u64,
+        /// Confirmed on-disk state (None on I/O or verification failure).
+        cached: Option<quench_core::updates::CachedDownload>,
+    },
+    /// Manual package reveal failed. Does not mutate transfer state.
+    UpdateRevealFailed {
+        /// Local file that could not be shown.
+        path: PathBuf,
+        /// OS or verification error.
+        message: String,
+    },
     /// Byte progress for the single active installer transfer (including resumed bytes).
     UpdateDownloadProgress {
         /// Bytes already held locally.
@@ -1753,6 +1833,18 @@ impl TokioAgentBridge {
             .map_err(|_| "the agent runtime is no longer running".to_string())
     }
 
+    /// Request an idle barrier in command order; no UI blocking and no post-restart grants.
+    pub(crate) fn request_update_exit_guard(&self) -> Option<UpdateExitCheck> {
+        let (tx, grant) = watch::channel(None);
+        let (hold, rx) = watch::channel(());
+        self.send(BridgeCommand::GuardUpdateExit {
+            grant: tx,
+            hold: rx,
+        })
+        .ok()?;
+        Some(UpdateExitCheck { grant, hold })
+    }
+
     /// Replace the pending transcript request, or cancel it when selecting a warm session.
     pub(crate) fn preview_session(&self, request: Option<(SessionId, u64)>) {
         self.preview_tx
@@ -1946,6 +2038,7 @@ fn run_background_thread(
             editor_command: None,
             events: event_tx.clone(),
             sessions: HashMap::new(),
+            reference_picks: HashMap::new(),
             mcp: McpToolSet::default(),
             mcp_oauth_tx,
             mcp_oauth_seq: 0,
@@ -1954,7 +2047,10 @@ fn run_background_thread(
             mcp_configs: Vec::new(),
             connected_mcp: Vec::new(),
             browser: None,
+            #[cfg(test)] fixture_browser_profile:tempfile::tempdir().ok(),
+            browser_owner:None,browser_epoch:0,host_epoch:Default::default(), browser_active:1, browser_tabs:vec![(1,None,1.)],parked_browsers:Default::default(),
             browser_cdp_tx,
+            browser_binding:watch::channel((None,0)).0,
             browser_parent: 0,
             bg_tasks: BackgroundTaskManager::with_notifier(bg_change_tx),
             terminals: TerminalManager::with_notifier(term_change_tx),
@@ -1985,14 +2081,23 @@ fn run_background_thread(
             tokio::select! {
                 command = cmd_rx.recv() => match command {
                     Some(BridgeCommand::Shutdown) | None => break,
+                    Some(BridgeCommand::GuardUpdateExit {grant,mut hold}) => {
+                        let idle = tokio::time::timeout(Duration::from_secs(2),worker.can_exit_for_update()).await.unwrap_or(false);
+                        if grant.send(Some(idle)).is_ok() && idle {
+                            tokio::select! {
+                                _ = hold.changed() => {},
+                                () = &mut stop => break,
+                            }
+                        }
+                    }
                     Some(command) => {
                         if worker.handle(command).await == ControlFlow::Stop {
                             break;
                         }
                     }
                 },
-                Some(request) = browser_cdp_rx.recv() => {
-                    worker.browser_cdp(request);
+                Some((owner,epoch,request)) = browser_cdp_rx.recv() => {
+                    worker.browser_cdp(&owner,epoch,request);
                 }
                 Some(outcome) = mcp_oauth_rx.recv() => {
                     worker.finish_mcp_oauth(outcome).await;
@@ -2038,6 +2143,19 @@ fn run_background_thread(
         drop(worker);
         drop(event_tx);
     });
+}
+
+/// Dropping a finished or abandoned UI request releases its dispatch barrier.
+pub(crate) struct UpdateExitCheck {
+    grant: watch::Receiver<Option<bool>>,
+    hold: watch::Sender<()>,
+}
+impl UpdateExitCheck {
+    pub(crate) async fn wait(mut self) -> Option<watch::Sender<()>> {
+        self.grant.changed().await.ok()?;
+        let idle = *self.grant.borrow_and_update() == Some(true);
+        idle.then_some(self.hold)
+    }
 }
 
 /// One live agent session owned by the worker.
@@ -2102,6 +2220,7 @@ struct Worker {
     editor_command: Option<String>,
     events: UnboundedSender<BridgeEvent>,
     sessions: HashMap<SessionId, RunningSession>,
+    reference_picks: HashMap<SessionId, Vec<(String, SessionId)>>,
 
     /// MCP tools connected once for the whole app; shared by every session runtime.
     mcp: McpToolSet,
@@ -2115,8 +2234,21 @@ struct Worker {
     connected_mcp: Vec<McpServerConfig>,
     /// The embedded browser host, started on demand and dropped when the app exits.
     browser: Option<crate::browser_host::BrowserHost>,
+    #[cfg(test)]
+    fixture_browser_profile: Option<tempfile::TempDir>,
+    browser_owner: Option<SessionId>,
+    browser_epoch: u64,
+    host_epoch: Arc<std::sync::atomic::AtomicU64>,
+    browser_active: u64,
+    browser_tabs: Vec<(u64, Option<String>, f64)>,
+    parked_browsers: std::collections::VecDeque<(
+        SessionId,
+        crate::browser_host::BrowserHost,
+        Arc<std::sync::atomic::AtomicU64>,
+    )>,
     /// Runtime sessions enqueue only their fixed browser operations here.
-    browser_cdp_tx: UnboundedSender<quench_core::BrowserCdpRequest>,
+    browser_cdp_tx: UnboundedSender<(SessionId, u64, quench_core::BrowserCdpRequest)>,
+    browser_binding: watch::Sender<(Option<SessionId>, u64)>,
     /// HWND of the GPUI window the browser host is parented to, or `0`.
     browser_parent: isize,
     /// Managed background shell processes displayed in the UI TaskDock / Terminal.
@@ -2230,10 +2362,97 @@ fn discover_skill_summaries(workspace: &Path) -> Vec<SkillSummary> {
     out
 }
 
+fn browser_request_is_current(
+    active: Option<&SessionId>,
+    epoch: u64,
+    caller: &SessionId,
+    requested_epoch: u64,
+) -> bool {
+    active == Some(caller) && epoch == requested_epoch
+}
 impl Worker {
+    /// The command loop is paused while checking. This includes pending input ahead
+    /// of the idle probe, not only the last state the GUI happened to paint.
+    async fn can_exit_for_update(&self) -> bool {
+        for session in self.sessions.values() {
+            let (command, mut reply) = quench_core::event::IdleProbe::channel();
+            if session.runtime_task.is_finished() {
+                continue;
+            }
+            if session.cmd_tx.send(command).is_err()
+                || reply.changed().await.is_err()
+                || *reply.borrow() != Some(true)
+            {
+                return false;
+            }
+        }
+        !self.detached_workers.is_running()
+            && self.scheduled_inflight.is_empty()
+            && !self.terminals.list().iter().any(|t| t.running)
+            && !self.bg_tasks.list().iter().any(|t| t.running)
+    }
     fn emit(&self, event: BridgeEvent) {
         if self.events.send(event).is_err() {
             tracing::debug!("bridge event stream is closed");
+        }
+    }
+
+    fn browser_receipt(&self, event: BridgeEvent) {
+        self.emit(BridgeEvent::BrowserScoped {
+            owner: self.browser_owner.clone(),
+            epoch: self.browser_epoch,
+            event: Box::new(event),
+        });
+    }
+
+    fn switch_browser_session(
+        &mut self,
+        owner: Option<SessionId>,
+        epoch: u64,
+        tabs: Vec<(u64, Option<String>, f64)>,
+        active: u64,
+    ) {
+        let changed = self.browser_owner != owner;
+        if changed {
+            if let Some(host) = self.browser.take() {
+                self.host_epoch
+                    .store(0, std::sync::atomic::Ordering::Release);
+                host.park();
+                if let Some(previous) = self.browser_owner.take() {
+                    self.parked_browsers
+                        .push_back((previous, host, self.host_epoch.clone()));
+                    // Retain live history for recent sessions without keeping an unlimited number of WebViews.
+                    if self.parked_browsers.len() > 3 {
+                        self.parked_browsers.pop_front();
+                    }
+                }
+            }
+            self.browser_owner = owner;
+        }
+        self.browser_epoch = epoch;
+        self.browser_binding
+            .send_replace((self.browser_owner.clone(), epoch));
+        self.browser_tabs = tabs;
+        self.browser_active = active;
+        if !changed {
+            self.host_epoch
+                .store(epoch, std::sync::atomic::Ordering::Release);
+        }
+        if changed
+            && let Some(index) = self
+                .parked_browsers
+                .iter()
+                .position(|(id, _, _)| Some(id) == self.browser_owner.as_ref())
+            && let Some((_, host, life)) = self.parked_browsers.remove(index)
+        {
+            self.host_epoch = life;
+            self.host_epoch
+                .store(epoch, std::sync::atomic::Ordering::Release);
+            host.select_tab(active);
+            host.replay_state();
+            let hwnd = host.hwnd();
+            self.browser = Some(host);
+            self.browser_receipt(BridgeEvent::BrowserStarted { hwnd });
         }
     }
 
@@ -2243,8 +2462,18 @@ impl Worker {
             return Ok(());
         }
         let events = self.events.clone();
-        let host =
-            crate::browser_host::BrowserHost::spawn(initial_tab_id, "about:blank", move |event| {
+        let owner = self.browser_owner.clone();
+        self.host_epoch = Arc::new(std::sync::atomic::AtomicU64::new(self.browser_epoch));
+        let life = self.host_epoch.clone();
+        let host = crate::browser_host::BrowserHost::spawn(
+            initial_tab_id,
+            "about:blank",
+            #[cfg(test)]
+            self.fixture_browser_profile
+                .as_ref()
+                .ok_or_else(|| "Could not allocate a disposable browser test profile".to_owned())?
+                .path(),
+            move |event| {
                 use crate::browser_host::BrowserHostEvent;
                 let event = match event {
                     BrowserHostEvent::State {
@@ -2274,20 +2503,45 @@ impl Worker {
                         }
                     }
                 };
-                let _ = events.send(event);
-            })?;
+                let _ = events.send(BridgeEvent::BrowserScoped {
+                    owner: owner.clone(),
+                    epoch: life.load(std::sync::atomic::Ordering::Acquire),
+                    event: Box::new(event),
+                });
+            },
+        )?;
+        for (id, url, zoom) in &self.browser_tabs {
+            let url = url
+                .as_deref()
+                .and_then(|url| quench_core::browser::normalize_browser_address(url).ok())
+                .filter(|u| u != "about:blank");
+            if *id != initial_tab_id || url.is_some() {
+                host.open_tab(*id, url, false);
+            }
+            if zoom.is_finite() && (*zoom - 1.).abs() > 0.001 {
+                host.set_zoom(Some(*id), zoom.clamp(0.5, 2.));
+            }
+        }
+        host.select_tab(self.browser_active);
         let hwnd = host.hwnd();
         if self.browser_parent != 0 {
             host.reparent(self.browser_parent);
         }
         self.browser = Some(host);
-        self.emit(BridgeEvent::BrowserStarted { hwnd });
+        self.browser_receipt(BridgeEvent::BrowserStarted { hwnd });
         Ok(())
     }
 
     /// Loads the address entered in the Browser pane; host events report what actually loaded.
     fn browser_navigate(&mut self, tab_id: Option<u64>, address: String) {
-        let initial_tab = tab_id.unwrap_or(1);
+        let initial_tab = tab_id.unwrap_or(self.browser_active);
+        if !self
+            .browser_tabs
+            .iter()
+            .any(|(id, _, _)| *id == initial_tab)
+        {
+            return;
+        }
         let result = quench_core::browser::normalize_browser_address(&address)
             .map_err(|error| error.to_string())
             .and_then(|url| {
@@ -2298,7 +2552,7 @@ impl Worker {
                 Ok(())
             });
         if let Err(message) = result {
-            self.emit(BridgeEvent::BrowserFailed { tab_id, message });
+            self.browser_receipt(BridgeEvent::BrowserFailed { tab_id, message });
         }
     }
 
@@ -2309,7 +2563,7 @@ impl Worker {
                 match quench_core::browser::normalize_browser_address(&raw) {
                     Ok(url) => Some(url),
                     Err(error) => {
-                        self.emit(BridgeEvent::BrowserFailed {
+                        self.browser_receipt(BridgeEvent::BrowserFailed {
                             tab_id: Some(tab_id),
                             message: error.to_string(),
                         });
@@ -2319,14 +2573,29 @@ impl Worker {
             }
             _ => None,
         };
+        if let Some(tab) = self
+            .browser_tabs
+            .iter_mut()
+            .find(|(id, _, _)| *id == tab_id)
+        {
+            if normalized.is_some() {
+                tab.1 = normalized.clone();
+            }
+        } else {
+            self.browser_tabs.push((tab_id, normalized.clone(), 1.));
+        }
+        if activate {
+            self.browser_active = tab_id;
+        }
         if self.browser.is_none() && normalized.is_some() {
             if let Err(message) = self.ensure_browser(tab_id) {
-                self.emit(BridgeEvent::BrowserFailed {
+                self.browser_receipt(BridgeEvent::BrowserFailed {
                     tab_id: Some(tab_id),
                     message,
                 });
                 return;
             }
+            return; // ensure_browser already materialized this tab and selected the active id
         }
         if let Some(host) = &self.browser {
             host.open_tab(tab_id, normalized, activate);
@@ -2335,6 +2604,10 @@ impl Worker {
 
     /// Switches the visible embedded browser tab.
     fn browser_select_tab(&mut self, tab_id: u64) {
+        if !self.browser_tabs.iter().any(|(id, _, _)| *id == tab_id) {
+            return;
+        }
+        self.browser_active = tab_id;
         if let Some(host) = &self.browser {
             host.select_tab(tab_id);
         }
@@ -2342,12 +2615,38 @@ impl Worker {
 
     /// Closes a tab in the embedded browser and optionally activates `fallback_active`.
     fn browser_close_tab(&mut self, tab_id: u64, fallback_active: Option<u64>) {
+        if !self.browser_tabs.iter().any(|(id, _, _)| *id == tab_id) {
+            return;
+        }
+        self.browser_tabs.retain(|(id, _, _)| *id != tab_id);
+        if let Some(fallback) = fallback_active {
+            if !self.browser_tabs.iter().any(|(id, _, _)| *id == fallback) {
+                self.browser_tabs.push((fallback, None, 1.));
+            }
+            self.browser_active = fallback;
+        }
         if let Some(host) = &self.browser {
             host.close_tab(tab_id, fallback_active);
         }
     }
 
-    fn browser_cdp(&mut self, request: quench_core::BrowserCdpRequest) {
+    fn browser_cdp(
+        &mut self,
+        owner: &SessionId,
+        epoch: u64,
+        request: quench_core::BrowserCdpRequest,
+    ) {
+        if !browser_request_is_current(
+            self.browser_owner.as_ref(),
+            self.browser_epoch,
+            owner,
+            epoch,
+        ) {
+            let _ = request
+                .reply
+                .send(Err("This conversation's browser is not active.".into()));
+            return;
+        }
         let quench_core::BrowserCdpRequest {
             method,
             params,
@@ -2362,8 +2661,8 @@ impl Worker {
                     let _ = reply.send(Err("Browser navigation did not include an address".into()));
                     return;
                 };
-                if let Err(message) = self.ensure_browser(1) {
-                    self.emit(BridgeEvent::BrowserFailed {
+                if let Err(message) = self.ensure_browser(self.browser_active) {
+                    self.browser_receipt(BridgeEvent::BrowserFailed {
                         tab_id: None,
                         message: message.clone(),
                     });
@@ -2374,7 +2673,7 @@ impl Worker {
                 if !reply.is_closed()
                     && let Some(host) = &self.browser
                 {
-                    self.emit(BridgeEvent::BrowserReveal);
+                    self.browser_receipt(BridgeEvent::BrowserReveal);
                     host.navigate_for_agent(url.to_owned(), reply);
                 }
             }
@@ -2409,6 +2708,17 @@ impl Worker {
 
     /// Shows or hides the embedded browser without destroying it.
     fn browser_set_visible(&mut self, visible: bool) {
+        if visible
+            && self.browser.is_none()
+            && self.browser_tabs.iter().any(|(_, url, _)| url.is_some())
+            && let Err(message) = self.ensure_browser(self.browser_active)
+        {
+            self.browser_receipt(BridgeEvent::BrowserFailed {
+                tab_id: Some(self.browser_active),
+                message,
+            });
+            return;
+        }
         if let Some(host) = self.browser.as_ref() {
             host.set_visible(visible);
         }
@@ -2452,6 +2762,13 @@ impl Worker {
 
     /// Updates page zoom level on the embedded browser.
     fn browser_set_zoom(&mut self, factor: f64) {
+        if let Some(tab) = self
+            .browser_tabs
+            .iter_mut()
+            .find(|(id, _, _)| *id == self.browser_active)
+        {
+            tab.2 = factor;
+        }
         if let Some(host) = self.browser.as_ref() {
             host.set_zoom(None, factor);
         }
@@ -2538,10 +2855,19 @@ impl Worker {
             }
             BridgeCommand::RewindTurn {
                 session_id,
+                mut retry_ticket,
                 turn,
                 rollback_files,
                 restore_draft,
             } => {
+                let cancel_rerun = |worker: &Self, ticket: &mut Option<u64>| {
+                    if let Some(ticket) = ticket.take() {
+                        worker.emit(BridgeEvent::ManualRetryAborted {
+                            session_id: session_id.clone(),
+                            ticket,
+                        });
+                    }
+                };
                 // Stop the live runtime first so no stale turn appends race with truncation.
                 if let Some(session) = self.sessions.remove(&session_id) {
                     session.stop().await;
@@ -2584,16 +2910,19 @@ impl Worker {
                         let (rollback_outcome, snapshots) = match snap_result {
                             Ok(Ok(pair)) => pair,
                             Ok(Err(err)) => {
+                                cancel_rerun(self, &mut retry_ticket);
                                 self.report(Some(session_id.clone()), err.to_string());
                                 (None, Vec::new())
                             }
                             Err(err) => {
+                                cancel_rerun(self, &mut retry_ticket);
                                 self.report(Some(session_id.clone()), err.to_string());
                                 (None, Vec::new())
                             }
                         };
 
                         if let Err(error) = self.spawn_session(&meta, &kept_records) {
+                            cancel_rerun(self, &mut retry_ticket);
                             self.report(Some(session_id.clone()), error.to_string());
                             return ControlFlow::Continue;
                         }
@@ -2607,6 +2936,7 @@ impl Worker {
                         });
                         let workspace_for_refresh = meta.workspace.clone();
                         self.emit(BridgeEvent::TurnRewound {
+                            retry_ticket,
                             session_id,
                             meta,
                             records: kept_records,
@@ -2639,19 +2969,50 @@ impl Worker {
                             });
                         }
                     }
-                    Ok(_) => self.report(Some(session_id), "missing user prompt"),
-                    Err(err) => self.report(Some(session_id), err.to_string()),
+                    Ok(_) => {
+                        cancel_rerun(self, &mut retry_ticket);
+                        self.report(Some(session_id), "missing user prompt");
+                    }
+                    Err(err) => {
+                        cancel_rerun(self, &mut retry_ticket);
+                        self.report(Some(session_id), err.to_string());
+                    }
                 }
             }
             BridgeCommand::LoadSessions => self.load_sessions().await,
-            BridgeCommand::LoadDesktopSessions => {
-                let store = self.store.clone();
-                if let Err(error) =
-                    store_call(store, |store| store.prune_pristine_placeholders()).await
-                {
-                    tracing::warn!(%error, "blank conversation cleanup was skipped");
-                }
-                self.load_sessions().await;
+            BridgeCommand::LoadDesktopSessions { marker_root, prune } => {
+                let preferred = store_call(self.store.clone(), move |store| {
+                    let preferred = marker_root
+                        .as_deref()
+                        .and_then(crate::window_placement::load_viewed_session);
+                    let mut protected = if prune {
+                        marker_root
+                            .as_deref()
+                            .map(crate::browser_workspace::Archive::load)
+                            .map(|a| a.protected_ids())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(id) = preferred.as_ref() {
+                        protected.push(id.clone());
+                    }
+                    if prune
+                        && let Err(error) = store.prune_pristine_placeholders_except(&protected)
+                    {
+                        tracing::warn!(%error,"blank conversation cleanup was skipped");
+                    }
+                    Ok(preferred)
+                })
+                .await;
+                let preferred = match preferred {
+                    Ok(id) => id,
+                    Err(error) => {
+                        self.report(None, error.to_string());
+                        return ControlFlow::Continue;
+                    }
+                };
+                self.load_sessions_for(Some(preferred)).await;
             }
             BridgeCommand::CreateOrReuseDesktopSession {
                 workspace,
@@ -2725,6 +3086,18 @@ impl Worker {
             }
             BridgeCommand::RenameSession { session_id, title } => {
                 self.rename_session(session_id, title).await;
+            }
+            BridgeCommand::RegisterConversationReference {
+                owner,
+                source,
+                token,
+            } => {
+                let picks = self.reference_picks.entry(owner).or_default();
+                picks.retain(|(s, _)| s != &token);
+                if picks.len() >= 64 {
+                    picks.remove(0);
+                }
+                picks.push((token, source));
             }
             BridgeCommand::DeleteSession {
                 session_id,
@@ -2876,6 +3249,12 @@ impl Worker {
                 });
             }
             BridgeCommand::OpenInEditor { path, line } => self.open_in_editor(path, line).await,
+            BridgeCommand::SwitchBrowserSession {
+                owner,
+                epoch,
+                tabs,
+                active,
+            } => self.switch_browser_session(owner, epoch, tabs, active),
             BridgeCommand::BrowserNavigate {
                 tab_id,
                 address,
@@ -3732,7 +4111,11 @@ impl Worker {
                     }
                 });
             }
-            BridgeCommand::OpenGenerativePreview { lang, snippet } => {
+            BridgeCommand::OpenGenerativePreview {
+                owner,
+                lang,
+                snippet,
+            } => {
                 if self.webui.is_none() && self.preview_server.is_none() {
                     if let Ok(srv) = WebUiServer::start(
                         "127.0.0.1:0",
@@ -3753,8 +4136,67 @@ impl Worker {
                     .or(self.preview_server.as_ref())
                     .map(|srv| srv.register_preview_html(&id, html));
                 if let Some(url) = url {
-                    self.emit(BridgeEvent::GenerativePreviewReady { url });
+                    self.emit(BridgeEvent::BrowserScoped {
+                        owner: owner.clone(),
+                        epoch: self.browser_epoch,
+                        event: Box::new(BridgeEvent::GenerativePreviewReady { url }),
+                    });
                 }
+            }
+            BridgeCommand::GuardUpdateExit { .. } => {
+                unreachable!("handled by command-loop barrier")
+            }
+            BridgeCommand::RevealUpdatePackage { package } => {
+                let events = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = quench_core::updates::reveal_downloaded_update(&package) {
+                        let _ = events.send(BridgeEvent::UpdateRevealFailed {
+                            path: package.file_path,
+                            message: e.to_string(),
+                        });
+                    }
+                });
+            }
+            BridgeCommand::InitializeUpdateCache { primary } => {
+                let events = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    #[cfg(not(windows))]
+                    use quench_core::updates::confirm_installed_update as confirm;
+                    #[cfg(windows)]
+                    use quench_core::updates::confirm_installed_update_after_relaunch as confirm;
+                    if primary
+                        && let (Ok(root), Ok(exe)) =
+                            (quench_core::data_root(), std::env::current_exe())
+                        && let Err(error) =
+                            confirm(&root.join("updates"), env!("CARGO_PKG_VERSION"), &exe)
+                    {
+                        tracing::debug!(%error,"could not confirm installed update");
+                    }
+                    let _ = events.send(BridgeEvent::UpdateInstallCapability {
+                        supported: quench_core::updates::supports_silent_in_place(),
+                    });
+                });
+            }
+            BridgeCommand::InspectUpdateCache { asset, generation } => {
+                let store = self.settings_store.clone();
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let cached = async {
+                        let proxy = load_update_proxy(store).await?;
+                        let cache = quench_core::data_root()?.join("updates");
+                        quench_core::updates::inspect_cached_release(&asset, &cache, Some(&proxy))
+                            .await
+                    }
+                    .await;
+                    if let Err(error) = &cached {
+                        tracing::debug!(%error,"could not verify cached update");
+                    }
+                    let _ = events.send(BridgeEvent::UpdateCacheInspected {
+                        asset,
+                        generation,
+                        cached: cached.ok(),
+                    });
+                });
             }
             BridgeCommand::CheckForUpdates => {
                 let store = self.settings_store.clone();
@@ -4057,6 +4499,7 @@ impl Worker {
                 }
             }
             BridgeCommand::PreviewWorkspaceFileInBrowser {
+                owner,
                 workspace,
                 rel_path,
             } => {
@@ -4070,7 +4513,11 @@ impl Worker {
                     Ok(Ok(url)) => {
                         // Open workspace HTML/SVG files directly via `file:///` without spinning
                         // up a local HTTP server, preserving relative CSS/JS/image paths on disk.
-                        self.emit(BridgeEvent::GenerativePreviewReady { url });
+                        self.emit(BridgeEvent::BrowserScoped {
+                            owner: owner.clone(),
+                            epoch: self.browser_epoch,
+                            event: Box::new(BridgeEvent::GenerativePreviewReady { url }),
+                        });
                     }
                     Ok(Err(err)) => {
                         self.emit(BridgeEvent::WorkspaceFileMutated {
@@ -4146,25 +4593,10 @@ impl Worker {
                         )
                         .await
                         .map_err(|err| err.to_string())?;
-                        if crate::update_handoff::needs_exit(&downloaded.file_path, cfg!(windows)) {
-                            return Ok(BridgeEvent::UpdateInstallerReady {
-                                asset,
-                                package: downloaded,
-                            });
-                        }
-                        tokio::task::spawn_blocking(move || {
-                            launch_downloaded_update(&downloaded).map_err(|err| err.to_string())?;
-                            Ok(BridgeEvent::UpdateDownloadFinished {
-                                ok: true,
-                                message: format!(
-                                    "Verified SHA-256 ({}...) and opened update: {}",
-                                    &downloaded.sha256[..12],
-                                    downloaded.file_path.display()
-                                ),
-                            })
+                        Ok(BridgeEvent::UpdateInstallerReady {
+                            asset,
+                            package: downloaded,
                         })
-                        .await
-                        .map_err(|err| err.to_string())?
                     }
                     .await;
                     let _ = events.send(outcome.unwrap_or_else(|message| {
@@ -4596,6 +5028,10 @@ impl Worker {
     }
 
     async fn load_sessions(&mut self) {
+        self.load_sessions_for(None).await;
+    }
+
+    async fn load_sessions_for(&mut self, startup: Option<Option<SessionId>>) {
         let store = self.store.clone();
         let days = settings_call(self.settings_store.clone(), |store| {
             Ok(store
@@ -4610,7 +5046,11 @@ impl Worker {
             let mut sessions = store.list_sessions()?;
             if let Some(days) = days {
                 for meta in &mut sessions {
-                    if eligible_for_auto_archive(meta, &running, now, days) {
+                    // Viewing a chat does not advance its last-message timestamp.
+                    // Startup maintenance must not archive it out from under restoration.
+                    if startup.as_ref().and_then(Option::as_ref) != Some(&meta.id)
+                        && eligible_for_auto_archive(meta, &running, now, days)
+                    {
                         let mut archived = meta.clone();
                         archived.archived = true;
                         // Do not change the last-activity timestamp by doing maintenance.
@@ -4619,11 +5059,33 @@ impl Worker {
                     }
                 }
             }
-            Ok(sessions)
+            // Read metadata only; don't load every transcript or start a runtime. Keep
+            // filesystem checks on the blocking worker, never on the render thread.
+            let event = if let Some(preferred) = startup {
+                let eligible = |m: &&SessionMeta| {
+                    !m.archived && m.workspace.is_dir() && m.primary_workspace.is_dir()
+                };
+                let initial = preferred
+                    .as_ref()
+                    .and_then(|id| sessions.iter().find(|m| &m.id == id).filter(eligible))
+                    // Restore an explicitly viewed worker transcript, but never choose one
+                    // just because a background job was the most recent activity.
+                    .or_else(|| {
+                        sessions
+                            .iter()
+                            .filter(|m| crate::state::is_main_conversation(m))
+                            .find(eligible)
+                    })
+                    .map(|m| m.id.clone());
+                BridgeEvent::DesktopSessionsLoaded { sessions, initial }
+            } else {
+                BridgeEvent::SessionsLoaded { sessions }
+            };
+            Ok(event)
         })
         .await
         {
-            Ok(sessions) => self.emit(BridgeEvent::SessionsLoaded { sessions }),
+            Ok(event) => self.emit(event),
             Err(error) => self.report(None, error.to_string()),
         }
         self.probe_git(self.base.workspace.clone()).await;
@@ -4981,6 +5443,46 @@ impl Worker {
             reject(self, "This conversation's saved provider or model is unavailable. Select a model before continuing.".into());
             return;
         }
+        let mut used_references = Vec::new();
+        if from_composer
+            && let Some(picks) = self.reference_picks.get(&session_id)
+            && let UserCommand::SendMessage { content, .. }
+            | UserCommand::Supplement { content, .. } = &mut command
+        {
+            let mut ids = Vec::new();
+            for (token, id) in picks.iter().filter(|(token, _)| content.contains(token)) {
+                used_references.push(token.clone());
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+            if !ids.is_empty() {
+                let owner = session_id.clone();
+                let excerpt = store_call(self.store.clone(), move |store| {
+                    if ids.len() > 3 {
+                        return Err(CoreError::Session(
+                            "Reference at most three conversations per message.".into(),
+                        ));
+                    }
+                    let mut refs = Vec::new();
+                    for id in ids {
+                        refs.push(quench_core::session_reference::resolve(store, &owner, &id)?);
+                    }
+                    serde_json::to_string(&refs).map_err(|e| CoreError::Session(e.to_string()))
+                })
+                .await;
+                match excerpt {
+                    Ok(text) => {
+                        content.push_str(quench_core::session_reference::REFERENCE_BOUNDARY);
+                        content.push_str(&text);
+                    }
+                    Err(e) => {
+                        reject(self, e.to_string());
+                        return;
+                    }
+                }
+            }
+        }
         // A running automation keeps the explicit settings captured at dispatch.
         if matches!(&command, UserCommand::UpdateConfig { .. })
             && self
@@ -5101,6 +5603,14 @@ impl Worker {
                 context_window_tokens,
             });
         }
+        if delivered && !used_references.is_empty() {
+            if let Some(picks) = self.reference_picks.get_mut(&session_id) {
+                picks.retain(|(token, _)| !used_references.contains(token));
+                if picks.is_empty() {
+                    self.reference_picks.remove(&session_id);
+                }
+            }
+        }
         if !delivered {
             reject(self, "The agent runtime is no longer running.".into());
         }
@@ -5178,7 +5688,18 @@ impl Worker {
             self.finish_scheduled_run(run).await;
         }
         match store_call(store, move |store| store.delete_session(&id)).await {
-            Ok(()) => self.emit(BridgeEvent::SessionDeleted { session_id }),
+            Ok(()) => {
+                self.parked_browsers
+                    .retain(|(owner, _, _)| owner != &session_id);
+                if self.browser_owner.as_ref() == Some(&session_id) {
+                    self.browser_close();
+                    self.browser_owner = None;
+                    self.browser_binding
+                        .send_replace((None, self.browser_epoch));
+                    self.browser_tabs.clear();
+                }
+                self.emit(BridgeEvent::SessionDeleted { session_id });
+            }
             Err(error) => self.report(Some(session_id), error.to_string()),
         }
     }
@@ -5392,7 +5913,26 @@ impl Worker {
         // The in-app browser is interactive and shared by the main window. Unattended
         // schedules and worker sessions must not read or control another session's page.
         if meta.parent_session_id.is_none() && scheduled.is_none() {
-            for tool in quench_core::browser_automation_tools(self.browser_cdp_tx.clone()) {
+            let (bound, mut requests) =
+                tokio::sync::mpsc::unbounded_channel::<quench_core::BrowserCdpRequest>();
+            let dispatch = self.browser_cdp_tx.clone();
+            let owner = meta.id.clone();
+            let binding = self.browser_binding.subscribe();
+            tokio::spawn(async move {
+                while let Some(request) = requests.recv().await {
+                    let (active, epoch) = binding.borrow().clone();
+                    if active.as_ref() != Some(&owner) {
+                        let _ = request
+                            .reply
+                            .send(Err("This conversation's browser is not active.".into()));
+                        continue;
+                    }
+                    if dispatch.send((owner.clone(), epoch, request)).is_err() {
+                        break;
+                    }
+                }
+            });
+            for tool in quench_core::browser_automation_tools(bound) {
                 tools.register(tool);
             }
         }
@@ -6830,6 +7370,7 @@ async fn open_mcp_oauth_browser(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    mod browser_sessions;
     mod controlled_retry;
     mod public_search;
 
@@ -7548,6 +8089,234 @@ mod tests {
     }
 
     #[test]
+    fn desktop_navigation_cold_open_prefers_viewed_chat_and_replays_without_a_turn() {
+        use crate::state::{StartupNavigation, TimelineItem, WorkbenchState};
+        use crate::window_placement::Tracker;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a = root.join("project-a");
+        let b = root.join("project-b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let selected = SessionId::new("older-last-viewed").unwrap();
+        let recent = SessionId::new("recently-active").unwrap();
+        let store = FileSessionStore::open(root).unwrap();
+        for (id, workspace, extra) in [(&selected, &a, 0), (&recent, &b, 1000)] {
+            let mut meta = SessionMeta::new(id.clone(), "Named", workspace, "model");
+            meta.updated_at_ms += extra;
+            store.save_meta(&meta).unwrap();
+            store
+                .append_record(
+                    id,
+                    &SessionRecord::UserMessage {
+                        timestamp_ms: meta.updated_at_ms,
+                        turn_id: 1,
+                        content: format!("saved in {id}"),
+                        images: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(store.list_sessions().unwrap()[0].id, recent);
+        let writer = Tracker::start(root.into(), true).unwrap();
+        writer.viewed_session(Some(recent));
+        writer.viewed_session(Some(selected.clone()));
+        drop(writer);
+        drop(store);
+
+        let store = Arc::new(FileSessionStore::open(root).unwrap());
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(&b), store.clone()).unwrap();
+        bridge
+            .send(BridgeCommand::LoadDesktopSessions {
+                marker_root: Some(root.to_owned()),
+                prune: true,
+            })
+            .unwrap();
+        let event = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::DesktopSessionsLoaded { .. })
+        });
+        let BridgeEvent::DesktopSessionsLoaded { initial, .. } = &event else {
+            unreachable!()
+        };
+        let initial = initial.clone();
+        let mut wb = WorkbenchState::new(&b, "model");
+        wb.apply_bridge_event(event);
+        let mut handled = false;
+        let StartupNavigation::Open(id) =
+            wb.resolve_startup_selection(&mut handled, initial.clone())
+        else {
+            panic!("expected startup target")
+        };
+        assert_eq!(id, selected);
+        wb.select_session(&id).unwrap();
+        assert_eq!(wb.active_meta().unwrap().workspace, a);
+        assert_eq!(
+            wb.resolve_startup_selection(&mut handled, initial),
+            StartupNavigation::Keep
+        );
+        bridge.preview_session(Some((id.clone(), 1)));
+        let preview = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SessionPreview { .. })
+        });
+        let BridgeEvent::SessionPreview {
+            session_id,
+            request: 1,
+            result: Ok(prepared),
+        } = preview
+        else {
+            panic!("cold preview failed")
+        };
+        assert_eq!(session_id, selected);
+        assert!(
+            matches!(&prepared.state.items[0], TimelineItem::UserMessage {text,..} if text == &format!("saved in {selected}"))
+        );
+        bridge.shutdown();
+        assert_eq!(store.list_sessions().unwrap().len(), 2);
+        assert_eq!(store.load_records(&id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn desktop_navigation_restores_the_viewed_chat_before_auto_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = Arc::new(FileSessionStore::open(root).unwrap());
+        let save_old = |id: &str| {
+            let mut meta = SessionMeta::new(SessionId::new(id).unwrap(), "Named", root, "model");
+            meta.updated_at_ms = 1;
+            store.save_meta(&meta).unwrap();
+            meta.id
+        };
+        let viewed = save_old("last-viewed");
+        let other = save_old("also-old");
+        let writer = crate::window_placement::Tracker::start(root.into(), true).unwrap();
+        writer.viewed_session(Some(viewed.clone()));
+        drop(writer);
+        let prefs = Arc::new(MemorySettingsStore::default());
+        prefs
+            .save_settings(&AppSettings {
+                session_auto_archive_days: Some(7),
+                ..Default::default()
+            })
+            .unwrap();
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_stores(test_config(root), store.clone(), prefs).unwrap();
+        bridge
+            .send(BridgeCommand::LoadDesktopSessions {
+                marker_root: Some(root.into()),
+                prune: true,
+            })
+            .unwrap();
+        let event = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::DesktopSessionsLoaded { .. })
+        });
+        assert!(
+            matches!(event, BridgeEvent::DesktopSessionsLoaded { initial: Some(id), .. } if id == viewed)
+        );
+        assert!(!store.load_meta(&viewed).unwrap().unwrap().archived);
+        assert!(store.load_meta(&other).unwrap().unwrap().archived);
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn desktop_navigation_missing_archived_and_unreachable_targets_fall_back_or_stay_empty() {
+        use crate::state::{StartupNavigation, WorkbenchState};
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        let store = Arc::new(FileSessionStore::open(workspace).unwrap());
+        let saved = |id: &str, path: &Path, archived: bool| {
+            let mut m = SessionMeta::new(SessionId::new(id).unwrap(), "saved", path, "model");
+            m.archived = archived;
+            store.save_meta(&m).unwrap();
+            m.id
+        };
+        let valid = saved("reachable", workspace, false);
+        let mut worker = SessionMeta::new(
+            SessionId::new("newest-worker").unwrap(),
+            "worker",
+            workspace,
+            "model",
+        )
+        .with_parent(&valid);
+        worker.updated_at_ms += 1000;
+        store.save_meta(&worker).unwrap();
+        let archived = saved("archived", workspace, true);
+        let absent = saved("moved", &workspace.join("missing"), false);
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(workspace), store.clone()).unwrap();
+        for (preferred, expected) in [
+            (Some(archived), &valid),
+            (Some(absent), &valid),
+            (Some(SessionId::new("deleted").unwrap()), &valid),
+            (None, &valid),
+            (Some(worker.id.clone()), &worker.id),
+        ] {
+            let writer = crate::window_placement::Tracker::start(workspace.into(), true).unwrap();
+            writer.viewed_session(preferred);
+            drop(writer);
+            bridge
+                .send(BridgeCommand::LoadDesktopSessions {
+                    marker_root: Some(workspace.to_owned()),
+                    prune: false,
+                })
+                .unwrap();
+            let event = wait_for(&mut events, |e| {
+                matches!(e, BridgeEvent::DesktopSessionsLoaded { .. })
+            });
+            assert!(
+                matches!(event, BridgeEvent::DesktopSessionsLoaded {initial:Some(id),..} if &id == expected)
+            );
+        }
+        store.delete_session(&valid).unwrap();
+        let writer = crate::window_placement::Tracker::start(workspace.into(), true).unwrap();
+        writer.viewed_session(Some(valid));
+        drop(writer);
+        bridge
+            .send(BridgeCommand::LoadDesktopSessions {
+                marker_root: Some(workspace.to_owned()),
+                prune: false,
+            })
+            .unwrap();
+        let event = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::DesktopSessionsLoaded { .. })
+        });
+        assert!(matches!(
+            event,
+            BridgeEvent::DesktopSessionsLoaded { initial: None, .. }
+        ));
+        let mut wb = WorkbenchState::new(workspace, "model");
+        wb.apply_bridge_event(event);
+        assert_eq!(
+            wb.resolve_startup_selection(&mut false, None),
+            StartupNavigation::Welcome
+        );
+        // A pending explicit New/Fork wins even before its SessionCreated arrives.
+        assert_eq!(
+            wb.resolve_startup_selection(&mut true, None),
+            StartupNavigation::Keep
+        );
+        let fresh = SessionMeta::new(
+            SessionId::new("just-created").unwrap(),
+            "fresh",
+            workspace,
+            "model",
+        );
+        wb.apply_bridge_event(BridgeEvent::SessionCreated {
+            meta: fresh.clone(),
+        });
+        wb.apply_bridge_event(BridgeEvent::DesktopSessionsLoaded {
+            sessions: vec![],
+            initial: None,
+        });
+        assert_eq!(wb.active_session_id.as_ref(), Some(&fresh.id));
+        assert_eq!(
+            wb.resolve_startup_selection(&mut false, None),
+            StartupNavigation::Keep
+        );
+        bridge.shutdown();
+    }
+
+    #[test]
     fn turn_actions_open_independent_history_before_replaying_the_request() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
@@ -7690,6 +8459,7 @@ mod tests {
         // First rewind turn 2 (0-based index 2 = prompt 3) WITHOUT file rollback: added.txt stays.
         bridge
             .send(BridgeCommand::RewindTurn {
+                retry_ticket: Some(41),
                 session_id: source.clone(),
                 turn: 2,
                 rollback_files: false,
@@ -7708,6 +8478,7 @@ mod tests {
                 ref session_id,
                 ref records,
                 ref prompt,
+                retry_ticket: Some(41),
                 restore_draft: false,
                 rollback_outcome: None,
                 ..
@@ -7726,6 +8497,7 @@ mod tests {
         // Next rewind turn 1 (0-based index 1 = prompt 2) WITH file rollback + draft restore.
         bridge
             .send(BridgeCommand::RewindTurn {
+                retry_ticket: None,
                 session_id: source.clone(),
                 turn: 1,
                 rollback_files: true,
@@ -8347,6 +9119,55 @@ mod tests {
         bridge.send(BridgeCommand::Shutdown).expect("shutdown");
     }
 
+    #[tokio::test]
+    async fn updater_exit_guard_blocks_dispatch_only_while_the_confirming_window_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(dir.path()), store).unwrap();
+        let lease = tokio::time::timeout(
+            Duration::from_secs(5),
+            bridge.request_update_exit_guard().unwrap().wait(),
+        )
+        .await
+        .unwrap()
+        .expect("idle bridge grants exit gate");
+        let probe = bridge.request_update_exit_guard().unwrap();
+        let mut probe = std::pin::pin!(probe.wait());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut probe)
+                .await
+                .is_err(),
+            "no new job dispatch while confirmed exit is pending"
+        );
+        drop(lease);
+        let grant = tokio::time::timeout(Duration::from_secs(2), probe)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(grant);
+        bridge.send(BridgeCommand::LoadSessions).unwrap();
+        wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SessionsLoaded { .. })
+        });
+        // The real confirmed exit keeps the lease through teardown. Stopping the bridge
+        // must not wait on release or let a queued command run in a shutdown gap.
+        let final_lease = bridge
+            .request_update_exit_guard()
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || bridge.shutdown()),
+        )
+        .await
+        .expect("shutdown must win while the dispatch lease is held")
+        .unwrap();
+        drop(final_lease);
+    }
+
     #[test]
     fn drop_and_shutdown_stop_all_session_runtimes() {
         let session_dir = tempfile::tempdir().expect("session dir");
@@ -8547,6 +9368,124 @@ mod tests {
             |e| matches!(e,BridgeEvent::SessionExecutionSaved{meta:m} if m.id==meta.id && m.custom_mode_id().is_none() && m.execution_modes()==(AgentMode::Plan,PermissionMode::Ask)),
         );
         bridge.shutdown();
+    }
+
+    #[test]
+    fn session_reference_picked_excerpt_reaches_model_but_no_unselected_history_is_read() {
+        use quench_core::session::SessionRecord;
+        use std::io::{BufRead, BufReader, Read, Write};
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("work");
+        fs::create_dir(&ws).unwrap();
+        let db = Arc::new(FileSessionStore::open(tmp.path().join("history")).unwrap());
+        let prefs = Arc::new(FileSettingsStore::open(tmp.path().join("prefs")));
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut settings = settings_with_active_profile();
+        settings.profiles[0].api_base = format!("http://{}/v1", server.local_addr().unwrap());
+        prefs.save_settings(&settings).unwrap();
+        let (b, mut events) =
+            TokioAgentBridge::start_with_stores(test_config(&ws), db.clone(), prefs).unwrap();
+        b.send(BridgeCommand::LoadSettings).unwrap();
+        wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SettingsLoaded { .. })
+        });
+        let mut seed = Vec::new();
+        for (name, body) in [
+            ("Owner", "hello"),
+            ("Target", "EXPLICIT-EXCERPT"),
+            ("Other", "NEVER-EXPOSE"),
+        ] {
+            let m = SessionMeta::new(SessionId::generate(), name, &ws, "test-model");
+            db.save_meta(&m).unwrap();
+            db.append_record(
+                &m.id,
+                &SessionRecord::UserMessage {
+                    timestamp_ms: 1,
+                    turn_id: 1,
+                    content: body.into(),
+                    images: vec![],
+                },
+            )
+            .unwrap();
+            seed.push(m.id);
+        }
+        let token = format!("@\"chat:Target [{}]\"", seed[1].as_str());
+        let query = format!("summarize {token}");
+        let reader = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = server.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut r = BufReader::new(&mut socket);
+                let mut len = 0;
+                loop {
+                    let mut l = String::new();
+                    assert_ne!(r.read_line(&mut l).unwrap(), 0);
+                    if l == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = l.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut buf = vec![0; len];
+                r.read_exact(&mut buf).unwrap();
+                drop(r);
+                bodies.push(serde_json::from_slice::<serde_json::Value>(&buf).unwrap());
+                let payload =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n";
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",payload.len()).unwrap();
+            }
+            bodies
+        });
+        for picked in [false, true] {
+            if picked {
+                b.send(BridgeCommand::RegisterConversationReference {
+                    owner: seed[0].clone(),
+                    source: seed[1].clone(),
+                    token: token.clone(),
+                })
+                .unwrap();
+            }
+            b.send(BridgeCommand::SendAgentCommand {
+                session_id: seed[0].clone(),
+                command: UserCommand::SendMessage {
+                    content: query.clone(),
+                    images: vec![],
+                },
+                resume: None,
+            })
+            .unwrap();
+            wait_for(&mut events, |e| {
+                matches!(
+                    e,
+                    BridgeEvent::Agent {
+                        event: AgentEvent::TurnCompleted { .. },
+                        ..
+                    }
+                )
+            });
+        }
+        let bodies = reader.join().unwrap();
+        b.shutdown();
+        assert!(
+            !bodies[0]["messages"]
+                .to_string()
+                .contains("EXPLICIT-EXCERPT")
+        );
+        let msgs = bodies[1]["messages"].as_array().unwrap();
+        let last = msgs.iter().rev().find(|m| m["role"] == "user").unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            last.contains(quench_core::session_reference::REFERENCE_BOUNDARY)
+                && last.contains("EXPLICIT-EXCERPT")
+        );
+        assert!(!bodies[1]["messages"].to_string().contains("NEVER-EXPOSE"));
     }
 
     #[test]

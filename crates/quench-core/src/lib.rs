@@ -5,6 +5,7 @@ pub mod acp;
 pub mod agent_guide;
 pub mod browser;
 pub mod browser_cdp;
+pub mod browser_metadata;
 pub mod compaction;
 pub mod config;
 pub mod config_sync;
@@ -35,6 +36,7 @@ pub use progress::{WorkDetails, WorkPhase, WorkSnapshot, WorkTrace, WorkTraceKin
 pub mod scheduler;
 pub mod session;
 pub mod session_model;
+pub mod session_reference;
 pub mod settings;
 pub mod snapshots;
 pub mod subagent;
