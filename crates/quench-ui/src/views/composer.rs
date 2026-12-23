@@ -622,12 +622,27 @@ fn composer_model_picker_layout(viewport_width: f32, has_profiles: bool) -> (boo
 }
 
 fn picker_title(id: &'static str, label: &'static str, tokens: &ThemeTokens) -> impl IntoElement {
-    div().px(px(9.)).py(px(5.)).child(
-        Label::new(label)
-            .id(id)
-            .text_size(tokens.ui_text(TEXT_MICRO_PX))
-            .text_color(tokens.text_secondary),
-    )
+    div()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .px(px(9.))
+        .py(px(7.))
+        .child(
+            div()
+                .flex_none()
+                .w(px(3.))
+                .h(px(11.))
+                .rounded(px(2.))
+                .bg(tokens.accent),
+        )
+        .child(
+            Label::new(label)
+                .id(id)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .text_color(tokens.text_primary),
+        )
 }
 
 fn picker_option(
@@ -644,7 +659,21 @@ fn picker_option(
         .flex()
         .items_start()
         .gap(px(8.))
-        .child(div().pt(px(2.)).flex_none().child(icon))
+        .child(
+            div()
+                .size(px(26.))
+                .rounded(px(7.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if selected {
+                    tokens.accent_tint
+                } else {
+                    tokens.tile
+                })
+                .child(icon),
+        )
         .child(
             div()
                 .flex_1()
@@ -1950,7 +1979,7 @@ fn render_capsule(
             .small()
             .primary()
             .disabled(!can_submit)
-            .rounded(px(ITEM_RADIUS))
+            .rounded(px(crate::theme::PILL_RADIUS))
             .h(px(SEND_BUTTON_SIZE))
             .min_w(px(SEND_BUTTON_SIZE))
             .px(px(if show_action_label { 9. } else { 5. }))
@@ -2004,6 +2033,7 @@ fn render_capsule(
     let attachment_strip = (!attachments.is_empty()).then(|| {
         let mut strip = div()
             .id("composer-attachment-strip")
+            .px(px(12.))
             .flex()
             .flex_row()
             .flex_wrap()
@@ -2070,6 +2100,7 @@ fn render_capsule(
         let thumb = image_preview_url.and_then(crate::views::gpui_image_from_data_url);
         div()
             .id("composer-image-chip-row")
+            .px(px(12.))
             .flex()
             .flex_row()
             .items_center()
@@ -2174,11 +2205,8 @@ fn render_capsule(
         cx,
     );
 
-    let capsule_border = gpui_kit::base::animation::Lerp::lerp(
-        &tokens.border_subtle,
-        &tokens.border_focus.opacity(0.84),
-        focus_t,
-    );
+    let capsule_border =
+        gpui_kit::base::animation::Lerp::lerp(&tokens.border, &tokens.border_focus, focus_t);
 
     let dropped = actions.drop_paths.clone();
     let tint = tokens.accent;
@@ -2200,10 +2228,8 @@ fn render_capsule(
             .flex_col()
             .gap(px(6.0))
             .w_full()
-            .pt(px(11.0))
-            .px(px(10.0))
-            .pb(px(8.0))
-            .rounded(px(16.0))
+            .pt(px(12.0))
+            .rounded(px(crate::theme::COMPOSER_RADIUS))
             .bg(tokens.surface)
             .border_1()
             .border_color(capsule_border)
@@ -2214,7 +2240,7 @@ fn render_capsule(
             .children(attachment_strip)
             .children(image_chip)
             .child(
-                div().w_full().child(
+                div().w_full().px(px(12.)).child(
                     Textarea::new(&textarea)
                         .text_size(tokens.ui_text(crate::theme::TEXT_BODY_PX))
                         .h(px(textarea_h.max(52.0)))
@@ -2233,7 +2259,9 @@ fn render_capsule(
                     .justify_between()
                     .gap(px(4.0))
                     .w_full()
-                    .pt(px(4.))
+                    .px(px(10.)).py(px(7.))
+                    .rounded_b(px(crate::theme::COMPOSER_RADIUS - 1.))
+                    .bg(tokens.inset_control_surface())
                     .border_t_1()
                     .border_color(tokens.border_subtle)
                     .when(split_toolbar, |bar| bar.flex_col())

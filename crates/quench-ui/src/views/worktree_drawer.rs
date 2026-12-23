@@ -369,7 +369,7 @@ pub fn render(
 ) -> impl IntoElement {
     let actions = Rc::new(actions);
     let home = active_tab == WorkDrawerTab::Home;
-    let panel_surface = tokens.sidebar;
+    let panel_surface = tokens.workbench_rail();
     let _ = tab_in_titlebar;
     let header = (!home).then(|| {
         let close_drawer = actions.clone();
@@ -469,7 +469,7 @@ pub fn render(
             .flex_none()
             .h(px(DRAWER_TAB_HEADER_HEIGHT))
             .w_full()
-            .bg(panel_surface)
+            .bg(tokens.surface)
             .border_b_1()
             .border_color(tokens.border_subtle)
             .child(tab_bar)
@@ -839,7 +839,7 @@ fn drawer_dock_tab(
                 .px(px(4.0))
                 .rounded(px(0.0))
                 .bg(if selected {
-                    tokens.canvas.opacity(0.32)
+                    tokens.accent_tint
                 } else {
                     tokens.sidebar.opacity(0.0)
                 })

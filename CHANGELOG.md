@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-23
+
+- **Auto** permission is now fully automatic: native web search/fetch and regenerated tool proposals run without any approval prompt. Saved per-tool **Deny** policies, Plan mode, turn permission ceilings and the workspace path sandbox still apply.
+
 - Auto mode understands conversational public-search requests such as “去网上找 MCP，开源项目的”. An immediately preceding, directly typed project topic can carry into that lookup; search terms from files, tool output or model reasoning alone cannot. This does not change paid-service, unrelated-domain, or non-Auto approvals.
 
 - If an OpenAI-compatible provider cuts off a tool call, Quench discards the entire response batch and retries only that model step up to twice. Earlier tool results stay in place. A corrected text answer can finish immediately; regenerated actions require one-time review before normal tool permissions apply, except for already-requested, scoped public searches in Auto mode. Cancellation, filtering and permanent API errors do not restart the turn.

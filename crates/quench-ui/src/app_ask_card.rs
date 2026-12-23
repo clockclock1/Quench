@@ -128,13 +128,38 @@ impl Render for AskChoiceDock {
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(5.))
+                .gap(px(6.))
                 .child(
                     div()
-                        .text_size(px(crate::theme::TEXT_UI_PX))
-                        .text_color(tokens.text_primary)
-                        .whitespace_normal()
-                        .child(format!("{}. {}", i + 1, q.question)),
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_none()
+                                .min_w(px(22.))
+                                .h(px(20.))
+                                .px(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(5.))
+                                .bg(tokens.tile_deep)
+                                .text_size(px(crate::theme::TEXT_MICRO_PX))
+                                .text_color(tokens.text_secondary)
+                                .child(format!("{:02}", i + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(crate::theme::TEXT_UI_PX))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(tokens.text_primary)
+                                .child(q.question.clone()),
+                        ),
                 );
             if !q.options.is_empty() {
                 section = section.child(
@@ -178,13 +203,13 @@ impl Render for AskChoiceDock {
                         .items_center()
                         .gap(px(9.))
                         .px(px(10.))
-                        .py(px(6.))
+                        .py(px(7.))
                         .bg(if selected {
-                            tokens.active
+                            tokens.accent_tint
                         } else {
-                            tokens.surface_deep
+                            tokens.tile
                         })
-                        .rounded(px(6.))
+                        .rounded(px(8.))
                         .border_1()
                         .border_color(if selected {
                             tokens.accent
@@ -192,7 +217,7 @@ impl Render for AskChoiceDock {
                             tokens.border_subtle
                         })
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
+                        .hover(move |s| if selected { s } else { s.bg(hover) })
                         .focusable()
                         .tab_stop(true)
                         .focus_visible(move |s| s.border_color(focus))
@@ -211,6 +236,7 @@ impl Render for AskChoiceDock {
                                 .size(px(15.))
                                 .rounded(px(if q.multi_select { 3. } else { 8. }))
                                 .border_1()
+                                .when(selected, |el| el.bg(tokens.accent))
                                 .border_color(if selected {
                                     tokens.accent
                                 } else {
@@ -219,7 +245,7 @@ impl Render for AskChoiceDock {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .when(selected, |el| el.child(Icons::check(11., tokens.accent))),
+                                .when(selected, |el| el.child(Icons::check(11., tokens.accent_fg))),
                         )
                         .child(
                             div()
@@ -299,12 +325,23 @@ impl Render for AskChoiceDock {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(Icons::sparkles(15., tokens.accent))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(27.))
+                                    .rounded(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(tokens.accent_tint)
+                                    .child(Icons::sparkles(15., tokens.accent)),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
                                     .whitespace_normal()
                                     .text_color(tokens.text_primary)
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .child(self.form.header.clone()),
                             ),
                     )
@@ -339,3 +376,7 @@ impl Render for AskChoiceDock {
 #[cfg(all(test, feature = "ui-test-support"))]
 #[path = "app_ask_card_window_tests.rs"]
 mod question_layout_tests;
+
+#[cfg(all(test, windows, feature = "ui-test-support"))]
+#[path = "app_ai_cards_preview.rs"]
+mod interaction_gallery;

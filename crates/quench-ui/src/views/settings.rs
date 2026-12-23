@@ -1733,7 +1733,7 @@ fn render_settings_rail(
             let selected = tab == active_tab;
             let actions_ref = actions.clone();
             let bg = if selected {
-                settings_tone(tokens, 0x353535, tokens.accent.opacity(0.13))
+                tokens.accent_tint
             } else {
                 rail_fill
             };
@@ -1749,7 +1749,13 @@ fn render_settings_rail(
                     .tab_stop(true)
                     .flex_none()
                     .accessibility_label(tab_label(locale, tab))
-                    .rounded(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if selected {
+                        tokens.accent.opacity(0.32)
+                    } else {
+                        rail_fill.opacity(0.)
+                    })
                     .h(px(SETTINGS_ROW_HEIGHT))
                     .w_full()
                     .px(px(10.))
@@ -1765,7 +1771,11 @@ fn render_settings_rail(
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(tab_icon(tab, 14., fg))
+                            .child(tab_icon(
+                                tab,
+                                14.,
+                                if selected { tokens.accent } else { fg },
+                            ))
                             .child(
                                 Label::new(tab_label(locale, tab))
                                     .flex_1()
@@ -1775,7 +1785,10 @@ fn render_settings_rail(
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .text_size(tokens.ui_text(TEXT_UI_PX))
-                                    .text_color(fg),
+                                    .text_color(fg)
+                                    .when(selected, |label| {
+                                        label.font_weight(FontWeight::SEMIBOLD)
+                                    }),
                             ),
                     ),
             );
@@ -1851,7 +1864,7 @@ pub fn render(
         SETTINGS_CONTENT_PAD_RIGHT
     };
     let rail_width = rail_width.min((modal_width - 180.).max(100.));
-    let rail_fill = settings_tone(tokens, 0x000000, tokens.sidebar);
+    let rail_fill = tokens.workbench_rail();
     // Keep shared row helpers responsive to this Settings content column,
     // without changing the workbench/composer width.
     let mut pane_tokens = (*tokens).clone();
@@ -2174,6 +2187,8 @@ pub fn render(
                 .w(px(rail_width))
                 .h_full()
                 .bg(rail_fill)
+                .border_r_1()
+                .border_color(tokens.border_subtle)
                 .child(
                     div().px(px(12.)).pt(px(14.)).pb(px(6.)).child(
                         div()
@@ -2183,8 +2198,10 @@ pub fn render(
                             .gap(px(2.))
                             .h(px(32.))
                             .px(px(10.))
-                            .rounded(px(PILL_RADIUS))
-                            .bg(settings_tone(tokens, 0x212121, tokens.tile))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .bg(tokens.tile)
                             .child(Icons::search(14., tokens.text_muted))
                             .child(
                                 div().flex_1().min_w(px(0.)).child(
@@ -2252,17 +2269,11 @@ pub fn render(
                                                 .items_center()
                                                 .justify_center()
                                                 .size(px(38.))
-                                                .rounded(px(13.))
-                                                .bg(settings_tone(
-                                                    tokens,
-                                                    0x3C3C3C,
-                                                    tokens.accent.opacity(0.12),
-                                                ))
-                                                .child(tab_icon(
-                                                    active_tab,
-                                                    15.,
-                                                    tokens.text_primary,
-                                                )),
+                                                .rounded(px(10.))
+                                                .border_1()
+                                                .border_color(tokens.accent.opacity(0.26))
+                                                .bg(tokens.accent_tint)
+                                                .child(tab_icon(active_tab, 16., tokens.accent)),
                                         )
                                         .child(
                                             div()

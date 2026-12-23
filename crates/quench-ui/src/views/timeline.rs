@@ -3098,8 +3098,18 @@ fn render_item(
                 .px(px(15.0))
                 .py(px(10.0))
                 .rounded(px(USER_BUBBLE_RADIUS))
-                .rounded_br(px(4.0))
-                .bg(tokens.user_bubble)
+                .rounded_br(px(7.0))
+                .border_1()
+                .border_color(if supplement {
+                    tokens.border_subtle
+                } else {
+                    tokens.accent.opacity(0.17)
+                })
+                .bg(if supplement {
+                    tokens.inset_control_surface()
+                } else {
+                    tokens.user_bubble
+                })
                 .when(supplement, |el| {
                     el.child(
                         div()
@@ -3275,7 +3285,7 @@ fn render_item(
             };
 
             let code_header_w = code_header_width(tokens);
-            let code_header_bg = tokens.tile;
+            let code_header_bg = tokens.inset_control_surface();
             let on_preview_code = ctx.on_preview_code.clone();
             let mut view = ctx
                 .route_message_links(

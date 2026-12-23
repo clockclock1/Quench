@@ -492,7 +492,7 @@ pub(crate) fn render(
             div()
                 .flex_none()
                 .w(px(APPROVAL_ACCENT_BAR_WIDTH))
-                .bg(tokens.accent),
+                .bg(tokens.status_approval.opacity(0.8)),
         )
         .child(
             div()
@@ -507,7 +507,7 @@ pub(crate) fn render(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .h(px(40.0))
+                        .min_h(px(44.0))
                         .px(px(14.0))
                         .border_b_1()
                         .border_color(tokens.border_subtle)
@@ -525,11 +525,16 @@ pub(crate) fn render(
                                         .px(px(7.0))
                                         .py(px(2.0))
                                         .rounded(px(6.0))
-                                        .bg(tokens.accent_tint)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .bg(tokens.status_approval.opacity(0.12))
+                                        .child(Icons::shield(13., tokens.status_approval))
                                         .child(
                                             Label::new(action_kind_label)
                                                 .text_size(px(TEXT_SMALL_PX))
-                                                .text_color(tokens.accent),
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(tokens.text_primary),
                                         ),
                                 )
                                 .child(
@@ -593,7 +598,7 @@ pub(crate) fn render(
                                 ),
                         ),
                 )
-                .child(div().px(px(14.0)).child(body))
+                .child(div().px(px(14.0)).py(px(7.)).child(body))
                 .child(
                     div()
                         .flex()
@@ -602,6 +607,8 @@ pub(crate) fn render(
                         .gap_2()
                         .w_full()
                         .min_h(px(48.0))
+                        .border_t_1()
+                        .border_color(tokens.border_subtle)
                         .flex_wrap()
                         .py(px(7.0))
                         .px(px(14.0))

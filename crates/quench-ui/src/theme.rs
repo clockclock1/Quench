@@ -222,21 +222,21 @@ pub struct PaletteHex {
 
 /// Quench Graphite palette; retains the historical saved theme key.
 pub const PI_DARK_HEX: PaletteHex = PaletteHex {
-    canvas: 0x151923,
-    sidebar: 0x111520,
-    surface: 0x1D2432,
-    surface_deep: 0x101521,
-    user_bubble: 0x25334D,
-    hover: 0x252F42,
-    active: 0x2B3954,
-    border: 0x343F55,
-    border_focus: 0x8FAAFF,
-    text_primary: 0xF0F4FF,
-    text_secondary: 0xB8C4D9,
-    text_muted: 0x92A0BC,
-    accent: 0xA8BFFF,
-    accent_hover: 0xC1D1FF,
-    accent_fg: 0x131E3A,
+    canvas: 0x191A20,
+    sidebar: 0x14151A,
+    surface: 0x23252E,
+    surface_deep: 0x1B1D24,
+    user_bubble: 0x30324A,
+    hover: 0x2A2C37,
+    active: 0x34374B,
+    border: 0x3B3E4B,
+    border_focus: 0xA4A5FF,
+    text_primary: 0xF5F4F7,
+    text_secondary: 0xC3C3CF,
+    text_muted: 0xA3A4B4,
+    accent: 0xB7B8FF,
+    accent_hover: 0xCBCBFF,
+    accent_fg: 0x1F2045,
     diff_surface: 0x121824,
     diff_add_bg: 0x16291E,
     diff_add_fg: 0x40C977,
@@ -254,20 +254,20 @@ pub const PI_DARK_HEX: PaletteHex = PaletteHex {
 
 /// Quench Daylight palette; retains the historical saved theme key.
 pub const PI_LIGHT_HEX: PaletteHex = PaletteHex {
-    canvas: 0xF6F8FC,
-    sidebar: 0xEBF0FA,
+    canvas: 0xF8F8FB,
+    sidebar: 0xF0F0F5,
     surface: 0xFFFFFF,
-    surface_deep: 0xEEF2FA,
-    user_bubble: 0xE5EDFF,
-    hover: 0xE5ECF8,
-    active: 0xD7E3FC,
-    border: 0xD4DEED,
-    border_focus: 0x4561AF,
-    text_primary: 0x172340,
-    text_secondary: 0x415372,
-    text_muted: 0x526587,
-    accent: 0x3856A8,
-    accent_hover: 0x29468F,
+    surface_deep: 0xECECF3,
+    user_bubble: 0xEEEFFD,
+    hover: 0xE9EAF2,
+    active: 0xE1E2F5,
+    border: 0xD8D8E3,
+    border_focus: 0x6164C9,
+    text_primary: 0x22232E,
+    text_secondary: 0x494C60,
+    text_muted: 0x606477,
+    accent: 0x4F52AD,
+    accent_hover: 0x40428D,
     accent_fg: 0xFFFFFF,
     diff_surface: 0xF1F4FA,
     diff_add_bg: 0xE6F4EA,
@@ -863,6 +863,12 @@ impl ThemeTokens {
         self.sidebar
     }
 
+    /// Quiet, theme-derived control rail embedded in a raised surface. Opaque so
+    /// attached controls keep the same contrast over light, dark and custom themes.
+    pub fn inset_control_surface(&self) -> Hsla {
+        gpui_kit::base::animation::Lerp::lerp(&self.surface, &self.surface_deep, 0.48)
+    }
+
     /// Semantic interface typography, separate from reply/code sizing.
     pub fn ui_text(&self, size: f32) -> Pixels {
         px(size * self.ui_font_scale)
@@ -881,12 +887,12 @@ impl ThemeTokens {
         let mut shadows = vec![
             BoxShadow {
                 color: black.opacity(if dark {
-                    0.30 + 0.14 * f
+                    0.23 + 0.05 * f
                 } else {
-                    0.06 + 0.05 * f
+                    0.045 + 0.02 * f
                 }),
-                offset: point(px(0.0), px(3.0 + 3.0 * f)),
-                blur_radius: px(14.0 + 10.0 * f),
+                offset: point(px(0.0), px(3.0 + f)),
+                blur_radius: px(12.0 + 3.0 * f),
                 spread_radius: px(0.0),
                 inset: false,
             },

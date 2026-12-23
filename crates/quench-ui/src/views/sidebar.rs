@@ -559,7 +559,17 @@ fn workspace_header(
                         Icons::chevron_right(11., tokens.text_secondary)
                             .rotate(gpui_kit::radians(std::f32::consts::FRAC_PI_2 * expansion)),
                     )
-                    .child(Icons::folder(13., tokens.text_secondary))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(20.))
+                            .rounded(px(6.))
+                            .bg(tokens.tile_deep)
+                            .child(Icons::folder(12., tokens.text_secondary)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1162,6 +1172,7 @@ pub fn render(
                         .text_size(tokens.ui_text(TEXT_MICRO_PX))
                         .text_color(tokens.text_muted),
                 )
+                .child(div().flex_1().mx(px(8.)).h(px(1.)).bg(tokens.border_subtle))
                 .child(
                     div()
                         .flex_none()
@@ -1745,12 +1756,16 @@ fn session_row(
     } else {
         tokens.sidebar
     };
-    let hover_bg = if active {
-        tokens.accent_tint
+    let hover_bg = if active || status == SidebarStatus::AwaitingApproval {
+        background
     } else {
         tokens.tile_hover
     };
-    let focus_bg = tokens.tile_deep;
+    let focus_bg = if active || status == SidebarStatus::AwaitingApproval {
+        background
+    } else {
+        tokens.tile_deep
+    };
     let focus_border = tokens.border_focus;
     let select = actions.select.clone();
     let select_id = id.clone();
@@ -1784,7 +1799,7 @@ fn session_row(
         .bg(background)
         .border_1()
         .border_color(if active {
-            tokens.accent.opacity(0.18)
+            tokens.accent.opacity(0.36)
         } else {
             tokens.sidebar.opacity(0.)
         })
@@ -1805,11 +1820,11 @@ fn session_row(
             el.child(
                 div()
                     .absolute()
-                    .left(px(0.0))
-                    .top(px(7.0))
-                    .w(px(3.0))
-                    .h(px(16.0))
-                    .rounded_r(px(2.0))
+                    .left(px(3.0))
+                    .top(px(8.0))
+                    .w(px(2.0))
+                    .h(px(14.0))
+                    .rounded(px(2.0))
                     .bg(tokens.accent),
             )
         });
@@ -1924,7 +1939,8 @@ fn session_row(
                     .overflow_hidden()
                     .text_ellipsis()
                     .text_size(tokens.ui_text(TEXT_UI_PX))
-                    .text_color(title_color),
+                    .text_color(title_color)
+                    .when(active, |label| label.font_weight(FontWeight::SEMIBOLD)),
                 ),
         );
 
