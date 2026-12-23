@@ -69,6 +69,10 @@ async fn reply(socket: TcpStream, number: usize, case: Scenario) {
         }
         std::future::pending::<()>().await;
     }
+    if matches!(case, Scenario::PartialText) {
+        socket.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"visible prefix recovered\"}}]}\n\ndata: [DONE]\n\n").await.unwrap();
+        return;
+    }
     socket
         .write_all(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\ndata: [DONE]\n\n",
@@ -142,30 +146,24 @@ async fn exercise(case: Scenario) {
             AgentEvent::TurnCompleted { final_text, .. } => {
                 assert!(matches!(
                     case,
-                    Scenario::SilentBody | Scenario::SilentHeaders
+                    Scenario::SilentBody
+                        | Scenario::SilentHeaders
+                        | Scenario::PartialTool
+                        | Scenario::PartialText
                 ));
                 assert_eq!((tries, hits.load(Ordering::SeqCst)), (1, 2));
-                assert_eq!(text, "recovered");
-                assert_eq!(final_text, text);
-                break;
-            }
-            AgentEvent::Error { message, .. } => {
-                assert!(
-                    matches!(case, Scenario::PartialText | Scenario::PartialTool),
-                    "{message}"
-                );
-                assert!(message.contains("1s"));
-                assert_eq!((tries, hits.load(Ordering::SeqCst)), (0, 1));
                 assert_eq!(
                     text,
                     if matches!(case, Scenario::PartialText) {
-                        "visible prefix"
+                        "visible prefix recovered"
                     } else {
-                        ""
+                        "recovered"
                     }
                 );
+                assert_eq!(final_text, text);
                 break;
             }
+            AgentEvent::Error { message, .. } => panic!("unexpected terminal failure: {message}"),
             AgentEvent::TurnCancelled { .. } => {
                 assert!(matches!(
                     case,
@@ -242,7 +240,13 @@ async fn every_model_protocol_honors_a_custom_stream_idle_timeout() {
 
 case!(silent_before_headers_retries, SilentHeaders);
 case!(silent_before_any_stream_output_retries, SilentBody);
-case!(visible_partial_text_is_never_replayed, PartialText);
-case!(partial_tool_arguments_are_never_replayed, PartialTool);
+case!(
+    visible_partial_text_is_extended_without_duplicate_prefix,
+    PartialText
+);
+case!(
+    undispatched_partial_tool_arguments_are_discarded_before_retry,
+    PartialTool
+);
 case!(cancel_during_retry_backoff, CancelBackoff);
 case!(unlimited_silence_is_still_cancellable, Unlimited);

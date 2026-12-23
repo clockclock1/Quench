@@ -19,7 +19,7 @@ use gpui_kit::{
 use crate::i18n::{Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::theme::{
-    CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, TOP_BAR_HEIGHT, ThemeTokens,
+    CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
 };
 use crate::views::top_bar::TokenUsage;
 
@@ -34,13 +34,15 @@ pub struct ContextPopoverActions {
     pub compact: Option<Handler>,
 }
 
-/// Renders the context inspector anchored above the workbench. Only its body scrolls.
+/// Renders the context inspector inside the conversation column. Only its body scrolls.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     locale: Locale,
     model_name: &str,
     usage: TokenUsage,
     stats: Option<SessionStats>,
+    reported_prompt: Option<u32>,
+    request_context: Option<quench_core::metrics::RequestContext>,
     viewport: gpui_kit::Size<gpui_kit::Pixels>,
     context_tokens_used: u64,
     context_window_tokens: u32,
@@ -61,25 +63,23 @@ pub fn render(
         .and_then(|(input, output)| quench_core::estimate_cost_usd(model_name, input, output))
         .map(quench_core::format_cost_usd);
     let rows = InspectorRows::new(locale, stats.as_ref());
-    let used_pct = (context_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let (pct, ratio, count, suffix) = if remaining {
+    let (ratio, count, suffix) = if remaining {
         (
-            100 - used_pct,
             1.0 - context_ratio.clamp(0., 1.),
             u64::from(context_window_tokens).saturating_sub(context_tokens_used),
             TextKey::ContextRemainingSuffix,
         )
     } else {
         (
-            used_pct,
             context_ratio.clamp(0., 1.),
             context_tokens_used,
             TextKey::ContextUsedSuffix,
         )
     };
+    let pct = super::top_bar::context_percent_label(ratio);
     let fill_color = pressure_color(policy, context_ratio, tokens);
     let width = (f32::from(viewport.width) - 24.).clamp(0., 350.);
-    let max_height = (f32::from(viewport.height) - TOP_BAR_HEIGHT - 18.).max(0.);
+    let max_height = (f32::from(viewport.height) - 18.).max(0.);
     let bar_width = ((width - 26.).max(0.) * ratio).max(0.);
     let scroll = actions.scroll;
     let focus = actions.focus;
@@ -199,7 +199,7 @@ pub fn render(
                         .justify_between()
                         .gap(px(4.))
                         .child(
-                            Label::new(SharedString::from(format!("{pct}% {}", t(locale, suffix))))
+                            Label::new(SharedString::from(format!("{pct} {}", t(locale, suffix))))
                                 .id("ctx-used-pct")
                                 .text_size(px(TEXT_SMALL_PX))
                                 .text_color(tokens.text_primary),
@@ -261,6 +261,12 @@ pub fn render(
         )
         .child(session_tokens)
         .child(session_times)
+        .child(composition_card(
+            locale,
+            reported_prompt,
+            request_context,
+            tokens,
+        ))
         .when(rows.partial, |el| {
             el.child(
                 div()
@@ -276,6 +282,13 @@ pub fn render(
         .id("context-popover-backdrop")
         .absolute()
         .inset_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .items_end()
+        .pt(px(6.))
+        .pb(px(12.))
+        .pr(px(12.))
         .occlude()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             if let Some(cb) = &close_bg {
@@ -286,9 +299,7 @@ pub fn render(
             div()
                 .id("context-popover-card")
                 .debug_selector(|| "ctx-card".to_owned())
-                .absolute()
-                .top(px(TOP_BAR_HEIGHT + 6.))
-                .right(px(12.))
+                .min_h(px(0.))
                 .w(px(width))
                 .max_h(px(max_height))
                 .p(px(12.))
@@ -351,10 +362,188 @@ pub fn render(
                 )
                 .child(body)
                 .with_animation("ctx-popover-in", crate::motion::pop_in(), |el, p| {
+                    // Keep hit targets and the scroll viewport stationary from the first frame.
                     el.opacity(crate::motion::settle_opacity(p))
-                        .mt(px(crate::motion::slide_down(p, 6.)))
                 }),
         )
+}
+
+/// The input total and each estimated category describe one request, never lifetime usage.
+fn composition_card(
+    locale: Locale,
+    reported: Option<u32>,
+    snapshot: Option<quench_core::metrics::RequestContext>,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Div {
+    let labels = match locale {
+        Locale::En => [
+            "Last request · context",
+            "Provider input",
+            "System instructions",
+            "Conversation",
+            "Tool definitions",
+            "Tool calls",
+            "Tool results",
+            "Reasoning sent",
+            "Images (not estimated)",
+            "Estimates use UTF-8 bytes ÷ 4. Images and protocol overhead are excluded.",
+            "No category data for this request.",
+        ],
+        Locale::ZhCn => [
+            "最近一次请求 · 上下文构成",
+            "服务商报告的输入",
+            "系统指令",
+            "对话正文",
+            "工具定义",
+            "工具调用",
+            "工具结果",
+            "回传推理",
+            "图片（未估算）",
+            "分类按 UTF-8 字节数 ÷ 4 估算，不含图片和协议开销。",
+            "此请求没有分类记录。",
+        ],
+        Locale::ZhTw => [
+            "最近一次請求 · 上下文組成",
+            "服務商回報的輸入",
+            "系統指令",
+            "對話內容",
+            "工具定義",
+            "工具呼叫",
+            "工具結果",
+            "回傳推理",
+            "圖片（未估算）",
+            "分類以 UTF-8 位元組數 ÷ 4 估算，不含圖片與協定開銷。",
+            "此請求沒有分類記錄。",
+        ],
+        Locale::Ja => [
+            "直近のリクエスト · 内訳",
+            "プロバイダーの入力値",
+            "システム指示",
+            "会話本文",
+            "ツール定義",
+            "ツール呼び出し",
+            "ツール結果",
+            "送信した推論",
+            "画像（推定対象外）",
+            "UTF-8 バイト数 ÷ 4 の推定値。画像や通信形式の分は含みません。",
+            "このリクエストに内訳はありません。",
+        ],
+        Locale::Ko => [
+            "최근 요청 · 구성",
+            "제공자가 보고한 입력",
+            "시스템 지침",
+            "대화 본문",
+            "도구 정의",
+            "도구 호출",
+            "도구 결과",
+            "전송된 추론",
+            "이미지(추정 제외)",
+            "UTF-8 바이트 수 ÷ 4 추정치입니다. 이미지와 프로토콜 오버헤드는 제외합니다.",
+            "이 요청의 분류 기록이 없습니다.",
+        ],
+        Locale::De => [
+            "Letzte Anfrage · Kontext",
+            "Vom Anbieter gemeldete Eingabe",
+            "Systemanweisungen",
+            "Gespräch",
+            "Werkzeugdefinitionen",
+            "Werkzeugaufrufe",
+            "Werkzeugergebnisse",
+            "Übertragene Denkschritte",
+            "Bilder (nicht geschätzt)",
+            "Schätzung: UTF-8-Bytes ÷ 4, ohne Bilder und Protokollaufwand.",
+            "Für diese Anfrage liegen keine Kategorien vor.",
+        ],
+        Locale::Es => [
+            "Última solicitud · contexto",
+            "Entrada según el proveedor",
+            "Instrucciones del sistema",
+            "Conversación",
+            "Definiciones de herramientas",
+            "Llamadas a herramientas",
+            "Resultados de herramientas",
+            "Razonamiento enviado",
+            "Imágenes (sin estimar)",
+            "Estimaciones: bytes UTF-8 ÷ 4, sin imágenes ni sobrecarga del protocolo.",
+            "No hay desglose para esta solicitud.",
+        ],
+        Locale::Fr => [
+            "Dernière requête · contexte",
+            "Entrée selon le fournisseur",
+            "Instructions système",
+            "Conversation",
+            "Définitions des outils",
+            "Appels aux outils",
+            "Résultats des outils",
+            "Raisonnement transmis",
+            "Images (non estimées)",
+            "Estimations : octets UTF-8 ÷ 4, hors images et surcoût du protocole.",
+            "Aucune ventilation pour cette requête.",
+        ],
+        Locale::PtBr => [
+            "Última solicitação · contexto",
+            "Entrada informada pelo provedor",
+            "Instruções do sistema",
+            "Conversa",
+            "Definições de ferramentas",
+            "Chamadas de ferramentas",
+            "Resultados de ferramentas",
+            "Raciocínio enviado",
+            "Imagens (não estimadas)",
+            "Estimativas: bytes UTF-8 ÷ 4, sem imagens e sobrecarga do protocolo.",
+            "Não há detalhamento para esta solicitação.",
+        ],
+    };
+    let mut card = metric_card(tokens)
+        .child(section_heading(
+            "ctx-composition",
+            labels[0],
+            String::new(),
+            tokens,
+        ))
+        .child(metric_row(
+            "provider-input",
+            labels[1],
+            reported.map_or_else(
+                || UNKNOWN.into(),
+                |v| format!("{} tok", grouped(u64::from(v))),
+            ),
+            tokens,
+        ));
+    if let Some(s) = snapshot {
+        for ((key, value), label) in [
+            ("system", s.system),
+            ("conversation", s.conversation),
+            ("tool-schemas", s.tool_schemas),
+            ("tool-calls", s.tool_calls),
+            ("tool-results", s.tool_results),
+            ("reasoning", s.reasoning),
+        ]
+        .into_iter()
+        .zip(&labels[2..8])
+        {
+            card = card.child(metric_row(
+                key,
+                label,
+                format!("≈ {} tok", grouped(value)),
+                tokens,
+            ));
+        }
+        if s.images > 0 {
+            card = card.child(metric_row(
+                "images",
+                labels[8],
+                s.images.to_string(),
+                tokens,
+            ));
+        }
+    }
+    card.child(
+        div()
+            .text_size(px(TEXT_MICRO_PX))
+            .text_color(tokens.text_muted)
+            .child(labels[if snapshot.is_some() { 9 } else { 10 }]),
+    )
 }
 
 fn metric_card(tokens: &ThemeTokens) -> gpui_kit::Div {
@@ -832,6 +1021,12 @@ mod tests {
                                 completion: 0,
                             },
                             self.stats.clone(),
+                            Some(5_666),
+                            Some(quench_core::metrics::RequestContext {
+                                system: 600,
+                                conversation: 5_000,
+                                ..Default::default()
+                            }),
                             viewport,
                             5_666,
                             1_050_000,
@@ -848,6 +1043,67 @@ mod tests {
                         )
                     }))
             }
+        }
+
+        #[gpui_kit::test]
+        fn request_composition_overlay_neither_covers_nor_resizes_neighboring_panes(
+            cx: &mut TestAppContext,
+        ) {
+            use std::cell::Cell;
+            struct Panes(gpui_kit::Entity<Harness>, Rc<Cell<u32>>);
+            impl Render for Panes {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    let side = |id: &'static str, w, n| {
+                        let hits = self.1.clone();
+                        div()
+                            .id(id)
+                            .debug_selector(move || id.into())
+                            .w(px(w))
+                            .h_full()
+                            .flex_none()
+                            .on_click(move |_, _, _| hits.set(hits.get() + n))
+                    };
+                    div()
+                        .w(px(540.))
+                        .h(px(400.))
+                        .flex()
+                        .child(side("context-test-left", 90., 1))
+                        .child(self.0.clone())
+                        .child(side("context-test-right", 130., 10))
+                }
+            }
+            cx.update(gpui_kit::init);
+            let hits = Rc::new(Cell::new(0u32));
+            let handle = hits.clone();
+            let (_, cx) = cx.add_window_view(|window, cx| {
+                let inner = cx.new(|_| Harness {
+                    actions: Default::default(),
+                    stats: None,
+                    height: 400.,
+                    width: 320.,
+                    open: false,
+                });
+                let root = cx.new(|_| Panes(inner, handle));
+                gpui_kit::base::Root::new(root, window, cx)
+            });
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+            let left = cx.debug_bounds("context-test-left").unwrap();
+            let right = cx.debug_bounds("context-test-right").unwrap();
+            let chip = cx.debug_bounds("composer-context-chip").unwrap();
+            cx.simulate_click(chip.center(), Default::default());
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+            let card = cx.debug_bounds("ctx-card").unwrap();
+            assert!(card.left() >= left.right() && card.right() <= right.left());
+            for (id, bounds) in [("context-test-left", left), ("context-test-right", right)] {
+                assert_eq!(cx.debug_bounds(id), Some(bounds));
+                cx.simulate_click(bounds.center(), Default::default());
+            }
+            assert_eq!(
+                hits.get(),
+                11,
+                "neighboring panes are not under the inspector backdrop"
+            );
+            assert!(cx.debug_bounds("ctx-card").is_some());
         }
 
         #[gpui_kit::test]
@@ -961,7 +1217,7 @@ mod tests {
             cx.update(|window, cx| window.draw(cx).clear(cx));
             let card = cx.debug_bounds("ctx-card").unwrap();
             let body = cx.debug_bounds("ctx-scroll-body").unwrap();
-            assert!(card.top() >= px(TOP_BAR_HEIGHT) && card.bottom() <= px(280.));
+            assert!(card.top() >= px(6.) && card.bottom() <= px(280.));
             assert!(
                 body.top() > card.top()
                     && body.size.height > px(0.)
@@ -969,7 +1225,20 @@ mod tests {
             );
             cx.simulate_keystrokes("end");
             cx.update(|window, cx| window.draw(cx).clear(cx));
-            let last = cx.debug_bounds("ctx-row-ttft").expect("last row after End");
+            for id in [
+                "ctx-row-system",
+                "ctx-row-conversation",
+                "ctx-row-tool-schemas",
+                "ctx-row-tool-calls",
+                "ctx-row-tool-results",
+                "ctx-row-reasoning",
+            ] {
+                let row = cx.debug_bounds(id).expect(id);
+                assert!(row.left() >= card.left() && row.right() <= card.right());
+            }
+            let last = cx
+                .debug_bounds("ctx-row-reasoning")
+                .expect("last breakdown row after End");
             assert!(
                 last.top() >= body.top() && last.bottom() <= body.bottom(),
                 "{last:?} outside {body:?}"

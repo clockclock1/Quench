@@ -324,17 +324,21 @@ async fn read_with<F, Fut>(
     max: usize,
     cancel: &CancellationToken,
     deadline: Instant,
+    max_redirects: usize,
     get: F,
 ) -> Result<ToolOutput, ToolError>
 where
     F: Fn(Url) -> Fut,
     Fut: Future<Output = Result<Response, ToolError>>,
 {
-    for hop in 0..=WEB_FETCH_MAX_REDIRECTS {
+    for hop in 0..=max_redirects {
         let mut response = get(url.clone()).await?;
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if hop == WEB_FETCH_MAX_REDIRECTS {
+            if max_redirects == 0 {
+                return Err(ToolError::Execution("This automatic read covers only the supplied URL. Its redirect was not followed.".into()));
+            }
+            if hop == max_redirects {
                 return Err(ToolError::Execution("Redirect limit reached.".into()));
             }
             let loc = one_header(response.headers(), header::LOCATION)?
@@ -425,11 +429,12 @@ where
     }
     Err(ToolError::Execution("Redirect limit reached.".into()))
 }
-async fn bounded<F, Fut>(
+async fn bounded_with_redirects<F, Fut>(
     url: Url,
     max: usize,
     cancel: &CancellationToken,
     budget: Duration,
+    max_redirects: usize,
     get: F,
 ) -> Result<ToolOutput, ToolError>
 where
@@ -444,13 +449,33 @@ where
             .acquire()
             .await
             .map_err(|_| ToolError::Execution("Reader unavailable.".into()))?;
-        read_with(url, max, cancel, deadline, get).await
+        read_with(
+            url,
+            max,
+            cancel,
+            deadline,
+            max_redirects.min(WEB_FETCH_MAX_REDIRECTS),
+            get,
+        )
+        .await
     };
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(ToolError::Cancelled),
         r = tokio::time::timeout(budget, work) =>
             r.map_err(|_| ToolError::Execution("Public reader deadline expired.".into()))?,
+    }
+}
+// Preparation metadata is trusted tool/runtime state; model arguments never grant redirects.
+fn redirect_limit(preparation: &ToolPreparation) -> usize {
+    match preparation {
+        ToolPreparation::NeedsExecutionApproval { detail, .. } => detail
+            .get("max_redirects")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(WEB_FETCH_MAX_REDIRECTS as u64)
+            as usize,
+        _ => 0,
     }
 }
 #[async_trait]
@@ -485,14 +510,15 @@ impl Tool for WebFetchTool {
     async fn execute(
         &self,
         input: Value,
-        _: ToolPreparation,
+        preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        bounded(
+        bounded_with_redirects(
             validate_url(required_str(&input, "url")?)?,
             limit(&input)?,
             &ctx.cancel,
             WEB_FETCH_TIMEOUT,
+            redirect_limit(&preparation),
             |url| fetch_policy::public_get(url, false),
         )
         .await
@@ -514,14 +540,15 @@ impl Tool for ExplicitDirectWebFetchTool {
     async fn execute(
         &self,
         input: Value,
-        _: ToolPreparation,
+        preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        bounded(
+        bounded_with_redirects(
             validate_url(required_str(&input, "url")?)?,
             limit(&input)?,
             &ctx.cancel,
             WEB_FETCH_TIMEOUT,
+            redirect_limit(&preparation),
             |url| fetch_policy::public_get(url, true),
         )
         .await
@@ -536,6 +563,44 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+    async fn bounded<F, Fut>(
+        url: Url,
+        max: usize,
+        cancel: &CancellationToken,
+        budget: Duration,
+        get: F,
+    ) -> Result<ToolOutput, ToolError>
+    where
+        F: Fn(Url) -> Fut,
+        Fut: Future<Output = Result<Response, ToolError>>,
+    {
+        bounded_with_redirects(url, max, cancel, budget, WEB_FETCH_MAX_REDIRECTS, get).await
+    }
+    #[tokio::test]
+    async fn exact_auto_read_does_not_follow_even_a_same_origin_redirect() {
+        let (addr, server) = serve(vec![b"HTTP/1.1 302 Found\r\nLocation: /second?unexpected=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()]).await;
+        let prep = ToolPreparation::NeedsExecutionApproval {
+            summary: "".into(),
+            detail: json!({"max_redirects":0}),
+        };
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = bounded_with_redirects(
+            at(addr),
+            100,
+            &CancellationToken::new(),
+            Duration::from_secs(5),
+            redirect_limit(&prep),
+            |url| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                fetch_policy::fixture_get(url, addr)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not followed"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
     fn context(root: &std::path::Path) -> ToolContext {
         ToolContext {
             call_id: "fixture".into(),

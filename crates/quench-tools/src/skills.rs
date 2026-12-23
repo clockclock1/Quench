@@ -275,6 +275,9 @@ impl SkillTool {
 
 #[async_trait]
 impl Tool for SkillTool {
+    fn parallel_read(&self) -> bool {
+        true
+    }
     fn spec(&self) -> ToolSpec {
         let mut ids: Vec<&str> = self.skills.iter().map(|(id, _, _)| id.as_str()).collect();
         ids.sort_unstable();
@@ -337,9 +340,15 @@ impl Tool for SkillTool {
         let Some((_, name, path)) = self.skills.iter().find(|(known, _, _)| known == id) else {
             return Err(ToolError::InvalidInput(format!("unknown skill id `{id}`")));
         };
-        let body = read_skill_document(path, self.workspace.as_ref()).ok_or_else(|| {
-            ToolError::Execution(format!("skill `{id}` could not be read from disk"))
-        })?;
+        let path = path.to_path_buf();
+        let workspace = self.workspace.clone();
+        let body =
+            tokio::task::spawn_blocking(move || read_skill_document(&path, workspace.as_ref()))
+                .await
+                .map_err(|_| ToolError::Execution("Skill read interrupted.".into()))?
+                .ok_or_else(|| {
+                    ToolError::Execution(format!("skill `{id}` could not be read from disk"))
+                })?;
         if body.is_empty() {
             return Ok(ToolOutput {
                 content: format!("Skill `{id}` ({name}) is empty."),

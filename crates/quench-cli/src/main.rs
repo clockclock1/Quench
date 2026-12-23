@@ -285,7 +285,7 @@ async fn main() -> Result<()> {
                     }
                     AgentEvent::Retrying { attempt, max_attempts, delay_ms, reason, .. } => {
                         println!(
-                            "{DIM}retrying ({attempt}/{max_attempts}) in {delay_ms} ms: {reason}{RESET}"
+                            "{DIM}retrying ({attempt}/{}) in {delay_ms} ms: {reason}{RESET}", max_attempts.saturating_sub(1)
                         );
                         flush_stdout();
                     }
@@ -304,12 +304,21 @@ async fn main() -> Result<()> {
                         println!("{DIM}plan saved to {display}{suffix}{RESET}");
                         flush_stdout();
                     }
+                    AgentEvent::ModelInterrupted { .. } => {
+                        println!("{DIM}Model step interrupted. Previous tool results are retained; send a follow-up to continue.{RESET}");
+                    }
+                    AgentEvent::WorkUpdated { .. } => {}
                     AgentEvent::TodosUpdated { items, .. } => {
                         let done = items
                             .iter()
                             .filter(|item| item.status == quench_core::TodoStatus::Completed)
                             .count();
                         println!("{DIM}todos updated ({done}/{} done){RESET}", items.len());
+                        flush_stdout();
+                    }
+                    AgentEvent::SupplementApplied { .. } => {}
+                    AgentEvent::SupplementRejected { reason, .. } => {
+                        println!("{DIM}{reason}{RESET}");
                         flush_stdout();
                     }
                     AgentEvent::TurnMetrics { .. } => {}

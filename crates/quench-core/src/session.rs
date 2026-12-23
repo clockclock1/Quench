@@ -206,6 +206,9 @@ pub struct SessionExecution {
     pub agent_mode: crate::AgentMode,
     pub permission_mode: crate::PermissionMode,
     pub custom_mode: Option<SavedModeRef>,
+    /// Revision one seeded by the user's new-chat default; used only for blank-chat reuse.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    creation_default: bool,
 }
 impl SessionExecution {
     pub fn bind(meta: &SessionMeta) -> Result<Self, CoreError> {
@@ -222,6 +225,7 @@ impl SessionExecution {
             agent_mode: crate::AgentMode::Agent,
             permission_mode: crate::PermissionMode::Ask,
             custom_mode: None,
+            creation_default: false,
         })
     }
     pub fn workspace_is_current(&self) -> bool {
@@ -376,6 +380,38 @@ impl SessionMeta {
         }
     }
 
+    /// Bind an explicitly configured default once to brand-new interactive desktop metadata.
+    /// Imported, resumed, forked and worker sessions never call this initializer.
+    pub fn initialize_desktop_execution(
+        &mut self,
+        mode: crate::AgentMode,
+        permission: crate::PermissionMode,
+    ) -> Result<(), CoreError> {
+        if self.execution_revision != 0
+            || self.execution.is_some()
+            || self.parent_session_id.is_some()
+            || mode == crate::AgentMode::Goal
+        {
+            return Err(CoreError::Session(
+                "Cannot initialize these new-chat execution defaults.".into(),
+            ));
+        }
+        if (mode, permission) == (crate::AgentMode::Agent, crate::PermissionMode::Ask) {
+            return Ok(());
+        }
+        let mut choice = SessionExecution::bind(self)?;
+        choice.agent_mode = mode;
+        choice.permission_mode = permission;
+        // Leave the established revision-zero restrictions untouched. Non-Ask is an explicit,
+        // scoped choice; mark its provenance solely so empty placeholders remain reusable.
+        if permission != crate::PermissionMode::Ask {
+            choice.creation_default = true;
+            self.execution_revision = 1;
+        }
+        self.execution = Some(choice);
+        Ok(())
+    }
+
     /// Logical scope for a display snapshot; the store verifies physical scope before returning it.
     pub fn scoped_execution(&self) -> Option<&SessionExecution> {
         self.execution.as_ref().filter(|e| {
@@ -436,7 +472,9 @@ impl SessionMeta {
     pub fn is_pristine_desktop_placeholder(&self) -> bool {
         self.title == DEFAULT_SESSION_TITLE
             && self.updated_at_ms == self.created_at_ms
-            && self.execution_revision == 0
+            && (self.execution_revision == 0
+                || (self.execution_revision == 1
+                    && self.scoped_execution().is_some_and(|e| e.creation_default)))
             && self.model_selection_revision == 0
             && self.prompt_tokens == 0
             && self.completion_tokens == 0
@@ -496,12 +534,17 @@ pub struct SessionSearchHit {
 /// prose and return `None`.
 pub fn record_search_text(record: &SessionRecord) -> Option<&str> {
     match record {
-        SessionRecord::UserMessage { content, .. } => Some(content),
+        SessionRecord::UserMessage { content, .. } | SessionRecord::Supplement { content, .. } => {
+            Some(content)
+        }
         SessionRecord::AssistantMessage { content, .. } => Some(content),
         SessionRecord::ToolCallFinished { output, .. } => Some(output),
         SessionRecord::Compacted { summary, .. } => Some(summary),
         SessionRecord::Error { message, .. } => Some(message),
-        SessionRecord::TodosUpdated { .. }
+        SessionRecord::ModelRetry { .. }
+        | SessionRecord::ModelInterrupted { .. }
+        | SessionRecord::WorkUpdated { .. }
+        | SessionRecord::TodosUpdated { .. }
         | SessionRecord::ToolCallRequested { .. }
         | SessionRecord::ApprovalResolved { .. }
         | SessionRecord::TurnMetrics { .. }
@@ -566,6 +609,12 @@ pub fn clamp_chars(mut text: String, max: usize) -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionRecord {
+    /// Parent-owned delegated job transition; never replay as conversation content.
+    WorkUpdated {
+        timestamp_ms: u64,
+        turn_id: TurnId,
+        job: crate::WorkSnapshot,
+    },
     /// A user message that started a turn.
     UserMessage {
         /// Wall clock time of the record.
@@ -575,6 +624,14 @@ pub enum SessionRecord {
         /// Raw user text.
         content: String,
         /// Inline images attached to the message, as `data:` URLs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<String>,
+    },
+    /// Additional user input consumed in this turn, never a new turn/rewind/fork boundary.
+    Supplement {
+        timestamp_ms: u64,
+        turn_id: TurnId,
+        content: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<String>,
     },
@@ -619,11 +676,33 @@ pub enum SessionRecord {
         /// What the user decided.
         decision: ApprovalDecision,
     },
-    /// Complete, authoritative progress snapshot for one turn. UI metadata only.
+    /// Session checklist at a committed write; turn_id identifies the writer.
     TodosUpdated {
         timestamp_ms: u64,
         turn_id: TurnId,
+        /// Missing on legacy per-turn snapshots, which replay in journal order.
+        #[serde(default)]
+        revision: u64,
         items: Vec<crate::TodoItem>,
+    },
+    /// An automatic retry was scheduled for this model step. No intermediate terminal error.
+    ModelRetry {
+        timestamp_ms: u64,
+        turn_id: TurnId,
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        reason: String,
+    },
+    /// Safe checkpoint before the matching terminal Error. Only visible text is retained;
+    /// no incomplete tool arguments, hidden reasoning, or opaque continuation is replayed.
+    ModelInterrupted {
+        timestamp_ms: u64,
+        turn_id: TurnId,
+        partial_text: String,
+        had_reasoning: bool,
+        #[serde(default)]
+        exhausted: bool,
     },
     /// A tool result that was fed back to the model.
     ToolCallFinished {
@@ -695,9 +774,13 @@ impl SessionRecord {
     pub fn turn_id(&self) -> Option<TurnId> {
         match self {
             Self::UserMessage { turn_id, .. }
+            | Self::Supplement { turn_id, .. }
             | Self::AssistantMessage { turn_id, .. }
             | Self::ToolCallRequested { turn_id, .. }
             | Self::ApprovalResolved { turn_id, .. }
+            | Self::ModelRetry { turn_id, .. }
+            | Self::ModelInterrupted { turn_id, .. }
+            | Self::WorkUpdated { turn_id, .. }
             | Self::TodosUpdated { turn_id, .. }
             | Self::ToolCallFinished { turn_id, .. }
             | Self::TurnMetrics { turn_id, .. }
@@ -711,9 +794,13 @@ impl SessionRecord {
     pub fn timestamp_ms(&self) -> u64 {
         match self {
             Self::UserMessage { timestamp_ms, .. }
+            | Self::Supplement { timestamp_ms, .. }
             | Self::AssistantMessage { timestamp_ms, .. }
             | Self::ToolCallRequested { timestamp_ms, .. }
             | Self::ApprovalResolved { timestamp_ms, .. }
+            | Self::ModelRetry { timestamp_ms, .. }
+            | Self::ModelInterrupted { timestamp_ms, .. }
+            | Self::WorkUpdated { timestamp_ms, .. }
             | Self::TodosUpdated { timestamp_ms, .. }
             | Self::ToolCallFinished { timestamp_ms, .. }
             | Self::TurnMetrics { timestamp_ms, .. }
@@ -754,6 +841,16 @@ pub fn rebuild_conversation(
                 } else {
                     conversation.push(Message::user_with_images(content.clone(), images.clone()));
                 }
+            }
+            SessionRecord::Supplement {
+                turn_id,
+                content,
+                images,
+                ..
+            } => {
+                // A preceding no-tools assistant response was interim, not a terminal answer.
+                turn_completed.remove(turn_id);
+                conversation.push(Message::user_with_images(content.clone(), images.clone()));
             }
             SessionRecord::AssistantMessage {
                 turn_id,
@@ -827,7 +924,21 @@ pub fn rebuild_conversation(
                     conversation.push(message.clone());
                 }
             }
-            SessionRecord::TodosUpdated { .. }
+            SessionRecord::ModelInterrupted {
+                turn_id,
+                partial_text,
+                ..
+            } => {
+                // This is a protocol-valid boundary (all earlier tool calls finished).
+                // Mark it as retained for the following Error, not as completed work.
+                turn_base.remove(turn_id);
+                if !partial_text.is_empty() {
+                    conversation.push(Message::assistant(partial_text.clone(), vec![]));
+                }
+            }
+            SessionRecord::ModelRetry { .. }
+            | SessionRecord::WorkUpdated { .. }
+            | SessionRecord::TodosUpdated { .. }
             | SessionRecord::ToolCallRequested { .. }
             | SessionRecord::ApprovalResolved { .. }
             | SessionRecord::TurnMetrics { .. }
@@ -844,6 +955,7 @@ fn copy_session_records<S: SessionStore + ?Sized>(
     id: &SessionId,
     title: &str,
     records: &[SessionRecord],
+    inherit_checklist: bool,
 ) -> Result<SessionMeta, CoreError> {
     let source = store
         .load_meta(id)?
@@ -867,7 +979,16 @@ fn copy_session_records<S: SessionStore + ?Sized>(
     forked.worktree_path = source.worktree_path.clone();
     forked.worktree_base_branch = source.worktree_base_branch.clone();
     store.save_meta(&forked)?;
-    for record in records {
+    // Rewinding/retrying reuses the surviving prefix. A branch is a new plan owner:
+    // leave the historical tool cards visible but end their legacy projection with an explicit clear.
+    let barrier = (!inherit_checklist && records.iter().any(|r| matches!(r,SessionRecord::TodosUpdated{..}) ||
+        matches!(r,SessionRecord::ToolCallRequested{tool_name,..}|SessionRecord::ToolCallFinished{tool_name,..} if tool_name=="todo")
+    )).then(||SessionRecord::TodosUpdated{timestamp_ms:now_ms(),turn_id:records.iter().filter_map(SessionRecord::turn_id).max().unwrap_or_default(),revision:1,items:vec![]});
+    for record in records
+        .iter()
+        .filter(|r| inherit_checklist || !matches!(r, SessionRecord::TodosUpdated { .. }))
+        .chain(barrier.iter())
+    {
         if let Err(error) = store.append_record(&forked.id, record) {
             let _ = store.delete_session(&forked.id);
             return Err(error);
@@ -879,7 +1000,7 @@ fn copy_session_records<S: SessionStore + ?Sized>(
 fn apply_execution(
     meta: &mut SessionMeta,
     expected: u64,
-    choice: SessionExecution,
+    mut choice: SessionExecution,
 ) -> Result<(), CoreError> {
     if meta.execution_revision != expected
         || meta.id != choice.session_id
@@ -895,6 +1016,7 @@ fn apply_execution(
         .execution_revision
         .checked_add(1)
         .ok_or_else(|| CoreError::Session("Invalid execution-settings revision".into()))?;
+    choice.creation_default = false;
     meta.execution = Some(choice);
     Ok(())
 }
@@ -1057,7 +1179,7 @@ pub trait SessionStore: Send + Sync {
     /// verbatim, so `turn_id` ordering stays continuous and the kernel derives the
     /// next turn from the copied maximum.
     fn fork_session(&self, id: &SessionId, title: &str) -> Result<SessionMeta, CoreError> {
-        copy_session_records(self, id, title, &self.load_records(id)?)
+        copy_session_records(self, id, title, &self.load_records(id)?, false)
     }
 
     /// Directory where sibling per-turn file snapshots should live, if backed by disk.
@@ -1140,7 +1262,7 @@ pub trait SessionStore: Send + Sync {
         } else {
             start
         };
-        let meta = copy_session_records(self, id, title, &records[..end])?;
+        let meta = copy_session_records(self, id, title, &records[..end], !include_turn)?;
         Ok((meta, records[start].clone()))
     }
 
@@ -1537,7 +1659,12 @@ impl SessionStore for FileSessionStore {
         writeln!(file, "{line}").map_err(io_error)?;
         file.flush().map_err(io_error)?;
         // Checkpoints carry no index fields. Avoid rewriting the global session list on every tool.
-        if matches!(record, SessionRecord::TurnMetrics { .. }) {
+        if matches!(
+            record,
+            SessionRecord::TurnMetrics { .. } | SessionRecord::TodosUpdated { .. }
+        ) || matches!(record, SessionRecord::WorkUpdated {job,..}
+                if !job.phase.settled() && !job.details.trace.is_empty())
+        {
             return Ok(());
         }
 
@@ -1842,6 +1969,61 @@ mod tests {
                 .unwrap()
                 .completion_receipt,
             CompletionReceipt::default()
+        );
+    }
+
+    #[test]
+    fn new_desktop_session_default_is_scoped_and_preserves_blank_reuse() {
+        use crate::{AgentMode, PermissionMode};
+        let (root, db) = temp_store();
+        let fresh = || {
+            SessionMeta::new(
+                SessionId::generate(),
+                DEFAULT_SESSION_TITLE,
+                root.path(),
+                "test",
+            )
+        };
+        let mut a = fresh();
+        a.initialize_desktop_execution(AgentMode::Agent, PermissionMode::Auto)
+            .unwrap();
+        assert_eq!(
+            a.execution_modes(),
+            (AgentMode::Agent, PermissionMode::Auto)
+        );
+        assert_eq!(a.execution_revision, 1);
+        assert!(a.is_pristine_desktop_placeholder());
+        assert!(
+            a.initialize_desktop_execution(AgentMode::Agent, PermissionMode::Ask)
+                .is_err()
+        );
+        db.save_meta(&a).unwrap();
+        let stored = db.load_meta(&a.id).unwrap().unwrap();
+        assert_eq!(stored, a);
+        let mut changed = stored.scoped_execution().unwrap().clone();
+        changed.permission_mode = PermissionMode::AcceptEdits;
+        let changed = db.set_execution(&a.id, 1, changed).unwrap();
+        assert!(!changed.is_pristine_desktop_placeholder());
+        assert_eq!(
+            db.fork_session(&a.id, "fork").unwrap().execution_modes(),
+            (AgentMode::Agent, PermissionMode::Ask)
+        );
+        assert!(
+            fresh()
+                .with_parent(&a.id)
+                .initialize_desktop_execution(AgentMode::Agent, PermissionMode::Auto)
+                .is_err()
+        );
+        assert!(
+            fresh()
+                .initialize_desktop_execution(AgentMode::Goal, PermissionMode::Auto)
+                .is_err()
+        );
+        let mut spoof = a;
+        spoof.execution_revision = 0;
+        assert_eq!(
+            spoof.execution_modes(),
+            (AgentMode::Agent, PermissionMode::Ask)
         );
     }
 
@@ -2520,7 +2702,22 @@ mod tests {
                 },
             )
             .unwrap();
+        // A detached child may settle after a new user turn. A historical fork is a
+        // snapshot at its chosen boundary, not a live subscription to the source.
+        let record = SessionRecord::WorkUpdated {
+            turn_id: 8,
+            timestamp_ms: 5,
+            job: crate::WorkSnapshot {
+                id: SessionId::generate(),
+                worker: Some(SessionId::generate()),
+                title: "detached".into(),
+                phase: crate::WorkPhase::Returned,
+                details: Default::default(),
+            },
+        };
+        store.append_record(&source.id, &record).unwrap();
         let all = store.load_records(&source.id).unwrap();
+        assert_eq!(all.last(), Some(&record));
         for (include, len) in [(false, 1), (true, 3)] {
             let (meta, prompt) = store.fork_at_turn(&source.id, 1, include, "fork").unwrap();
             assert_eq!(prompt, second);

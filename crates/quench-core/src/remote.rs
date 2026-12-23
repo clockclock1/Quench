@@ -423,6 +423,9 @@ struct RemoteListDirTool {
 
 #[async_trait]
 impl Tool for RemoteListDirTool {
+    fn parallel_read(&self) -> bool {
+        true
+    }
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "remote_list_dir".to_string(),
@@ -488,6 +491,9 @@ struct RemoteReadFileTool {
 
 #[async_trait]
 impl Tool for RemoteReadFileTool {
+    fn parallel_read(&self) -> bool {
+        true
+    }
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "remote_read_file".to_string(),

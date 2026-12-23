@@ -57,6 +57,10 @@
       <Component Id="LicenseComponent" Guid="F762905D-A82E-4385-DFB3-6E083D1C2706" Bitness="always64">
         <File Id="LicenseFile" Source="$(var.StageDir)\LICENSE" KeyPath="yes" />
       </Component>
+
+      <Component Id="ThirdPartyNoticesComponent" Guid="38538A00-D007-40C3-B7C7-FDD44B9CC8AB" Bitness="always64">
+        <File Id="ThirdPartyNoticesFile" Source="$(var.StageDir)\THIRD_PARTY_NOTICES.txt" KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <Component Id="PathEnvComponent" Directory="INSTALLFOLDER" Guid="C194F862-6E3A-4D25-93D4-02D69B8E1C54" Bitness="always64">

@@ -775,6 +775,7 @@ pub struct ThemeTokens {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProcessStatus {
     Stopping,
+    Retrying,
     WaitingModel,
     Thinking,
     Approval,
@@ -798,7 +799,7 @@ impl ProcessStatus {
             Self::Unsettled => (0x4B5563, 0xB8C0CC),
             Self::Thinking => (0x64349B, 0xD1B3FF),
             Self::WaitingModel => (0x0C5E69, 0x83D8E0),
-            Self::Approval => (0x665000, 0xF6DE84),
+            Self::Approval | Self::Retrying => (0x665000, 0xF6DE84),
             Self::Stopping => (0x8A415E, 0xF0A7C3),
             Self::Denied => (0x783E74, 0xE6B3E3),
         };

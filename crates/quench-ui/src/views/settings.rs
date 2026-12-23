@@ -28,9 +28,10 @@ use gpui_kit::{
 };
 use quench_core::settings::SidebarModule;
 use quench_core::{
-    AgentMode, AppSettings, DiscoveredExternalSession, ModeDefinition, ModeSource, ProjectRecord,
-    ProviderKind, ProviderProfile, ReleaseAsset, ReleaseInfo, ScheduledTask, StorageStats,
-    ThinkingLevel, ToolPermission, TurnPermissionCeiling, WebSearchBackend, WebUiStatus,
+    AgentMode, AppSettings, DiscoveredExternalSession, ModeDefinition, ModeSource, PermissionMode,
+    ProjectRecord, ProviderKind, ProviderProfile, ReleaseAsset, ReleaseInfo, ScheduledTask,
+    StorageStats, ThinkingLevel, ToolPermission, TurnPermissionCeiling, WebSearchBackend,
+    WebUiStatus,
 };
 
 use super::settings_controls::AnimatedSwitch;
@@ -1155,6 +1156,7 @@ type ShortcutRecordHandler = Rc<dyn Fn(&'static str, Option<String>, &mut Window
 type MoveProfileHandler = Rc<dyn Fn(String, isize, &mut Window, &mut App)>;
 type CustomModeHandler = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
 type AgentModeHandler = Rc<dyn Fn(AgentMode, &mut Window, &mut App)>;
+type PermissionModeHandler = Rc<dyn Fn(PermissionMode, &mut Window, &mut App)>;
 type ArchiveDaysHandler = Rc<dyn Fn(Option<u16>, &mut Window, &mut App)>;
 type ThinkingLevelHandler = Rc<dyn Fn(ThinkingLevel, &mut Window, &mut App)>;
 type CeilingHandler = Rc<dyn Fn(TurnPermissionCeiling, &mut Window, &mut App)>;
@@ -1399,6 +1401,8 @@ pub struct SettingsActions {
     pub delete_profile_by_id: Option<ProfileHandler>,
     /// Sets the default AgentMode persisted in settings.
     pub set_default_agent_mode: Option<AgentModeHandler>,
+    /// Saves the approval policy for newly created desktop sessions, not the active session.
+    pub set_default_permission_mode: Option<PermissionModeHandler>,
     /// Sets the number of inactive days before startup archival.
     pub set_session_archive_days: Option<ArchiveDaysHandler>,
     /// Sets the default ThinkingLevel persisted in settings.
@@ -9145,10 +9149,75 @@ fn render_execution(
                 .child(chips),
         )
         .child(
-            Label::new(t(locale, TextKey::ComputerUseHint))
-                .id("settings-computer-use-hint")
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_muted),
+            Label::new({
+                use quench_core::CuaDriverSource::*;
+                let index = match quench_core::cua_driver_source() {
+                    Bundled => 0,
+                    Configured => 1,
+                    Path => 2,
+                    Missing => 3,
+                };
+                let names = match locale {
+                    Locale::ZhCn => [
+                        "已检测到随应用提供的驱动",
+                        "已检测到配置的驱动",
+                        "已在 PATH 中检测到驱动",
+                        "未安装驱动",
+                    ],
+                    Locale::ZhTw => [
+                        "已偵測到隨程式提供的驅動",
+                        "已偵測到設定的驅動",
+                        "已在 PATH 偵測到驅動",
+                        "未安裝驅動",
+                    ],
+                    Locale::Ja => [
+                        "同梱ドライバーあり",
+                        "設定済みドライバーを検出",
+                        "PATH 上でドライバーを検出",
+                        "ドライバー未インストール",
+                    ],
+                    Locale::Ko => [
+                        "번들 드라이버 사용 가능",
+                        "설정된 드라이버 감지됨",
+                        "PATH에서 드라이버 감지됨",
+                        "드라이버 미설치",
+                    ],
+                    Locale::Fr => [
+                        "Pilote fourni disponible",
+                        "Pilote configuré détecté",
+                        "Pilote détecté dans PATH",
+                        "Pilote non installé",
+                    ],
+                    Locale::De => [
+                        "Mitgelieferter Treiber verfügbar",
+                        "Konfigurierter Treiber erkannt",
+                        "Treiber im PATH erkannt",
+                        "Treiber nicht installiert",
+                    ],
+                    Locale::Es => [
+                        "Controlador incluido disponible",
+                        "Controlador configurado detectado",
+                        "Controlador detectado en PATH",
+                        "Controlador no instalado",
+                    ],
+                    Locale::PtBr => [
+                        "Driver incluído disponível",
+                        "Driver configurado detectado",
+                        "Driver detectado no PATH",
+                        "Driver não instalado",
+                    ],
+                    Locale::En => [
+                        "Bundled driver available",
+                        "Configured driver detected",
+                        "Driver detected on PATH",
+                        "Driver not installed",
+                    ],
+                };
+                format!("{} · {}", names[index], t(locale, TextKey::ComputerUseHint))
+            })
+            .id("settings-computer-use-hint")
+            .text_size(px(TEXT_SMALL_PX))
+            .text_color(tokens.text_muted),
         )
         .child(
             actions

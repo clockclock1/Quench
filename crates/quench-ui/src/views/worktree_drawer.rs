@@ -293,6 +293,7 @@ pub struct WorktreePanelActions {
     pub select_review_turn: Option<TurnFilterHandler>,
     /// Inspect one worker/subagent session's persisted transcript.
     pub inspect_worker: Option<WorkerHandler>,
+    pub(crate) agent_run_actions: super::agent_runs::AgentRunActions,
     /// Opens the read-only preview for a workspace-relative path.
     pub preview_file: Option<PreviewHandler>,
     /// Closes the read-only preview.
@@ -355,6 +356,7 @@ pub fn render(
     touched_files: &[TouchedFile],
     workspace_tree_files: &[String],
     collapsed_tree_dirs: &HashSet<String>,
+    session_state: Option<&crate::state::AppState>,
     worker_sessions: &[SessionMeta],
     inspected_worker: Option<&(SessionMeta, TimelineItems)>,
     preview_path: Option<String>,
@@ -539,8 +541,24 @@ pub fn render(
         )
         .into_any_element(),
         WorkDrawerTab::Subagents => {
-            render_subagents_tab(locale, worker_sessions, inspected_worker, &actions, tokens)
+            let old = (!worker_sessions.is_empty()).then(|| {
+                render_legacy_workers(
+                    worker_sessions,
+                    inspected_worker
+                        .filter(|(meta, _)| worker_sessions.iter().any(|w| w.id == meta.id)),
+                    &actions,
+                    tokens,
+                )
                 .into_any_element()
+            });
+            super::agent_runs::render_with_legacy(
+                locale,
+                session_state,
+                actions.agent_run_actions.clone(),
+                tokens,
+                old,
+            )
+            .into_any_element()
         }
         WorkDrawerTab::Browser => render_browser_tab(
             locale,
@@ -4153,37 +4171,21 @@ fn render_preview_pane(
         )
 }
 
-fn render_subagents_tab(
-    locale: Locale,
+fn render_legacy_workers(
     workers: &[SessionMeta],
     inspected: Option<&(SessionMeta, TimelineItems)>,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let mut root = div()
-        .id("drawer-subagents-scroll")
+        .id("drawer-legacy-workers")
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .size_full()
-        .overflow_y_scroll();
+        .w_full()
+        .flex_none();
 
-    if workers.is_empty() && inspected.is_none() {
-        return root.child(
-            div()
-                .p(px(14.0))
-                .rounded(px(CARD_RADIUS))
-                .bg(tokens.surface)
-                .border_1()
-                .border_color(tokens.border_subtle)
-                .child(
-                    Label::new(i18n::t(locale, TextKey::SubagentEmptyState))
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_muted),
-                ),
-        );
-    }
-
+    // Legacy child transcripts predate typed run telemetry; never infer a live status.
     for (idx, worker) in workers.iter().enumerate() {
         let is_selected = inspected.is_some_and(|(m, _)| m.id == worker.id);
         let inspect_cb = actions.inspect_worker.clone();

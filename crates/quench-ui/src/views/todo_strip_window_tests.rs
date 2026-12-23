@@ -123,7 +123,8 @@ impl Render for Fixture {
                 locale: Locale::ZhCn,
                 todos: &self.state.todos,
                 expanded: self.state.todos_expanded,
-                summary_only: self.state.todos_auto_folded(),
+                summary_only: self.state.todo_summary_only(),
+                context: self.state.checklist_context(),
                 turn_id: self.state.todo_turn_id,
                 scope: 119,
                 height: f.height,
@@ -131,7 +132,7 @@ impl Render for Fixture {
             &t,
             move |_, cx| {
                 let _ = view.update(cx, |v, cx| {
-                    v.state.todos_expanded = !v.state.todos_expanded;
+                    v.state.toggle_checklist();
                     cx.notify();
                 });
             },
@@ -263,7 +264,7 @@ fn checklist_shares_composer_edges_across_resizes_and_live_updates(cx: &mut Test
         gpui_kit::base::Root::new(fixture, w, cx)
     });
     let fixture = keep.borrow_mut().take().unwrap();
-    for frame in [
+    for (step, frame) in [
         PANE,
         SMALL,
         PLAIN,
@@ -272,10 +273,12 @@ fn checklist_shares_composer_edges_across_resizes_and_live_updates(cx: &mut Test
             right: 420.,
             ..PANE
         },
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         fixture.update(v, |f, cx| {
             f.frame = frame;
-            f.state.todos_expanded = false;
             cx.notify();
         });
         v.simulate_resize(gpui_kit::size(px(frame.width), px(frame.height)));
@@ -303,7 +306,16 @@ fn checklist_shares_composer_edges_across_resizes_and_live_updates(cx: &mut Test
         let track = v.debug_bounds("todo-progress-track").unwrap();
         let fill = v.debug_bounds("todo-progress-fill").unwrap();
         assert!((f32::from(fill.size.width) / f32::from(track.size.width) - 2. / 12.).abs() < 0.01);
-        let more = v.debug_bounds("todo-more").unwrap();
+        let more = if step == 0 {
+            v.debug_bounds("todo-more")
+                .expect("initial compact preview")
+        } else {
+            assert!(
+                v.debug_bounds("todo-more").is_none(),
+                "manual collapse survives a resize"
+            );
+            v.debug_bounds("todo-disclosure").unwrap()
+        };
         v.simulate_click(more.center(), Default::default());
         v.update(|w, cx| w.draw(cx).clear(cx));
         let list = v.debug_bounds("todo-list").unwrap();
@@ -325,6 +337,7 @@ fn checklist_shares_composer_edges_across_resizes_and_live_updates(cx: &mut Test
     }
     fixture.update(v, |f, cx| {
         let e = f.state.apply_event(AgentEvent::TodosUpdated {
+            revision: 0,
             turn_id: 1,
             items: sample(true),
         });
@@ -338,12 +351,14 @@ fn checklist_shares_composer_edges_across_resizes_and_live_updates(cx: &mut Test
         assert!(
             !f.state
                 .apply_event(AgentEvent::TodosUpdated {
+                    revision: 0,
                     turn_id: 1,
                     items: sample(true)
                 })
                 .repaint
         );
         f.state.apply_event(AgentEvent::TodosUpdated {
+            revision: 0,
             turn_id: 1,
             items: vec![],
         });
@@ -351,6 +366,46 @@ fn checklist_shares_composer_edges_across_resizes_and_live_updates(cx: &mut Test
     });
     v.update(|w, cx| w.draw(cx).clear(cx));
     assert!(v.debug_bounds("todo-card").is_none());
+}
+
+#[gpui_kit::test]
+fn explicit_cancellations_never_render_zero_over_zero_or_turn_into_success(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let (_, v) = cx.add_window_view(|w, cx| {
+        let fixture = cx.new(|cx| {
+            let mut f = Fixture::new(PANE, w, cx);
+            let cancelled = sample(false)
+                .into_iter()
+                .map(|mut i| {
+                    i.status = TodoStatus::Cancelled;
+                    i
+                })
+                .collect();
+            f.state.apply_event(AgentEvent::TodosUpdated {
+                turn_id: 3,
+                revision: 1,
+                items: cancelled,
+            });
+            f
+        });
+        gpui_kit::base::Root::new(fixture, w, cx)
+    });
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(v.debug_bounds("todo-cancelled-all").is_some());
+    for id in [
+        "todo-count-0-0",
+        "todo-phase-done",
+        "todo-progress-track",
+        "todo-list",
+    ] {
+        assert!(v.debug_bounds(id).is_none(), "{id}");
+    }
+    let header = v.debug_bounds("todo-disclosure").unwrap();
+    v.simulate_click(header.center(), Default::default());
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(v.debug_bounds("todo-item-0-cancelled").is_some());
 }
 
 #[gpui_kit::test]
@@ -393,10 +448,10 @@ fn todo_strip_folds_once_for_its_owner_and_keeps_authoritative_counts(cx: &mut T
         }};
     }
     event!(AgentEvent::TodosUpdated {
+        revision: 0,
         turn_id: 7,
         items: partial.clone()
     });
-    toggle!();
     event!(AgentEvent::Retrying {
         turn_id: 7,
         attempt: 1,
@@ -430,6 +485,7 @@ fn todo_strip_folds_once_for_its_owner_and_keeps_authoritative_counts(cx: &mut T
     );
     toggle!();
     event!(AgentEvent::TodosUpdated {
+        revision: 0,
         turn_id: 7,
         items: partial.clone()
     });
@@ -452,13 +508,21 @@ fn todo_strip_folds_once_for_its_owner_and_keeps_authoritative_counts(cx: &mut T
         ),
     ] {
         event!(AgentEvent::TodosUpdated {
+            revision: 0,
             turn_id: id,
-            items: partial.clone()
+            items: partial
+                .iter()
+                .cloned()
+                .map(|mut item| {
+                    item.content = format!("{id}: {}", item.content);
+                    item
+                })
+                .collect()
         });
         event!(terminal);
-        assert!(v.debug_bounds("todo-list").is_some());
+        assert!(v.debug_bounds("todo-list").is_none());
         assert!(v.debug_bounds("todo-count-0-3").is_some());
-        assert!(!fixture.read_with(v, |f, _| f.state.todos_auto_folded()));
+        assert!(fixture.read_with(v, |f, _| f.state.todos_auto_folded()));
     }
     let completed = partial
         .iter()
@@ -469,6 +533,7 @@ fn todo_strip_folds_once_for_its_owner_and_keeps_authoritative_counts(cx: &mut T
         })
         .collect();
     event!(AgentEvent::TodosUpdated {
+        revision: 0,
         turn_id: 9,
         items: completed
     });
@@ -483,12 +548,13 @@ fn todo_strip_folds_once_for_its_owner_and_keeps_authoritative_counts(cx: &mut T
     });
     paint!();
     event!(AgentEvent::TodosUpdated {
+        revision: 0,
         turn_id: 9,
         items: partial
     });
     assert!(
-        v.debug_bounds("todo-card").is_none(),
-        "the previous plan cannot reappear after new input"
+        v.debug_bounds("todo-count-3-3").is_some(),
+        "next input retains the committed plan; stale earlier writes do not replace it"
     );
 }
 
@@ -556,4 +622,98 @@ fn capture_native_todo_strip_scenes() {
             })
             .detach();
         });
+}
+
+#[gpui_kit::test]
+fn delegated_jobs_restore_truthful_states_and_expand_without_a_model_checklist(
+    cx: &mut TestAppContext,
+) {
+    use quench_core::{SessionId, SessionMeta, SessionRecord, WorkPhase as P, WorkSnapshot};
+    struct Scene(AppState);
+    impl Render for Scene {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let jobs = self.0.visible_work();
+            let view = cx.weak_entity();
+            let open = self
+                .0
+                .work_expanded
+                .unwrap_or_else(|| jobs.iter().any(|(_, j)| !j.phase.settled()));
+            let panel = work_panel(
+                Locale::ZhCn,
+                &jobs,
+                open,
+                &ThemeTokens::for_mode(UiThemeMode::PiDark),
+                move |_, cx| {
+                    let _ = view.update(cx, |s, cx| {
+                        s.0.work_expanded = Some(!open);
+                        cx.notify();
+                    });
+                },
+            );
+            div().size_full().children(panel)
+        }
+    }
+    let meta = SessionMeta::new(SessionId::generate(), "parent", "C:/synthetic", "test");
+    let make = |id: &str, phase| WorkSnapshot {
+        id: SessionId::new(id).unwrap(),
+        worker: None,
+        title: id.into(),
+        details: Default::default(),
+        phase,
+    };
+    let records: Vec<_> = [
+        ("returned", P::Returned),
+        ("limited", P::Limited),
+        ("failed", P::Failed),
+        ("cancelled", P::Cancelled),
+        ("pending", P::Running),
+    ]
+    .into_iter()
+    .map(|(id, phase)| SessionRecord::WorkUpdated {
+        timestamp_ms: 3,
+        turn_id: 2,
+        job: make(id, phase),
+    })
+    .collect();
+    let state = AppState::from_meta_and_records(&meta, &records);
+    assert!(state.todos.is_empty());
+    let jobs = state.visible_work();
+    assert_eq!(jobs.iter().filter(|(_, j)| j.phase.settled()).count(), 4);
+    assert_eq!(jobs.last().unwrap().1.phase, P::Unconfirmed);
+    cx.update(gpui_kit::init);
+    let keep = Rc::new(RefCell::new(None));
+    let retained = keep.clone();
+    let (_, v) = cx.add_window_view(|w, cx| {
+        let scene = cx.new(|_| Scene(state));
+        retained.replace(Some(scene.clone()));
+        gpui_kit::base::Root::new(scene, w, cx)
+    });
+    let scene = keep.borrow_mut().take().unwrap();
+    v.simulate_resize(gpui_kit::size(px(800.), px(580.)));
+    macro_rules! paint {
+        () => {{
+            v.run_until_parked();
+            v.update(|w, cx| w.draw(cx).clear(cx));
+        }};
+    }
+    paint!();
+    assert!(v.debug_bounds("work-row-pending").is_some());
+    for phase in [P::Blocked, P::Cancelled, P::Running] {
+        scene.update(v, |s, cx| {
+            s.0.apply_event(AgentEvent::WorkUpdated {
+                turn_id: 2,
+                job: make("pending", phase),
+            });
+            cx.notify();
+        });
+        paint!();
+        assert_eq!(
+            v.debug_bounds("work-row-pending").is_some(),
+            phase == P::Blocked
+        );
+    }
+    let center = v.debug_bounds("delegated-work-toggle").unwrap().center();
+    v.simulate_click(center, Default::default());
+    paint!();
+    assert!(v.debug_bounds("work-row-failed").is_some());
 }

@@ -105,7 +105,7 @@ pub struct RetryNotice {
     pub turn_id: TurnId,
     /// One-based attempt about to be made.
     pub attempt: u32,
-    /// Total retries the provider allows.
+    /// Total attempts including the original request.
     pub max_attempts: u32,
     /// Backoff delay before the next attempt, in milliseconds.
     pub delay_ms: u64,
@@ -176,6 +176,13 @@ pub enum TimelineItem {
         /// Raw message text.
         text: String,
         /// Image attachments shared by the live row and render snapshots.
+        images: Vec<std::sync::Arc<str>>,
+    },
+    /// Additional user input in an existing turn; never a new conversation boundary.
+    Supplement {
+        id: ItemId,
+        turn_id: TurnId,
+        text: String,
         images: Vec<std::sync::Arc<str>>,
     },
     /// An assistant message, possibly still streaming.
@@ -269,6 +276,7 @@ impl TimelineItem {
     pub fn id(&self) -> ItemId {
         match self {
             Self::UserMessage { id, .. }
+            | Self::Supplement { id, .. }
             | Self::AssistantMessage { id, .. }
             | Self::ToolCallCard { id, .. }
             | Self::ContextCompacted { id, .. }
@@ -755,6 +763,8 @@ pub struct AppState {
     pub agent_state: AgentState,
     /// Observed metrics for this session only, independent of the active model profile.
     session_metrics: quench_core::metrics::SessionMetrics,
+    /// Runtime-supplied owner, not an inferred previous turn.
+    live_turn_id: Option<TurnId>,
     /// Streamed text repaints must not repeatedly scan the entire session history.
     session_stats_cache: std::sync::OnceLock<quench_core::metrics::SessionStats>,
     /// Cumulative prompt tokens.
@@ -780,6 +790,9 @@ pub struct AppState {
     pub retry_status: Option<RetryNotice>,
     /// Prompt tokens reported by the provider for the latest request.
     pub last_prompt_tokens: Option<u32>,
+    /// Latest request's category estimates, keyed independently from lifetime billing counters.
+    pub request_context: Option<quench_core::metrics::RequestContext>,
+    request_context_key: Option<(TurnId, u64)>,
     /// Context window assumed for this session's model.
     pub context_window_tokens: u32,
     /// Characters produced since the last usage report, for the live context gauge.
@@ -799,6 +812,13 @@ pub struct AppState {
     pub todos_expanded: bool,
     /// Identity and one-shot completion fold for this session's displayed checklist.
     pub(crate) todo_turn_id: Option<TurnId>,
+    pub(crate) todo_revision: u64,
+    /// Explicit disclosure overrides automatic folding of this plan.
+    todo_manual: Option<bool>,
+    /// Selected delegation only within this parent conversation.
+    pub(crate) selected_work_run: Option<SessionId>,
+    pub(crate) work_runs: std::collections::BTreeMap<TurnId, Vec<quench_core::WorkSnapshot>>,
+    pub(crate) work_expanded: Option<bool>,
     todo_min_turn: Option<TurnId>,
     todos_auto_folded: bool,
     /// Latest per-turn snapshot summary `(turn_id, files_changed, insertions, deletions)`.
@@ -829,6 +849,7 @@ impl AppState {
             model: model.into(),
             agent_state: AgentState::Idle,
             session_metrics: Default::default(),
+            live_turn_id: None,
             session_stats_cache: Default::default(),
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -842,6 +863,8 @@ impl AppState {
             worktree_diff: None,
             retry_status: None,
             last_prompt_tokens: None,
+            request_context: None,
+            request_context_key: None,
             context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
             estimated_context_chars: 0,
             has_error: false,
@@ -850,6 +873,11 @@ impl AppState {
             todos: Vec::new(),
             todos_expanded: false,
             todo_turn_id: None,
+            todo_revision: 0,
+            todo_manual: None,
+            selected_work_run: None,
+            work_runs: Default::default(),
+            work_expanded: None,
             todo_min_turn: None,
             todos_auto_folded: false,
             latest_snapshot_summary: None,
@@ -1018,17 +1046,80 @@ impl AppState {
         self.todos_auto_folded
     }
 
+    pub(crate) fn toggle_checklist(&mut self) {
+        if self.todos.is_empty() {
+            return;
+        }
+        self.todos_expanded = !self.todos_expanded;
+        self.todo_manual = Some(self.todos_expanded);
+    }
+    pub(crate) fn todo_summary_only(&self) -> bool {
+        self.todo_manual == Some(false) || self.todos_auto_folded
+    }
+    pub(crate) fn checklist_context(&self) -> ChecklistContext {
+        use ChecklistContext as C;
+        let Some(owner) = self.todo_turn_id else {
+            return C::Idle;
+        };
+        match self.turn_presentation.get(&owner).and_then(|p| p.outcome) {
+            Some(TurnOutcome::Completed) => return C::Completed,
+            Some(TurnOutcome::Stopped) => return C::Stopped,
+            Some(TurnOutcome::Failed) => return C::Failed,
+            None => {}
+        }
+        if self.todo_min_turn.is_some_and(|current| current > owner)
+            || self.live_turn_id.is_some_and(|id| id != owner)
+        {
+            return C::Idle;
+        }
+        if self
+            .retry_status
+            .as_ref()
+            .is_some_and(|r| r.turn_id == owner)
+        {
+            return C::Retrying;
+        }
+        match self.agent_state {
+            AgentState::AwaitingApproval => C::Waiting,
+            AgentState::ExecutingTool | AgentState::Thinking => C::Live,
+            _ => C::Idle,
+        }
+    }
+
+    pub(crate) fn visible_work(&self) -> Vec<(TurnId, &quench_core::WorkSnapshot)> {
+        let current = self.todo_min_turn.unwrap_or(0);
+        self.work_runs
+            .iter()
+            .filter(|(id, jobs)| {
+                **id >= current
+                    || jobs.iter().any(|j| {
+                        !j.phase.settled() && j.phase != quench_core::WorkPhase::Unconfirmed
+                    })
+            })
+            .flat_map(|(id, jobs)| jobs.iter().map(move |j| (*id, j)))
+            .collect()
+    }
+    fn apply_work(&mut self, turn: TurnId, job: quench_core::WorkSnapshot) {
+        let rows = self.work_runs.entry(turn).or_default();
+        if let Some(old) = rows.iter_mut().find(|j| j.id == job.id) {
+            if !old.phase.settled() && job.details.revision >= old.details.revision {
+                *old = job
+            }
+        } else {
+            rows.push(job);
+        }
+    }
     fn start_todo_turn(&mut self, minimum: Option<TurnId>) {
+        self.work_expanded = None;
+        // A new prompt owns the next write, not a new empty checklist.
         self.todo_min_turn = self.todo_min_turn.max(minimum);
-        self.todo_turn_id = None;
-        self.todos.clear();
-        self.todos_expanded = false;
-        self.todos_auto_folded = false;
     }
 
     fn fold_todos_once(&mut self, turn_id: TurnId) {
         if self.todo_turn_id == Some(turn_id) && !self.todos.is_empty() && !self.todos_auto_folded {
-            self.todos_expanded = false;
+            if self.todo_manual.is_none() {
+                self.todos_expanded = false;
+            }
             self.todos_auto_folded = true;
         }
     }
@@ -1036,39 +1127,91 @@ impl AppState {
     fn apply_todo_snapshot(
         &mut self,
         turn_id: TurnId,
+        revision: u64,
         items: Vec<quench_core::TodoItem>,
-        owner_completed: bool,
+        owner_terminal: bool,
     ) -> ReduceEffect {
-        // Turn IDs increase within a session, including after restart. A late
-        // update from a previous owner must not replace the new turn's plan.
-        if self
-            .todo_min_turn
-            .max(self.todo_turn_id)
-            .is_some_and(|min| turn_id < min)
+        if (self.todo_revision != 0 && revision <= self.todo_revision)
+            || (revision == 0
+                && self
+                    .todo_min_turn
+                    .max(self.todo_turn_id)
+                    .is_some_and(|min| turn_id < min))
         {
             return ReduceEffect::NONE;
         }
-        if self.todo_turn_id == Some(turn_id) && self.todos == items {
-            return ReduceEffect::NONE;
+        let advanced = self.todo_revision < revision;
+        self.todo_revision = revision;
+        if self.todo_turn_id.is_some() && self.todos == items {
+            let changed_owner = self.todo_turn_id != Some(turn_id);
+            self.todo_turn_id = Some(turn_id);
+            return if changed_owner || advanced {
+                ReduceEffect::REPAINT
+            } else {
+                ReduceEffect::NONE
+            };
         }
-        if self.todo_turn_id != Some(turn_id) || items.is_empty() {
+        let owner_changed = self.todo_turn_id != Some(turn_id);
+        if owner_changed || items.is_empty() || self.todos.is_empty() {
             self.todos_expanded = false;
-            self.todos_auto_folded = false;
+            self.todo_manual = None;
         }
         self.todo_turn_id = Some(turn_id);
         self.todos = items;
-        if owner_completed
-            || self
-                .todos
-                .iter()
-                .all(|item| item.status == quench_core::TodoStatus::Completed)
+        self.todos_auto_folded = false;
+        if owner_terminal
+            || (!self.todos.is_empty()
+                && self.todos.iter().all(|i| {
+                    matches!(
+                        i.status,
+                        quench_core::TodoStatus::Completed | quench_core::TodoStatus::Cancelled
+                    )
+                }))
         {
             self.fold_todos_once(turn_id);
-        } else {
-            // An explicit update can reopen work before the turn finishes.
-            self.todos_auto_folded = false;
         }
         ReduceEffect::REPAINT
+    }
+    /// An async browse/open from disk may arrive behind an in-process commit. A genuine rewind
+    /// instead replaces the whole AppState and does not go through this merge.
+    fn preserve_open_checklist(&mut self, live: &Self) {
+        if self.todo_revision < live.todo_revision {
+            self.todos.clone_from(&live.todos);
+            self.todo_turn_id = live.todo_turn_id;
+            self.todo_revision = live.todo_revision;
+            self.todo_min_turn = live.todo_min_turn.max(self.todo_min_turn);
+            self.todos_auto_folded = live.todos_auto_folded;
+            if let Some(owner) = live.todo_turn_id
+                && let Some(p) = live.turn_presentation.get(&owner)
+                && p.outcome.is_some()
+            {
+                std::sync::Arc::make_mut(&mut self.turn_presentation).insert(owner, *p);
+            }
+        }
+        if self.todo_turn_id == live.todo_turn_id
+            && self.todo_revision == live.todo_revision
+            && self.todos == live.todos
+        {
+            self.todo_min_turn = self.todo_min_turn.max(live.todo_min_turn);
+            if let Some(owner) = self.todo_turn_id
+                && let Some(p) = live.turn_presentation.get(&owner)
+                && p.outcome.is_some()
+                && self
+                    .turn_presentation
+                    .get(&owner)
+                    .and_then(|p| p.outcome)
+                    .is_none()
+            {
+                std::sync::Arc::make_mut(&mut self.turn_presentation).insert(owner, *p);
+                self.fold_todos_once(owner);
+            }
+            if !self.todos.is_empty()
+                && let Some(open) = live.todo_manual
+            {
+                self.todo_manual = Some(open);
+                self.todos_expanded = open;
+            }
+        }
     }
 
     /// Rebuilds a session from its persisted metadata and transcript.
@@ -1120,7 +1263,8 @@ impl AppState {
             // Later tool activity disproves a supposed final step, not an explicit stop/failure.
             if matches!(
                 record,
-                SessionRecord::ToolCallRequested { .. }
+                SessionRecord::Supplement { .. }
+                    | SessionRecord::ToolCallRequested { .. }
                     | SessionRecord::ApprovalResolved { .. }
                     | SessionRecord::ToolCallFinished { .. }
             ) && let Some(turn_id) = record.turn_id()
@@ -1131,6 +1275,14 @@ impl AppState {
                 p.outcome = None;
             }
             match record {
+                SessionRecord::Supplement {
+                    turn_id,
+                    content,
+                    images,
+                    ..
+                } => {
+                    state.push_supplement(*turn_id, content.to_owned(), images.clone());
+                }
                 SessionRecord::UserMessage {
                     turn_id,
                     content,
@@ -1263,7 +1415,7 @@ impl AppState {
                         && typed_todo_turn != Some(*turn_id)
                         && let Ok(items) = quench_core::parse_todo_items(args)
                     {
-                        state.apply_todo_snapshot(*turn_id, items, false);
+                        state.apply_todo_snapshot(*turn_id, 0, items, false);
                     }
                     let status = if *is_error {
                         ToolCardStatus::Failed
@@ -1288,22 +1440,36 @@ impl AppState {
                         state.record_rows.insert(record_index, index);
                     }
                 }
-                SessionRecord::TodosUpdated { turn_id, items, .. } => {
+                SessionRecord::WorkUpdated { turn_id, job, .. } => {
+                    state.apply_work(*turn_id, job.clone())
+                }
+                SessionRecord::TodosUpdated {
+                    turn_id,
+                    revision,
+                    items,
+                    ..
+                } => {
                     typed_todo_turn = typed_todo_turn.max(Some(*turn_id));
-                    state.apply_todo_snapshot(*turn_id, items.clone(), false);
+                    state.apply_todo_snapshot(*turn_id, *revision, items.clone(), false);
                 }
                 SessionRecord::UsageUpdated {
                     prompt_tokens,
                     completion_tokens,
                     ..
                 } => {
+                    state.last_prompt_tokens = Some(*prompt_tokens);
+                    state.estimated_context_chars = 0;
                     if replay_usage {
                         state.prompt_tokens += u64::from(*prompt_tokens);
                         state.completion_tokens += u64::from(*completion_tokens);
                     }
                 }
                 // Metrics never create transcript rows or advance its scrolling anchor.
-                SessionRecord::TurnMetrics { .. } => {}
+                SessionRecord::TurnMetrics {
+                    turn_id, metrics, ..
+                } => {
+                    state.observe_request_context(*turn_id, metrics.context);
+                }
                 SessionRecord::TurnCancelled { turn_id, .. } => {
                     std::sync::Arc::make_mut(&mut state.turn_presentation)
                         .entry(*turn_id)
@@ -1328,6 +1494,9 @@ impl AppState {
                     after_messages,
                     ..
                 } => {
+                    state.request_context = None;
+                    state.last_prompt_tokens = None;
+                    state.estimated_context_chars = 0;
                     let id = state.alloc_id();
                     state.items.push(TimelineItem::ContextCompacted {
                         id,
@@ -1337,6 +1506,35 @@ impl AppState {
                         summary_preview: summary_preview(summary),
                         expanded: false,
                     });
+                }
+                SessionRecord::ModelRetry { turn_id, .. } => {
+                    state.record_retry(*turn_id);
+                }
+                SessionRecord::ModelInterrupted {
+                    turn_id,
+                    partial_text,
+                    exhausted,
+                    ..
+                } => {
+                    let p = std::sync::Arc::make_mut(&mut state.turn_presentation)
+                        .entry(*turn_id)
+                        .or_default();
+                    p.interrupted = Some(ModelStopCause::from_exhausted(*exhausted));
+                    p.outcome = None;
+                    // This is incomplete output, not an AssistantMessage success receipt.
+                    if !partial_text.is_empty() {
+                        let id = state.alloc_id();
+                        state.items.push(TimelineItem::AssistantMessage {
+                            id,
+                            turn_id: *turn_id,
+                            text: partial_text.clone(),
+                            reasoning: String::new(),
+                            reasoning_expanded: false,
+                            streaming: false,
+                            elapsed_ms: None,
+                            turn_tokens: None,
+                        });
+                    }
                 }
                 SessionRecord::Error {
                     turn_id, message, ..
@@ -1359,13 +1557,19 @@ impl AppState {
                 state.record_rows.insert(record_index, before);
             }
         }
+        // A journal without a terminal record is not proof of a still-live child after restart.
+        for job in state.work_runs.values_mut().flatten() {
+            if !job.phase.settled() {
+                job.phase = quench_core::WorkPhase::Unconfirmed;
+            }
+        }
         // Replay can see narration, more tools, and only then the final answer
         // or a failure. Resolve successful completion from the full history.
         if let Some(turn_id) = state.todo_turn_id
             && state
                 .turn_presentation
                 .get(&turn_id)
-                .is_some_and(|p| p.outcome == Some(TurnOutcome::Completed))
+                .is_some_and(|p| p.outcome.is_some())
         {
             state.fold_todos_once(turn_id);
         }
@@ -1394,7 +1598,8 @@ impl AppState {
             );
         self.items.iter().fold(overhead, |bytes, item| {
             let payload = match item {
-                TimelineItem::UserMessage { text, images, .. } => text
+                TimelineItem::UserMessage { text, images, .. }
+                | TimelineItem::Supplement { text, images, .. } => text
                     .capacity()
                     .saturating_add(images.iter().map(|image| image.len() + 32).sum()),
                 TimelineItem::AssistantMessage {
@@ -1471,9 +1676,9 @@ impl AppState {
                     .contains(needle)
         };
         self.items.iter().rposition(|item| match item {
-            TimelineItem::UserMessage { text, .. } | TimelineItem::SystemNotice { text, .. } => {
-                matches(text)
-            }
+            TimelineItem::UserMessage { text, .. }
+            | TimelineItem::Supplement { text, .. }
+            | TimelineItem::SystemNotice { text, .. } => matches(text),
             TimelineItem::AssistantMessage {
                 text, reasoning, ..
             } => matches(text) || matches(reasoning),
@@ -1503,6 +1708,34 @@ impl AppState {
         !matches!(self.agent_state, AgentState::Idle)
     }
 
+    pub(crate) fn supplement_target(&self) -> Option<TurnId> {
+        let id = self.live_turn_id?;
+        (matches!(
+            self.agent_state,
+            AgentState::Thinking | AgentState::ExecutingTool | AgentState::AwaitingApproval
+        ) && !self
+            .turn_presentation
+            .get(&id)
+            .is_some_and(|p| p.outcome.is_some()))
+        .then_some(id)
+    }
+
+    fn push_supplement(
+        &mut self,
+        turn_id: TurnId,
+        text: String,
+        images: Vec<String>,
+    ) -> ReduceEffect {
+        self.seal_streaming();
+        let id = self.alloc_id();
+        self.push_item(TimelineItem::Supplement {
+            id,
+            turn_id,
+            text,
+            images: images.into_iter().map(Into::into).collect(),
+        })
+    }
+
     /// Milliseconds elapsed since the active turn started, while a turn is running.
     pub fn active_turn_elapsed_ms(&self) -> Option<u128> {
         self.turn_started_at
@@ -1528,6 +1761,13 @@ impl AppState {
             level,
             text: text.into(),
         })
+    }
+
+    fn record_retry(&mut self, turn_id: TurnId) {
+        let p = std::sync::Arc::make_mut(&mut self.turn_presentation)
+            .entry(turn_id)
+            .or_default();
+        p.retry_notices = p.retry_notices.saturating_add(1);
     }
 
     fn push_turn_failure(&mut self, turn_id: TurnId, message: String) -> ReduceEffect {
@@ -1674,7 +1914,20 @@ impl AppState {
         auto_collapse_thinking: bool,
     ) -> ReduceEffect {
         match event {
-            event @ AgentEvent::TurnMetrics { .. } => {
+            AgentEvent::SupplementApplied {
+                turn_id,
+                content,
+                images,
+                ..
+            } => self.push_supplement(turn_id, content, images),
+            AgentEvent::SupplementRejected { reason, .. } => {
+                self.push_notice(NoticeLevel::Warning, reason)
+            }
+            event @ AgentEvent::TurnMetrics { turn_id, .. } => {
+                if let AgentEvent::TurnMetrics { metrics, .. } = &event {
+                    self.observe_request_context(turn_id, metrics.context);
+                }
+                self.live_turn_id = Some(turn_id);
                 self.session_metrics.observe_event(&event);
                 self.session_stats_cache.take();
                 ReduceEffect::REPAINT
@@ -1684,6 +1937,9 @@ impl AppState {
                 let thinking = state == AgentState::Thinking;
                 let settled = changed && state == AgentState::Idle;
                 self.agent_state = state;
+                if state == AgentState::Idle {
+                    self.live_turn_id = None;
+                }
                 if thinking {
                     self.has_error = false;
                     if self.turn_started_at.is_none() {
@@ -1691,7 +1947,8 @@ impl AppState {
                         self.turn_latest_usage = None;
                     }
                 }
-                let cleared_retry = self.retry_status.take().is_some();
+                let cleared_retry =
+                    state != AgentState::Thinking && self.retry_status.take().is_some();
                 if settled {
                     ReduceEffect::UPDATED_LAST
                 } else if changed || thinking || cleared_retry {
@@ -1912,13 +2169,11 @@ impl AppState {
                 self.fold_todos_once(turn_id);
                 self.retry_status = None;
                 let elapsed = self.turn_started_at.take().map(|s| s.elapsed().as_millis());
-                std::sync::Arc::make_mut(&mut self.turn_presentation).insert(
-                    turn_id,
-                    TurnPresentation {
-                        outcome: Some(TurnOutcome::Completed),
-                        elapsed_ms: elapsed,
-                    },
-                );
+                let p = std::sync::Arc::make_mut(&mut self.turn_presentation)
+                    .entry(turn_id)
+                    .or_default();
+                p.outcome = Some(TurnOutcome::Completed);
+                p.elapsed_ms = elapsed;
                 let usage_snap = self.turn_latest_usage.take();
                 self.collapse_finished_turn_disclosures(turn_id, auto_collapse_thinking);
                 let mut effect = ReduceEffect::UPDATED_LAST;
@@ -1963,14 +2218,13 @@ impl AppState {
                 effect
             }
             AgentEvent::TurnCancelled { turn_id } => {
+                self.fold_todos_once(turn_id);
                 self.retry_status = None;
-                std::sync::Arc::make_mut(&mut self.turn_presentation).insert(
-                    turn_id,
-                    TurnPresentation {
-                        outcome: Some(TurnOutcome::Stopped),
-                        elapsed_ms: self.turn_started_at.take().map(|s| s.elapsed().as_millis()),
-                    },
-                );
+                let p = std::sync::Arc::make_mut(&mut self.turn_presentation)
+                    .entry(turn_id)
+                    .or_default();
+                p.outcome = Some(TurnOutcome::Stopped);
+                p.elapsed_ms = self.turn_started_at.take().map(|s| s.elapsed().as_millis());
                 self.collapse_finished_turn_disclosures(turn_id, auto_collapse_thinking);
                 let mut effect = ReduceEffect::UPDATED_LAST;
                 if self.seal_streaming() {
@@ -2012,6 +2266,9 @@ impl AppState {
                 ))
             }
             AgentEvent::Error { turn_id, message } => {
+                if let Some(id) = turn_id {
+                    self.fold_todos_once(id);
+                }
                 self.retry_status = None;
                 if let Some(turn_id) = turn_id {
                     let elapsed_ms = self
@@ -2019,13 +2276,11 @@ impl AppState {
                         .take()
                         .map(|started| started.elapsed().as_millis());
                     self.turn_latest_usage = None;
-                    std::sync::Arc::make_mut(&mut self.turn_presentation).insert(
-                        turn_id,
-                        TurnPresentation {
-                            outcome: Some(TurnOutcome::Failed),
-                            elapsed_ms,
-                        },
-                    );
+                    let p = std::sync::Arc::make_mut(&mut self.turn_presentation)
+                        .entry(turn_id)
+                        .or_default();
+                    p.outcome = Some(TurnOutcome::Failed);
+                    p.elapsed_ms = elapsed_ms;
                     self.collapse_finished_turn_disclosures(turn_id, auto_collapse_thinking);
                 }
                 self.has_error = true;
@@ -2041,6 +2296,18 @@ impl AppState {
                     None => self.push_notice(NoticeLevel::Error, message),
                 })
             }
+            AgentEvent::ModelInterrupted {
+                turn_id, exhausted, ..
+            } => {
+                // The live transcript already contains the output deltas. Only restore
+                // partial_text on cold replay; never append the same visible text twice.
+                std::sync::Arc::make_mut(&mut self.turn_presentation)
+                    .entry(turn_id)
+                    .or_default()
+                    .interrupted = Some(ModelStopCause::from_exhausted(exhausted));
+                self.retry_status = None;
+                ReduceEffect::REPAINT
+            }
             AgentEvent::Retrying {
                 turn_id,
                 attempt,
@@ -2048,6 +2315,15 @@ impl AppState {
                 delay_ms,
                 reason,
             } => {
+                if self.live_turn_id.is_some_and(|id| id != turn_id)
+                    || self
+                        .turn_presentation
+                        .get(&turn_id)
+                        .is_some_and(|p| p.outcome.is_some())
+                {
+                    return ReduceEffect::NONE;
+                }
+                self.record_retry(turn_id);
                 self.retry_status = Some(RetryNotice {
                     turn_id,
                     attempt,
@@ -2064,6 +2340,7 @@ impl AppState {
                 summary_preview,
             } => {
                 self.last_prompt_tokens = None;
+                self.request_context = None;
                 self.estimated_context_chars = 0;
                 // ACP reports a fold between its tool request and its durable result.
                 // Keep one activity entry, just as it appears when the transcript reopens.
@@ -2089,12 +2366,20 @@ impl AppState {
                 let text = crate::i18n::fmt_plan_artifact(self.locale, &display, truncated);
                 self.push_notice(NoticeLevel::Info, text)
             }
-            AgentEvent::TodosUpdated { turn_id, items } => {
+            AgentEvent::WorkUpdated { turn_id, job } => {
+                self.apply_work(turn_id, job);
+                ReduceEffect::REPAINT
+            }
+            AgentEvent::TodosUpdated {
+                turn_id,
+                revision,
+                items,
+            } => {
                 let completed = self
                     .turn_presentation
                     .get(&turn_id)
-                    .is_some_and(|p| p.outcome == Some(TurnOutcome::Completed));
-                self.apply_todo_snapshot(turn_id, items, completed)
+                    .is_some_and(|p| p.outcome.is_some());
+                self.apply_todo_snapshot(turn_id, revision, items, completed)
             }
             AgentEvent::TurnSnapshotUpdated {
                 turn_id,
@@ -2123,9 +2408,38 @@ impl AppState {
         false
     }
 
+    fn observe_request_context(
+        &mut self,
+        turn_id: TurnId,
+        incoming: Option<quench_core::metrics::RequestContext>,
+    ) {
+        let Some(snapshot) = incoming else {
+            return;
+        };
+        let key = (turn_id, snapshot.request);
+        if self.request_context_key.is_some_and(|old| old > key) {
+            return;
+        }
+        if self.request_context_key != Some(key) {
+            self.request_context_key = Some(key);
+            self.last_prompt_tokens = snapshot.reported_prompt;
+            self.estimated_context_chars = 0;
+        } else if self.request_context.is_none() {
+            // A compaction invalidated this snapshot. A subsequent tool timing checkpoint
+            // still contains the same old request; don't resurrect it until the next request.
+            return;
+        } else if let Some(prompt) = snapshot.reported_prompt {
+            self.last_prompt_tokens = Some(prompt);
+        }
+        self.request_context = Some(snapshot);
+    }
+
     /// Estimated prompt tokens currently in context (reported prompt tokens plus incremental text).
     pub fn context_tokens_used(&self) -> u64 {
-        u64::from(self.last_prompt_tokens.unwrap_or(0)) + (self.estimated_context_chars / 4) as u64
+        self.last_prompt_tokens
+            .map(u64::from)
+            .unwrap_or_else(|| self.request_context.map_or(0, |s| s.estimated_tokens()))
+            .saturating_add((self.estimated_context_chars / 4) as u64)
     }
 
     /// Fraction of the context window the conversation occupies, clamped to `0..=1`.
@@ -2136,9 +2450,7 @@ impl AppState {
         if self.context_window_tokens == 0 {
             return 0.0;
         }
-        let reported = self.last_prompt_tokens.unwrap_or(0) as f32;
-        let estimated = (self.estimated_context_chars / 4) as f32;
-        ((reported + estimated) / self.context_window_tokens as f32).clamp(0.0, 1.0)
+        (self.context_tokens_used() as f32 / self.context_window_tokens as f32).clamp(0.0, 1.0)
     }
 
     /// Expands or collapses the tool card for `call_id`; returns the new expanded state.
@@ -2665,6 +2977,19 @@ pub enum ProcessDisclosure {
     Thinking(ItemId),
 }
 
+/// State of the turn that last changed this session's plan, not the activity of the selected tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ChecklistContext {
+    #[default]
+    Idle,
+    Live,
+    Waiting,
+    Retrying,
+    Completed,
+    Stopped,
+    Failed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnOutcome {
     Completed,
@@ -2672,8 +2997,27 @@ pub enum TurnOutcome {
     Stopped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelStopCause {
+    RetryLimit,
+    UnsafeReplay,
+}
+impl ModelStopCause {
+    fn from_exhausted(exhausted: bool) -> Self {
+        if exhausted {
+            Self::RetryLimit
+        } else {
+            Self::UnsafeReplay
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TurnPresentation {
+    /// Number of real backoffs scheduled in this turn (some may have been cancelled).
+    pub retry_notices: u32,
+    /// The runtime retained an interrupted model checkpoint before the final error.
+    pub interrupted: Option<ModelStopCause>,
     pub outcome: Option<TurnOutcome>,
     pub elapsed_ms: Option<u128>,
 }
@@ -2691,6 +3035,7 @@ pub enum TimelineBlock {
 fn process_turn(item: &TimelineItem) -> Option<TurnId> {
     match item {
         TimelineItem::AssistantMessage { turn_id, .. }
+        | TimelineItem::Supplement { turn_id, .. }
         | TimelineItem::ToolCallCard { turn_id, .. } => Some(*turn_id),
         TimelineItem::ContextCompacted { turn_id, .. } => *turn_id,
         _ => None,
@@ -2842,6 +3187,9 @@ pub fn is_intermediate_assistant(items: &(impl TimelineRows + ?Sized), index: us
         let item = &items[index];
         match item {
             TimelineItem::ToolCallCard {
+                turn_id: tool_turn, ..
+            }
+            | TimelineItem::Supplement {
                 turn_id: tool_turn, ..
             } => return tool_turn == turn_id,
             TimelineItem::AssistantMessage {
@@ -3769,14 +4117,44 @@ pub fn matching_slash_commands_for_locale(locale: Locale, draft: &str) -> Vec<Sl
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QueuedDelivery {
+    #[default]
+    Queued,
+    /// Do not start a new turn while this request is awaiting its acknowledgment.
+    SupplementPending { turn_id: TurnId, request_id: u64 },
+    /// A failed supplement remains editable but must not silently start a new turn.
+    Held,
+}
+
 /// Follow-up prompt queued in the composer while a session is currently running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedPrompt {
     pub id: u64,
+    pub delivery: QueuedDelivery,
     pub text: String,
     pub attachments: Vec<String>,
     /// Inline image URLs retained with this prompt until dispatch or editing.
     pub images: Vec<String>,
+}
+
+fn supplement_command(
+    session_id: SessionId,
+    turn_id: TurnId,
+    request_id: u64,
+    item: &QueuedPrompt,
+) -> BridgeCommand {
+    BridgeCommand::SendAgentCommand {
+        session_id,
+        command: UserCommand::Supplement {
+            turn_id,
+            request_id,
+            content: format_prompt_with_attachments(&item.text, &item.attachments),
+            images: item.images.clone(),
+        },
+        // Supplements exclusively target the existing live runtime; never resurrect an idle one.
+        resume: None,
+    }
 }
 
 /// Extracts the active `@query` token at the trailing end of `draft`, if any.
@@ -4516,6 +4894,8 @@ pub struct WorkbenchState {
     pub queued_prompts: HashMap<SessionId, Vec<QueuedPrompt>>,
     /// Monotonic id generator for queued prompts.
     pub next_queue_id: u64,
+    // Backups are outside the FIFO: a direct supplement is never a subsequent turn.
+    pending_supplement_drafts: HashMap<(SessionId, TurnId, u64), QueuedPrompt>,
     /// Sent prompt history for Up/Down recall in the composer.
     pub input_history: Vec<String>,
     /// Current recall offset inside `input_history`, if browsing history.
@@ -4664,6 +5044,7 @@ pub struct WorkbenchState {
     pub collapsed_tree_dirs: HashSet<String>,
     /// Inspected worker/subagent session metadata and timeline rows in Drawer -> Subagents.
     pub inspected_worker: Option<(SessionMeta, TimelineItems)>,
+    pub(crate) pending_legacy_worker: Option<SessionId>,
     /// Loaded workspace instruction files as `(relative_path, bytes)` for Settings -> Projects.
     pub project_instructions_list: Vec<(String, usize)>,
     /// Current `.quench/MEMORY.md` text loaded from disk.
@@ -4809,6 +5190,7 @@ impl WorkbenchState {
             draft_texts: HashMap::new(),
             queued_prompts: HashMap::new(),
             next_queue_id: 1,
+            pending_supplement_drafts: HashMap::new(),
             input_history: Vec::new(),
             history_cursor: None,
             mention_query: None,
@@ -4893,6 +5275,7 @@ impl WorkbenchState {
             review_turn_filter: None,
             collapsed_tree_dirs: HashSet::new(),
             inspected_worker: None,
+            pending_legacy_worker: None,
             project_instructions_list: Vec::new(),
             project_memory_loaded: String::new(),
             project_memory_feedback: None,
@@ -5097,6 +5480,7 @@ impl WorkbenchState {
                 self.settings.session_drawer_layouts.insert(
                     sid.as_str().to_string(),
                     quench_core::SessionDrawerLayout {
+                        sidebar_collapsed: self.sidebar_collapsed,
                         open: self.drawer_open,
                         width_ratio: ratio,
                     },
@@ -5105,7 +5489,7 @@ impl WorkbenchState {
         }
     }
 
-    /// Records the active session's current right drawer open state and width ratio so switching
+    /// Records both sidebars' visibility and the right drawer width ratio so switching
     /// sessions or restarting restores it faithfully.
     pub fn record_active_session_drawer_layout(&mut self, viewport: f32) {
         let Some(sid) = self.active_session_id.as_ref() else {
@@ -5130,10 +5514,28 @@ impl WorkbenchState {
         self.settings.session_drawer_layouts.insert(
             key,
             quench_core::SessionDrawerLayout {
+                sidebar_collapsed: self.sidebar_collapsed,
                 open: self.drawer_open,
                 width_ratio: ratio,
             },
         );
+    }
+
+    /// Target geometry before dock animations; both visibility choices belong to the selected session.
+    pub(crate) fn target_pane_layout(&self, width: f32) -> crate::motion::Layout {
+        crate::motion::Layout::fit(
+            width,
+            if self.sidebar_collapsed {
+                0.
+            } else {
+                self.sidebar_width
+            },
+            if self.drawer_open {
+                self.requested_drawer_width(width)
+            } else {
+                0.
+            },
+        )
     }
 
     pub fn requested_drawer_width(&self, viewport: f32) -> f32 {
@@ -5609,11 +6011,87 @@ impl WorkbenchState {
             .or_default()
             .push(QueuedPrompt {
                 id,
+                delivery: QueuedDelivery::Queued,
                 text: text.to_owned(),
                 attachments,
                 images,
             });
         Some(id)
+    }
+
+    pub(crate) fn begin_queued_supplement(&mut self, id: u64) -> Option<BridgeCommand> {
+        let session_id = self.active_session_id.clone()?;
+        let turn_id = self.active_state()?.supplement_target()?;
+        let item = self
+            .queued_prompts
+            .get_mut(&session_id)?
+            .iter_mut()
+            .find(|p| p.id == id)?;
+        if matches!(item.delivery, QueuedDelivery::SupplementPending { .. }) {
+            return None;
+        }
+        let request_id = self.next_queue_id;
+        self.next_queue_id = self.next_queue_id.saturating_add(1);
+        item.delivery = QueuedDelivery::SupplementPending {
+            turn_id,
+            request_id,
+        };
+        Some(supplement_command(session_id, turn_id, request_id, item))
+    }
+
+    pub(crate) fn begin_draft_supplement(
+        &mut self,
+        text: &str,
+        images: &[String],
+    ) -> Option<BridgeCommand> {
+        let session_id = self.active_session_id.clone()?;
+        let turn_id = self.active_state()?.supplement_target()?;
+        let attachments = self.active_attachments().to_vec();
+        if composer_text(text).is_empty() && attachments.is_empty() && images.is_empty() {
+            return None;
+        }
+        let request_id = self.next_queue_id;
+        self.next_queue_id = self.next_queue_id.saturating_add(1);
+        let item = QueuedPrompt {
+            id: request_id,
+            text: text.to_owned(),
+            attachments,
+            images: images.to_vec(),
+            delivery: QueuedDelivery::Held,
+        };
+        let command = supplement_command(session_id.clone(), turn_id, request_id, &item);
+        self.pending_supplement_drafts
+            .insert((session_id, turn_id, request_id), item);
+        Some(command)
+    }
+
+    /// Returns a rejected draft to the GUI for recovery into its original session only.
+    pub(crate) fn settle_supplement(
+        &mut self,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        request_id: u64,
+        applied: bool,
+    ) -> Option<QueuedPrompt> {
+        if let Some(queue) = self.queued_prompts.get_mut(session_id)
+            && let Some(index) = queue.iter().position(|p| {
+                p.delivery
+                    == (QueuedDelivery::SupplementPending {
+                        turn_id,
+                        request_id,
+                    })
+            })
+        {
+            if applied {
+                queue.remove(index);
+            } else {
+                queue[index].delivery = QueuedDelivery::Held;
+            }
+        }
+        let draft =
+            self.pending_supplement_drafts
+                .remove(&(session_id.clone(), turn_id, request_id));
+        if applied { None } else { draft }
     }
 
     /// Removes queued prompt `id` from the active session.
@@ -5625,7 +6103,9 @@ impl WorkbenchState {
             return false;
         };
         let before = queue.len();
-        queue.retain(|item| item.id != id);
+        queue.retain(|item| {
+            item.id != id || matches!(item.delivery, QueuedDelivery::SupplementPending { .. })
+        });
         queue.len() != before
     }
 
@@ -5665,7 +6145,7 @@ impl WorkbenchState {
         true
     }
 
-    /// Keep the item in the queue until the cancellation has actually completed.
+    /// Explicitly select the item to send next when the session is already idle.
     pub(crate) fn prioritize_queued_prompt(&mut self, id: u64) -> bool {
         let Some(queue) = self
             .active_session_id
@@ -5677,6 +6157,13 @@ impl WorkbenchState {
         let Some(index) = queue.iter().position(|item| item.id == id) else {
             return false;
         };
+        if matches!(
+            queue[index].delivery,
+            QueuedDelivery::SupplementPending { .. }
+        ) {
+            return false;
+        }
+        queue[index].delivery = QueuedDelivery::Queued;
         queue[..=index].rotate_right(1);
         true
     }
@@ -5685,7 +6172,9 @@ impl WorkbenchState {
     pub fn take_queued_prompt_for_send(&mut self, id: u64) -> Option<QueuedPrompt> {
         let session_id = self.active_session_id.clone()?;
         let queue = self.queued_prompts.get_mut(&session_id)?;
-        let pos = queue.iter().position(|item| item.id == id)?;
+        let pos = queue.iter().position(|item| {
+            item.id == id && !matches!(item.delivery, QueuedDelivery::SupplementPending { .. })
+        })?;
         Some(queue.remove(pos))
     }
 
@@ -5698,7 +6187,9 @@ impl WorkbenchState {
             return None;
         }
         let queue = self.queued_prompts.get_mut(&session_id)?;
-        let pos = queue.iter().position(|item| item.id == id)?;
+        let pos = queue.iter().position(|item| {
+            item.id == id && !matches!(item.delivery, QueuedDelivery::SupplementPending { .. })
+        })?;
         let item = queue.remove(pos);
         if !item.attachments.is_empty() {
             self.attach_files(item.attachments.clone());
@@ -5709,10 +6200,10 @@ impl WorkbenchState {
     /// Dequeues the next waiting prompt for `session_id`, if any.
     pub fn pop_next_queued_prompt(&mut self, session_id: &SessionId) -> Option<QueuedPrompt> {
         let queue = self.queued_prompts.get_mut(session_id)?;
-        if queue.is_empty() {
-            return None;
-        }
-        Some(queue.remove(0))
+        let pos = queue
+            .iter()
+            .position(|item| item.delivery == QueuedDelivery::Queued)?;
+        Some(queue.remove(pos))
     }
 
     /// Records a sent prompt into input history (deduplicating adjacent entries).
@@ -6024,6 +6515,11 @@ impl WorkbenchState {
 
         for item in state.items.iter() {
             match item {
+                TimelineItem::Supplement { text, .. } => {
+                    out.push_str("## User supplement\n\n");
+                    out.push_str(text);
+                    out.push_str("\n\n");
+                }
                 TimelineItem::UserMessage { text, .. } => {
                     out.push_str("## User\n\n");
                     out.push_str(text);
@@ -6285,6 +6781,7 @@ impl WorkbenchState {
         self.pending_rewind = None;
         self.selected_snapshot_file = None;
         self.inspected_worker = None;
+        self.pending_legacy_worker = None;
         self.collapsed_tree_dirs.clear();
         self.project_memory_loaded.clear();
         self.project_memory_feedback = None;
@@ -6510,9 +7007,11 @@ impl WorkbenchState {
             .get(session_id.as_str())
             .copied()
         {
+            self.sidebar_collapsed = saved.sidebar_collapsed;
             self.drawer_open = saved.open;
             self.drawer_width_ratio = Some(saved.width_ratio.clamp(0.15, 0.85));
         } else {
+            self.sidebar_collapsed = false;
             self.drawer_open = false;
             self.drawer_width_ratio = self
                 .settings
@@ -7499,6 +7998,17 @@ impl WorkbenchState {
                     return WorkbenchEffect::REPAINT;
                 }
                 let mut state = AppState::from_meta_and_records(&meta, &records);
+                // Reopening within this process can race an active or just-settled detached worker.
+                // Disk-only recovery remains unconfirmed; actual in-process events win over it.
+                if let Some(live) = self.states.get(&meta.id) {
+                    state.preserve_open_checklist(live);
+                    for (turn, jobs) in &live.work_runs {
+                        for job in jobs {
+                            state.apply_work(*turn, job.clone());
+                        }
+                    }
+                    state.work_expanded = live.work_expanded;
+                }
                 self.hydrate_session_budget(&mut state, Some(&meta));
                 let activate = self
                     .active_session_id
@@ -7578,6 +8088,8 @@ impl WorkbenchState {
                 self.draft_texts.remove(&session_id);
                 self.dismissed_completions.remove(&session_id);
                 self.queued_prompts.remove(&session_id);
+                self.pending_supplement_drafts
+                    .retain(|(owner, _, _), _| owner != &session_id);
                 self.pinned_sessions.retain(|id| id != &session_id);
                 self.cancel_execution_save(&session_id);
                 self.session_drawer_tabs.remove(&session_id);
@@ -8036,6 +8548,15 @@ impl WorkbenchState {
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::WorkerTranscriptLoaded { meta, records } => {
+                if meta.parent_session_id.is_none()
+                    || meta.parent_session_id != self.active_session_id
+                    || self.pending_legacy_worker.as_ref() != Some(&meta.id)
+                    || self.drawer_tab != WorkDrawerTab::Subagents
+                    || !self.drawer_open
+                {
+                    return WorkbenchEffect::NONE;
+                }
+                self.pending_legacy_worker = None;
                 let state = AppState::from_meta_and_records(&meta, &records);
                 self.inspected_worker = Some((meta, state.items));
                 self.drawer_open = true;
@@ -11133,6 +11654,76 @@ mod workbench_tests {
     }
 
     #[test]
+    fn model_interrupt_replay_retains_partial_once_without_faking_a_running_or_successful_retry() {
+        let meta = preview_fixture_session("retry", "project");
+        let mut records = vec![
+            SessionRecord::ModelRetry {
+                timestamp_ms: 1,
+                turn_id: 7,
+                attempt: 1,
+                max_attempts: 3,
+                delay_ms: 500,
+                reason: "stream interrupted".into(),
+            },
+            SessionRecord::ModelInterrupted {
+                timestamp_ms: 2,
+                turn_id: 7,
+                partial_text: "Partial visible answer".into(),
+                had_reasoning: true,
+                exhausted: false,
+            },
+        ];
+        let unfinished = AppState::from_meta_and_records(&meta, &records);
+        assert!(unfinished.retry_status.is_none());
+        assert_eq!(unfinished.turn_presentation[&7].outcome, None);
+        records.push(SessionRecord::Error {
+            timestamp_ms: 3,
+            turn_id: Some(7),
+            message: "stream interrupted".into(),
+        });
+        let state = AppState::from_meta_and_records(&meta, &records);
+        let p = state.turn_presentation[&7];
+        assert_eq!(
+            (p.retry_notices, p.interrupted, p.outcome),
+            (
+                1,
+                Some(ModelStopCause::UnsafeReplay),
+                Some(TurnOutcome::Failed)
+            )
+        );
+        assert!(state.retry_status.is_none());
+        assert_eq!(state.items.iter().filter(|x|matches!(x,TimelineItem::AssistantMessage{text,reasoning,streaming:false,..} if text=="Partial visible answer" && reasoning.is_empty())).count(),1);
+        assert_eq!(
+            state
+                .items
+                .iter()
+                .filter(|x| matches!(x, TimelineItem::TurnFailure { .. }))
+                .count(),
+            1
+        );
+        let mut live = AppState::new("C:/work", "fixture");
+        live.apply_event(AgentEvent::TextDelta {
+            turn_id: 7,
+            delta: "Partial visible answer".into(),
+        });
+        live.apply_event(AgentEvent::ModelInterrupted {
+            turn_id: 7,
+            partial_text: "Partial visible answer".into(),
+            had_reasoning: true,
+            exhausted: false,
+        });
+        live.apply_event(AgentEvent::Error {
+            turn_id: Some(7),
+            message: "interrupted".into(),
+        });
+        assert_eq!(live.items.iter().filter(|x|matches!(x,TimelineItem::AssistantMessage{text,..} if text=="Partial visible answer")).count(),1);
+        assert!(
+            matches!(live.apply_event(AgentEvent::Retrying {turn_id:7,attempt:2,max_attempts:3,delay_ms:1000,reason:"late".into()}), e if !e.repaint)
+        );
+        assert!(live.retry_status.is_none());
+    }
+
+    #[test]
     fn retry_notice_clears_on_the_next_progress_event() {
         let mut state = AppState::new("C:/work", "deepseek-chat");
         let effect = state.apply_event(AgentEvent::Retrying {
@@ -11164,6 +11755,86 @@ mod workbench_tests {
             state: AgentState::Idle,
         });
         assert!(state.retry_status.is_none());
+    }
+
+    #[test]
+    fn last_request_context_is_session_scoped_replayable_and_never_uses_lifetime_as_input() {
+        use quench_core::metrics::{RequestContext, TurnMetrics};
+        let session = preview_fixture_session("ctx-a", "project");
+        let legacy = SessionRecord::UsageUpdated {
+            timestamp_ms: 1,
+            turn_id: 1,
+            prompt_tokens: 813,
+            completion_tokens: 100,
+        };
+        let ctx = RequestContext {
+            request: 2,
+            system: 4,
+            conversation: 10,
+            tool_schemas: 6,
+            reported_prompt: Some(29),
+            ..Default::default()
+        };
+        let mut metrics = TurnMetrics::default();
+        metrics.context = Some(ctx);
+        let checkpoint = SessionRecord::TurnMetrics {
+            timestamp_ms: 2,
+            turn_id: 2,
+            metrics,
+        };
+        let replay = |records: &[SessionRecord]| {
+            use quench_core::{FileSessionStore, SessionStore as _};
+            let dir = tempfile::tempdir().unwrap();
+            let store = FileSessionStore::open(dir.path()).unwrap();
+            store.save_meta(&session).unwrap();
+            for record in records {
+                store.append_record(&session.id, record).unwrap();
+            }
+            drop(store);
+            let reopened = FileSessionStore::open(dir.path()).unwrap();
+            AppState::from_meta_and_records(
+                &reopened.load_meta(&session.id).unwrap().unwrap(),
+                &reopened.load_records(&session.id).unwrap(),
+            )
+        };
+        let legacy_state = replay(std::slice::from_ref(&legacy));
+        assert_eq!(legacy_state.context_tokens_used(), 813);
+        assert!(legacy_state.request_context.is_none());
+        let measured = replay(&[legacy.clone(), checkpoint.clone()]);
+        assert_eq!(measured.context_tokens_used(), 29);
+        assert_eq!(measured.request_context, Some(ctx));
+        assert_eq!(measured.prompt_tokens, 813);
+        let fresh =
+            AppState::from_meta_and_records(&preview_fixture_session("ctx-b", "project"), &[]);
+        assert_eq!(fresh.context_tokens_used(), 0);
+        let compact = SessionRecord::Compacted {
+            timestamp_ms: 3,
+            turn_id: None,
+            summary: "sum".into(),
+            kept_messages: vec![],
+            before_messages: 4,
+            after_messages: 2,
+        };
+        assert!(
+            replay(&[checkpoint.clone(), compact, checkpoint])
+                .request_context
+                .is_none()
+        );
+        let mut estimate = TurnMetrics::default();
+        estimate.context = Some(RequestContext {
+            reported_prompt: None,
+            ..ctx
+        });
+        let estimated = replay(&[
+            legacy,
+            SessionRecord::TurnMetrics {
+                timestamp_ms: 4,
+                turn_id: 3,
+                metrics: estimate,
+            },
+        ]);
+        assert_eq!(estimated.last_prompt_tokens, None);
+        assert_eq!(estimated.context_tokens_used(), 20);
     }
 
     #[test]
@@ -11865,6 +12536,121 @@ mod workbench_tests {
     }
 
     #[test]
+    fn supplement_ack_is_scoped_and_rejection_never_dequeues_as_a_new_turn() {
+        let mut wb = WorkbenchState::new("project", "m");
+        let session = meta("supplement", "scope");
+        wb.apply_bridge_event(BridgeEvent::SessionCreated {
+            meta: session.clone(),
+        });
+        wb.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: session.clone(),
+            records: vec![],
+        });
+        let sid = session.id;
+        let state = wb.active_state_mut().unwrap();
+        state.apply_event(AgentEvent::TurnMetrics {
+            turn_id: 7,
+            metrics: Default::default(),
+        });
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::ExecutingTool,
+        });
+        let a = wb.enqueue_prompt("unchanged".into(), vec![]).unwrap();
+        let b = wb
+            .enqueue_prompt("selected".into(), vec!["src/main.rs".into()])
+            .unwrap();
+        let Some(BridgeCommand::SendAgentCommand {
+            session_id,
+            command:
+                UserCommand::Supplement {
+                    request_id,
+                    turn_id: 7,
+                    content,
+                    ..
+                },
+            resume: None,
+        }) = wb.begin_queued_supplement(b)
+        else {
+            panic!("expected supplement")
+        };
+        assert_eq!(session_id, sid);
+        assert!(content.contains("src/main.rs"));
+        assert!(wb.begin_queued_supplement(b).is_none());
+        assert!(!wb.remove_queued_prompt(b));
+        assert!(!wb.prioritize_queued_prompt(b));
+        let other = SessionId::generate();
+        for (owner, turn) in [(&other, 7), (&sid, 8)] {
+            wb.settle_supplement(owner, turn, request_id, true);
+            assert_eq!(wb.active_queued_prompts().len(), 2);
+        }
+        wb.settle_supplement(&sid, 7, request_id, false);
+        assert_eq!(wb.pop_next_queued_prompt(&sid).unwrap().id, a);
+        assert!(wb.pop_next_queued_prompt(&sid).is_none());
+        assert_eq!(wb.active_queued_prompts()[0].delivery, QueuedDelivery::Held);
+        let Some(BridgeCommand::SendAgentCommand {
+            command:
+                UserCommand::Supplement {
+                    request_id: new_request,
+                    ..
+                },
+            ..
+        }) = wb.begin_queued_supplement(b)
+        else {
+            panic!("expected retry")
+        };
+        assert_ne!(request_id, new_request);
+        wb.settle_supplement(&sid, 7, request_id, false);
+        wb.settle_supplement(&sid, 7, new_request, true);
+        assert!(wb.active_queued_prompts().is_empty());
+        assert_eq!(
+            wb.active_state().unwrap().agent_state,
+            AgentState::ExecutingTool
+        );
+    }
+
+    #[test]
+    fn direct_supplement_never_enters_fifo_and_rejection_returns_original_payload() {
+        let mut wb = WorkbenchState::new("project", "m");
+        let session = meta("supplement-draft", "scope");
+        wb.apply_bridge_event(BridgeEvent::SessionCreated {
+            meta: session.clone(),
+        });
+        wb.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: session.clone(),
+            records: vec![],
+        });
+        let state = wb.active_state_mut().unwrap();
+        state.apply_event(AgentEvent::TurnMetrics {
+            turn_id: 8,
+            metrics: Default::default(),
+        });
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+        wb.attach_files(["src/main.rs".into()]);
+        let images = vec!["data:image/png;base64,AA==".to_owned()];
+        let Some(BridgeCommand::SendAgentCommand {
+            command: UserCommand::Supplement { request_id, .. },
+            ..
+        }) = wb.begin_draft_supplement(" note ", &images)
+        else {
+            panic!("expected supplement")
+        };
+        assert!(wb.active_queued_prompts().is_empty());
+        assert!(
+            wb.settle_supplement(&session.id, 9, request_id, false)
+                .is_none()
+        );
+        let backup = wb
+            .settle_supplement(&session.id, 8, request_id, false)
+            .unwrap();
+        assert_eq!(backup.text, " note ");
+        assert_eq!(backup.attachments, vec!["src/main.rs"]);
+        assert_eq!(backup.images, images);
+        assert!(wb.active_queued_prompts().is_empty());
+    }
+
+    #[test]
     fn editing_queued_prompt_preserves_an_unrelated_composer_draft() {
         let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
         let a = meta("sess-q-draft", "Queue test");
@@ -12229,6 +13015,7 @@ mod workbench_tests {
 
         workbench.active_session_id = Some(a.id.clone());
         workbench.open_drawer(WorkDrawerTab::Browser);
+        workbench.sidebar_collapsed = true;
         // Drag past legacy 640px cap on a 1600px viewport -> 960px (60% ratio).
         workbench.set_drawer_width_for_viewport(960., 1600.);
         workbench.record_active_session_drawer_layout(1600.);
@@ -12250,15 +13037,18 @@ mod workbench_tests {
         workbench.restore_session_drawer_tab(&c.id);
         assert!(!workbench.drawer_open);
 
+        assert!(!workbench.sidebar_collapsed);
         // Switching back to A restores open + 60% ratio.
         workbench.active_session_id = Some(a.id.clone());
         workbench.restore_session_drawer_tab(&a.id);
         assert!(workbench.drawer_open);
         assert!((workbench.requested_drawer_width(1600.) - 960.).abs() < 0.5);
 
+        assert!(workbench.sidebar_collapsed);
         // Switching back to B restores open + 30% ratio.
         workbench.active_session_id = Some(b.id.clone());
         workbench.restore_session_drawer_tab(&b.id);
+        assert!(!workbench.sidebar_collapsed);
         assert!(workbench.drawer_open);
         assert!((workbench.requested_drawer_width(1600.) - 480.).abs() < 0.5);
     }
@@ -12491,6 +13281,97 @@ mod workbench_tests {
             other => panic!("expected a failed preview, got {other:?}"),
         }
         assert_eq!(workbench.preview_path.as_deref(), Some("missing.rs"));
+    }
+
+    #[test]
+    fn versioned_checklist_receipts_survive_next_input_stale_disk_and_explicit_clear() {
+        use quench_core::{TodoItem, TodoStatus as T};
+        let make = |status| {
+            vec![TodoItem {
+                content: "Review build".into(),
+                status,
+            }]
+        };
+        let update = |id, revision, status| AgentEvent::TodosUpdated {
+            turn_id: id,
+            revision,
+            items: make(status),
+        };
+        let mut s = AppState::new("root", "model");
+        s.apply_event(update(1, 3, T::Pending));
+        s.apply_event(AgentEvent::TurnCompleted {
+            turn_id: 1,
+            final_text: "paused".into(),
+        });
+        s.toggle_checklist();
+        assert!(s.submit_user_message("continue").is_some());
+        assert_eq!(s.todos, make(T::Pending));
+        // The prior successful write arrived after the optimistic new prompt.
+        s.apply_event(update(1, 4, T::Blocked));
+        assert_eq!(s.todos, make(T::Blocked));
+        assert!(s.todos_expanded);
+        s.apply_event(update(2, 5, T::InProgress));
+        s.apply_event(update(1, 4, T::Blocked));
+        assert_eq!(s.todos, make(T::InProgress));
+        s.toggle_checklist();
+        let disk = SessionRecord::TodosUpdated {
+            timestamp_ms: 1,
+            turn_id: 1,
+            revision: 4,
+            items: make(T::Blocked),
+        };
+        let meta = preview_fixture_session("plan", "root");
+        let mut w = WorkbenchState::new("root", "model");
+        w.states.insert(meta.id.clone(), s);
+        w.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: meta.clone(),
+            records: vec![disk.clone()],
+        });
+        assert_eq!(w.active_state().unwrap().todos, make(T::InProgress));
+        assert!(w.active_state().unwrap().todos_expanded);
+        w.active_state_mut()
+            .unwrap()
+            .apply_event(AgentEvent::TodosUpdated {
+                turn_id: 2,
+                revision: 6,
+                items: vec![],
+            });
+        w.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta,
+            records: vec![disk],
+        });
+        assert!(w.active_state().unwrap().todos.is_empty());
+        assert_eq!(w.active_state().unwrap().todo_revision, 6);
+    }
+
+    #[test]
+    fn stale_legacy_worker_response_never_switches_session_or_resurrects_a_closed_drawer() {
+        let mut w = WorkbenchState::new("project", "model");
+        let a = preview_fixture_session("a", "project");
+        let b = preview_fixture_session("b", "project");
+        let mut child = preview_fixture_session("worker", "project");
+        child.parent_session_id = Some(a.id.clone());
+        let response = || BridgeEvent::WorkerTranscriptLoaded {
+            meta: child.clone(),
+            records: Vec::new(),
+        };
+        w.active_session_id = Some(b.id.clone());
+        w.drawer_open = true;
+        w.drawer_tab = WorkDrawerTab::Subagents;
+        w.pending_legacy_worker = Some(child.id.clone());
+        w.apply_bridge_event(response());
+        assert!(w.inspected_worker.is_none());
+        w.active_session_id = Some(a.id.clone());
+        w.drawer_open = false;
+        w.apply_bridge_event(response());
+        assert!(!w.drawer_open && w.inspected_worker.is_none());
+        w.drawer_open = true;
+        w.pending_legacy_worker = Some(b.id.clone());
+        w.apply_bridge_event(response());
+        assert!(w.inspected_worker.is_none());
+        w.pending_legacy_worker = Some(child.id.clone());
+        w.apply_bridge_event(response());
+        assert_eq!(w.inspected_worker.unwrap().0.id, child.id);
     }
 
     #[test]

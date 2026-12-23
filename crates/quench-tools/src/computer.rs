@@ -410,12 +410,118 @@ fn unix_millis() -> u128 {
 }
 
 /// The `cua-driver` executable this build talks to.
-fn driver_program() -> String {
-    std::env::var(CUA_DRIVER_ENV)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "cua-driver".to_string())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CuaDriverSource {
+    Bundled,
+    Configured,
+    Path,
+    Missing,
+}
+
+fn discover_driver(
+    exe: Option<&std::path::Path>,
+    configured: Option<&std::ffi::OsStr>,
+    paths: Option<&std::ffi::OsStr>,
+) -> Option<(CuaDriverSource, std::path::PathBuf)> {
+    use std::path::Path;
+    fn file(path: &Path) -> bool {
+        if !path.is_absolute() {
+            return false;
+        }
+        let Ok(m) = std::fs::metadata(path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if m.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        m.is_file()
+    }
+    let name = if cfg!(windows) {
+        "cua-driver.exe"
+    } else {
+        "cua-driver"
+    };
+    // An explicitly configured but missing/relative driver fails closed; don't silently run an alternative.
+    if let Some(value) = configured.filter(|v| !v.is_empty()) {
+        let path = Path::new(value);
+        return file(path).then(|| (CuaDriverSource::Configured, path.to_owned()));
+    }
+    if let Some(parent) = exe.and_then(Path::parent) {
+        let candidate = parent.join(name);
+        if file(&candidate)
+            && std::fs::symlink_metadata(&candidate).is_ok_and(|m| !m.is_symlink())
+            && candidate
+                .canonicalize()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                == parent.canonicalize().ok()
+        {
+            return Some((CuaDriverSource::Bundled, candidate));
+        }
+    }
+    std::env::split_paths(paths?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|p| file(p))
+        .map(|p| (CuaDriverSource::Path, p))
+}
+fn installed_driver() -> Option<(CuaDriverSource, std::path::PathBuf)> {
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
+        return None;
+    }
+    discover_driver(
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os(CUA_DRIVER_ENV).as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+/// Passive availability for Settings. Does not launch the driver, capture input, or grant access.
+pub fn cua_driver_source() -> CuaDriverSource {
+    static SOURCE: std::sync::OnceLock<CuaDriverSource> = std::sync::OnceLock::new();
+    *SOURCE
+        .get_or_init(|| installed_driver().map_or(CuaDriverSource::Missing, |(source, _)| source))
+}
+/// Read-only capability discovery. Does not enumerate desktop windows or start the driver.
+/// Real screen/input tools remain subject to the separate user opt-in.
+pub struct ComputerDriverStatus {
+    pub controls_enabled: bool,
+}
+#[async_trait]
+impl Tool for ComputerDriverStatus {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec{name:"computer_driver_status".into(),description:"Check installed computer-driver availability and whether controls were enabled for this session. Does not launch the driver or inspect the desktop.".into(),parameters_schema:json!({"type":"object","properties":{},"additionalProperties":false})}
+    }
+    async fn prepare(&self, _: &Value, _: &ToolContext) -> Result<ToolPreparation, ToolError> {
+        Ok(ToolPreparation::Ready)
+    }
+    async fn execute(
+        &self,
+        _: Value,
+        _: ToolPreparation,
+        _: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let source = cua_driver_source();
+        let text = match source {
+            CuaDriverSource::Bundled => "bundled",
+            CuaDriverSource::Configured => "configured",
+            CuaDriverSource::Path => "installed_on_path",
+            CuaDriverSource::Missing => "not_installed",
+        };
+        let data = json!({"driver":text,"controls_enabled":self.controls_enabled,"usable":self.controls_enabled && source!=CuaDriverSource::Missing});
+        Ok(ToolOutput {
+            content: data.to_string(),
+            is_error: false,
+            metadata: Some(data),
+        })
+    }
+}
+
+fn driver_program() -> Result<std::path::PathBuf, ToolError> {
+    installed_driver().map(|(_,path)|path).ok_or_else(|| ToolError::Execution(format!("cua-driver not found. Install the desktop driver or set {CUA_DRIVER_ENV} to its absolute executable path.")))
 }
 
 /// How a driver call ended, before the child is reaped.
@@ -569,8 +675,9 @@ async fn run_cua(
         return Err(ToolError::Cancelled);
     }
 
-    let program = driver_program();
-    let mut cmd = Command::new(&program);
+    let executable = driver_program()?;
+    let program = executable.display();
+    let mut cmd = Command::new(&executable);
     cmd.arg("call")
         .arg(tool)
         .stdin(Stdio::piped())
@@ -2279,6 +2386,54 @@ pub fn computer_tools() -> Vec<Arc<dyn Tool>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_discovery_prioritizes_install_and_never_executes_or_uses_relative_paths() {
+        use std::path::Path;
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&install).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        let name = if cfg!(windows) {
+            "cua-driver.exe"
+        } else {
+            "cua-driver"
+        };
+        let fake = |p: &Path| {
+            std::fs::write(p, b"inert fixture, not an executable").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        let exe = install.join("quench");
+        let on_path = bin.join(name);
+        let bundled = install.join(name);
+        let paths = std::env::join_paths([Path::new("relative"), bin.as_path()]).unwrap();
+        assert_eq!(discover_driver(Some(&exe), None, Some(&paths)), None);
+        fake(&on_path);
+        assert_eq!(
+            discover_driver(Some(&exe), None, Some(&paths)),
+            Some((CuaDriverSource::Path, on_path.clone()))
+        );
+        fake(&bundled);
+        assert_eq!(
+            discover_driver(Some(&exe), None, Some(&paths)),
+            Some((CuaDriverSource::Bundled, bundled))
+        );
+        assert_eq!(
+            discover_driver(Some(&exe), Some(on_path.as_os_str()), Some(&paths)),
+            Some((CuaDriverSource::Configured, on_path))
+        );
+        for invalid in [Path::new(name).to_owned(), bin.join("missing")] {
+            assert_eq!(
+                discover_driver(Some(&exe), Some(invalid.as_os_str()), Some(&paths)),
+                None
+            );
+        }
+    }
 
     fn workspace() -> (tempfile::TempDir, WorkspaceRoot) {
         let dir = tempfile::tempdir().expect("tempdir");

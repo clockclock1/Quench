@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-23
+
+### Running conversations
+
+- Add instructions to an active turn with **Ctrl+Enter** (also **Cmd+Enter** on macOS), or use **Send now** on a queued item. The current response or tool call finishes before the supplement reaches the next model request. Unapplied input stays available for review.
+- Quench now retries the **interrupted model step**, not the whole turn. Recoverable errors share a budget of ten retries after the first attempt. The timeline shows the attempt and delay; completed tool effects are never replayed by this recovery. If text or reasoning was already shown, a successful replay must match both prefixes before new output can appear. If safe recovery fails, keep the partial answer and continue from it. Cancellation and permanent errors such as invalid credentials do not enter a retry loop.
+- The model's ordered checklist survives later messages, compaction and reopening. Only an explicit checklist update changes an item: the final answer no longer triggers an extra model review or implies completion. Cancelled items are excluded from the progress denominator; blocked items remain visible.
+
+### Delegation and parallel work
+
+- The **Agents** drawer separates role definitions from actual job runs. Inspect the role, effective model and reasoning setting when known, timestamps, bounded activity history and returned report for the selected job. Prior records with no terminal event are marked unconfirmed after reopening. Delegated-work progress is separate from the model's checklist.
+- Up to four compatible reads in a tool batch can overlap, including workspace and skill reads, configured SSH reads, worker-status lookups and approved native web reads. Eligible read-only worker jobs can also overlap. Approvals, mutations and order-sensitive tools remain barriers, and the model gets results in request order.
+- Native search can overlap the first requests of three distinct unmetered queries while retaining ordered fallbacks within a query. In interactive Agent + Auto, eligible searches the user requested and suitable public HTTPS documentation links the user provided can run without an extra prompt. Other web requests, denied tools and limited turns keep their previous checks.
+
+### Desktop and configuration
+
+- Choose **Ask**, **Accept edits** or **Auto** for new desktop chats in Settings → Behavior. Existing sessions keep their own permissions; upgrading does not opt anyone into automatic approvals.
+- The context inspector distinguishes the latest provider input from cumulative usage and shows estimated context categories for newly recorded requests. Both side panels remember their state per session. New text fades in by chunk unless reduced motion is enabled.
+- Idle sessions no longer reserve a sidebar status icon. Running and unread-completion indicators remain. The jump-to-latest target is larger.
+- See whether a Cua Driver is available without inspecting the screen or granting control. Quench can discover a separately installed driver; it is **not** bundled with these packages.
+
 ## [0.12.0] - 2026-12-22
 
 - Task progress now restores each turn’s saved checklist and folds when its turn succeeds or all items are complete. Reopen the header to inspect the actual counts. If a final answer leaves a stale list, Quench can make one additional, tool-free model request (up to eight seconds, billed as model usage) to confirm completions against successful tool results. Unverified tasks stay open.

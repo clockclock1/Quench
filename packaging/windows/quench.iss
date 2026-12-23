@@ -106,6 +106,7 @@ Source: "{#MyStageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyStageDir}\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyStageDir}\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyStageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyStageDir}\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Quench"; Filename: "{app}\quench-ui.exe"
@@ -150,7 +151,7 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 var
-  Files: array[0..5] of string;
+  Files: array[0..6] of string;
   I, Attempt, Code: Integer;
 begin
   Files[0] := 'quench-ui.exe';
@@ -159,9 +160,10 @@ begin
   Files[3] := 'README.zh-CN.md';
   Files[4] := 'CHANGELOG.md';
   Files[5] := 'LICENSE';
+  Files[6] := 'THIRD_PARTY_NOTICES.txt';
   Result := '';
   for Attempt := 0 to 6 do begin
-    for I := 0 to 5 do begin
+    for I := 0 to 6 do begin
       Code := ProbeUpdateTarget(Files[I]);
       if Code <> 0 then Break;
     end;

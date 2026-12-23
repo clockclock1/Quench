@@ -133,6 +133,13 @@ pub trait Tool: Send + Sync {
     /// Static description of the tool.
     fn spec(&self) -> ToolSpec;
 
+    /// Opt in only for independent, side-effect-free reads with no live output or
+    /// cleanup. Preparation must be Ready (or reject); this never grants approval.
+    /// Other tools, including external integrations, are ordered barriers by default.
+    fn parallel_read(&self) -> bool {
+        false
+    }
+
     /// Whether the runtime should briefly poll an already-started execution on
     /// cancellation so it can release external resources (for example a process tree).
     /// Other tools are dropped immediately. This does not grant execution approval.

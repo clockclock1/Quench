@@ -27,9 +27,11 @@ mod network_tools;
 pub mod orchestrator;
 pub mod paths;
 pub mod plans;
+mod progress;
 pub mod projects;
 pub mod remote;
 pub mod runtime;
+pub use progress::{WorkDetails, WorkPhase, WorkSnapshot, WorkTrace, WorkTraceKind};
 pub mod scheduler;
 pub mod session;
 pub mod session_model;
@@ -135,16 +137,17 @@ pub use plans::{
 };
 pub use projects::{ProjectRecord, ProjectStore, clone_git_repository, validate_git_clone_url};
 pub use quench_tools::{
-    AskQuestion, BackgroundTaskInfo, BackgroundTaskManager, DetectedShell, DetectedTool,
-    DiffPreview, HostEnvironment, HostOs, LocalSkill, MAX_BG_LOG_BYTES, MAX_CONCURRENT_BG_TASKS,
-    MAX_SKILL_CATALOG_BYTES, MAX_SKILL_DESCRIPTION_CHARS, MAX_TERMINAL_BUFFER_BYTES,
-    MAX_TERMINAL_SESSIONS, McpOAuthMetadata, McpServerConfig, OutputStream, PkcePair,
-    SKILL_TOOL_NAME, ShellKind, SkillSet, SkillSource, SkillTool, TerminalManager,
-    TerminalSessionInfo, TodoItem, TodoStatus, ToolRegistry, WebSearchBackend, WorkspacePreview,
-    WorkspaceRoot, build_mcp_oauth_authorize_url, builtin_registry, builtin_tool_names,
-    computer_tools, delete_workspace_skill, derive_pkce_s256, discover_mcp_oauth_metadata,
-    edit_workspace_skill, load_workspace_skill, load_workspace_skill_for_edit, parse_ask_questions,
-    parse_todo_items, read_skill_document, render_todo_list, save_workspace_skill,
+    AskQuestion, BackgroundTaskInfo, BackgroundTaskManager, ComputerDriverStatus, CuaDriverSource,
+    DetectedShell, DetectedTool, DiffPreview, HostEnvironment, HostOs, LocalSkill,
+    MAX_BG_LOG_BYTES, MAX_CONCURRENT_BG_TASKS, MAX_SKILL_CATALOG_BYTES,
+    MAX_SKILL_DESCRIPTION_CHARS, MAX_TERMINAL_BUFFER_BYTES, MAX_TERMINAL_SESSIONS,
+    McpOAuthMetadata, McpServerConfig, OutputStream, PkcePair, SKILL_TOOL_NAME, ShellKind,
+    SkillSet, SkillSource, SkillTool, TerminalManager, TerminalSessionInfo, TodoItem, TodoStatus,
+    ToolRegistry, WebSearchBackend, WorkspacePreview, WorkspaceRoot, build_mcp_oauth_authorize_url,
+    builtin_registry, builtin_tool_names, computer_tools, cua_driver_source,
+    delete_workspace_skill, derive_pkce_s256, discover_mcp_oauth_metadata, edit_workspace_skill,
+    load_workspace_skill, load_workspace_skill_for_edit, parse_ask_questions, parse_todo_items,
+    read_skill_document, render_todo_list, save_workspace_skill,
 };
 pub use remote::{
     REMOTE_CMD_TIMEOUT, REMOTE_READ_MAX_BYTES, RemoteCommandOutput, RemoteDirEntry, RemoteHost,

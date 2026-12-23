@@ -21,9 +21,198 @@ use gpui_kit::{
 };
 use quench_core::{TodoItem, TodoStatus};
 
-use crate::i18n::{self, Locale, TextKey};
+use crate::i18n::{self, Locale};
 use crate::icons::Icons;
 use crate::theme::{CARD_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, ThemeTokens};
+
+pub(super) fn work_words(locale: Locale) -> [&'static str; 10] {
+    match locale {
+        Locale::En => [
+            "Delegated work",
+            "settled",
+            "Queued",
+            "Running",
+            "Needs approval",
+            "Report returned",
+            "Limit reached",
+            "Failed",
+            "Cancelled",
+            "Unconfirmed after reconnect",
+        ],
+        Locale::ZhCn => [
+            "委派任务",
+            "已结束",
+            "排队中",
+            "运行中",
+            "需要审批",
+            "已返回报告",
+            "达到限制",
+            "失败",
+            "已取消",
+            "重连后未确认",
+        ],
+        Locale::ZhTw => [
+            "委派工作",
+            "已結束",
+            "排隊中",
+            "執行中",
+            "需要核准",
+            "已回報",
+            "已達上限",
+            "失敗",
+            "已取消",
+            "重新連線後未確認",
+        ],
+        Locale::Ja => [
+            "委任タスク",
+            "終了",
+            "待機中",
+            "実行中",
+            "承認待ち",
+            "報告済み",
+            "上限到達",
+            "失敗",
+            "キャンセル",
+            "再接続後未確認",
+        ],
+        Locale::Ko => [
+            "위임 작업",
+            "종료",
+            "대기 중",
+            "실행 중",
+            "승인 필요",
+            "보고서 반환",
+            "한도 도달",
+            "실패",
+            "취소됨",
+            "재연결 후 미확인",
+        ],
+        Locale::De => [
+            "Delegierte Aufgaben",
+            "beendet",
+            "Wartend",
+            "Läuft",
+            "Freigabe nötig",
+            "Bericht zurück",
+            "Limit erreicht",
+            "Fehlgeschlagen",
+            "Abgebrochen",
+            "Nach Neustart unbestätigt",
+        ],
+        Locale::Es => [
+            "Tareas delegadas",
+            "finalizadas",
+            "En cola",
+            "En curso",
+            "Requiere aprobación",
+            "Informe recibido",
+            "Límite alcanzado",
+            "Fallida",
+            "Cancelada",
+            "Sin confirmar tras reconectar",
+        ],
+        Locale::Fr => [
+            "Tâches déléguées",
+            "terminées",
+            "En attente",
+            "En cours",
+            "Approbation requise",
+            "Rapport reçu",
+            "Limite atteinte",
+            "Échec",
+            "Annulée",
+            "Non confirmée après reconnexion",
+        ],
+        Locale::PtBr => [
+            "Tarefas delegadas",
+            "encerradas",
+            "Na fila",
+            "Em execução",
+            "Aprovação necessária",
+            "Relatório recebido",
+            "Limite atingido",
+            "Falhou",
+            "Cancelada",
+            "Não confirmada após reconectar",
+        ],
+    }
+}
+
+pub(crate) fn work_panel(
+    locale: Locale,
+    jobs: &[(u64, &quench_core::WorkSnapshot)],
+    expanded: bool,
+    tokens: &ThemeTokens,
+    toggle: impl Fn(&mut Window, &mut App) + 'static,
+) -> Option<gpui_kit::AnyElement> {
+    use quench_core::WorkPhase::*;
+    if jobs.is_empty() {
+        return None;
+    }
+    let words = work_words(locale);
+    let n = jobs.iter().filter(|(_, j)| j.phase.settled()).count();
+    let header = format!("{} · {}/{} {}", words[0], n, jobs.len(), words[1]);
+    let mut v = div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .rounded(px(CARD_RADIUS))
+        .bg(tokens.tile_deep)
+        .child(
+            Button::new("delegated-work-header")
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .aria_expanded(expanded)
+                .accessibility_label(header.clone())
+                .label(header)
+                .debug_selector(|| "delegated-work-toggle".into())
+                .on_click(move |_, w, c| toggle(w, c)),
+        );
+    if expanded {
+        let mut list = div()
+            .id("delegated-work-rows")
+            .max_h(px(128.))
+            .overflow_y_scroll()
+            .w_full()
+            .px(px(10.))
+            .pb(px(4.));
+        for (turn, job) in jobs {
+            let idx = match job.phase {
+                Queued => 2,
+                Running => 3,
+                Blocked => 4,
+                Returned => 5,
+                Limited => 6,
+                Failed => 7,
+                Cancelled => 8,
+                Unconfirmed => 9,
+            };
+            let label = format!("#{turn} · {} · {}", words[idx], job.title);
+            let id = job.id.clone();
+            list = list.child(
+                div()
+                    .debug_selector(move || format!("work-row-{}", id.as_str()))
+                    .min_w(px(0.))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                    .text_color(tokens.text_secondary)
+                    .child(label),
+            );
+        }
+        v = v.child(list);
+    }
+    Some(
+        super::composer_lane()
+            .flex_none()
+            .pb(px(2.))
+            .child(super::composer_column(tokens).child(v))
+            .into_any_element(),
+    )
+}
 
 /// How many todo rows the strip shows before it collapses into "+N more".
 pub const MAX_VISIBLE_TODOS: usize = 3;
@@ -33,6 +222,8 @@ pub const MAX_VISIBLE_TODOS: usize = 3;
 pub struct TodoRow {
     /// `[ ]` / `[~]` / `[x]`.
     pub marker: String,
+    pub index: usize,
+    pub status: TodoStatus,
     /// Item text, single line.
     pub text: String,
     /// Whether the row is the one currently being worked on.
@@ -43,8 +234,7 @@ pub struct TodoRow {
 
 /// Builds the visible rows plus the count of rows that did not fit.
 ///
-/// Pending rows are shown before completed ones so finished work scrolls away instead of
-/// crowding out what is left, and the in-progress row is always included.
+/// Keep the author's order. If only a subset fits, prioritize active/blocked work within that order.
 pub fn visible_rows(todos: &[TodoItem], max: usize) -> (Vec<TodoRow>, usize) {
     build_rows(todos, max, false)
 }
@@ -54,28 +244,38 @@ fn build_rows(todos: &[TodoItem], max: usize, expanded: bool) -> (Vec<TodoRow>, 
         return (Vec::new(), todos.len());
     }
 
-    // Stable order: in-progress, pending, completed — each in original order.
-    let rank = |status: TodoStatus| match status {
-        TodoStatus::InProgress => 0,
-        TodoStatus::Pending => 1,
-        TodoStatus::Completed => 2,
-    };
-    let mut ordered: Vec<&TodoItem> = todos.iter().collect();
-    ordered.sort_by_key(|item| rank(item.status));
-
-    let shown = ordered.len().min(max);
-    let rows = ordered
+    // The expanded plan never moves a task just because its status changed. When a
+    // preview cannot fit all rows, select the most actionable subset, then restore
+    // the author's ordering within it.
+    let shown = todos.len().min(max);
+    let mut chosen: Vec<_> = (0..todos.len()).collect();
+    if !expanded && shown < todos.len() {
+        chosen.sort_by_key(|i| match todos[*i].status {
+            TodoStatus::InProgress => 0,
+            TodoStatus::Blocked => 1,
+            TodoStatus::Pending => 2,
+            TodoStatus::Completed | TodoStatus::Cancelled => 3,
+        });
+        chosen.truncate(shown);
+        chosen.sort_unstable();
+    }
+    let rows = chosen
         .into_iter()
         .take(shown)
-        .map(|item| TodoRow {
-            marker: item.status.marker().to_string(),
-            text: if expanded {
-                item.content.clone()
-            } else {
-                single_line(&item.content)
-            },
-            in_progress: item.status == TodoStatus::InProgress,
-            completed: item.status == TodoStatus::Completed,
+        .map(|index| {
+            let item = &todos[index];
+            TodoRow {
+                index,
+                status: item.status,
+                marker: item.status.marker().to_owned(),
+                text: if expanded {
+                    item.content.clone()
+                } else {
+                    single_line(&item.content)
+                },
+                in_progress: item.status == TodoStatus::InProgress,
+                completed: item.status == TodoStatus::Completed,
+            }
         })
         .collect();
     (rows, todos.len().saturating_sub(shown))
@@ -112,11 +312,214 @@ fn single_line(text: &str) -> String {
 
 /// Header text such as `已完成 2/5` / `2/5 done`.
 pub fn summary_label(locale: Locale, todos: &[TodoItem]) -> String {
-    let done = todos
-        .iter()
-        .filter(|item| item.status == TodoStatus::Completed)
-        .count();
-    i18n::fmt_todo_summary(locale, done, todos.len())
+    if todos.is_empty() {
+        return String::new();
+    }
+    let p = Progress::new(todos);
+    if p.denominator() == 0 {
+        plan_words(locale)[12].into()
+    } else {
+        i18n::fmt_todo_summary(locale, p.done, p.denominator())
+    }
+}
+
+type PlanWords = [&'static str; 14];
+fn plan_words(locale: Locale) -> PlanWords {
+    match locale {
+        Locale::En => [
+            "Model checklist",
+            "Pending",
+            "In progress",
+            "Blocked",
+            "Completed",
+            "Cancelled",
+            "Turn finished · unconfirmed",
+            "Turn stopped · unfinished",
+            "Turn failed · unfinished",
+            "Awaiting approval",
+            "Retrying",
+            "Not running · last recorded plan",
+            "All cancelled",
+            "Last marked in progress",
+        ],
+        Locale::ZhCn => [
+            "模型任务清单",
+            "待开始",
+            "进行中",
+            "受阻",
+            "已完成",
+            "已取消",
+            "本轮已结束 · 未确认",
+            "本轮已停止 · 未完成",
+            "本轮失败 · 未完成",
+            "等待审批",
+            "等待重试",
+            "未在运行 · 最近的清单",
+            "全部已取消",
+            "上次标记为进行中",
+        ],
+        Locale::ZhTw => [
+            "模型工作清單",
+            "待開始",
+            "進行中",
+            "受阻",
+            "已完成",
+            "已取消",
+            "本回合已結束 · 未確認",
+            "本回合已停止 · 未完成",
+            "本回合失敗 · 未完成",
+            "等待核准",
+            "等待重試",
+            "未在執行 · 最近的清單",
+            "全部已取消",
+            "上次標示為進行中",
+        ],
+        Locale::Ja => [
+            "モデルのチェックリスト",
+            "未着手",
+            "進行中",
+            "ブロック中",
+            "完了",
+            "取消済み",
+            "ターン終了 · 未確認",
+            "ターン停止 · 未完了",
+            "ターン失敗 · 未完了",
+            "承認待ち",
+            "再試行中",
+            "停止中 · 最後の記録",
+            "すべて取消済み",
+            "前回は進行中",
+        ],
+        Locale::Ko => [
+            "모델 작업 목록",
+            "대기",
+            "진행 중",
+            "차단됨",
+            "완료",
+            "취소",
+            "턴 종료 · 미확인",
+            "턴 중단 · 미완료",
+            "턴 실패 · 미완료",
+            "승인 대기",
+            "재시도 중",
+            "실행 안 함 · 마지막 기록",
+            "모두 취소됨",
+            "마지막 기록: 진행 중",
+        ],
+        Locale::De => [
+            "Modell-Checkliste",
+            "Offen",
+            "In Arbeit",
+            "Blockiert",
+            "Erledigt",
+            "Abgebrochen",
+            "Runde beendet · unbestätigt",
+            "Runde gestoppt · offen",
+            "Runde fehlgeschlagen · offen",
+            "Wartet auf Freigabe",
+            "Neuer Versuch",
+            "Nicht aktiv · letzter Plan",
+            "Alle abgebrochen",
+            "Zuletzt in Arbeit",
+        ],
+        Locale::Es => [
+            "Plan del modelo",
+            "Pendiente",
+            "En curso",
+            "Bloqueado",
+            "Completado",
+            "Cancelado",
+            "Turno terminado · sin confirmar",
+            "Turno detenido · pendiente",
+            "Turno fallido · pendiente",
+            "Esperando aprobación",
+            "Reintentando",
+            "Inactivo · último plan",
+            "Todo cancelado",
+            "Antes en curso",
+        ],
+        Locale::Fr => [
+            "Plan du modèle",
+            "En attente",
+            "En cours",
+            "Bloqué",
+            "Terminé",
+            "Annulé",
+            "Tour terminé · non confirmé",
+            "Tour arrêté · inachevé",
+            "Échec du tour · inachevé",
+            "En attente d’approbation",
+            "Nouvel essai",
+            "Inactif · dernier plan",
+            "Tout annulé",
+            "Précédemment en cours",
+        ],
+        Locale::PtBr => [
+            "Plano do modelo",
+            "Pendente",
+            "Em andamento",
+            "Bloqueado",
+            "Concluído",
+            "Cancelado",
+            "Turno encerrado · não confirmado",
+            "Turno interrompido · pendente",
+            "Turno com falha · pendente",
+            "Aguardando aprovação",
+            "Tentando novamente",
+            "Inativo · último plano",
+            "Tudo cancelado",
+            "Antes em andamento",
+        ],
+    }
+}
+
+/// Content ownership and item statuses are independent: a finished model turn is
+/// not evidence that a pending item was done, nor is a cancelled item a success.
+#[derive(Default)]
+struct Progress {
+    done: usize,
+    pending: usize,
+    working: usize,
+    blocked: usize,
+    cancelled: usize,
+}
+impl Progress {
+    fn new(items: &[TodoItem]) -> Self {
+        let mut p = Self::default();
+        for item in items {
+            match item.status {
+                TodoStatus::Pending => p.pending += 1,
+                TodoStatus::InProgress => p.working += 1,
+                TodoStatus::Completed => p.done += 1,
+                TodoStatus::Blocked => p.blocked += 1,
+                TodoStatus::Cancelled => p.cancelled += 1,
+            }
+        }
+        p
+    }
+    fn denominator(&self) -> usize {
+        self.done + self.pending + self.working + self.blocked
+    }
+    fn phase(&self, owner: crate::state::ChecklistContext) -> (&'static str, usize) {
+        use crate::state::ChecklistContext as C;
+        if self.denominator() == 0 {
+            return ("cancelled", 12);
+        }
+        if self.done == self.denominator() {
+            return ("done", 4);
+        }
+        match owner {
+            C::Completed => ("partial-finished", 6),
+            C::Stopped => ("partial-stopped", 7),
+            C::Failed => ("partial-failed", 8),
+            C::Waiting => ("waiting", 9),
+            C::Retrying => ("retrying", 10),
+            _ if self.blocked > 0 && self.working == 0 => ("blocked", 3),
+            C::Idle => ("paused", 11),
+            C::Live if self.working > 0 => ("running", 2),
+            C::Live => ("pending", 1),
+        }
+    }
 }
 
 pub(crate) struct TodoStrip<'a> {
@@ -124,6 +527,7 @@ pub(crate) struct TodoStrip<'a> {
     pub todos: &'a [TodoItem],
     pub expanded: bool,
     pub summary_only: bool,
+    pub context: crate::state::ChecklistContext,
     pub turn_id: Option<quench_core::TurnId>,
     pub scope: u64,
     pub height: f32,
@@ -158,6 +562,7 @@ pub(crate) fn render(
         todos,
         expanded,
         summary_only,
+        context,
         turn_id,
         scope,
         height,
@@ -165,14 +570,15 @@ pub(crate) fn render(
     if todos.is_empty() {
         return None;
     }
-    let total = todos.len();
-    let done = todos
-        .iter()
-        .filter(|item| item.status == TodoStatus::Completed)
-        .count();
+    let words = plan_words(locale);
+    let p = Progress::new(todos);
+    let total = p.denominator();
+    let done = p.done;
+    let (phase, phase_key) = p.phase(context);
+    let settled = done == total;
     let max = if expanded {
-        total
-    } else if summary_only || done == total {
+        todos.len()
+    } else if summary_only || settled {
         0
     } else if height < 520. {
         1
@@ -180,28 +586,59 @@ pub(crate) fn render(
         MAX_VISIBLE_TODOS
     };
     let (rows, hidden) = build_rows(todos, max, expanded);
-    let summary = i18n::fmt_todo_summary(locale, done, total);
-    let accent = if done == total {
-        tokens.status_ok
-    } else {
-        tokens.accent
+    let accent = match phase {
+        "done" => tokens.status_ok,
+        "partial-failed" => tokens.status_error,
+        "blocked" | "waiting" | "partial-finished" => tokens.status_approval,
+        "paused" | "cancelled" | "partial-stopped" => tokens.text_muted,
+        _ => tokens.accent,
     };
-    let title = i18n::t(locale, TextKey::TodoStripTitle);
+    let title = words[0];
     let label = disclosure_label(locale, expanded);
-    let compact = tokens.column_width < 330.;
-    let counter = if compact {
-        format!("{done}/{total}")
+    let counter = if total == 0 {
+        words[12].into()
     } else {
-        summary.clone()
+        format!("{done}/{total}")
     };
+    let mut phase_text = words[phase_key].to_owned();
+    if phase.starts_with("partial-") {
+        phase_text.push_str(&format!(" {}", total - done));
+    }
+    if p.blocked > 0 && phase != "blocked" {
+        phase_text.push_str(&format!(" · {} {}", words[3], p.blocked));
+    }
+    if p.cancelled > 0 && total != 0 {
+        phase_text.push_str(&format!(" · {} {}", words[5], p.cancelled));
+    }
+    let focus = todos
+        .iter()
+        .find(|i| i.status == TodoStatus::InProgress)
+        .or_else(|| todos.iter().find(|i| i.status == TodoStatus::Blocked))
+        .or_else(|| todos.iter().find(|i| i.status == TodoStatus::Pending));
+    if !expanded
+        && matches!(
+            phase,
+            "pending" | "running" | "blocked" | "waiting" | "retrying"
+        )
+        && let Some(item) = focus
+    {
+        phase_text.push_str(" · ");
+        phase_text.push_str(&single_line(&item.content));
+    }
+    let summary = if total == 0 {
+        words[12].to_owned()
+    } else {
+        i18n::fmt_todo_summary(locale, done, total)
+    };
+    let accessible = format!("{title}, {summary}, {phase_text}, {label}");
     let header_toggle = toggle.clone();
     let header = Button::new("todo-header")
         .ghost()
         .small()
         .tab_stop(true)
         .aria_expanded(expanded)
-        .accessibility_label(SharedString::from(format!("{title}, {summary}, {label}")))
-        .tooltip(label)
+        .accessibility_label(SharedString::from(accessible.clone()))
+        .tooltip(SharedString::from(accessible))
         .debug_selector(|| "todo-disclosure".into())
         .w_full()
         .min_w(px(0.))
@@ -220,7 +657,7 @@ pub(crate) fn render(
                         .flex_none()
                         .flex()
                         .items_center()
-                        .child(if done == total {
+                        .child(if settled && total > 0 {
                             Icons::circle_check(14., accent)
                         } else {
                             Icons::layers(14., accent)
@@ -240,11 +677,17 @@ pub(crate) fn render(
                 )
                 .child(
                     div()
-                        .debug_selector(|| format!("todo-count-{done}-{total}"))
+                        .debug_selector(move || {
+                            if total == 0 {
+                                "todo-cancelled-all".into()
+                            } else {
+                                format!("todo-count-{done}-{total}")
+                            }
+                        })
                         .flex_none()
                         .whitespace_nowrap()
                         .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                        .text_color(if done == total {
+                        .text_color(if settled && total > 0 {
                             tokens.status_ok
                         } else {
                             tokens.text_secondary
@@ -267,8 +710,24 @@ pub(crate) fn render(
         .gap(px(3.))
         .overflow_x_hidden();
     for (index, row) in rows.into_iter().enumerate() {
-        let glyph = if row.completed {
+        let status_name = match row.status {
+            TodoStatus::Pending => words[1],
+            TodoStatus::InProgress if matches!(context, crate::state::ChecklistContext::Live) => {
+                words[2]
+            }
+            TodoStatus::InProgress => words[13],
+            TodoStatus::Blocked => words[3],
+            TodoStatus::Completed => words[4],
+            TodoStatus::Cancelled => words[5],
+        };
+        let glyph = if row.status == TodoStatus::Blocked {
+            Icons::alert(12., tokens.status_approval).into_any_element()
+        } else if row.status == TodoStatus::Cancelled {
+            Icons::close(11., tokens.text_muted).into_any_element()
+        } else if row.completed {
             Icons::check(11., tokens.status_ok).into_any_element()
+        } else if row.in_progress && !matches!(context, crate::state::ChecklistContext::Live) {
+            Icons::clock(11., tokens.text_muted).into_any_element()
         } else if row.in_progress {
             div()
                 .size(px(7.))
@@ -286,7 +745,7 @@ pub(crate) fn render(
         let line = tokens.ui_text(TEXT_SMALL_PX + 5.);
         list = list.child(
             div()
-                .debug_selector(|| format!("todo-row-{index}"))
+                .debug_selector(move || format!("todo-row-{index}"))
                 .w_full()
                 .min_w(px(0.))
                 .max_w_full()
@@ -297,6 +756,15 @@ pub(crate) fn render(
                 .overflow_hidden()
                 .child(
                     div()
+                        .id(SharedString::from(format!(
+                            "todo-item:{scope}:{turn_id:?}:{}",
+                            row.index
+                        )))
+                        .debug_selector(move || {
+                            format!("todo-item-{}-{}", row.index, row.status.as_str())
+                        })
+                        .role(gpui_kit::Role::Image)
+                        .aria_label(status_name)
                         .flex_none()
                         .h(line)
                         .w(px(14.))
@@ -316,15 +784,39 @@ pub(crate) fn render(
                             tokens.text_primary
                         } else if row.completed {
                             tokens.text_muted
+                        } else if row.status == TodoStatus::Blocked {
+                            tokens.status_approval
+                        } else if row.status == TodoStatus::Cancelled {
+                            tokens.text_muted
                         } else {
                             tokens.text_secondary
                         })
-                        .when(row.in_progress, |el| el.font_weight(FontWeight::MEDIUM))
+                        .when(
+                            row.in_progress
+                                && matches!(context, crate::state::ChecklistContext::Live),
+                            |el| el.font_weight(FontWeight::MEDIUM),
+                        )
                         .when(!expanded, |el| {
                             el.h(line).whitespace_nowrap().text_ellipsis()
                         })
                         .when(expanded, |el| el.whitespace_normal())
-                        .child(SharedString::from(row.text)),
+                        .child(SharedString::from(row.text))
+                        .when(
+                            expanded
+                                && (matches!(
+                                    row.status,
+                                    TodoStatus::Cancelled | TodoStatus::Blocked
+                                ) || (row.in_progress
+                                    && !matches!(context, crate::state::ChecklistContext::Live))),
+                            |el| {
+                                el.child(
+                                    div()
+                                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                        .text_color(tokens.text_muted)
+                                        .child(status_name),
+                                )
+                            },
+                        ),
                 ),
         );
     }
@@ -345,6 +837,18 @@ pub(crate) fn render(
         .child(header)
         .child(
             div()
+                .debug_selector(move || format!("todo-phase-{phase}"))
+                .w_full()
+                .min_w(px(0.))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                .text_color(accent)
+                .child(SharedString::from(phase_text)),
+        )
+        .children((total > 0).then(|| {
+            div()
                 .debug_selector(|| "todo-progress-track".into())
                 .flex_none()
                 .w_full()
@@ -359,8 +863,8 @@ pub(crate) fn render(
                         .w(relative(done as f32 / total as f32))
                         .rounded_full()
                         .bg(accent),
-                ),
-        );
+                )
+        }));
     if expanded {
         let scroll = window
             .use_keyed_state(
@@ -451,6 +955,9 @@ pub(crate) fn render(
 }
 
 #[cfg(all(test, feature = "ui-test-support"))]
+#[path = "task_progress_window_tests.rs"]
+mod session_lifecycle_tests;
+#[cfg(all(test, feature = "ui-test-support"))]
 #[path = "todo_strip_window_tests.rs"]
 mod window_tests;
 
@@ -488,15 +995,15 @@ mod tests {
     }
 
     #[test]
-    fn pending_rows_are_shown_before_finished_ones() {
+    fn authored_order_survives_status_changes() {
         let todos = vec![
             item("finished", TodoStatus::Completed),
             item("next up", TodoStatus::Pending),
         ];
         let (rows, hidden) = visible_rows(&todos, 2);
         assert_eq!(hidden, 0);
-        assert_eq!(rows[0].text, "next up");
-        assert_eq!(rows[1].text, "finished");
+        assert_eq!(rows[0].text, "finished");
+        assert_eq!(rows[1].text, "next up");
     }
 
     #[test]
@@ -522,9 +1029,9 @@ mod tests {
             item("c", TodoStatus::Completed),
         ];
         let (rows, _) = visible_rows(&todos, MAX_VISIBLE_TODOS);
-        assert_eq!(rows[0].marker, "[~]");
-        assert!(rows[0].in_progress);
-        assert_eq!(rows[1].marker, "[ ]");
+        assert_eq!(rows[0].marker, "[ ]");
+        assert!(rows[1].in_progress);
+        assert_eq!(rows[1].marker, "[~]");
         assert_eq!(rows[2].marker, "[x]");
         assert!(rows[2].completed);
     }

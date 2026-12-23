@@ -42,11 +42,12 @@ pub use builtin::{
     render_todo_list, validate_url,
 };
 pub use computer::{
-    CLICK_TOOL_NAME, ClickTool, ComputerUsePolicy, FOCUS_WINDOW_TOOL_NAME, FocusWindowTool,
-    KeyChord, LIST_WINDOWS_TOOL_NAME, ListWindowsTool, MAX_CLICKS, MAX_TYPE_TEXT_CHARS,
-    PRESS_KEY_TOOL_NAME, PressKeyTool, SCREENSHOT_SUBDIR, SCREENSHOT_TOOL_NAME,
-    SCREENSHOT_TOOL_TIMEOUT, ScreenshotRegion, ScreenshotTool, TYPE_TEXT_TOOL_NAME, TypeTextTool,
-    computer_tools, parse_key_chord, screenshot_path,
+    CLICK_TOOL_NAME, ClickTool, ComputerDriverStatus, ComputerUsePolicy, CuaDriverSource,
+    FOCUS_WINDOW_TOOL_NAME, FocusWindowTool, KeyChord, LIST_WINDOWS_TOOL_NAME, ListWindowsTool,
+    MAX_CLICKS, MAX_TYPE_TEXT_CHARS, PRESS_KEY_TOOL_NAME, PressKeyTool, SCREENSHOT_SUBDIR,
+    SCREENSHOT_TOOL_NAME, SCREENSHOT_TOOL_TIMEOUT, ScreenshotRegion, ScreenshotTool,
+    TYPE_TEXT_TOOL_NAME, TypeTextTool, computer_tools, cua_driver_source, parse_key_chord,
+    screenshot_path,
 };
 pub use error::ToolError;
 pub use mcp::{

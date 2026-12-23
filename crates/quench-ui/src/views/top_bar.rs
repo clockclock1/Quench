@@ -137,15 +137,20 @@ impl TokenUsage {
 
 /// Compact percent text shown inside the top-bar context capsule (`32%`).
 pub fn context_percent_label(ratio: f32) -> String {
-    let percent = (ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-    format!("{percent}%")
+    let ratio = ratio.clamp(0., 1.);
+    let percent = (ratio * 100.).round() as u32;
+    match percent {
+        0 if ratio > 0. => "<1%".into(),
+        100 if ratio < 1. => ">99%".into(),
+        _ => format!("{percent}%"),
+    }
 }
 
 /// Detailed context tooltip string (`ctx 42% · 53.8k/128k`).
 pub fn context_pill(ratio: f32, used_tokens: u64, window_tokens: u32) -> String {
-    let percent = (ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let percent = context_percent_label(ratio);
     format!(
-        "ctx {percent}% · {}/{}",
+        "ctx {percent} · {}/{}",
         short_tokens(used_tokens),
         short_tokens(u64::from(window_tokens))
     )
@@ -160,8 +165,7 @@ pub fn should_show_context_pill(
     context_ratio: f32,
     usage: TokenUsage,
 ) -> bool {
-    let percent = (context_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-    usage.total() > 0 || percent > 0 || has_recorded_turns
+    usage.total() > 0 || context_ratio > 0. || has_recorded_turns
 }
 
 /// Returns the header session title to display, suppressing default placeholder titles while empty.
@@ -680,10 +684,11 @@ mod tests {
     #[test]
     fn context_pill_and_percent_label_format_cleanly() {
         assert_eq!(context_percent_label(0.0), "0%");
+        assert_eq!(context_percent_label(0.0003), "<1%");
         assert_eq!(context_percent_label(0.324), "32%");
         assert_eq!(context_pill(0.0, 0, 128_000), "ctx 0% · 0/128k");
         assert_eq!(context_pill(0.42, 53_800, 128_000), "ctx 42% · 53.8k/128k");
-        assert_eq!(context_pill(0.999, 900, 128_000), "ctx 100% · 900/128k");
+        assert_eq!(context_pill(0.999, 900, 128_000), "ctx >99% · 900/128k");
     }
 
     #[test]

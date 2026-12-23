@@ -46,20 +46,27 @@ pub fn sidebar_status_label(locale: Locale, status: SidebarStatus) -> &'static s
     }
 }
 
-/// Three primary lifecycle labels. Approval and failure remain distinct diagnostic icons/tooltips.
-fn primary_session_label(locale: Locale, status: SidebarStatus) -> &'static str {
+/// Only running and unread completion need a primary mark. Errors have their own diagnostic.
+fn session_indicator(
+    locale: Locale,
+    status: SidebarStatus,
+) -> Option<(IconName, SidebarStatus, &'static str)> {
     match status {
-        SidebarStatus::Completed => sidebar_status_label(locale, status),
-        SidebarStatus::Running | SidebarStatus::AwaitingApproval => match locale {
-            Locale::ZhCn => "正在运行",
-            Locale::ZhTw => "正在執行",
-            _ => sidebar_status_label(locale, SidebarStatus::Running),
-        },
-        SidebarStatus::Idle | SidebarStatus::Error => match locale {
-            Locale::ZhCn => "未运行",
-            Locale::ZhTw => "未執行",
-            _ => sidebar_status_label(locale, SidebarStatus::Idle),
-        },
+        SidebarStatus::Completed => Some((
+            IconName::CircleCheck,
+            status,
+            sidebar_status_label(locale, status),
+        )),
+        SidebarStatus::Running | SidebarStatus::AwaitingApproval => Some((
+            IconName::LoaderCircle,
+            SidebarStatus::Running,
+            match locale {
+                Locale::ZhCn => "正在运行",
+                Locale::ZhTw => "正在執行",
+                _ => sidebar_status_label(locale, SidebarStatus::Running),
+            },
+        )),
+        SidebarStatus::Idle | SidebarStatus::Error => None,
     }
 }
 
@@ -298,50 +305,90 @@ pub(super) fn relative_session_time(locale: Locale, now_ms: u64, then_ms: u64) -
     format!("{amount}{unit}")
 }
 
-fn status_dot(session_id: &str, status: SidebarStatus, tokens: &ThemeTokens) -> impl IntoElement {
-    let color = sidebar_status_color(status, tokens);
-    let dot_color = match status {
-        SidebarStatus::Idle => color.opacity(0.42),
-        _ => color,
-    };
-    let dot = div().flex_none().size(px(6.0)).rounded_full().bg(dot_color);
-    match status {
-        SidebarStatus::Running => dot
-            .with_animation(
-                SharedString::from(format!("sidebar-run-pulse-{session_id}")),
-                crate::motion::pulse(),
-                |el, p| el.opacity(p),
-            )
-            .into_any_element(),
-        SidebarStatus::AwaitingApproval => Icons::alert(12., color).into_any_element(),
-        SidebarStatus::Error => Icons::close(12., color).into_any_element(),
-        SidebarStatus::Completed => Icons::check(12., color).into_any_element(),
-        SidebarStatus::Idle => dot.into_any_element(),
-    }
+const SESSION_STATUS_SIZE: f32 = 16.;
+
+fn sidebar_status_tooltip(
+    label: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::AnyView {
+    gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+        div()
+            .debug_selector(move || format!("sidebar-status-tip-{label}"))
+            .child(label)
+    })
+    .build(window, cx)
 }
-/// The label stays visible even if the optional running animation is disabled.
+
+/// Visible marks share a fixed footprint. Idle rows get the space back for their title.
 fn session_status_badge(
     locale: Locale,
     id: &SessionId,
     status: SidebarStatus,
+    animate: bool,
     tokens: &ThemeTokens,
-) -> impl IntoElement + use<> {
-    let primary = primary_session_label(locale, status);
-    let detail = sidebar_status_label(locale, status);
-    let row_id = format!("sidebar-status-{}", id.as_str());
-    div()
-        .id(SharedString::from(row_id.clone()))
-        .debug_selector(move || format!("{row_id}-{primary}"))
-        .flex_none()
-        .whitespace_nowrap()
-        .text_size(tokens.ui_text(TEXT_MICRO_PX))
-        .text_color(if status == SidebarStatus::Idle {
-            tokens.text_muted
-        } else {
-            sidebar_status_color(status, tokens)
-        })
-        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(detail).build(w, cx))
-        .child(primary)
+) -> Option<impl IntoElement + use<>> {
+    let (shape, primary, label) = session_indicator(locale, status)?;
+    let glyph = Icon::new(shape)
+        .size(px(14.))
+        .text_color(sidebar_status_color(primary, tokens));
+    let row_id = SharedString::from(format!("sidebar-status-{}", id.as_str()));
+    let debug_id = row_id.clone();
+    let glyph = if animate && status == SidebarStatus::Running {
+        glyph
+            .with_animation(
+                SharedString::from(format!("sidebar-run-spin-{}", id.as_str())),
+                gpui_kit::Animation::new(std::time::Duration::from_millis(1400)).repeat_synced(),
+                |glyph, phase| glyph.rotate(gpui_kit::radians(phase * std::f32::consts::TAU)),
+            )
+            .into_any_element()
+    } else {
+        glyph.into_any_element()
+    };
+    Some(
+        div()
+            .id(row_id)
+            .debug_selector(move || format!("{debug_id}-{label}"))
+            .role(gpui_kit::Role::Image)
+            .aria_label(label)
+            .flex_none()
+            .size(px(SESSION_STATUS_SIZE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(move |w, cx| sidebar_status_tooltip(label, w, cx))
+            .child(glyph),
+    )
+}
+
+/// Only exceptional states need a second symbol; it never competes with the lifecycle icon.
+fn session_diagnostic(
+    locale: Locale,
+    id: &SessionId,
+    status: SidebarStatus,
+    tokens: &ThemeTokens,
+) -> Option<impl IntoElement + use<>> {
+    let color = sidebar_status_color(status, tokens);
+    let icon = match status {
+        SidebarStatus::AwaitingApproval => Icons::alert(12., color),
+        SidebarStatus::Error => Icons::close(12., color),
+        _ => return None,
+    };
+    let label = sidebar_status_label(locale, status);
+    let id = SharedString::from(format!("sidebar-diagnostic-{}", id.as_str()));
+    let debug_id = id.clone();
+    Some(
+        div()
+            .id(id)
+            .debug_selector(move || format!("{debug_id}-{label}"))
+            .role(gpui_kit::Role::Image)
+            .aria_label(label)
+            .flex_none()
+            .flex()
+            .items_center()
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(w, cx))
+            .child(icon),
+    )
 }
 
 fn section_header(label: impl Into<SharedString>, tokens: &ThemeTokens) -> impl IntoElement {
@@ -967,6 +1014,12 @@ pub fn render(
         .size_full()
         .overflow_y_scroll();
 
+    // Turning off decorative running indicators leaves the static state readable.
+    let animate_running = !cx.reduce_motion()
+        && workbench
+            .settings
+            .sidebar_running_indicators
+            .unwrap_or(true);
     let render_rows = |rows: &[&SessionMeta], place: &str| {
         let mut body = div()
             .id(SharedString::from(place.to_owned()))
@@ -978,10 +1031,7 @@ pub fn render(
             let row_view = RowView {
                 active: active.as_ref() == Some(&meta.id),
                 worker: meta.parent_session_id.is_some(),
-                show_running: workbench
-                    .settings
-                    .sidebar_running_indicators
-                    .unwrap_or(true),
+                animate_running,
                 show_updated: workbench
                     .settings
                     .sidebar_session_timestamps
@@ -1528,7 +1578,7 @@ pub fn render(
 struct RowView {
     active: bool,
     worker: bool,
-    show_running: bool,
+    animate_running: bool,
     show_updated: bool,
     status: SidebarStatus,
     renaming: bool,
@@ -1601,7 +1651,7 @@ fn session_row(
         menu_open,
         dirty,
         worker,
-        show_running,
+        animate_running,
         show_updated,
     } = row_view;
     let id = meta.id.clone();
@@ -1635,6 +1685,22 @@ fn session_row(
     let mut row = div()
         .id(SharedString::from(format!("session-{}", meta.id.as_str())))
         .relative()
+        .role(gpui_kit::Role::Group)
+        .aria_label({
+            let mut label = crate::i18n::session_title(locale, &meta.title).to_string();
+            if let Some((_, _, primary)) = session_indicator(locale, status) {
+                label.push_str(" · ");
+                label.push_str(primary);
+            }
+            if matches!(
+                status,
+                SidebarStatus::Error | SidebarStatus::AwaitingApproval
+            ) {
+                label.push_str(" · ");
+                label.push_str(sidebar_status_label(locale, status));
+            }
+            label
+        })
         .group("sidebar-row")
         .flex()
         .flex_col()
@@ -1683,12 +1749,16 @@ fn session_row(
         .h(px(SESSION_ROW_HEIGHT))
         .px(px(10.0))
         .overflow_hidden()
-        .when(
-            show_running || !matches!(status, SidebarStatus::Running),
-            |line| line.child(status_dot(meta.id.as_str(), status, tokens)),
-        );
+        .children(session_status_badge(
+            locale,
+            &meta.id,
+            status,
+            animate_running,
+            tokens,
+        ));
 
     if renaming {
+        line = line.children(session_diagnostic(locale, &meta.id, status, tokens));
         let commit = actions.commit_rename.clone();
         let commit_id = id.clone();
         let cancel = actions.cancel_rename.clone();
@@ -1762,6 +1832,10 @@ fn session_row(
                     "session-title-preview-{}",
                     meta.id.as_str()
                 )))
+                .debug_selector({
+                    let id = meta.id.clone();
+                    move || format!("session-title-preview-{}", id.as_str())
+                })
                 .flex_1()
                 .min_w(px(0.0))
                 .overflow_hidden()
@@ -1791,7 +1865,7 @@ fn session_row(
                 ),
         );
 
-        line = line.child(session_status_badge(locale, &meta.id, status, tokens));
+        line = line.children(session_diagnostic(locale, &meta.id, status, tokens));
         if pinned_now {
             line = line.child(Icons::pin(11.0, tokens.accent));
         }
@@ -2456,6 +2530,10 @@ pub fn dirty_worktree_path(prompt: Option<&DirtyDeletePrompt>) -> Option<PathBuf
     prompt.map(|prompt| prompt.worktree_path.clone())
 }
 
+#[cfg(all(test, feature = "ui-test-support"))]
+#[path = "sidebar_status_window_tests.rs"]
+mod status_window_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2469,7 +2547,7 @@ mod tests {
         assert_eq!(session_menu_width(2.), 248.);
     }
 
-    fn fixture_session(
+    pub(super) fn fixture_session(
         id: &str,
         project: &str,
         title: &str,
@@ -2535,15 +2613,18 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_primary_labels_have_three_states_without_hiding_diagnostics() {
+    fn sidebar_primary_marks_only_signal_running_or_unread_without_hiding_diagnostics() {
         for (status, expected) in [
-            (SidebarStatus::Idle, "未运行"),
-            (SidebarStatus::Error, "未运行"),
-            (SidebarStatus::Running, "正在运行"),
-            (SidebarStatus::AwaitingApproval, "正在运行"),
-            (SidebarStatus::Completed, "已完成"),
+            (SidebarStatus::Idle, None),
+            (SidebarStatus::Error, None),
+            (SidebarStatus::Running, Some("正在运行")),
+            (SidebarStatus::AwaitingApproval, Some("正在运行")),
+            (SidebarStatus::Completed, Some("已完成")),
         ] {
-            assert_eq!(primary_session_label(Locale::ZhCn, status), expected);
+            assert_eq!(
+                session_indicator(Locale::ZhCn, status).map(|(_, _, text)| text),
+                expected
+            );
         }
         assert_ne!(
             sidebar_status_label(Locale::ZhCn, SidebarStatus::Error),
@@ -2553,45 +2634,6 @@ mod tests {
             sidebar_status_label(Locale::ZhCn, SidebarStatus::AwaitingApproval),
             "正在运行"
         );
-    }
-
-    #[cfg(feature = "ui-test-support")]
-    #[gpui_kit::test]
-    fn sidebar_badges_render_three_distinct_row_labels(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::{AppContext as _, Context, Render};
-        struct Badges;
-        impl Render for Badges {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let tokens = ThemeTokens::for_mode(UiThemeMode::PureWhite);
-                let mut rows = div().flex().flex_col();
-                for (id, status) in [
-                    ("sess-a", SidebarStatus::Running),
-                    ("sess-b", SidebarStatus::Completed),
-                    ("sess-c", SidebarStatus::Idle),
-                ] {
-                    rows = rows.child(session_status_badge(
-                        Locale::ZhCn,
-                        &SessionId::new(id).unwrap(),
-                        status,
-                        &tokens,
-                    ));
-                }
-                rows
-            }
-        }
-        cx.update(gpui_kit::init);
-        let (_, vcx) = cx.add_window_view(|window, cx| {
-            let badges = cx.new(|_| Badges);
-            gpui_kit::base::Root::new(badges, window, cx)
-        });
-        vcx.update(|w, cx| w.draw(cx).clear(cx));
-        for selector in [
-            "sidebar-status-sess-a-正在运行",
-            "sidebar-status-sess-b-已完成",
-            "sidebar-status-sess-c-未运行",
-        ] {
-            assert!(vcx.debug_bounds(selector).is_some(), "{selector}");
-        }
     }
 
     #[test]

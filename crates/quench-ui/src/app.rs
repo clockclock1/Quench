@@ -724,6 +724,7 @@ pub struct QuenchApp {
     /// Transient bottom-right feedback toast (`(serial, message)`).
     toast: Option<(u64, SharedString)>,
     toast_serial: u64,
+    agent_run_tick_pending: bool,
 }
 
 impl QuenchApp {
@@ -1307,6 +1308,7 @@ impl QuenchApp {
             dragging_pane: None,
             toast: None,
             toast_serial: 0,
+            agent_run_tick_pending: false,
         };
         if let Some(message) = app.startup_error.clone()
             && let Some(state) = app.workbench.active_state_mut()
@@ -1435,6 +1437,31 @@ impl QuenchApp {
 
     /// Reduces one bridge event into the workbench and keeps the scroller in step.
     pub fn apply_bridge_event(&mut self, mut event: BridgeEvent, cx: &mut Context<Self>) {
+        if let BridgeEvent::Agent { session_id, event } = &event {
+            match event {
+                AgentEvent::SupplementApplied {
+                    turn_id,
+                    request_id,
+                    ..
+                } => {
+                    self.workbench
+                        .settle_supplement(session_id, *turn_id, *request_id, true);
+                }
+                AgentEvent::SupplementRejected {
+                    turn_id,
+                    request_id,
+                    ..
+                } => {
+                    if let Some(draft) =
+                        self.workbench
+                            .settle_supplement(session_id, *turn_id, *request_id, false)
+                    {
+                        self.restore_supplement_draft(session_id, draft);
+                    }
+                }
+                _ => {}
+            }
+        }
         if self.workbench.downloading_update
             && matches!(&event, BridgeEvent::UpdateInstallerReady { .. })
         {
@@ -2584,15 +2611,33 @@ impl QuenchApp {
         if matches!(action, FailureAction::Continue) {
             if self.continuable_failure() == Some(id) {
                 let prompt = match self.workbench.locale {
-                    Locale::ZhCn => "继续当前任务",
-                    Locale::ZhTw => "繼續目前的任務",
-                    Locale::Ja => "現在のタスクを続けてください",
-                    Locale::Ko => "현재 작업을 계속해 주세요",
-                    Locale::De => "Setze die aktuelle Aufgabe fort.",
-                    Locale::Es => "Continúa con la tarea actual.",
-                    Locale::Fr => "Poursuis la tâche en cours.",
-                    Locale::PtBr => "Continue a tarefa atual.",
-                    Locale::En => "Continue the current task.",
+                    Locale::ZhCn => {
+                        "从中断处继续当前任务，使用已有工具结果，不要重复已完成的操作。"
+                    }
+                    Locale::ZhTw => {
+                        "從中斷處繼續目前的任務，使用既有的工具結果，不要重複已完成的操作。"
+                    }
+                    Locale::Ja => {
+                        "これまでのツール結果を使い、完了した操作を繰り返さずに中断したところから続けてください。"
+                    }
+                    Locale::Ko => {
+                        "기존 도구 결과를 사용하고 완료된 작업을 반복하지 말고 중단된 지점에서 계속하세요."
+                    }
+                    Locale::De => {
+                        "Setze die Aufgabe mit den vorhandenen Werkzeugergebnissen fort, ohne abgeschlossene Schritte zu wiederholen."
+                    }
+                    Locale::Es => {
+                        "Continúa desde la interrupción usando los resultados existentes, sin repetir las operaciones completadas."
+                    }
+                    Locale::Fr => {
+                        "Reprends là où la tâche a été interrompue en utilisant les résultats existants, sans répéter les opérations terminées."
+                    }
+                    Locale::PtBr => {
+                        "Continue de onde parou usando os resultados existentes, sem repetir operações concluídas."
+                    }
+                    Locale::En => {
+                        "Continue from the interruption, using existing tool results without repeating completed operations."
+                    }
                 };
                 // This action sends a new fixed prompt, separate from the composer's unsent
                 // draft. Do not consume or clear text, attachments, or images from the composer.
@@ -2925,14 +2970,103 @@ impl QuenchApp {
         }
     }
 
-    /// Cancels the running turn and immediately sends queued prompt `id`.
+    /// Restore the exact rejected payload without overwriting newer edits or starting a new turn.
+    fn restore_supplement_draft(&mut self, owner: &SessionId, draft: crate::state::QueuedPrompt) {
+        let active = self.workbench.active_session_id.as_ref() == Some(owner);
+        let no_images = if active {
+            self.pending_images.is_empty()
+        } else {
+            self.image_drafts.get(owner).is_none_or(Vec::is_empty)
+        };
+        if no_images
+            && self.workbench.draft_text_for(owner).is_empty()
+            && self
+                .workbench
+                .attached_files
+                .get(owner)
+                .is_none_or(Vec::is_empty)
+        {
+            self.workbench.save_draft_text(owner, draft.text);
+            self.workbench
+                .attach_files_for(owner.clone(), draft.attachments);
+            if active {
+                self.pending_images = draft.images;
+                self.sync_draft = true;
+            } else if !draft.images.is_empty() {
+                self.image_drafts.insert(owner.clone(), draft.images);
+            }
+        } else {
+            self.workbench
+                .queued_prompts
+                .entry(owner.clone())
+                .or_default()
+                .push(draft);
+        }
+    }
+
+    /// The local bridge accepting a command is not yet an acknowledgment from the turn. Keep the
+    /// reserved queue item / draft backup until SupplementApplied or SupplementRejected arrives.
+    fn dispatch_supplement(&mut self, command: BridgeCommand, cx: &mut Context<Self>) -> bool {
+        let BridgeCommand::SendAgentCommand {
+            session_id,
+            command:
+                quench_core::UserCommand::Supplement {
+                    turn_id,
+                    request_id,
+                    ..
+                },
+            ..
+        } = &command
+        else {
+            return false;
+        };
+        let (id, turn, request) = (session_id.clone(), *turn_id, *request_id);
+        let sent = self
+            .bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.send(command).is_ok());
+        if !sent {
+            self.workbench.settle_supplement(&id, turn, request, false);
+            self.notify_error(TextKey::SupplementUnavailable, cx);
+        } else {
+            self.show_toast(t(self.workbench.locale, TextKey::SupplementPending), cx);
+        }
+        sent
+    }
+
+    /// Deliver a queued item into the live turn; never cancel it or restart the session to steer it.
     fn send_queued_now(&mut self, id: u64, cx: &mut Context<Self>) {
-        if !self.workbench.prioritize_queued_prompt(id) {
+        if self.session_preview_pending()
+            || self.workbench.settings_onboarding
+            || self.workbench.execution_save_pending()
+        {
             return;
         }
-        if let Some(command) = self.workbench.cancel_current_turn() {
-            self.dispatch(command, cx);
-        } else if self.workbench.active_state().is_some_and(|s| !s.is_busy()) {
+        let Some(item) = self
+            .workbench
+            .active_queued_prompts()
+            .iter()
+            .find(|p| p.id == id)
+        else {
+            return;
+        };
+        if matches!(
+            item.delivery,
+            crate::state::QueuedDelivery::SupplementPending { .. }
+        ) {
+            return;
+        }
+        if !item.images.is_empty() && !self.active_profile_accepts_images() {
+            self.notify_error(TextKey::AttachImageUnsupported, cx);
+            return;
+        }
+        if self.workbench.active_state().is_some_and(|s| s.is_busy()) {
+            if let Some(command) = self.workbench.begin_queued_supplement(id) {
+                self.dispatch_supplement(command, cx);
+            } else {
+                self.notify_error(TextKey::SupplementUnavailable, cx);
+            }
+        } else if self.bridge.is_some() && self.workbench.prioritize_queued_prompt(id) {
             self.run_next_queued(cx);
         }
         cx.notify();
@@ -2976,7 +3110,10 @@ impl QuenchApp {
             .workbench
             .queued_prompts
             .get(&session_id)
-            .and_then(|q| q.first())
+            .and_then(|q| {
+                q.iter()
+                    .find(|p| p.delivery == crate::state::QueuedDelivery::Queued)
+            })
             .is_some_and(|item| !item.images.is_empty())
             && !self.active_profile_accepts_images()
         {
@@ -3217,8 +3354,20 @@ impl QuenchApp {
             })),
             send_queued_now: Some(std::rc::Rc::new({
                 let weak = weak.clone();
+                let owns = owns.clone();
+                // Do not reinterpret a click painted for an old turn as "start a new turn".
+                let queue_target = |app: &Self| {
+                    app.workbench
+                        .active_state()
+                        .map(|s| (s.is_busy(), s.supplement_target()))
+                };
+                let painted = queue_target(self);
                 move |id: u64, _window: &mut Window, cx: &mut App| {
-                    let _ = weak.update(cx, |app, cx| app.send_queued_now(id, cx));
+                    let _ = weak.update(cx, |app, cx| {
+                        if owns(app) && painted == queue_target(app) {
+                            app.send_queued_now(id, cx)
+                        }
+                    });
                 }
             })),
         }
@@ -3990,6 +4139,47 @@ impl QuenchApp {
         let draft = self.textarea.read(cx).value().to_string();
         let completion = self.workbench.composer_completion(locale, &draft, busy);
 
+        // Native input modifiers can insert a newline rather than emit PressEnter. Intercept
+        // this chord ahead of the keymap, only in a focused running composer's own input.
+        if busy && crate::views::composer::is_supplement_chord(keystroke) {
+            if completion.is_open()
+                || self.workbench.settings_onboarding
+                || self.workbench.execution_save_pending()
+                || self.workbench.settings_open
+                || self.workbench.model_menu_open
+                || self.workbench.mode_menu_open
+                || self.workbench.permission_menu_open
+            {
+                return true;
+            }
+            if !crate::views::composer::has_composer_payload(
+                &draft,
+                self.workbench.active_attachments(),
+                self.pending_images.len(),
+            ) {
+                return true;
+            }
+            if !self.pending_images.is_empty() && !self.active_profile_accepts_images() {
+                self.notify_error(TextKey::AttachImageUnsupported, cx);
+                return true;
+            }
+            if let Some(command) = self
+                .workbench
+                .begin_draft_supplement(&draft, &self.pending_images)
+            {
+                if self.dispatch_supplement(command, cx) {
+                    self.workbench.record_history(&draft);
+                    self.pending_images.clear();
+                    self.workbench.clear_active_attachments();
+                    self.textarea
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    self.on_composer_text_changed("", cx);
+                }
+            } else {
+                self.notify_error(TextKey::SupplementUnavailable, cx);
+            }
+            return true;
+        }
         if completion.is_open() {
             match (keystroke.key.as_str(), plain) {
                 ("up", true) => {
@@ -6203,6 +6393,9 @@ impl QuenchApp {
                 self.workbench.close_drawer();
             }
         }
+        self.workbench
+            .record_active_session_drawer_layout(self.layout.width);
+        self.persist_layout(cx);
         cx.notify();
     }
 
@@ -6215,6 +6408,14 @@ impl QuenchApp {
                 },
                 cx,
             );
+        }
+    }
+
+    fn save_drawer_visibility_change(&mut self, was_open: bool, cx: &mut Context<Self>) {
+        if self.workbench.drawer_open != was_open {
+            self.workbench
+                .record_active_session_drawer_layout(self.layout.width);
+            self.persist_layout(cx);
         }
     }
 
@@ -6575,7 +6776,9 @@ impl QuenchApp {
         rel_path: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let was_open = self.workbench.drawer_open;
         self.workbench.open_drawer(WorkDrawerTab::Terminal);
+        self.save_drawer_visibility_change(was_open, cx);
         let needs_new = self.workbench.terminal_sessions.is_empty()
             || rel_path.as_deref().is_some_and(|p| !p.trim().is_empty())
             || self
@@ -6908,7 +7111,9 @@ impl QuenchApp {
 
     /// Loads one workspace file into the read-only drawer preview.
     fn open_preview(&mut self, path: &str, cx: &mut Context<Self>) {
+        let was_open = self.workbench.drawer_open;
         if let Some(command) = self.workbench.open_preview(path.to_string()) {
+            self.save_drawer_visibility_change(was_open, cx);
             self.dispatch(command, cx);
         }
         cx.notify();
@@ -7041,7 +7246,9 @@ impl QuenchApp {
 
     /// Opens a fresh blank browser tab, switches to it, and focuses the address bar.
     fn open_new_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.workbench.drawer_open;
         self.workbench.open_drawer(WorkDrawerTab::Browser);
+        self.save_drawer_visibility_change(was_open, cx);
         if let Some(tab_id) = self.workbench.open_browser_tab(true) {
             let parent = window_parent_hwnd(window);
             self.sync_browser_address_for_active_tab(window, cx);
@@ -7296,7 +7503,9 @@ impl QuenchApp {
             && !self.workbench.search_open
             && !self.workbench.shortcuts_open
             && !self.workbench.plans_open
-            && !self.workbench.context_inspector_open
+            // The inspector occupies only the conversation column. A docked native
+            // browser never overlaps it; keep that neighboring pane alive and visible.
+            && !(self.layout.overlay && self.workbench.context_inspector_open)
             && self.workbench.pending_rewind.is_none()
             && self.workbench.lightbox_image.is_none();
         let viewport = window.viewport_size();
@@ -8029,7 +8238,9 @@ impl QuenchApp {
 
     /// Flips the merge sheet, refreshing the worktree diff when it opens.
     fn toggle_worktree_panel(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.workbench.drawer_open;
         self.workbench.toggle_worktree_panel();
+        self.save_drawer_visibility_change(was_open, cx);
         if self.workbench.worktree_panel_open {
             self.pending_worktree_msg_sync = true;
             self.refresh_worktree_diff(cx);
@@ -9510,6 +9721,21 @@ impl QuenchApp {
                     });
                 }
             })),
+            set_default_permission_mode: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |mode: PermissionMode, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.dispatch(
+                            BridgeCommand::SaveAgentDefaults {
+                                agent_mode: None,
+                                permission_mode: Some(mode),
+                                archive_days: None,
+                            },
+                            cx,
+                        );
+                    });
+                }
+            })),
             set_session_archive_days: Some(std::rc::Rc::new({
                 let weak = weak.clone();
                 move |days, _window, cx: &mut App| {
@@ -10333,11 +10559,45 @@ impl QuenchApp {
                     });
                 }
             })),
+            agent_run_actions: crate::views::agent_runs::AgentRunActions {
+                select: Some(std::rc::Rc::new({
+                    let weak = weak.clone();
+                    let owner = self.workbench.active_session_id.clone();
+                    move |id, _, cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            if owner.is_none() || app.workbench.active_session_id != owner {
+                                return;
+                            }
+                            if let Some(s) = app.workbench.active_state_mut() {
+                                s.selected_work_run = id.filter(|id| {
+                                    s.work_runs.values().flatten().any(|job| &job.id == id)
+                                });
+                            }
+                            app.workbench.pending_legacy_worker = None;
+                            app.workbench.inspected_worker = None;
+                            cx.notify();
+                        });
+                    }
+                })),
+                manage: Some(callback(weak.clone(), |app, w, cx| {
+                    app.open_settings_at(SettingsTab::Subagents, w, cx)
+                })),
+            },
             inspect_worker: Some(std::rc::Rc::new({
                 let weak = weak.clone();
                 move |session_id: SessionId, _window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
+                        if !app.workbench.sessions.iter().any(|m| {
+                            m.id == session_id
+                                && m.parent_session_id.is_some()
+                                && m.parent_session_id == app.workbench.active_session_id
+                        }) {
+                            return;
+                        }
+                        app.workbench.pending_legacy_worker = Some(session_id.clone());
+                        app.workbench.inspected_worker = None;
                         app.dispatch(BridgeCommand::LoadWorkerTranscript { session_id }, cx);
+                        cx.notify();
                     });
                 }
             })),
@@ -10797,17 +11057,27 @@ impl QuenchApp {
                 .unwrap_or_default(),
             _ => &[],
         };
-        let workers: Vec<quench_core::SessionMeta> = self
-            .workbench
-            .sessions
-            .iter()
-            .filter(|m| {
-                m.parent_session_id.is_some()
-                    && (self.workbench.active_session_id.is_none()
-                        || m.parent_session_id == self.workbench.active_session_id)
-            })
-            .cloned()
-            .collect();
+        // Only inspect durable child metadata for historical (pre-telemetry) workers.
+        // A missing parent is never a wildcard. Reused child ids may represent multiple runs.
+        let workers: Vec<_> = if self.workbench.drawer_tab == WorkDrawerTab::Subagents
+            && let Some(parent) = self.workbench.active_session_id.as_ref()
+        {
+            let linked: std::collections::HashSet<_> = self
+                .workbench
+                .active_state()
+                .into_iter()
+                .flat_map(|s| s.work_runs.values().flatten())
+                .filter_map(|j| j.worker.as_ref())
+                .collect();
+            self.workbench
+                .sessions
+                .iter()
+                .filter(|m| m.parent_session_id.as_ref() == Some(parent) && !linked.contains(&m.id))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         if self.workbench.drawer_tab == WorkDrawerTab::Files
             && let Some(active) = self.workbench.preview_path.as_ref()
             && let Some(index) = self
@@ -10893,6 +11163,7 @@ impl QuenchApp {
                 touched,
                 &self.workbench.workspace_tree_files,
                 &self.workbench.collapsed_tree_dirs,
+                self.workbench.active_state(),
                 &workers,
                 self.workbench.inspected_worker.as_ref(),
                 self.workbench.preview_path.clone(),
@@ -11217,19 +11488,33 @@ impl Render for QuenchApp {
         }
         let width = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
-        let target_layout = crate::motion::Layout::fit(
-            width,
-            if self.workbench.sidebar_collapsed {
-                0.
-            } else {
-                self.workbench.sidebar_width
-            },
-            if self.workbench.drawer_open {
-                self.workbench.requested_drawer_width(width)
-            } else {
-                0.
-            },
-        );
+        if self.workbench.drawer_open
+            && self.workbench.drawer_tab == WorkDrawerTab::Subagents
+            && !self.agent_run_tick_pending
+            && self
+                .workbench
+                .active_state()
+                .is_some_and(super::views::agent_runs::needs_clock)
+        {
+            self.agent_run_tick_pending = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.agent_run_tick_pending = false;
+                    if app.workbench.drawer_open
+                        && app.workbench.drawer_tab == WorkDrawerTab::Subagents
+                        && app
+                            .workbench
+                            .active_state()
+                            .is_some_and(super::views::agent_runs::needs_clock)
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        let target_layout = self.workbench.target_pane_layout(width);
         let instant =
             cx.reduce_motion() || self.dragging_pane.is_some() || self.layout.width != width;
         let now = std::time::Instant::now();
@@ -11516,18 +11801,45 @@ impl Render for QuenchApp {
             );
         // The todo strip sits directly above the composer so a long plan never pushes the
         // conversation out of view the way a full timeline card would.
+        let jobs_strip = self.workbench.active_state().and_then(|s| {
+            let owner = self.workbench.active_session_id.clone();
+            let view = weak.clone();
+            let jobs = s.visible_work();
+            let open = s.work_expanded.unwrap_or_else(|| {
+                jobs.iter().any(|(_, j)| {
+                    matches!(
+                        j.phase,
+                        quench_core::WorkPhase::Queued
+                            | quench_core::WorkPhase::Running
+                            | quench_core::WorkPhase::Blocked
+                    )
+                })
+            });
+            crate::views::todo_strip::work_panel(locale, &jobs, open, &tokens, move |_, cx| {
+                let _ = view.update(cx, |app, cx| {
+                    if app.workbench.active_session_id == owner
+                        && let Some(s) = app.workbench.active_state_mut()
+                    {
+                        s.work_expanded = Some(!open);
+                        cx.notify();
+                    }
+                });
+            })
+        });
         let todo_strip = {
             use crate::views::todo_strip::{TodoStrip, render};
             let owner = self.workbench.active_session_id.clone();
             let plan = self.workbench.active_state();
             let turn_id = plan.and_then(|s| s.todo_turn_id);
+            let revision = plan.map_or(0, |s| s.todo_revision);
             let view = weak.clone();
             render(
                 TodoStrip {
                     locale,
                     todos: self.workbench.active_todos(),
                     expanded: plan.is_some_and(|s| s.todos_expanded),
-                    summary_only: plan.is_some_and(|s| s.todos_auto_folded()),
+                    summary_only: plan.is_some_and(|s| s.todo_summary_only()),
+                    context: plan.map(|s| s.checklist_context()).unwrap_or_default(),
                     turn_id,
                     scope: self.session_epoch,
                     height,
@@ -11538,8 +11850,9 @@ impl Render for QuenchApp {
                         if owner == app.workbench.active_session_id
                             && let Some(state) = app.workbench.active_state_mut()
                             && state.todo_turn_id == turn_id
+                            && state.todo_revision == revision
                         {
-                            state.todos_expanded = !state.todos_expanded;
+                            state.toggle_checklist();
                             cx.notify();
                         }
                     });
@@ -11753,7 +12066,16 @@ impl Render for QuenchApp {
                 self.workbench
                     .active_state()
                     .map(|state| state.session_stats().clone()),
-                window.viewport_size(),
+                self.workbench
+                    .active_state()
+                    .and_then(|s| s.last_prompt_tokens),
+                self.workbench
+                    .active_state()
+                    .and_then(|s| s.request_context),
+                gpui_kit::size(
+                    px(layout.column()),
+                    px((height - crate::theme::TOP_BAR_HEIGHT).max(0.)),
+                ),
                 context_tokens_used,
                 self.workbench.displayed_context_window(),
                 self.workbench.larger_configured_context_budget(),
@@ -12139,6 +12461,9 @@ impl Render for QuenchApp {
                     });
                 },
                 turn_presentation,
+                self.workbench
+                    .active_state()
+                    .and_then(|s| s.retry_status.clone()),
                 turn_started_at,
                 if layout.overlay {
                     width
@@ -12251,22 +12576,14 @@ impl Render for QuenchApp {
                 },
                 move |_window: &mut Window, cx: &mut App| {
                     let _ = inspect_sub_handle.update(cx, |app, cx| {
+                        let was_open = app.workbench.drawer_open;
                         app.workbench.open_drawer(WorkDrawerTab::Subagents);
-                        if let Some(worker) = app
-                            .workbench
-                            .sessions
-                            .iter()
-                            .find(|m| {
-                                m.parent_session_id.is_some()
-                                    && m.parent_session_id == app.workbench.active_session_id
-                            })
-                            .map(|m| m.id.clone())
-                        {
-                            app.dispatch(
-                                BridgeCommand::LoadWorkerTranscript { session_id: worker },
-                                cx,
-                            );
+                        app.save_drawer_visibility_change(was_open, cx);
+                        if let Some(s) = app.workbench.active_state_mut() {
+                            s.selected_work_run = None;
                         }
+                        app.workbench.pending_legacy_worker = None;
+                        app.workbench.inspected_worker = None;
                         cx.notify();
                     });
                 },
@@ -12526,12 +12843,14 @@ impl Render for QuenchApp {
                 .children(approval)
                 .children(ask_card)
                 .children(plan_bar)
+                .children(jobs_strip)
                 .children(todo_strip)
                 .into_any_element()
         };
         let main_area = scheduled.unwrap_or_else(|| {
             div()
                 .id("conversation-shell")
+                .relative()
                 .flex_1()
                 .min_w(px(0.))
                 .min_h(px(0.))
@@ -12541,6 +12860,7 @@ impl Render for QuenchApp {
                 .child(conversation)
                 .children(self.render_task_dock(weak.clone(), &tokens, window, cx))
                 .child(composer)
+                .children(context_popover)
                 .when(composer_bottom_spacer > 0.5, |shell| {
                     let target_spacer =
                         crate::motion::welcome_composer_bottom_spacer(height).max(1.0);
@@ -12583,6 +12903,9 @@ impl Render for QuenchApp {
                                 } else if !app.workbench.sidebar_collapsed {
                                     app.workbench.toggle_sidebar();
                                 }
+                                app.workbench
+                                    .record_active_session_drawer_layout(app.layout.width);
+                                app.persist_layout(cx);
                                 cx.notify();
                             });
                         })
@@ -13184,7 +13507,6 @@ impl Render for QuenchApp {
             .child(body_row)
             .children(permission_backdrop)
             .children(file_link_menu_overlay)
-            .children(context_popover)
             .children(plans_panel)
             .children(search_modal)
             .children(shortcuts_overlay)

@@ -164,7 +164,8 @@ fn build_body(request: &LlmRequest, endpoint: &str, allow_effort: bool) -> Value
                 .collect(),
         );
         body["tool_choice"] = json!("auto");
-        body["parallel_tool_calls"] = json!(false);
+        // Let the provider choose whether it can emit a batch. Local scheduling still
+        // serializes any dependency, mutation or unresolved approval in that batch.
     }
     body
 }
@@ -369,7 +370,9 @@ impl LlmProvider for OpenAiResponsesProvider {
                     if status.is_success() {
                         break response;
                     }
-                    if !is_retryable_status(status) || attempt >= self.retry.max_retries {
+                    if !is_retryable_status(status)
+                        || attempt >= super::retry_budget(self.retry.max_retries)
+                    {
                         return Err(LlmError::Api(format!(
                             "Responses endpoint returned HTTP {}",
                             status.as_u16()
@@ -380,7 +383,14 @@ impl LlmProvider for OpenAiResponsesProvider {
                     (delay, format!("HTTP {}", status.as_u16()))
                 }
                 Err(error) => {
-                    if !is_retryable_error(&error) || attempt >= self.retry.max_retries {
+                    if is_retryable_error(&error)
+                        && attempt >= super::retry_budget(self.retry.max_retries)
+                    {
+                        return Err(LlmError::Http(
+                            "transport interrupted: provider request could not be sent".into(),
+                        ));
+                    }
+                    if !is_retryable_error(&error) {
                         return Err(LlmError::Http(
                             "Responses request could not reach the configured API".into(),
                         ));
@@ -393,7 +403,7 @@ impl LlmProvider for OpenAiResponsesProvider {
             };
             let _ = sink.send(LlmStreamEvent::Retrying {
                 attempt: attempt + 1,
-                max_attempts: self.retry.max_retries.saturating_add(1),
+                max_attempts: super::retry_budget(self.retry.max_retries).saturating_add(1),
                 delay_ms: delay.as_millis() as u64,
                 reason,
             });
@@ -484,9 +494,15 @@ impl LlmProvider for OpenAiResponsesProvider {
                         return Err(LlmError::Api(explanation.into()));
                     }
                     Some("response.failed" | "error") => {
-                        return Err(LlmError::Api(
-                            "Responses provider reported an unsuccessful generation".into(),
-                        ));
+                        let issue = frame
+                            .pointer("/response/error")
+                            .or_else(|| frame.get("error"))
+                            .unwrap_or(&frame);
+                        return Err(LlmError::Api(crate::error::wire_error(
+                            issue,
+                            "Responses provider reported an unsuccessful generation",
+                            false,
+                        )));
                     }
                     _ => {}
                 }
@@ -598,6 +614,7 @@ mod tests {
         assert_eq!(body["input"][2]["encrypted_content"], "mock-opaque");
         assert_eq!(body["input"][3]["type"], "function_call_output");
         assert_eq!(body["tools"][0]["strict"], false);
+        assert!(body.get("parallel_tool_calls").is_none());
         assert_eq!(body["reasoning"]["effort"], "high");
         assert_eq!(body["max_output_tokens"], 512);
         let other_route = build_body(&req, "route-b", false);
@@ -609,6 +626,30 @@ mod tests {
                 .unwrap()
                 .contains("mock-opaque")
         );
+    }
+
+    #[test]
+    fn completed_response_delivers_ordered_tool_batch_once_or_none_on_invalid_ids() {
+        let item = |id: &str| json!({"type":"function_call","call_id":id,"name":"read_file","arguments":"{}","status":"completed"});
+        for (ids, valid) in [(["first", "next"], true), (["same", "same"], false)] {
+            let frame = json!({"response":{"output":ids.map(item)}});
+            let (sink, mut rx) = mpsc::unbounded_channel();
+            assert_eq!(
+                completed(&frame, "fixture", "model", false, &sink).is_ok(),
+                valid
+            );
+            let mut got = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let LlmStreamEvent::ToolCall(call) = event {
+                    got.push(call.id);
+                }
+            }
+            if valid {
+                assert_eq!(got, ids);
+            } else {
+                assert!(got.is_empty());
+            }
+        }
     }
 
     #[test]

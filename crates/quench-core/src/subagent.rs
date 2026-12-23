@@ -206,7 +206,7 @@ async fn run_subagent_tool(
                 call.name
             ),
             is_error: true,
-            metadata: None,
+            metadata: Some(json!({"worker_policy_blocked":true})),
         };
     }
     let executed = tokio::select! {
@@ -246,7 +246,8 @@ pub async fn run_subagent(
     progress: Option<mpsc::UnboundedSender<SubagentProgress>>,
 ) -> Result<SubagentReport, String> {
     run_job(
-        provider, model, tools, workspace, prompt, steps, timeout, cancel, progress, None, "", None,
+        provider, model, tools, workspace, prompt, steps, timeout, cancel, progress, None, "",
+        None, None,
     )
     .await
 }
@@ -265,6 +266,7 @@ async fn run_job(
     config: Option<&AgentConfig>,
     instructions: &str,
     fallback: Option<&str>,
+    mut lease: Option<&mut crate::progress::WorkLease>,
 ) -> Result<SubagentReport, String> {
     let context = ToolContext {
         call_id: "subagent".to_string(),
@@ -288,8 +290,9 @@ async fn run_job(
     let mut truncated = false;
 
     let mut current_model = model.to_string();
+    let mut step_retries = 0u32;
     let mut step = 0;
-    while step < steps {
+    'steps: while step < steps {
         if Instant::now() >= deadline {
             truncated = true;
             break;
@@ -310,64 +313,110 @@ async fn run_job(
                 .with_thinking_level(cfg.effective_thinking_level())
                 .with_max_output_tokens(cfg.effective_max_output_tokens());
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            truncated = true;
+            break;
+        }
         let (sink, mut events) = mpsc::unbounded_channel();
         let stream_cancel = cancel.clone();
-        let stream = provider.stream(request, stream_cancel, sink);
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(l) = lease.as_deref_mut() {
+            l.request(&request.model, request.thinking_level);
+        }
+        let stream = crate::llm::REMAINING_RETRIES.scope(
+            crate::llm::MAX_STEP_RETRIES.saturating_sub(step_retries),
+            provider.stream(request, stream_cancel, sink),
+        );
 
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut continuation = None;
         let mut calls = Vec::new();
-        if remaining.is_zero() {
-            truncated = true;
-            break;
-        }
+
         tokio::pin!(stream);
-        // Drive the stream to completion under the wall-clock budget, then drain the
-        // queue: once the provider has returned, every event it emitted is buffered and
-        // the sender is dropped, so `recv` cannot hang.
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err("sub-agent cancelled".to_string()),
-            _ = tokio::time::sleep(remaining) => {
-                if let Some(tx) = &progress {
-                    let _ = tx.send(SubagentProgress::TimedOut);
-                }
-                truncated = true;
-                break;
-            }
-            result = &mut stream => {
-                if let Err(error) = result {
-                    // Never replay completed work, a partial response, or a cancelled call.
-                    if step == 0 && events.is_empty() && !cancel.is_cancelled()
-                        && let Some(next) = fallback.filter(|next| *next != current_model)
-                        && matches!(&error, crate::error::LlmError::Api(m) if {
-                            let m = m.to_lowercase();
-                            m.contains("model_not_found") || (m.contains("model") && m.contains("not found"))
-                        }) {
-                        current_model = next.to_owned();
-                        continue;
-                    }
-                    return Err(error.to_string());
-                }
-            }
-        }
-        while let Some(event) = events.recv().await {
+        // Poll the provider and its event channel together. Draining only after the
+        // request returned hid all live activity and accumulated deltas in memory.
+        let timeout = tokio::time::sleep(remaining);
+        tokio::pin!(timeout);
+        let mut saw_event = false;
+        let mut responding = false;
+        let mut closed = false;
+        let mut consume = |event: LlmStreamEvent| {
+            saw_event = true;
             match event {
                 LlmStreamEvent::TextDelta(delta) | LlmStreamEvent::BufferedText(delta) => {
-                    text.push_str(&delta)
+                    if !delta.is_empty() && !responding {
+                        responding = true;
+                        if let Some(l) = lease.as_deref_mut() {
+                            l.trace(crate::WorkTraceKind::Responding, None);
+                        }
+                    }
+                    text.push_str(&delta);
                 }
                 LlmStreamEvent::ReasoningDelta(delta) => reasoning.push_str(&delta),
                 LlmStreamEvent::ToolCall(call) => calls.push(call),
                 LlmStreamEvent::ProviderContinuation(value) => continuation = Some(value),
-                LlmStreamEvent::OutputStarted
-                | LlmStreamEvent::UsageSnapshot(_)
-                | LlmStreamEvent::Usage { .. }
-                | LlmStreamEvent::Retrying { .. }
-                | LlmStreamEvent::Done => {}
+                LlmStreamEvent::Retrying { .. } => {
+                    step_retries = step_retries.saturating_add(1);
+                    if let Some(l) = lease.as_deref_mut() {
+                        l.trace(crate::WorkTraceKind::Retrying, None);
+                    }
+                }
+                _ => {}
             }
+        };
+        let result = loop {
+            tokio::select! {
+                biased;
+                _=cancel.cancelled()=>return Err("sub-agent cancelled".into()),
+                _=&mut timeout=>{
+                    if let Some(tx)=&progress{let _=tx.send(SubagentProgress::TimedOut);}
+                    truncated=true;break 'steps;
+                }
+                result=&mut stream=>break result,
+                event=events.recv(),if !closed=>if let Some(e)=event {consume(e)}else{closed=true},
+            }
+        };
+        while let Ok(e) = events.try_recv() {
+            consume(e);
         }
+        if let Err(error) = result {
+            // The failing step hasn't dispatched any local tool. Preserve prior tool pairs,
+            // the selected role/model, its wall-clock deadline, and the same dispatch lease.
+            if error.retry_label().is_some()
+                && step_retries < crate::llm::MAX_STEP_RETRIES
+                // One-shot workers publish phases, not uncommitted text/reasoning: discard
+                // attempt-local partial output without re-emitting or storing any of it.
+                && continuation.is_none()
+            {
+                step_retries += 1;
+                if let Some(l) = lease.as_deref_mut() {
+                    l.trace(crate::WorkTraceKind::Retrying, None);
+                }
+                tokio::select! {biased;
+                    _=cancel.cancelled()=>return Err("sub-agent cancelled".into()),
+                    _=&mut timeout=>{if let Some(tx)=&progress {let _=tx.send(SubagentProgress::TimedOut);}truncated=true;break 'steps;},
+                    _=tokio::time::sleep(std::time::Duration::from_millis(crate::llm::step_backoff_ms(step_retries)))=>continue,
+                }
+            }
+            if step == 0
+                && step_retries == 0
+                && !saw_event
+                && !cancel.is_cancelled()
+                && let Some(next) = fallback.filter(|next| *next != current_model)
+                && matches!(&error,crate::error::LlmError::Api(m) if {let m=m.to_lowercase();m.contains("model_not_found")||(m.contains("model")&&m.contains("not found"))})
+            {
+                if let Some(l) = lease.as_deref_mut() {
+                    l.trace(crate::WorkTraceKind::Retrying, None);
+                }
+                // A configured first-request fallback still consumes one physical retry.
+                step_retries += 1;
+                current_model = next.to_owned();
+                continue;
+            }
+            return Err(error.to_string());
+        }
+        step_retries = 0;
         let reasoning = (!reasoning.is_empty()).then_some(reasoning);
         conversation.push(
             Message::assistant_with_reasoning(text.clone(), reasoning, calls.clone())
@@ -396,7 +445,17 @@ async fn run_job(
         }
 
         for call in calls {
+            if cancel.is_cancelled() {
+                return Err("sub-agent cancelled".into());
+            }
             tool_calls += 1;
+            if let Some(l) = lease.as_deref_mut() {
+                l.tool_edge(
+                    crate::WorkTraceKind::ToolStarted,
+                    &call.id,
+                    Some(&call.name),
+                );
+            }
             if let Some(tx) = &progress {
                 let _ = tx.send(SubagentProgress::ToolCall {
                     tool: call.name.clone(),
@@ -410,7 +469,16 @@ async fn run_job(
                 .await
                 {
                     Ok(output) => output,
-                    Err(_) => return Err("sub-agent tool deadline exceeded".into()),
+                    Err(_) => {
+                        if let Some(l) = lease.as_deref_mut() {
+                            l.tool_edge(
+                                crate::WorkTraceKind::ToolError,
+                                &call.id,
+                                Some(&call.name),
+                            );
+                        }
+                        return Err("sub-agent tool deadline exceeded".into());
+                    }
                 },
                 None => ToolOutput {
                     content: format!("unknown tool `{}`", call.name),
@@ -418,6 +486,29 @@ async fn run_job(
                     metadata: None,
                 },
             };
+            if cancel.is_cancelled() {
+                return Err("sub-agent cancelled".into());
+            }
+            if let Some(l) = lease.as_deref_mut() {
+                if output
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("worker_policy_blocked"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    l.tool_edge(crate::WorkTraceKind::Blocked, &call.id, Some(&call.name));
+                }
+                l.tool_edge(
+                    if output.is_error {
+                        crate::WorkTraceKind::ToolError
+                    } else {
+                        crate::WorkTraceKind::ToolFinished
+                    },
+                    &call.id,
+                    Some(&call.name),
+                );
+            }
             conversation.push(Message::tool(&call, output.content));
         }
 
@@ -682,7 +773,7 @@ impl Tool for SubagentTool {
             name: TASK_TOOL_NAME.to_string(),
             description: "Delegate self-contained jobs to sub-agents that work on their own \
                           until done, then report back. Pass `prompt` for one job, or `jobs` to \
-                          run several in sequence. Use it for work you can describe completely \
+                          run independent inspections together. Use it for work you can describe completely \
                           up front and do not need to watch step by step."
                 .to_string(),
             parameters_schema: json!({
@@ -707,7 +798,7 @@ impl Tool for SubagentTool {
                     },
                     "jobs": {
                         "type": "array",
-                        "description": "Fan out to several sub-agents, one after another. At most 8.",
+                        "description": "At most 8 jobs. Adjacent read-only jobs may overlap; jobs that can write always run in sequence.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -746,7 +837,6 @@ impl Tool for SubagentTool {
     ) -> Result<ToolOutput, ToolError> {
         let jobs = parse_subagent_jobs(&input).map_err(ToolError::InvalidInput)?;
         let mut reports = Vec::with_capacity(jobs.len());
-        let mut failures = 0usize;
         let turn = crate::delegation::active_turn();
         let provider = turn.as_ref().map_or(&self.provider, |(_, p)| p);
         let config = turn
@@ -761,7 +851,29 @@ impl Tool for SubagentTool {
                 )));
             }
         }
-        for job in jobs {
+        let queued: Vec<_> = jobs
+            .into_iter()
+            .map(|job| {
+                let role =
+                    crate::delegation::role(&job.role, config).expect("roles validated above");
+                let model = role
+                    .model
+                    .unwrap_or_else(|| config.map_or(self.model.as_str(), |c| c.model.as_str()));
+                let thinking = config.map_or(crate::ThinkingLevel::Off, |c| {
+                    c.clone().with_model(model).effective_thinking_level()
+                });
+                let lease = crate::progress::WorkLease::configured(
+                    &job.description,
+                    crate::WorkPhase::Queued,
+                    None,
+                    Some(&job.role),
+                    Some(model),
+                    Some(thinking),
+                );
+                (job, lease)
+            })
+            .collect();
+        let run = |(job, mut lease): (SubagentJob, Option<crate::progress::WorkLease>)| async move {
             if ctx.cancel.is_cancelled() {
                 return Err(ToolError::Cancelled);
             }
@@ -774,7 +886,11 @@ impl Tool for SubagentTool {
                 owner: self,
                 id: self.open_worker(&job, model),
             };
-            let outcome = run_job(
+            if let Some(l) = &mut lease {
+                l.began(journal.id.clone());
+            }
+            let owner = lease.as_ref().map(|l| l.id());
+            let future = run_job(
                 provider.as_ref(),
                 model,
                 self.job_tools(role.access, config),
@@ -787,8 +903,27 @@ impl Tool for SubagentTool {
                 config,
                 role.instructions,
                 role.fallback,
-            )
-            .await;
+                lease.as_mut(),
+            );
+            let outcome = match owner {
+                Some(id) => crate::progress::CURRENT_JOB.scope(id, future).await,
+                None => future.await,
+            };
+            if let Some(l) = &mut lease {
+                let report = match &outcome {
+                    Ok(report) => Some(report.summary.as_str()),
+                    Err(_) => None,
+                };
+                l.finish(
+                    match &outcome {
+                        _ if ctx.cancel.is_cancelled() => crate::WorkPhase::Cancelled,
+                        Ok(report) if report.truncated => crate::WorkPhase::Limited,
+                        Ok(_) => crate::WorkPhase::Returned,
+                        Err(_) => crate::WorkPhase::Failed,
+                    },
+                    report,
+                );
+            }
             let worker = journal.id.take();
             if let Some(worker) = &worker {
                 if let Ok(report) = &outcome
@@ -803,15 +938,54 @@ impl Tool for SubagentTool {
                 }
                 self.close_worker(worker, &outcome);
             }
-            if outcome.is_err() || outcome.as_ref().is_ok_and(|report| report.truncated) {
-                failures += 1;
-            }
-            reports.push(SubagentJobReport {
+            Ok::<_, ToolError>(SubagentJobReport {
                 description: job.description,
                 outcome,
                 worker_session: worker,
-            });
+            })
+        };
+        // The declared role and *its actual tools* must both be read-only. An overriding
+        // integration named read_file isn't assumed safe. Writable and custom jobs are
+        // barriers even if their natural-language instructions happen to look independent.
+        let supports_parallel = |job: &SubagentJob| {
+            let Some(role) = crate::delegation::role(&job.role, config) else {
+                return false;
+            };
+            (role.access == crate::delegation::RoleAccess::Inspect
+                || role.access == crate::delegation::RoleAccess::Research
+                    && config.is_none_or(|c| {
+                        c.tool_permission("web_search") != crate::ToolPermission::Allow
+                            || matches!(
+                                c.web_search_backend,
+                                crate::WebSearchBackend::DuckDuckGo
+                                    | crate::WebSearchBackend::Searxng { .. }
+                            )
+                    }))
+                && self
+                    .tools
+                    .names()
+                    .iter()
+                    .filter(|n| crate::delegation::inspection_tool(n))
+                    .all(|n| self.tools.get(n).is_some_and(|t| t.parallel_read()))
+        };
+        let mut queued = queued.into_iter().peekable();
+        while let Some(first) = queued.next() {
+            if !supports_parallel(&first.0) {
+                reports.push(run(first).await?);
+                continue;
+            }
+            let mut batch = vec![first];
+            while batch.len() < 4 && queued.peek().is_some_and(|(job, _)| supports_parallel(job)) {
+                batch.push(queued.next().expect("peeked read-only job"));
+            }
+            // In-task futures retain the current parent's progress/policy task locals.
+            // try_join_all returns reports in submission order and drops siblings on cancel.
+            reports.extend(futures_util::future::try_join_all(batch.into_iter().map(&run)).await?);
         }
+        let failures = reports
+            .iter()
+            .filter(|r| r.outcome.is_err() || r.outcome.as_ref().is_ok_and(|v| v.truncated))
+            .count();
 
         let mut content = String::new();
         for report in &reports {
@@ -1018,6 +1192,333 @@ mod tests {
         registry
     }
 
+    #[tokio::test]
+    async fn readonly_jobs_overlap_but_writable_roles_remain_ordered_barriers() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        #[derive(Default)]
+        struct Probe {
+            inflight: AtomicUsize,
+            peak: AtomicUsize,
+        }
+        #[async_trait]
+        impl LlmProvider for Probe {
+            async fn stream(
+                &self,
+                request: LlmRequest,
+                _: CancellationToken,
+                sink: mpsc::UnboundedSender<LlmStreamEvent>,
+            ) -> Result<(), crate::error::LlmError> {
+                let q = &request.messages.last().unwrap().content;
+                let n = self.inflight.fetch_add(1, SeqCst) + 1;
+                self.peak.fetch_max(n, SeqCst);
+                if q == "write barrier" {
+                    assert_eq!(n, 1);
+                }
+                tokio::time::sleep(Duration::from_millis(if q == "one" { 95 } else { 35 })).await;
+                self.inflight.fetch_sub(1, SeqCst);
+                sink.send(LlmStreamEvent::TextDelta(q.clone())).unwrap();
+                sink.send(LlmStreamEvent::Done).unwrap();
+                Ok(())
+            }
+        }
+        let provider = Arc::new(Probe::default());
+        let tool = SubagentTool::new(provider.clone(), "fixture", ToolRegistry::with_builtin());
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            call_id: "jobs".into(),
+            workspace: quench_tools::WorkspaceRoot::new(dir.path()).unwrap(),
+            cancel: CancellationToken::new(),
+            output_tx: None,
+        };
+        let batch = [
+            ("one", "builtin:explorer"),
+            ("two", "builtin:reviewer"),
+            ("three", "builtin:planner"),
+            ("write barrier", "builtin:tester"),
+            ("five", "builtin:researcher"),
+        ];
+        let input = json!({"jobs":batch.iter().map(|(name,role)|json!({"role":role,"description":name,"prompt":name})).collect::<Vec<_>>()});
+        let prep = tool.prepare(&input, &ctx).await.unwrap();
+        let out = tool.execute(input, prep, &ctx).await.unwrap();
+        assert!(!out.is_error);
+        assert_eq!(provider.peak.load(SeqCst), 3);
+        let meta = out.metadata.unwrap();
+        let jobs = meta["jobs"].as_array().unwrap();
+        assert_eq!(
+            jobs.iter()
+                .map(|j| j["description"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            batch.map(|(name, _)| name)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_trace_tracks_real_fallback_and_visible_stream_before_completion_without_revealing_payloads()
+     {
+        struct Fixture(Arc<tokio::sync::Notify>);
+        #[async_trait]
+        impl LlmProvider for Fixture {
+            async fn stream(
+                &self,
+                req: LlmRequest,
+                _: CancellationToken,
+                tx: mpsc::UnboundedSender<LlmStreamEvent>,
+            ) -> Result<(), crate::LlmError> {
+                if req.model == "missing" {
+                    return Err(crate::LlmError::Api("model_not_found".into()));
+                }
+                assert_eq!(req.model, "fallback");
+                tx.send(LlmStreamEvent::ReasoningDelta(
+                    "NEVER_STORE_THOUGHT_FIXTURE".into(),
+                ))
+                .unwrap();
+                tx.send(LlmStreamEvent::TextDelta("Public final result".into()))
+                    .unwrap();
+                self.0.notified().await;
+                tx.send(LlmStreamEvent::Done).unwrap();
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = quench_tools::WorkspaceRoot::new(dir.path()).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let runner_gate = gate.clone();
+        let target = crate::progress::ProgressTarget {
+            turn_id: 11,
+            events: tx,
+            persistence: None,
+        };
+        let task = tokio::spawn(crate::progress::TARGET.scope(target, async move {
+            let mut l = crate::progress::WorkLease::configured(
+                "inspect",
+                crate::WorkPhase::Running,
+                None,
+                Some("builtin:explorer"),
+                Some("missing"),
+                None,
+            )
+            .unwrap();
+            let report = run_job(
+                &Fixture(runner_gate),
+                "missing",
+                ToolRegistry::new(),
+                root,
+                "NEVER_STORE_PROMPT_FIXTURE",
+                4,
+                Duration::from_secs(5),
+                CancellationToken::new(),
+                None,
+                None,
+                "",
+                Some("fallback"),
+                Some(&mut l),
+            )
+            .await
+            .unwrap();
+            l.finish(crate::WorkPhase::Returned, Some(&report.summary));
+        }));
+        let mut phases = vec![];
+        loop {
+            let Some(crate::AgentEvent::WorkUpdated { turn_id: 11, job }) =
+                tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!("missing live run")
+            };
+            let encoded = serde_json::to_string(&job).unwrap();
+            assert!(!encoded.contains("NEVER_STORE"));
+            assert!(job.details.report.is_none());
+            phases.push(job.phase);
+            if job
+                .details
+                .trace
+                .last()
+                .is_some_and(|e| e.kind == crate::WorkTraceKind::Responding)
+            {
+                assert!(job.details.ended_at_ms.is_none());
+                assert!(!task.is_finished());
+                assert_eq!(job.details.steps, 2);
+                assert_eq!(job.details.model.as_deref(), Some("fallback"));
+                assert!(
+                    job.details
+                        .trace
+                        .iter()
+                        .any(|e| e.kind == crate::WorkTraceKind::Retrying)
+                );
+                break;
+            }
+        }
+        assert!(phases.iter().all(|p| *p == crate::WorkPhase::Running));
+        gate.notify_one();
+        task.await.unwrap();
+        let Some(crate::AgentEvent::WorkUpdated { job, .. }) = rx.recv().await else {
+            panic!()
+        };
+        assert_eq!(job.phase, crate::WorkPhase::Returned);
+        assert_eq!(job.details.report.as_deref(), Some("Public final result"));
+    }
+
+    #[tokio::test]
+    async fn a_partial_stream_error_never_replays_the_job_on_fallback() {
+        #[derive(Default)]
+        struct Partial(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl LlmProvider for Partial {
+            async fn stream(
+                &self,
+                _: LlmRequest,
+                _: CancellationToken,
+                tx: mpsc::UnboundedSender<LlmStreamEvent>,
+            ) -> Result<(), crate::LlmError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tx.send(LlmStreamEvent::TextDelta("partial".into()))
+                    .unwrap();
+                Err(crate::LlmError::Api("model_not_found".into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partial::default();
+        let result = run_job(
+            &p,
+            "missing",
+            ToolRegistry::new(),
+            quench_tools::WorkspaceRoot::new(dir.path()).unwrap(),
+            "test",
+            3,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+            None,
+            None,
+            "",
+            Some("backup"),
+            None,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(p.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_one_shot_child_retries_only_its_buffered_model_step_on_the_same_lease() {
+        struct Probe(std::sync::atomic::AtomicUsize, bool);
+        #[async_trait]
+        impl LlmProvider for Probe {
+            async fn stream(
+                &self,
+                req: LlmRequest,
+                _: CancellationToken,
+                tx: mpsc::UnboundedSender<LlmStreamEvent>,
+            ) -> Result<(), crate::LlmError> {
+                let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let call = |id: &str| {
+                    LlmStreamEvent::ToolCall(crate::ToolCall::new(
+                        id,
+                        "read_file",
+                        r#"{"path":"note"}"#,
+                    ))
+                };
+                match n {
+                    0 => {
+                        tx.send(call("committed")).unwrap();
+                    }
+                    1 => {
+                        assert!(
+                            req.messages
+                                .last()
+                                .unwrap()
+                                .content
+                                .contains("known tool result")
+                        );
+                        if self.1 {
+                            tx.send(LlmStreamEvent::ReasoningDelta("private prefix".into()))
+                                .unwrap();
+                        }
+                        tx.send(call("never-dispatched")).unwrap();
+                        return Err(crate::LlmError::Api("受控账号服务器响应中断".into()));
+                    }
+                    2 => {
+                        assert!(
+                            req.messages
+                                .last()
+                                .unwrap()
+                                .content
+                                .contains("known tool result")
+                        );
+                        tx.send(LlmStreamEvent::TextDelta("success".into()))
+                            .unwrap();
+                    }
+                    _ => panic!("extra child dispatch"),
+                }
+                Ok(())
+            }
+        }
+        for partial in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(d.path().join("note"), "known tool result").unwrap();
+            let p = Probe(0.into(), partial);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let target = crate::progress::ProgressTarget {
+                turn_id: 41,
+                events: tx,
+                persistence: None,
+            };
+            crate::progress::TARGET
+                .scope(target, async {
+                    let mut l = crate::progress::WorkLease::configured(
+                        "job",
+                        crate::WorkPhase::Running,
+                        None,
+                        Some("builtin:explorer"),
+                        Some("fixture"),
+                        None,
+                    )
+                    .unwrap();
+                    let out = run_job(
+                        &p,
+                        "fixture",
+                        test_registry(),
+                        quench_tools::WorkspaceRoot::new(d.path()).unwrap(),
+                        "task",
+                        2,
+                        Duration::from_secs(5),
+                        CancellationToken::new(),
+                        None,
+                        None,
+                        "",
+                        None,
+                        Some(&mut l),
+                    )
+                    .await;
+                    let out = out.unwrap();
+                    assert_eq!(
+                        (out.steps, out.tool_calls, out.summary.as_str()),
+                        (2, 1, "success")
+                    );
+                    l.finish(crate::WorkPhase::Returned, Some(&out.summary));
+                })
+                .await;
+            let mut id = None;
+            let mut last = None;
+            while let Ok(crate::AgentEvent::WorkUpdated { turn_id, job }) = rx.try_recv() {
+                assert_eq!(turn_id, 41);
+                assert_eq!(id.get_or_insert(job.id.clone()), &job.id);
+                last = Some(job);
+            }
+            let last = last.unwrap();
+            assert_eq!(last.details.tool_calls, 1);
+            assert_eq!(last.details.steps, 3);
+            assert_eq!(
+                last.details
+                    .trace
+                    .iter()
+                    .filter(|x| x.kind == crate::WorkTraceKind::Retrying)
+                    .count(),
+                1
+            );
+        }
+    }
     #[tokio::test]
     async fn a_sub_agent_runs_tools_and_reports_its_final_answer() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1515,14 +2016,57 @@ mod tests {
             )
             .await
             .expect("prepare");
-        let output = tool
-            .execute(
-                json!({"description": "check the tests", "prompt": "say hi"}),
-                preparation,
-                &ctx,
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let target = crate::progress::ProgressTarget {
+            turn_id: 17,
+            events: tx,
+            persistence: Some(crate::SessionPersistence::new(
+                parent.id.clone(),
+                store.clone(),
+            )),
+        };
+        let output = crate::progress::TARGET
+            .scope(
+                target,
+                tool.execute(
+                    json!({"description":"check the tests","prompt":"say hi"}),
+                    preparation,
+                    &ctx,
+                ),
             )
             .await
-            .expect("execute");
+            .unwrap();
+        let mut live = Vec::new();
+        while let Ok(crate::AgentEvent::WorkUpdated { turn_id: 17, job }) = rx.try_recv() {
+            live.push(job);
+        }
+        let disk: Vec<_> = store
+            .load_records(&parent.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| {
+                if let crate::SessionRecord::WorkUpdated {
+                    turn_id: 17, job, ..
+                } = r
+                {
+                    Some(job)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(live, disk);
+        let mut phases: Vec<_> = live.iter().map(|j| j.phase).collect();
+        phases.dedup();
+        assert_eq!(
+            phases,
+            [
+                crate::WorkPhase::Queued,
+                crate::WorkPhase::Running,
+                crate::WorkPhase::Returned
+            ]
+        );
+        assert!(live.iter().all(|j| j.id == live[0].id));
         assert!(
             output.content.contains("[worker session s-"),
             "{}",

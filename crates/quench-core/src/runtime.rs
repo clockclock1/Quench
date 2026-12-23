@@ -6,6 +6,8 @@
 
 #[path = "runtime_checklist.rs"]
 mod checklist;
+#[path = "runtime_parallel.rs"]
+mod parallel;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -60,9 +62,7 @@ use crate::session::{SessionId, SessionRecord, SessionStore};
 /// Maximum number of consecutive empty assistant responses tolerated before a turn gives up.
 const MAX_EMPTY_RETRIES: usize = 2;
 
-/// Maximum number of automatic retries when an SSE stream drops or stalls before emitting any
-/// visible text, reasoning, or tool calls on a step.
-const MAX_PRE_OUTPUT_STREAM_RETRIES: u32 = 2;
+use crate::llm::MAX_STEP_RETRIES;
 
 /// Optional session persistence wiring for a runtime.
 ///
@@ -180,10 +180,51 @@ enum TurnOutcome {
     Completed(String),
     Cancelled,
     Failed(String),
+    Interrupted {
+        message: String,
+        partial_text: String,
+        had_reasoning: bool,
+        exhausted: bool,
+    },
     StepsExceeded,
 }
 
+fn interrupted(
+    prefix: crate::llm::ReplayPrefix,
+    exhausted: bool,
+    detail: Option<&str>,
+) -> TurnOutcome {
+    let message = match detail {
+        Some(s) if s != prefix.cause => format!("{}; {s}", prefix.cause),
+        _ => prefix.cause,
+    };
+    TurnOutcome::Interrupted {
+        message,
+        partial_text: prefix.answer,
+        had_reasoning: !prefix.reasoning.is_empty(),
+        exhausted,
+    }
+}
+
+struct Supplement {
+    request_id: u64,
+    content: String,
+    images: Vec<String>,
+}
+
+/// One mailbox per running turn. Closing it and checking for pending input must
+/// be atomic: a late click must either extend the turn or get its payload back.
+#[derive(Default)]
+struct SupplementInbox {
+    closed: bool,
+    seen: HashSet<u64>,
+    pending: Vec<Supplement>,
+}
+
 struct TurnRunner {
+    checklist: Arc<StdMutex<checklist::Checklist>>,
+    web_request_scope: Option<crate::network_tools::RequestScope>,
+    supplements: Arc<StdMutex<SupplementInbox>>,
     turn_id: TurnId,
     metrics: TurnMetrics,
     cancel: CancellationToken,
@@ -204,6 +245,75 @@ struct TurnRunner {
 }
 
 impl TurnRunner {
+    async fn apply_supplements(&mut self) {
+        let batch = std::mem::take(
+            &mut self
+                .supplements
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending,
+        );
+        if batch.is_empty() {
+            return;
+        }
+        let mut conversation = self.conversation.lock().await;
+        for Supplement {
+            request_id,
+            content,
+            images,
+        } in batch
+        {
+            if let Some(scope) = &mut self.web_request_scope {
+                *scope = crate::network_tools::RequestScope::new(&content, !images.is_empty());
+            }
+            conversation.push(Message::user_with_images(content.clone(), images.clone()));
+            persist(
+                &self.persistence,
+                SessionRecord::Supplement {
+                    timestamp_ms: timestamp_ms(),
+                    turn_id: self.turn_id,
+                    content: content.clone(),
+                    images: images.clone(),
+                },
+            );
+            emit(
+                &self.events,
+                AgentEvent::SupplementApplied {
+                    turn_id: self.turn_id,
+                    request_id,
+                    content,
+                    images,
+                },
+            );
+        }
+    }
+
+    /// No submitter can enter between the empty check and the decision to finish.
+    fn finish_without_continuation(&self, step_available: bool) -> bool {
+        let mut inbox = self.supplements.lock().unwrap_or_else(|e| e.into_inner());
+        if step_available && !inbox.pending.is_empty() {
+            false
+        } else {
+            inbox.closed = true;
+            true
+        }
+    }
+
+    fn close_supplements(&self) {
+        let mut inbox = self.supplements.lock().unwrap_or_else(|e| e.into_inner());
+        inbox.closed = true;
+        for item in inbox.pending.drain(..) {
+            emit(
+                &self.events,
+                AgentEvent::SupplementRejected {
+                    turn_id: self.turn_id,
+                    request_id: item.request_id,
+                    reason: "The turn ended before this supplement could be applied.".into(),
+                },
+            );
+        }
+    }
+
     fn checkpoint_metrics(&mut self) {
         self.metrics.advance();
         emit(
@@ -262,27 +372,45 @@ impl TurnRunner {
         self.checkpoint_metrics();
     }
 
-    fn publish_todos(&self, items: &[crate::TodoItem]) {
+    fn publish_model_retry(&self, attempt: u32, delay_ms: u64, reason: String) {
+        let max_attempts = MAX_STEP_RETRIES + 1;
         persist(
             &self.persistence,
-            SessionRecord::TodosUpdated {
+            SessionRecord::ModelRetry {
                 timestamp_ms: timestamp_ms(),
                 turn_id: self.turn_id,
-                items: items.to_vec(),
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason: reason.clone(),
             },
         );
         emit(
             &self.events,
-            AgentEvent::TodosUpdated {
+            AgentEvent::Retrying {
                 turn_id: self.turn_id,
-                items: items.to_vec(),
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
             },
         );
     }
-
+    async fn retry_step(&self, retries: &mut u32, reason: String) -> bool {
+        *retries += 1;
+        let delay_ms = crate::llm::step_backoff_ms(*retries);
+        self.publish_model_retry(*retries, delay_ms, reason);
+        tokio::select! {biased; _=self.cancel.cancelled()=>false, _=tokio::time::sleep(std::time::Duration::from_millis(delay_ms))=>true}
+    }
     async fn run(mut self) {
         self.checkpoint_metrics();
-        let outcome = self.drive().await;
+        let target = crate::progress::ProgressTarget {
+            turn_id: self.turn_id,
+            events: self.events.clone(),
+            persistence: self.persistence.clone(),
+        };
+        let outcome = crate::progress::TARGET.scope(target, self.drive()).await;
+        self.close_supplements();
 
         match outcome {
             TurnOutcome::Completed(final_text) => {
@@ -308,6 +436,53 @@ impl TurnRunner {
                     &self.events,
                     AgentEvent::TurnCancelled {
                         turn_id: self.turn_id,
+                    },
+                );
+            }
+            TurnOutcome::Interrupted {
+                message,
+                partial_text,
+                had_reasoning,
+                exhausted,
+            } => {
+                if !partial_text.is_empty() {
+                    self.conversation
+                        .lock()
+                        .await
+                        .push(Message::assistant(partial_text.clone(), vec![]));
+                }
+                persist(
+                    &self.persistence,
+                    SessionRecord::ModelInterrupted {
+                        timestamp_ms: timestamp_ms(),
+                        turn_id: self.turn_id,
+                        partial_text: partial_text.clone(),
+                        had_reasoning,
+                        exhausted,
+                    },
+                );
+                emit(
+                    &self.events,
+                    AgentEvent::ModelInterrupted {
+                        turn_id: self.turn_id,
+                        partial_text,
+                        had_reasoning,
+                        exhausted,
+                    },
+                );
+                persist(
+                    &self.persistence,
+                    SessionRecord::Error {
+                        timestamp_ms: timestamp_ms(),
+                        turn_id: Some(self.turn_id),
+                        message: message.clone(),
+                    },
+                );
+                emit(
+                    &self.events,
+                    AgentEvent::Error {
+                        turn_id: Some(self.turn_id),
+                        message,
                     },
                 );
             }
@@ -446,7 +621,6 @@ impl TurnRunner {
         if self.cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
-        let mut checklist = checklist::Checklist::default();
         let mut empty_retries: usize = 0;
         let step_limit = self.config.effective_step_limit();
         let mut step: usize = 0;
@@ -461,6 +635,9 @@ impl TurnRunner {
                 },
             );
 
+            // Append only before a fresh request snapshot, never between a tool-call
+            // batch and its results or halfway through a streamed response.
+            self.apply_supplements().await;
             let raw_messages = { self.conversation.lock().await.snapshot() };
             let mut messages = if self.config.acp.enabled {
                 let mut acp_cfg = self.config.acp.clone();
@@ -506,13 +683,17 @@ impl TurnRunner {
                 }
                 messages
             };
-            if checklist
-                .items()
-                .iter()
-                .any(|i| i.status != crate::TodoStatus::Completed)
-                && let Some(system) = messages.first_mut().filter(|m| m.role == Role::System)
+            if all_tool_specs.iter().any(|t| t.name == "todo")
+                && self.config.tool_permission("todo") != ToolPermission::Deny
+                && self
+                    .config
+                    .effective_tool_allowlist()
+                    .is_none_or(|a| a.iter().any(|n| n == "todo"))
             {
-                system.content.push_str("\n\nKeep this turn's checklist accurate as you work. Before answering, use the todo tool if any item statuses have changed. Keep blocked or deferred items open; do not resubmit an unchanged list just to end the turn.");
+                self.checklist
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .project(&mut messages);
             }
             let active_specs = lazy_tools.active_specs(&all_tool_specs);
             let mut request = LlmRequest::new(self.config.model.clone(), messages, active_specs)
@@ -522,14 +703,18 @@ impl TurnRunner {
                 request.omit_image_parts();
             }
             self.metrics.step();
+            let measured_context = crate::metrics::RequestContext::measure(&request);
             let mut stream_retries: u32 = 0;
+            let mut replay: Option<crate::llm::ReplayPrefix> = None;
 
             let (text, reasoning, continuation, tool_calls) = loop {
                 let mut text = String::new();
                 let mut reasoning = String::new();
                 let mut continuation = None;
                 let mut tool_calls: Vec<ToolCall> = Vec::new();
-                let mut saw_output = false;
+                let mut opaque_continuation = false;
+                let mut candidate_budget = crate::llm::MAX_REPLAY_BYTES;
+                let mut too_large = false;
                 let mut acp_text_filter = self
                     .config
                     .acp
@@ -541,18 +726,20 @@ impl TurnRunner {
                     .enabled
                     .then(crate::acp::AcpTagStreamFilter::new);
 
-                self.metrics.begin_request();
+                self.metrics.begin_request(measured_context);
                 self.checkpoint_metrics();
                 let (llm_tx, mut llm_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
                 let provider = self.llm.clone();
                 let llm_cancel = self.cancel.clone();
                 let step_request = request.clone();
+                let remaining = MAX_STEP_RETRIES.saturating_sub(stream_retries);
                 let start = Instant::now();
                 let mut measurement = RequestMeasurements::default();
-                let llm_task =
-                    tokio::spawn(
-                        async move { provider.stream(step_request, llm_cancel, llm_tx).await },
-                    );
+                let llm_task = tokio::spawn(async move {
+                    crate::llm::REMAINING_RETRIES
+                        .scope(remaining, provider.stream(step_request, llm_cancel, llm_tx))
+                        .await
+                });
 
                 loop {
                     tokio::select! {
@@ -574,15 +761,7 @@ impl TurnRunner {
                             return TurnOutcome::Cancelled;
                         }
                         event = llm_rx.recv() => match event.inspect(|event| {
-                            // Some providers buffer tool arguments until the call is complete.
-                            // Once actual output has begun, never replay the request on timeout.
-                            saw_output |= match event {
-                                LlmStreamEvent::TextDelta(s) | LlmStreamEvent::BufferedText(s)
-                                | LlmStreamEvent::ReasoningDelta(s) => !s.is_empty(),
-                                LlmStreamEvent::OutputStarted | LlmStreamEvent::ToolCall(_)
-                                | LlmStreamEvent::ProviderContinuation(_) => true,
-                                _ => false,
-                            };
+                            if replay.is_some() && !crate::llm::charge_replay(event,&mut candidate_budget){too_large=true;}
                             match event {
                                 LlmStreamEvent::TextDelta(delta) | LlmStreamEvent::ReasoningDelta(delta) =>
                                     measurement.output(delta, elapsed_us(start)),
@@ -590,6 +769,7 @@ impl TurnRunner {
                             }
                         }) {
                             None => break,
+                            Some(_) if too_large => break,
                             Some(LlmStreamEvent::TextDelta(delta) | LlmStreamEvent::BufferedText(delta)) => {
                                 let clean = match acp_text_filter.as_mut() {
                                     Some(filter) => filter.push(&delta),
@@ -597,7 +777,7 @@ impl TurnRunner {
                                 };
                                 if !clean.is_empty() {
                                     text.push_str(&clean);
-                                    emit(&self.events, AgentEvent::TextDelta { turn_id: self.turn_id, delta: clean });
+                                    if replay.is_none(){emit(&self.events, AgentEvent::TextDelta { turn_id: self.turn_id, delta: clean });}
                                 }
                             }
                             Some(LlmStreamEvent::ReasoningDelta(delta)) => {
@@ -607,13 +787,13 @@ impl TurnRunner {
                                 };
                                 if !clean.is_empty() {
                                     reasoning.push_str(&clean);
-                                    emit(
+                                    if replay.is_none(){emit(
                                         &self.events,
                                         AgentEvent::ReasoningDelta {
                                             turn_id: self.turn_id,
                                             delta: clean,
                                         },
-                                    );
+                                    );}
                                 }
                             }
                             Some(LlmStreamEvent::OutputStarted) => { measurement.first_us.get_or_insert_with(|| elapsed_us(start)); }
@@ -626,16 +806,12 @@ impl TurnRunner {
                             Some(LlmStreamEvent::UsageSnapshot(snapshot)) => {
                                 measurement.snapshot = Some(snapshot);
                             }
-                            Some(LlmStreamEvent::Retrying { attempt, max_attempts, delay_ms, reason }) => {
-                                emit(&self.events, AgentEvent::Retrying {
-                                    turn_id: self.turn_id,
-                                    attempt,
-                                    max_attempts,
-                                    delay_ms,
-                                    reason,
-                                });
+                            Some(LlmStreamEvent::Retrying { delay_ms, reason,.. }) => {
+                                stream_retries=stream_retries.saturating_add(1);
+                                let safe=reason.strip_prefix("HTTP ").and_then(|s|s.parse::<u16>().ok()).map(|c|format!("HTTP {c}")).unwrap_or_else(||"Temporary transport error".into());
+                                self.publish_model_retry(stream_retries,delay_ms,safe);
                             }
-                            Some(LlmStreamEvent::ProviderContinuation(value)) => continuation = Some(value),
+                            Some(LlmStreamEvent::ProviderContinuation(value)) => {opaque_continuation=true; continuation = Some(value);}
                             Some(LlmStreamEvent::Done) => break,
                         },
                     }
@@ -643,30 +819,42 @@ impl TurnRunner {
 
                 let elapsed = elapsed_us(start);
                 self.finish_request(measurement, elapsed).await;
+                if too_large {
+                    llm_task.abort();
+                    return interrupted(
+                        replay.take().expect("guarded replay"),
+                        false,
+                        Some("The replay exceeded its safe comparison limit"),
+                    );
+                }
                 if let Some(filter) = acp_text_filter.as_mut() {
                     let tail = filter.finish();
                     if !tail.is_empty() {
                         text.push_str(&tail);
-                        emit(
-                            &self.events,
-                            AgentEvent::TextDelta {
-                                turn_id: self.turn_id,
-                                delta: tail,
-                            },
-                        );
+                        if replay.is_none() {
+                            emit(
+                                &self.events,
+                                AgentEvent::TextDelta {
+                                    turn_id: self.turn_id,
+                                    delta: tail,
+                                },
+                            );
+                        }
                     }
                 }
                 if let Some(filter) = acp_reasoning_filter.as_mut() {
                     let tail = filter.finish();
                     if !tail.is_empty() {
                         reasoning.push_str(&tail);
-                        emit(
-                            &self.events,
-                            AgentEvent::ReasoningDelta {
-                                turn_id: self.turn_id,
-                                delta: tail,
-                            },
-                        );
+                        if replay.is_none() {
+                            emit(
+                                &self.events,
+                                AgentEvent::ReasoningDelta {
+                                    turn_id: self.turn_id,
+                                    delta: tail,
+                                },
+                            );
+                        }
                     }
                 }
 
@@ -678,6 +866,51 @@ impl TurnRunner {
                 };
                 match llm_result {
                     Ok(()) => {
+                        // A replay is hidden until BOTH visible channels match exactly and the
+                        // provider has completed successfully. Discard even fully formed tools
+                        // from a divergent candidate; only verified suffixes may be emitted.
+                        if let Some(prefix) = &replay {
+                            if let Some((answer_suffix, thought_suffix)) =
+                                prefix.suffixes(&text, &reasoning)
+                            {
+                                if !thought_suffix.is_empty() {
+                                    emit(
+                                        &self.events,
+                                        AgentEvent::ReasoningDelta {
+                                            turn_id: self.turn_id,
+                                            delta: thought_suffix.into(),
+                                        },
+                                    );
+                                }
+                                if !answer_suffix.is_empty() {
+                                    emit(
+                                        &self.events,
+                                        AgentEvent::TextDelta {
+                                            turn_id: self.turn_id,
+                                            delta: answer_suffix.into(),
+                                        },
+                                    );
+                                }
+                            } else if stream_retries < MAX_STEP_RETRIES {
+                                if !self
+                                    .retry_step(
+                                        &mut stream_retries,
+                                        "Regenerated output did not match the visible prefix"
+                                            .into(),
+                                    )
+                                    .await
+                                {
+                                    return TurnOutcome::Cancelled;
+                                }
+                                continue;
+                            } else {
+                                return interrupted(
+                                    replay.take().expect("guarded replay"),
+                                    true,
+                                    Some("Regenerated output did not match the visible prefix"),
+                                );
+                            }
+                        }
                         if self.config.acp.enabled {
                             text = crate::acp::strip_echoed_acp_tags(&text);
                             reasoning = crate::acp::strip_echoed_acp_tags(&reasoning);
@@ -685,38 +918,52 @@ impl TurnRunner {
                         break (text, reasoning, continuation, tool_calls);
                     }
                     Err(error) if error.is_cancelled() => return TurnOutcome::Cancelled,
-                    Err(crate::error::LlmError::Stream(reason))
-                        if !saw_output
-                            && text.is_empty()
-                            && reasoning.is_empty()
-                            && tool_calls.is_empty()
-                            && stream_retries < MAX_PRE_OUTPUT_STREAM_RETRIES =>
-                    {
-                        stream_retries += 1;
-                        let delay_ms = 500u64.saturating_mul(1u64 << (stream_retries - 1));
-                        tracing::warn!(
-                            turn_id = self.turn_id,
-                            attempt = stream_retries,
-                            max_attempts = MAX_PRE_OUTPUT_STREAM_RETRIES + 1,
-                            delay_ms,
-                            %reason,
-                            "stream failed before emitting output; retrying step"
-                        );
-                        emit(
-                            &self.events,
-                            AgentEvent::Retrying {
-                                turn_id: self.turn_id,
-                                attempt: stream_retries,
-                                max_attempts: MAX_PRE_OUTPUT_STREAM_RETRIES + 1,
-                                delay_ms,
-                                reason: format!("stream interrupted: {reason}"),
-                            },
-                        );
-                        tokio::select! {
-                            biased;
-                            _ = self.cancel.cancelled() => return TurnOutcome::Cancelled,
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                    Err(error) if error.retry_label().is_some() => {
+                        // Tool calls in THIS stream have only been buffered. Drop them on error:
+                        // dispatch is below this loop, only after the provider returns success.
+                        // Earlier successful steps and their tool results stay in the request.
+                        let cause = format!("llm request failed: {error}");
+                        if replay.is_none() && (!text.is_empty() || !reasoning.is_empty()) {
+                            replay = Some(crate::llm::ReplayPrefix {
+                                answer: text,
+                                reasoning,
+                                cause: cause.clone(),
+                            });
                         }
+                        let eligible = !opaque_continuation
+                            && replay.as_ref().is_none_or(|p| {
+                                p.answer.len().saturating_add(p.reasoning.len())
+                                    <= crate::llm::MAX_REPLAY_BYTES
+                            });
+                        if eligible && stream_retries < MAX_STEP_RETRIES {
+                            if !self
+                                .retry_step(
+                                    &mut stream_retries,
+                                    error.retry_label().unwrap_or_default(),
+                                )
+                                .await
+                            {
+                                return TurnOutcome::Cancelled;
+                            }
+                        } else {
+                            let prefix = replay.take().unwrap_or(crate::llm::ReplayPrefix {
+                                answer: String::new(),
+                                reasoning: String::new(),
+                                cause: cause.clone(),
+                            });
+                            return interrupted(
+                                prefix,
+                                eligible && stream_retries >= MAX_STEP_RETRIES,
+                                Some(&cause),
+                            );
+                        }
+                    }
+                    Err(error) if replay.is_some() => {
+                        return interrupted(
+                            replay.take().expect("guarded replay"),
+                            false,
+                            Some(&format!("llm request failed: {error}")),
+                        );
                     }
                     Err(error) => {
                         return TurnOutcome::Failed(format!("llm request failed: {error}"));
@@ -761,35 +1008,42 @@ impl TurnRunner {
             );
 
             if tool_calls.is_empty() {
-                if checklist.reconcile(self, &text).await {
-                    self.publish_todos(checklist.items());
+                if !self.finish_without_continuation(
+                    step_limit.is_none_or(|limit| step.saturating_add(1) < limit),
+                ) {
+                    // Keep the normally completed stream as interim context, then use
+                    // the same turn and its remaining step budget for the supplement.
+                    step = step.saturating_add(1);
+                    continue;
                 }
                 return TurnOutcome::Completed(text);
             }
 
-            for call in tool_calls {
+            let mut calls = tool_calls.into_iter().peekable();
+            while let Some(call) = calls.next() {
+                // Only *adjacent* independent reads may overlap: never cross an
+                // activation, approval, snapshot, write, shell or device operation.
+                if self.is_parallel_read(&call)
+                    && calls.peek().is_some_and(|c| self.is_parallel_read(c))
+                {
+                    let mut batch = vec![call];
+                    while batch.len() < parallel::MAX_READS
+                        && calls.peek().is_some_and(|c| self.is_parallel_read(c))
+                    {
+                        batch.push(calls.next().expect("peeked read"));
+                    }
+                    if !self
+                        .parallel_reads(batch, &workspace, &mut lazy_tools)
+                        .await
+                    {
+                        return TurnOutcome::Cancelled;
+                    }
+                    continue;
+                }
                 if self.cancel.is_cancelled() {
                     return TurnOutcome::Cancelled;
                 }
-                emit(
-                    &self.events,
-                    AgentEvent::ToolCallRequested {
-                        turn_id: self.turn_id,
-                        call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        arguments: call.arguments_value(),
-                    },
-                );
-                persist(
-                    &self.persistence,
-                    SessionRecord::ToolCallRequested {
-                        timestamp_ms: timestamp_ms(),
-                        turn_id: self.turn_id,
-                        call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        arguments: call.arguments_value(),
-                    },
-                );
+                self.begin_call(&call);
                 let internal = call.name == crate::tool_budget::ACTIVATE_TOOLS_NAME
                     || (self.config.acp.enabled && crate::acp::is_acp_tool_name(&call.name));
                 let internal_start = Instant::now();
@@ -868,45 +1122,7 @@ impl TurnRunner {
                 match outcome {
                     ToolOutcome::Cancelled => return TurnOutcome::Cancelled,
                     ToolOutcome::Output(output) => {
-                        emit(
-                            &self.events,
-                            AgentEvent::ToolCallFinished {
-                                turn_id: self.turn_id,
-                                call_id: call.id.clone(),
-                                tool_name: call.name.clone(),
-                                output: output.content.clone(),
-                                is_error: output.is_error,
-                            },
-                        );
-                        persist(
-                            &self.persistence,
-                            SessionRecord::ToolCallFinished {
-                                timestamp_ms: timestamp_ms(),
-                                turn_id: self.turn_id,
-                                call_id: call.id.clone(),
-                                tool_name: call.name.clone(),
-                                output: output.content.clone(),
-                                is_error: output.is_error,
-                            },
-                        );
-                        if call.name == "todo" {
-                            if !output.is_error
-                                && let Some(items) = output
-                                    .metadata
-                                    .as_ref()
-                                    .and_then(|m| m.get("todos"))
-                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                            {
-                                checklist.replace(items);
-                                self.publish_todos(checklist.items());
-                            }
-                        } else {
-                            checklist.observe(&call, &output);
-                        }
-                        self.conversation
-                            .lock()
-                            .await
-                            .push(Message::tool(&call, output.content));
+                        self.finish_call(&call, output).await;
                     }
                 }
             }
@@ -1017,13 +1233,97 @@ impl TurnRunner {
         }
     }
 
-    async fn invoke_tool(&mut self, call: &ToolCall, workspace: &WorkspaceRoot) -> ToolOutcome {
+    fn begin_call(&self, call: &ToolCall) {
+        emit(
+            &self.events,
+            AgentEvent::ToolCallRequested {
+                turn_id: self.turn_id,
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                arguments: call.arguments_value(),
+            },
+        );
+        persist(
+            &self.persistence,
+            SessionRecord::ToolCallRequested {
+                timestamp_ms: timestamp_ms(),
+                turn_id: self.turn_id,
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                arguments: call.arguments_value(),
+            },
+        );
+    }
+    async fn finish_call(&self, call: &ToolCall, mut output: ToolOutput) {
+        if call.name == "todo" && !output.is_error {
+            let input = call.arguments_value();
+            let result = output
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("todos"))
+                .and_then(|v| serde_json::from_value::<Vec<crate::TodoItem>>(v.clone()).ok())
+                .filter(|items| {
+                    crate::parse_todo_items(&input).is_ok_and(|normalized| normalized == *items)
+                })
+                .ok_or_else(|| CoreError::Session("invalid checklist snapshot".into()))
+                .and_then(|items| {
+                    self.checklist
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .replace(self, items, &input)
+                });
+            match result {
+                Ok(Some(mut actual)) => {
+                    if let Some((_, note)) = output.content.split_once("\nNote:") {
+                        actual.push_str("\nNote:");
+                        actual.push_str(note);
+                    }
+                    actual.push_str("\nPreviously set statuses were preserved where omitted. Use an explicit pending status to reopen a step.");
+                    output.content = actual;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    output = ToolOutput {
+                        content: format!("error: checklist not saved: {err}"),
+                        is_error: true,
+                        metadata: None,
+                    }
+                }
+            }
+        }
+        emit(
+            &self.events,
+            AgentEvent::ToolCallFinished {
+                turn_id: self.turn_id,
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output: output.content.clone(),
+                is_error: output.is_error,
+            },
+        );
+        persist(
+            &self.persistence,
+            SessionRecord::ToolCallFinished {
+                timestamp_ms: timestamp_ms(),
+                turn_id: self.turn_id,
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output: output.content.clone(),
+                is_error: output.is_error,
+            },
+        );
+        self.conversation
+            .lock()
+            .await
+            .push(Message::tool(call, output.content));
+    }
+    fn authorized_tool(&self, call: &ToolCall) -> Result<Arc<dyn quench_tools::Tool>, ToolOutput> {
         // A custom mode may narrow the tool surface; enforcing it here (and not only in the
         // prompt) keeps a hostile model from calling tools the user explicitly excluded.
         if let Some(allowed) = self.config.effective_tool_allowlist()
             && !allowed.iter().any(|name| name == &call.name)
         {
-            return ToolOutcome::Output(ToolOutput {
+            return Err(ToolOutput {
                 content: format!(
                     "error: tool `{}` is not available in custom mode `{}`; allowed tools: {}",
                     call.name,
@@ -1039,7 +1339,7 @@ impl TurnRunner {
             });
         }
         let Some(tool) = self.tools.get(&call.name) else {
-            return ToolOutcome::Output(ToolOutput {
+            return Err(ToolOutput {
                 content: format!(
                     "error: unknown tool `{}`; available tools: {}",
                     call.name,
@@ -1048,6 +1348,30 @@ impl TurnRunner {
                 is_error: true,
                 metadata: None,
             });
+        };
+
+        // A saved per-tool policy overrides the coarse permission ladder; an explicit deny
+        // never reaches the approval prompt, so the model learns the refusal immediately.
+        match self.config.tool_permission(&call.name) {
+            ToolPermission::Deny => {
+                return Err(ToolOutput {
+                    content: format!(
+                        "error: tool `{}` is denied by the saved permission policy (Settings -> Tools)",
+                        call.name
+                    ),
+                    is_error: true,
+                    metadata: None,
+                });
+            }
+            ToolPermission::Ask | ToolPermission::Allow => {}
+        }
+
+        Ok(tool)
+    }
+    async fn invoke_tool(&mut self, call: &ToolCall, workspace: &WorkspaceRoot) -> ToolOutcome {
+        let tool = match self.authorized_tool(call) {
+            Ok(tool) => tool,
+            Err(output) => return ToolOutcome::Output(output),
         };
 
         let input = call.arguments_value();
@@ -1064,26 +1388,11 @@ impl TurnRunner {
             _ = self.cancel.cancelled() => return ToolOutcome::Cancelled,
             result = tool.prepare(&input, &ctx) => result,
         };
-        let preparation = match prepared {
+        let mut preparation = match prepared {
             Ok(preparation) => preparation,
             Err(ToolError::Cancelled) => return ToolOutcome::Cancelled,
             Err(error) => return ToolOutcome::Output(error_output(&error)),
         };
-        // A saved per-tool policy overrides the coarse permission ladder; an explicit deny
-        // never reaches the approval prompt, so the model learns the refusal immediately.
-        match self.config.tool_permission(&call.name) {
-            ToolPermission::Deny => {
-                return ToolOutcome::Output(ToolOutput {
-                    content: format!(
-                        "error: tool `{}` is denied by the saved permission policy (Settings -> Tools)",
-                        call.name
-                    ),
-                    is_error: true,
-                    metadata: None,
-                });
-            }
-            ToolPermission::Ask | ToolPermission::Allow => {}
-        }
         let forced_allow = self.config.tool_permission(&call.name) == ToolPermission::Allow;
 
         if crate::network_tools::is_web(&call.name)
@@ -1101,14 +1410,22 @@ impl TurnRunner {
             .session_approvals
             .lock()
             .is_ok_and(|grants| grants.contains(&grant_key));
+        let mut exact_fetch_only = false;
         let approval = match &preparation {
             ToolPreparation::NeedsExecutionApproval { summary, detail }
                 if crate::network_tools::is_web(&call.name) =>
             {
                 // Canonical, read-only HTTP implementations only. Asking or granting a
                 // scoped web read in Plan mode does not grant shell or file permissions.
-                // Auto/Goal are not consent to send local data to a network destination.
-                if forced_allow || session_granted {
+                // An explicit Auto session can additionally make bounded public reads
+                // derived from the current user request, not from model/tool/private state.
+                if let Some(exact) = self.covered_web_read(
+                    &call.name,
+                    &input,
+                    detail,
+                    forced_allow || session_granted,
+                ) {
+                    exact_fetch_only = exact;
                     None
                 } else {
                     Some(ApprovalKind::ToolExecution {
@@ -1271,6 +1588,13 @@ impl TurnRunner {
         // ToolCallFinished (even for a tool that produces output and returns in one poll).
         // A late/stale sender cannot write into another call or the next turn.
         let started = Instant::now();
+        // Scoped interactive review may grant same-origin redirects; implicit Auto
+        // only grants the literal documentation URL, not its redirect destinations.
+        if exact_fetch_only
+            && let ToolPreparation::NeedsExecutionApproval { detail, .. } = &mut preparation
+        {
+            detail["max_redirects"] = serde_json::json!(0);
+        }
         let execute = tool.execute(input, preparation, &ctx);
         tokio::pin!(execute);
         let executed = loop {
@@ -1356,6 +1680,8 @@ impl TurnRunner {
 }
 
 struct ActiveTurn {
+    supplements: Arc<StdMutex<SupplementInbox>>,
+    accepts_images: bool,
     turn_id: TurnId,
     cancel: CancellationToken,
     approvals: mpsc::UnboundedSender<(String, ApprovalDecision)>,
@@ -1365,6 +1691,7 @@ struct ActiveTurn {
 
 /// The agent runtime: owns the conversation, consumes [`UserCommand`]s and emits [`AgentEvent`]s.
 pub struct AgentRuntime {
+    checklist: Arc<StdMutex<checklist::Checklist>>,
     config: AgentConfig,
     tools: Arc<ToolRegistry>,
     llm: Arc<dyn LlmProvider>,
@@ -1375,7 +1702,7 @@ pub struct AgentRuntime {
     commands: mpsc::UnboundedReceiver<UserCommand>,
     events: mpsc::UnboundedSender<AgentEvent>,
     active: Option<ActiveTurn>,
-    pending_messages: VecDeque<(String, Vec<String>)>,
+    pending_messages: VecDeque<(String, Vec<String>, bool)>,
     /// Defer shared transcript changes until the active runner has finished.
     pending_system_prompt: Option<String>,
     next_turn_id: TurnId,
@@ -1445,11 +1772,16 @@ impl AgentRuntime {
         persistence: Option<SessionPersistence>,
         custom_llm: bool,
     ) -> Self {
-        let next_turn_id = persistence
+        let records = persistence
             .as_ref()
             .and_then(|p| p.store.load_records(&p.session_id).ok())
-            .and_then(|records| records.iter().filter_map(SessionRecord::turn_id).max())
+            .unwrap_or_default();
+        let next_turn_id = records
+            .iter()
+            .filter_map(SessionRecord::turn_id)
+            .max()
             .unwrap_or(0);
+        let checklist = Arc::new(StdMutex::new(checklist::Checklist::restore(&records)));
         let acp_envelope = persistence
             .as_ref()
             .and_then(|p| {
@@ -1470,6 +1802,7 @@ impl AgentRuntime {
             pending_messages: VecDeque::new(),
             pending_system_prompt: None,
             next_turn_id,
+            checklist,
             persistence,
             last_usage: Arc::new(Mutex::new(None)),
             session_approvals: Arc::new(StdMutex::new(HashSet::new())),
@@ -1669,8 +2002,10 @@ impl AgentRuntime {
     }
 
     async fn handle_command(&mut self, command: UserCommand) {
+        let from_composer = matches!(&command, UserCommand::SendComposerMessage { .. });
         match command {
-            UserCommand::SendMessage { content, images } => {
+            UserCommand::SendMessage { content, images }
+            | UserCommand::SendComposerMessage { content, images } => {
                 if content.trim().is_empty() && images.is_empty() {
                     emit(
                         &self.events,
@@ -1686,9 +2021,53 @@ impl AgentRuntime {
                 }
                 if self.active.is_some() {
                     tracing::debug!("queueing message behind the running turn");
-                    self.pending_messages.push_back((content, images));
+                    self.pending_messages
+                        .push_back((content, images, from_composer));
                 } else {
-                    self.start_turn(content, images).await;
+                    self.start_turn(content, images, from_composer).await;
+                }
+            }
+            UserCommand::Supplement {
+                turn_id,
+                request_id,
+                content,
+                images,
+            } => {
+                let reject = |reason: &str| {
+                    emit(
+                        &self.events,
+                        AgentEvent::SupplementRejected {
+                            turn_id,
+                            request_id,
+                            reason: reason.into(),
+                        },
+                    )
+                };
+                let Some(active) = self
+                    .active
+                    .as_ref()
+                    .filter(|active| active.turn_id == turn_id && !active.cancel.is_cancelled())
+                else {
+                    reject("This turn is no longer running.");
+                    return;
+                };
+                if content.trim().is_empty() && images.is_empty() {
+                    reject("Cannot send an empty supplement.");
+                    return;
+                }
+                if !active.accepts_images && !images.is_empty() {
+                    reject("The model running this turn does not accept images.");
+                    return;
+                }
+                let mut inbox = active.supplements.lock().unwrap_or_else(|e| e.into_inner());
+                if inbox.closed {
+                    reject("This turn is already finishing.");
+                } else if inbox.seen.insert(request_id) {
+                    inbox.pending.push(Supplement {
+                        request_id,
+                        content,
+                        images,
+                    });
                 }
             }
             UserCommand::RespondApproval { call_id, decision } => match &self.active {
@@ -1935,7 +2314,7 @@ impl AgentRuntime {
         true
     }
 
-    async fn start_turn(&mut self, content: String, images: Vec<String>) {
+    async fn start_turn(&mut self, content: String, images: Vec<String>, from_composer: bool) {
         self.next_turn_id += 1;
         let turn_id = self.next_turn_id;
         persist(
@@ -1947,6 +2326,8 @@ impl AgentRuntime {
                 images: images.clone(),
             },
         );
+        let web_request_scope = from_composer
+            .then(|| crate::network_tools::RequestScope::new(&content, !images.is_empty()));
         let base_len = {
             let mut conversation = self.conversation.lock().await;
             if let Some(prompt) = self.pending_system_prompt.take() {
@@ -1964,7 +2345,11 @@ impl AgentRuntime {
         let (approval_tx, approval_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
 
+        let supplements = Arc::new(StdMutex::new(SupplementInbox::default()));
         let runner = TurnRunner {
+            checklist: self.checklist.clone(),
+            web_request_scope,
+            supplements: Arc::clone(&supplements),
             turn_id,
             metrics: Default::default(),
             cancel: cancel.clone(),
@@ -1989,6 +2374,8 @@ impl AgentRuntime {
             let _ = done_tx.send(());
         });
         self.active = Some(ActiveTurn {
+            supplements,
+            accepts_images: self.config.allows_model_image_input(),
             turn_id,
             cancel,
             approvals: approval_tx,
@@ -2016,10 +2403,10 @@ impl AgentRuntime {
             }
         }
         self.apply_pending_system_prompt().await;
-        while let Some((next, next_images)) = self.pending_messages.pop_front() {
+        while let Some((next, next_images, from_composer)) = self.pending_messages.pop_front() {
             // A queued turn may have been composed before a model change.
             if !self.reject_unsupported_image_turn(&next_images) {
-                self.start_turn(next, next_images).await;
+                self.start_turn(next, next_images, from_composer).await;
                 break;
             }
         }

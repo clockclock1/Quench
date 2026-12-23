@@ -89,6 +89,83 @@ pub fn provider_for(config: &crate::config::AgentConfig) -> std::sync::Arc<dyn L
     }
 }
 
+// One combined retry allowance for HTTP setup + later SSE interruption. Direct provider
+// callers retain their configured transport policy outside a supervised runtime step.
+tokio::task_local! {pub(crate) static REMAINING_RETRIES:u32;}
+pub(crate) const MAX_STEP_RETRIES: u32 = 10;
+/// Only retries after already-visible output need a comparison buffer. Never retain
+/// an unbounded extra candidate for a stalled or divergent generation.
+pub(crate) const MAX_REPLAY_BYTES: usize = 512 * 1024;
+
+/// Charge candidate-owned payloads, including opaque continuations, without cloning them.
+pub(crate) fn charge_replay(event: &LlmStreamEvent, remaining: &mut usize) -> bool {
+    let bytes = match event {
+        LlmStreamEvent::TextDelta(s)
+        | LlmStreamEvent::BufferedText(s)
+        | LlmStreamEvent::ReasoningDelta(s) => s.len(),
+        LlmStreamEvent::ToolCall(c) => c
+            .arguments
+            .len()
+            .saturating_add(c.id.len())
+            .saturating_add(c.name.len())
+            .saturating_add(64),
+        LlmStreamEvent::ProviderContinuation(c) => {
+            struct Counter<'a>(&'a mut usize);
+            impl std::io::Write for Counter<'_> {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    *self.0 = self
+                        .0
+                        .checked_sub(b.len())
+                        .ok_or_else(|| std::io::Error::other("replay limit"))?;
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            if serde_json::to_writer(Counter(remaining), &c.items).is_err() {
+                return false;
+            }
+            c.provider
+                .len()
+                .saturating_add(c.model.len())
+                .saturating_add(c.endpoint.len())
+        }
+        _ => 0,
+    };
+    if let Some(rest) = remaining.checked_sub(bytes) {
+        *remaining = rest;
+        true
+    } else {
+        false
+    }
+}
+pub(crate) struct ReplayPrefix {
+    pub answer: String,
+    pub reasoning: String,
+    pub cause: String,
+}
+impl ReplayPrefix {
+    pub(crate) fn suffixes<'a>(
+        &self,
+        answer: &'a str,
+        reasoning: &'a str,
+    ) -> Option<(&'a str, &'a str)> {
+        Some((
+            answer.strip_prefix(&self.answer)?,
+            reasoning.strip_prefix(&self.reasoning)?,
+        ))
+    }
+}
+pub(crate) fn step_backoff_ms(number: u32) -> u64 {
+    (500u64 << number.saturating_sub(1).min(3)).min(3000)
+}
+pub(crate) fn retry_budget(configured: u32) -> u32 {
+    REMAINING_RETRIES
+        .try_with(|n| configured.min(*n))
+        .unwrap_or(configured)
+}
+
 /// One chat-completions request.
 #[derive(Debug, Clone)]
 pub struct LlmRequest {
@@ -211,7 +288,7 @@ pub enum LlmStreamEvent {
     Retrying {
         /// One-based retry attempt that is about to be made.
         attempt: u32,
-        /// Total number of retries allowed by the retry policy.
+        /// Total attempts including the initial request.
         max_attempts: u32,
         /// Backoff delay before the retry, in milliseconds.
         delay_ms: u64,

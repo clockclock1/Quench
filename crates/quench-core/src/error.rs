@@ -72,3 +72,258 @@ impl LlmError {
         matches!(self, LlmError::Cancelled)
     }
 }
+
+/// Only a recognized interruption is safe to retry; never treat an arbitrary API or
+/// validation error as a transport failure. Returned labels are safe to journal.
+impl LlmError {
+    pub(crate) fn retry_label(&self) -> Option<String> {
+        let raw = match self {
+            Self::Api(s) | Self::Stream(s) | Self::Http(s) => s,
+            _ => return None,
+        };
+        let lower = raw.trim().to_ascii_lowercase();
+        if let Some(c) = http_status(&lower) {
+            return (matches!(c, 408 | 409 | 425 | 429) || (500..600).contains(&c))
+                .then(|| format!("HTTP {c}"));
+        }
+        if permanent(&lower) {
+            return None;
+        }
+        if lower == "受控账号服务器响应中断" {
+            return Some(raw.trim().to_owned());
+        }
+        if lower == "unexpected eof" {
+            return Some("unexpected EOF".into());
+        }
+        if let Some(seconds) = lower
+            .strip_prefix("the provider sent nothing for ")
+            .and_then(|s| s.strip_suffix('s'))
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            return Some(format!("Provider idle for {seconds}s"));
+        }
+        if [
+            "unexpected eof",
+            "premature eof",
+            "stream interrupted",
+            "stream was interrupted",
+            "stream ended without",
+            "stream disconnected",
+            "connection reset",
+            "connection closed",
+            "connection aborted",
+            "broken pipe",
+            "timed out",
+            "upstream timeout",
+            "read timeout",
+            "connect timeout",
+            "rate limited",
+            "too many requests",
+            "temporarily unavailable",
+            "server is overloaded",
+            "服务过载",
+            "服务暂时不可用",
+            "response interrupted",
+            "服务器响应中断",
+            "上游响应中断",
+            "连接超时",
+            "error decoding response body",
+            "error reading gemini response",
+            "transport interrupted",
+        ]
+        .iter()
+        .any(|x| lower.contains(x))
+            || matches!(
+                lower.as_str(),
+                "server_error"
+                    | "api_error"
+                    | "overloaded_error"
+                    | "rate_limit_error"
+                    | "service_unavailable"
+                    | "internal"
+                    | "unavailable"
+                    | "deadline_exceeded"
+                    | "resource_exhausted"
+                    | "provider temporarily unavailable"
+            )
+        {
+            return Some("Temporary provider interruption".into());
+        }
+        // Gateways frequently use unclassified HTTP-200 error objects. An unknown model
+        // transport/API failure gets the same finite budget; recognized permanent faults do not.
+        Some("Provider request failed".into())
+    }
+}
+fn permanent(lower: &str) -> bool {
+    (lower.contains("model") && (lower.contains("not found") || lower.contains("not supported")))
+        || [
+            "context length",
+            "context_length",
+            "invalid request",
+            "invalid_request",
+            "invalid api key",
+            "incorrect_api_key",
+            "api key not valid",
+            "invalid credential",
+            "credential_error",
+            "authorization denied",
+            "auth_error",
+            "bad_request",
+            "modelnotfound",
+            "invalid_api_key",
+            "unauthorized",
+            "forbidden",
+            "permission",
+            "insufficient_quota",
+            "billing",
+            "model_not_found",
+            "content_filter",
+            "unauthenticated",
+            "invalid_argument",
+            "not_found",
+            "content limit",
+            "content policy",
+            "invalid tool call",
+            "invalid function call",
+            "tool call lacks",
+            "duplicate gemini",
+            "duplicate function",
+            "truncated or invalid",
+            "not an object",
+            "exceeds 4 mib",
+            "exceeded its size limit",
+            "too many gemini",
+            "completed without its output",
+            "not return an event stream",
+            "maximum output token",
+            "provider content filter",
+            "blocked the prompt",
+            "without a safe complete result",
+            "llm task failed",
+            "unsupported model",
+            "model not available",
+            "incorrect api key",
+            "missing api key",
+            "账号无权",
+            "账户禁用",
+            "密钥无效",
+            "无效的密钥",
+            "模型不存在",
+            "不支持的模型",
+            "余额不足",
+            "invalid model",
+            "model not found",
+            "does not exist",
+            "exceeded your current quota",
+            "credit balance",
+            "not authorized",
+            "authentication",
+            "额度不足",
+            "无权限",
+            "鉴权失败",
+            "上下文长度",
+        ]
+        .iter()
+        .any(|x| lower.contains(x))
+}
+fn http_status(s: &str) -> Option<u16> {
+    // Only an adapter's actual status prefix, never an arbitrary number inside a body.
+    let rest = s
+        .strip_prefix("http ")
+        .or_else(|| s.strip_prefix("responses endpoint returned http "))?;
+    let c = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    if c.len() == 3 { c.parse().ok() } else { None }
+}
+
+/// Map structured protocol errors before a gateway's description loses the distinction
+/// between an overloaded host and rejected authentication/context. Never copy arbitrary
+/// protected adapter body text into cross-provider labels.
+pub(crate) fn wire_error(err: &serde_json::Value, fallback: &str, public_message: bool) -> String {
+    let codes = ["code", "type", "status"].map(|k| err.get(k).and_then(|v| v.as_str()));
+    let msg = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .or_else(|| err.as_str())
+        .unwrap_or(fallback);
+    if codes
+        .iter()
+        .flatten()
+        .any(|v| permanent(&v.to_ascii_lowercase()))
+    {
+        return if public_message {
+            format!(
+                "invalid request: {}",
+                msg.chars().take(400).collect::<String>()
+            )
+        } else {
+            format!("{fallback}: invalid request")
+        };
+    }
+    if permanent(&msg.to_ascii_lowercase()) {
+        return if public_message {
+            msg.chars().take(400).collect()
+        } else {
+            format!("{fallback}: invalid request")
+        };
+    }
+    if let Some(code) = http_status(&msg.to_ascii_lowercase()) {
+        return format!("HTTP {code}");
+    }
+    if let Some(code) = err
+        .get("code")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .filter(|n| (400..600).contains(n))
+    {
+        return format!("HTTP {code}");
+    }
+    let label = LlmError::Api(msg.chars().take(400).collect()).retry_label();
+    if public_message || label.as_deref() == Some("受控账号服务器响应中断") {
+        msg.chars().take(400).collect()
+    } else {
+        fallback.into()
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    #[test]
+    fn transient_allowlist_does_not_reinterpret_permanent_errors_or_leak_proxy_details() {
+        for text in [
+            "HTTP 401 from host: 受控账号服务器响应中断",
+            "authentication_error: upstream timeout",
+            "invalid_request_error: timeout",
+            "context_length_exceeded: stream interrupted",
+            "invalid_argument: connection reset",
+            "insufficient_quota",
+            "Model `foo` not found",
+            "Responses reached the maximum output token limit",
+            "Gemini blocked the prompt",
+        ] {
+            assert!(LlmError::Api(text.into()).retry_label().is_none(), "{text}");
+        }
+        for text in [
+            "unclassified gateway failure",
+            "HTTP 408",
+            "HTTP 429",
+            "HTTP 503 from mock",
+            "受控账号服务器响应中断",
+            "connection reset by peer",
+            "stream interrupted at https://private.example/?key=sentinel",
+        ] {
+            assert!(
+                LlmError::Api(text.into())
+                    .retry_label()
+                    .is_some_and(|s| !s.contains("private.example")),
+                "{text}"
+            );
+        }
+        let issue =
+            serde_json::json!({"type":"overloaded_error","message":"credit balance exhausted"});
+        assert!(
+            LlmError::Api(wire_error(&issue, "protected adapter", false))
+                .retry_label()
+                .is_none()
+        );
+    }
+}

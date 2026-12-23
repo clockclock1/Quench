@@ -23,6 +23,9 @@ pub struct GlobTool;
 
 #[async_trait]
 impl Tool for GlobTool {
+    fn parallel_read(&self) -> bool {
+        true
+    }
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "glob".to_string(),
@@ -67,100 +70,110 @@ impl Tool for GlobTool {
         _preparation: ToolPreparation,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let pattern = required_str(&input, "pattern")?.trim().to_string();
-        if pattern.is_empty() {
-            return Err(ToolError::InvalidInput(
-                "`pattern` must not be empty".to_string(),
-            ));
-        }
-        let raw_root = optional_str(&input, "path")?.unwrap_or(".");
-        let limit = usize::try_from(optional_u64(&input, "limit")?.unwrap_or(DEFAULT_LIMIT))
-            .unwrap_or(MAX_LIMIT)
-            .clamp(1, MAX_LIMIT);
-
-        let matcher = normalize_pattern(&pattern);
-        let root = ctx.workspace.resolve_existing(raw_root)?;
-        let root_display = ctx.workspace.display_path(&root);
-
-        let walker = ignore::WalkBuilder::new(&root)
-            .follow_links(false)
-            .require_git(false)
-            .standard_filters(true)
-            .filter_entry(|entry| {
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                !SKIP_DIRS.contains(&name.as_str())
-            })
-            .build();
-
-        let mut matches: Vec<String> = Vec::new();
-        let mut truncated = false;
-        let mut scanned = 0usize;
-
-        for entry in walker {
-            let Ok(entry) = entry else { continue };
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                continue;
-            }
-            scanned += 1;
-            let relative = ctx.workspace.display_path(entry.path());
-            // Paths under `path` are matched relative to that root so `path: "src"` plus
-            // `pattern: "*.rs"` behaves the way a shell `cd src && ls *.rs` would.
-            let candidate = if root_display == "." {
-                relative.clone()
-            } else {
-                relative
-                    .strip_prefix(&format!("{root_display}/"))
-                    .unwrap_or(&relative)
-                    .to_string()
-            };
-            if glob_match(&matcher, &candidate) {
-                matches.push(relative);
-            }
-        }
-
-        // Sort before truncating so `limit` keeps a deterministic, lexicographic prefix
-        // instead of whatever the platform directory walker happened to yield first.
-        matches.sort();
-        if matches.len() > limit {
-            truncated = true;
-            matches.truncate(limit);
-        }
-        let under = if root_display == "." {
-            String::new()
-        } else {
-            format!(" under {root_display}")
-        };
-        let mut content = if matches.is_empty() {
-            format!("No files match `{pattern}`{under}.")
-        } else {
-            matches.join("\n")
-        };
-        if truncated {
-            content.push_str(&format!(
-                "\n[truncated: stopped after {limit} paths (scanned {scanned} files)]"
-            ));
-        }
-
-        tracing::debug!(
-            pattern = %pattern,
-            root = %root_display,
-            matches = matches.len(),
-            truncated,
-            "glob finished"
-        );
-
-        Ok(ToolOutput {
-            content,
-            is_error: false,
-            metadata: Some(json!({
-                "pattern": pattern,
-                "root": root_display,
-                "matches": matches.len(),
-                "scanned": scanned,
-                "truncated": truncated,
-            })),
-        })
+        let ctx = ctx.clone();
+        tokio::task::spawn_blocking(move || walk(input, &ctx))
+            .await
+            .map_err(|_| ToolError::Execution("Workspace scan interrupted.".into()))?
     }
+}
+
+fn walk(input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    let pattern = required_str(&input, "pattern")?.trim().to_string();
+    if pattern.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "`pattern` must not be empty".to_string(),
+        ));
+    }
+    let raw_root = optional_str(&input, "path")?.unwrap_or(".");
+    let limit = usize::try_from(optional_u64(&input, "limit")?.unwrap_or(DEFAULT_LIMIT))
+        .unwrap_or(MAX_LIMIT)
+        .clamp(1, MAX_LIMIT);
+
+    let matcher = normalize_pattern(&pattern);
+    let root = ctx.workspace.resolve_existing(raw_root)?;
+    let root_display = ctx.workspace.display_path(&root);
+
+    let walker = ignore::WalkBuilder::new(&root)
+        .follow_links(false)
+        .require_git(false)
+        .standard_filters(true)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            !SKIP_DIRS.contains(&name.as_str())
+        })
+        .build();
+
+    let mut matches: Vec<String> = Vec::new();
+    let mut truncated = false;
+    let mut scanned = 0usize;
+
+    for entry in walker {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        scanned += 1;
+        let relative = ctx.workspace.display_path(entry.path());
+        // Paths under `path` are matched relative to that root so `path: "src"` plus
+        // `pattern: "*.rs"` behaves the way a shell `cd src && ls *.rs` would.
+        let candidate = if root_display == "." {
+            relative.clone()
+        } else {
+            relative
+                .strip_prefix(&format!("{root_display}/"))
+                .unwrap_or(&relative)
+                .to_string()
+        };
+        if glob_match(&matcher, &candidate) {
+            matches.push(relative);
+        }
+    }
+
+    // Sort before truncating so `limit` keeps a deterministic, lexicographic prefix
+    // instead of whatever the platform directory walker happened to yield first.
+    matches.sort();
+    if matches.len() > limit {
+        truncated = true;
+        matches.truncate(limit);
+    }
+    let under = if root_display == "." {
+        String::new()
+    } else {
+        format!(" under {root_display}")
+    };
+    let mut content = if matches.is_empty() {
+        format!("No files match `{pattern}`{under}.")
+    } else {
+        matches.join("\n")
+    };
+    if truncated {
+        content.push_str(&format!(
+            "\n[truncated: stopped after {limit} paths (scanned {scanned} files)]"
+        ));
+    }
+
+    tracing::debug!(
+        pattern = %pattern,
+        root = %root_display,
+        matches = matches.len(),
+        truncated,
+        "glob finished"
+    );
+
+    Ok(ToolOutput {
+        content,
+        is_error: false,
+        metadata: Some(json!({
+            "pattern": pattern,
+            "root": root_display,
+            "matches": matches.len(),
+            "scanned": scanned,
+            "truncated": truncated,
+        })),
+    })
 }
 
 /// Normalises a user pattern: forward slashes, no leading `./`, and a `**/` prefix for

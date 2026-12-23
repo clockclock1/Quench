@@ -724,6 +724,22 @@ struct RichCache {
     entries: VecDeque<CachedDocument>,
 }
 
+// Animate only appended glyphs in the stable Markdown document. Peers in one network
+// chunk arrive together rather than waiting for a word-by-word staircase.
+fn reply_stream_motion(
+    streaming: bool,
+    reduced: bool,
+) -> gpui_kit::component::text::TextViewMotion {
+    let motion = gpui_kit::component::text::TextViewMotion::default();
+    if streaming && !reduced {
+        motion
+            .with_stream_fade(std::time::Duration::from_millis(210))
+            .with_stream_fade_easing(gpui_kit::base::Easing::EaseOut)
+    } else {
+        motion
+    }
+}
+
 fn fast_text_fingerprint(text: &str) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -857,6 +873,8 @@ struct TimelineRenderCtx<'a> {
     on_inspect_subagent: &'a InspectSubagentFn,
     on_failure: &'a FailureFn,
     continuable_failure: Option<crate::state::ItemId>,
+    retry: Option<&'a crate::state::RetryNotice>,
+    presentations: &'a HashMap<quench_core::TurnId, TurnPresentation>,
     copied_code_key: Option<&'a str>,
     snapshot: &'a TimelineItems,
     scroller: &'a Entity<MessageScrollerState>,
@@ -1046,6 +1064,7 @@ pub(crate) fn render(
     + Sync
     + 'static,
     turn_presentation: Arc<HashMap<quench_core::TurnId, TurnPresentation>>,
+    retry: Option<crate::state::RetryNotice>,
     turn_started_at: Option<std::time::Instant>,
     width: f32,
     phase: quench_core::AgentState,
@@ -1170,6 +1189,8 @@ pub(crate) fn render(
                         on_inspect_subagent: &inspect_subagent,
                         on_failure: &on_failure,
                         continuable_failure,
+                        retry: retry.as_ref(),
+                        presentations: &turn_presentation,
                         copied_code_key: copied_code_key.as_deref(),
                         snapshot: &snapshot,
                         scroller: &nested_scroller,
@@ -1228,6 +1249,8 @@ pub(crate) fn render(
                     on_inspect_subagent: &inspect_subagent,
                     on_failure: &on_failure,
                     continuable_failure,
+                    retry: retry.as_ref(),
+                    presentations: &turn_presentation,
                     copied_code_key: copied_code_key.as_deref(),
                     disclosures: &disclosures,
                     motion_scope,
@@ -1498,7 +1521,22 @@ fn render_assistant_turn(
             None
         };
         let duration = format_elapsed_hms(if active { None } else { known.elapsed_ms });
-        let mut title = label.text(ctx.locale).to_string();
+        let retry = ctx
+            .retry
+            .filter(|r| active && r.turn_id == turn_id && !summary.approval);
+        let label = if retry.is_some() {
+            ProcessStatus::Retrying
+        } else {
+            label
+        };
+        let mut title = retry.map_or_else(
+            || label.text(ctx.locale).to_string(),
+            |r| i18n::fmt_retry_step(ctx.locale, r.attempt, r.max_attempts),
+        );
+        if retry.is_none() && known.retry_notices > 0 && known.outcome.is_some() {
+            title.push_str(" · ");
+            title.push_str(&i18n::fmt_retry_history(ctx.locale, known.retry_notices));
+        }
         if summary.count > 0 {
             title.push_str(" · ");
             title.push_str(&process_tool_count(ctx.locale, summary.count));
@@ -1510,18 +1548,27 @@ fn render_assistant_turn(
         }
         let header_id = format!("turn-process-{turn_id}");
         let motion = ctx.sample_disclosure(&header_id, open, window, cx);
-        let mut process = div().w_full().flex().flex_col().child(process_header(
-            ctx.tokens,
-            header_id,
-            title,
-            clock,
-            label,
-            cx.reduce_motion(),
-            open,
-            motion.fraction,
-            key,
-            ctx.toggle_group.clone(),
-        ));
+        let mut process = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .when_some(retry, |el, r| {
+                let attempt = r.attempt;
+                let limit = r.max_attempts.saturating_sub(1).max(attempt);
+                el.debug_selector(move || format!("model-retry-{turn_id}-{attempt}-of-{limit}"))
+            })
+            .child(process_header(
+                ctx.tokens,
+                header_id,
+                title,
+                clock,
+                label,
+                cx.reduce_motion(),
+                open,
+                motion.fraction,
+                key,
+                ctx.toggle_group.clone(),
+            ));
         let body = open.then(|| {
             let mut body = process_indented(ctx.tokens);
             for part in collect_process_parts(
@@ -1550,6 +1597,33 @@ fn render_assistant_turn(
         });
         process = process.children(motion.body(body, 6., Some(ctx.tokens.border_subtle), 8.));
         stack = stack.child(process);
+    } else if let Some(r) = ctx.retry.filter(|r| active && r.turn_id == turn_id) {
+        // A text-only stream may already have a partial answer but no process group.
+        stack = stack.child(
+            div()
+                .debug_selector(move || format!("partial-retry-{turn_id}"))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(ctx.tokens.status_approval)
+                .child(Icons::refresh(12., ctx.tokens.status_approval))
+                .child(i18n::fmt_retry_step(ctx.locale, r.attempt, r.max_attempts)),
+        );
+    } else if known.retry_notices > 0 && known.outcome == Some(TurnOutcome::Completed) {
+        // A successful text-only retry has no activity group to carry its history.
+        // Keep the receipt inside the existing answer block, not a fake tool/turn.
+        stack = stack.child(
+            div()
+                .debug_selector(move || format!("model-retry-history-{turn_id}"))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(TEXT_MICRO_PX))
+                .text_color(ctx.tokens.text_muted)
+                .child(Icons::refresh(11., ctx.tokens.text_muted))
+                .child(i18n::fmt_retry_history(ctx.locale, known.retry_notices)),
+        );
     }
     if let Some(i) = final_index {
         stack = stack.child(render_item(&ctx.snapshot[i], i, &ctx, window, cx));
@@ -1624,7 +1698,9 @@ fn summarize_turn(
                 summary.approval |= *status == ToolCardStatus::PendingApproval;
                 summary.outcomes.record(*status);
             }
-            TimelineItem::ContextCompacted { .. } => summary.has_process = true,
+            TimelineItem::ContextCompacted { .. } | TimelineItem::Supplement { .. } => {
+                summary.has_process = true
+            }
             _ => {}
         }
     }
@@ -1644,6 +1720,12 @@ fn collect_process_parts(
     let mut batch: Vec<ProcessPart> = Vec::new();
     for i in indices {
         match &items[i] {
+            TimelineItem::Supplement { .. } => {
+                if !batch.is_empty() {
+                    parts.push(std::mem::take(&mut batch));
+                }
+                parts.push(vec![ProcessPart::Narration(i)]);
+            }
             TimelineItem::AssistantMessage {
                 text, reasoning, ..
             } => {
@@ -1756,7 +1838,9 @@ fn process_header(
     let dot = div().flex_none().size(px(6.0)).rounded_full().bg(color);
     // Only the model request waits between operations. Keep its pulse out
     // of settled activity groups and never move the transcript to animate it.
-    let dot = if !reduce_motion && status == ProcessStatus::WaitingModel {
+    let dot = if status == ProcessStatus::Retrying {
+        Icons::refresh(12., color).into_any_element()
+    } else if !reduce_motion && status == ProcessStatus::WaitingModel {
         let selector = format!("{id}-waiting-indicator");
         dot.debug_selector(move || selector.clone())
             .with_animation(
@@ -1897,6 +1981,7 @@ impl ProcessStatus {
     fn text(self, locale: Locale) -> &'static str {
         use ProcessStatus::*;
         let labels = match self {
+            Retrying => return i18n::retry_step_label(locale),
             WaitingModel => [
                 "Waiting for model response",
                 "等待模型响应",
@@ -2880,7 +2965,11 @@ fn render_item(
     let rich_style = ctx.rich_style.clone();
 
     match item {
-        TimelineItem::UserMessage { id, text, images } => {
+        TimelineItem::UserMessage { id, text, images }
+        | TimelineItem::Supplement {
+            id, text, images, ..
+        } => {
+            let supplement = matches!(item, TimelineItem::Supplement { .. });
             let id = *id;
             let mut thumbnails = div().flex().flex_wrap().gap(px(6.)).max_w_full();
             let image_count = images.len();
@@ -2955,6 +3044,14 @@ fn render_item(
                 .rounded(px(USER_BUBBLE_RADIUS))
                 .rounded_br(px(4.0))
                 .bg(tokens.user_bubble)
+                .when(supplement, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_secondary)
+                            .child(i18n::t(locale, TextKey::TurnSupplement)),
+                    )
+                })
                 .when(has_images, |el| {
                     el.child(thumbnails).child(
                         div()
@@ -3068,16 +3165,18 @@ fn render_item(
                                 .accessibility_label(tip)
                                 .tooltip(tip)
                                 .on_click(move |_, _, cx| {
-                                    if let TimelineItem::UserMessage { text, .. } =
-                                        source_row.as_ref()
+                                    if let TimelineItem::UserMessage { text, .. }
+                                    | TimelineItem::Supplement { text, .. } = source_row.as_ref()
                                     {
                                         copy_action(text.clone(), cx);
                                     }
                                     notify_copy(msg_key.clone(), cx);
                                 })
                         })
-                        .children(turn_button(ctx, index, TurnAction::Edit))
-                        .children(turn_button(ctx, index, TurnAction::Branch)),
+                        .when(!supplement, |el| {
+                            el.children(turn_button(ctx, index, TurnAction::Edit))
+                                .children(turn_button(ctx, index, TurnAction::Branch))
+                        }),
                 );
 
             centered_row(
@@ -3247,9 +3346,7 @@ fn render_item(
                         )
                 });
 
-            if streaming {
-                view = view.stream_fade(true);
-            }
+            view = view.motion(reply_stream_motion(streaming, cx.reduce_motion()));
 
             let mut body = div()
                 .id(("assistant-message", index))
@@ -3303,7 +3400,10 @@ fn render_item(
                         };
                         Label::new(SharedString::from(format!(
                             "{} {}",
-                            i18n::fmt_context_usage(locale, (shown * 100.0).round() as u32),
+                            i18n::fmt_context_usage(
+                                locale,
+                                super::top_bar::context_percent_label(shown).trim_end_matches('%')
+                            ),
                             i18n::t(locale, suffix)
                         )))
                         .id(SharedString::from(format!("turn-context-{index}")))
@@ -4094,6 +4194,121 @@ pub fn format_turn_stats_with_cost(
     }
 }
 
+// Keep the two very different manual actions explicit. A continuation sends a new
+// prompt on the same history; replay starts the original turn again without undoing files.
+fn recovery_copy(locale: Locale) -> [&'static str; 5] {
+    match locale {
+        Locale::ZhCn => [
+            "模型响应中断",
+            "从此处继续",
+            "重新运行整轮",
+            "保留当前会话和已有工具结果，继续尚未完成的工作。",
+            "从原指令重新开始，不会撤销文件修改，可能重复执行工具。",
+        ],
+        Locale::ZhTw => [
+            "模型回應中斷",
+            "從此處繼續",
+            "重新執行整輪",
+            "保留目前對話及既有工具結果，繼續尚未完成的工作。",
+            "從原指令重新開始，不會還原檔案，可能重複執行工具。",
+        ],
+        Locale::En => [
+            "Model response interrupted",
+            "Continue from here",
+            "Rerun entire turn",
+            "Continue with the conversation and existing tool results.",
+            "Restart the original request without undoing file changes; tools may run again.",
+        ],
+        Locale::Ja => [
+            "モデルの応答が中断されました",
+            "ここから続ける",
+            "ターン全体を再実行",
+            "会話と既存のツール結果を保持して続けます。",
+            "ファイルを元に戻さず元の要求を再実行します。ツールの操作が重複する場合があります。",
+        ],
+        Locale::Ko => [
+            "모델 응답이 중단됨",
+            "여기서 계속",
+            "전체 턴 다시 실행",
+            "대화와 기존 도구 결과를 유지하고 계속합니다.",
+            "변경된 파일을 되돌리지 않고 원래 요청을 다시 시작합니다. 도구가 다시 실행될 수 있습니다.",
+        ],
+        Locale::De => [
+            "Modellantwort unterbrochen",
+            "Hier fortsetzen",
+            "Runde neu starten",
+            "Mit dem Gespräch und den bisherigen Werkzeugergebnissen fortfahren.",
+            "Erneut starten, ohne Dateiänderungen zurückzunehmen. Werkzeuge können erneut ausgeführt werden.",
+        ],
+        Locale::Es => [
+            "Respuesta del modelo interrumpida",
+            "Continuar desde aquí",
+            "Repetir todo el turno",
+            "Continúa con la conversación y los resultados de las herramientas.",
+            "Reinicia la solicitud sin deshacer cambios en archivos. Las herramientas podrían ejecutarse de nuevo.",
+        ],
+        Locale::Fr => [
+            "Réponse du modèle interrompue",
+            "Continuer ici",
+            "Relancer tout le tour",
+            "Continue avec la conversation et les résultats des outils déjà obtenus.",
+            "Relance la demande sans annuler les fichiers modifiés. Les outils peuvent être exécutés à nouveau.",
+        ],
+        Locale::PtBr => [
+            "Resposta do modelo interrompida",
+            "Continuar daqui",
+            "Reiniciar o turno",
+            "Continue com a conversa e os resultados existentes das ferramentas.",
+            "Reinicia o pedido sem desfazer as alterações nos arquivos. As ferramentas podem ser executadas novamente.",
+        ],
+    }
+}
+
+fn interrupted_reason(locale: Locale, cause: crate::state::ModelStopCause) -> &'static str {
+    let [limit, unsafe_replay] = match locale {
+        Locale::ZhCn => [
+            "本次模型请求已用尽自动重试次数。",
+            "无法安全接续已返回的内容，原进度已保留。",
+        ],
+        Locale::ZhTw => [
+            "本次模型請求已用盡自動重試次數。",
+            "無法安全接續已傳回的內容，原進度已保留。",
+        ],
+        Locale::En => [
+            "This model request reached its retry limit.",
+            "The response could not be continued safely. Existing progress was kept.",
+        ],
+        Locale::Ja => [
+            "この要求の再試行上限に達しました。",
+            "応答を安全に続けられないため、元の進捗を保持しました。",
+        ],
+        Locale::Ko => [
+            "이 요청의 재시도 한도에 도달했습니다.",
+            "응답을 안전하게 이어갈 수 없어 기존 진행 상황을 보존했습니다.",
+        ],
+        Locale::De => [
+            "Das Wiederholungslimit für diese Anfrage ist erreicht.",
+            "Die Antwort konnte nicht sicher fortgesetzt werden. Der bisherige Fortschritt bleibt erhalten.",
+        ],
+        Locale::Es => [
+            "Esta solicitud alcanzó su límite de reintentos.",
+            "No se pudo continuar la respuesta de forma segura. Se conservó el progreso.",
+        ],
+        Locale::Fr => [
+            "La limite de réessais est atteinte pour cette requête.",
+            "La réponse n’a pas pu être poursuivie de façon sûre. La progression a été conservée.",
+        ],
+        Locale::PtBr => [
+            "Esta solicitação atingiu o limite de tentativas.",
+            "Não foi possível continuar a resposta com segurança. O progresso foi preservado.",
+        ],
+    };
+    match cause {
+        crate::state::ModelStopCause::RetryLimit => limit,
+        crate::state::ModelStopCause::UnsafeReplay => unsafe_replay,
+    }
+}
+
 fn render_turn_failure(
     id: crate::state::ItemId,
     turn_id: quench_core::TurnId,
@@ -4107,15 +4322,7 @@ fn render_turn_failure(
     let tokens = ctx.tokens;
     let failure_motion = ctx.sample_disclosure(&format!("failure-{id}"), expanded, window, cx);
     let is_steps_exceeded = message.contains("steps reached without a final answer");
-    let [
-        title,
-        reveal,
-        hide,
-        retry_label,
-        continue_label,
-        dismiss,
-        turn,
-    ] = match locale {
+    let [title, reveal, hide, dismiss, turn] = match locale {
         Locale::ZhCn => [
             if is_steps_exceeded {
                 "已达单轮最大步数上限"
@@ -4124,8 +4331,6 @@ fn render_turn_failure(
             },
             "显示详情",
             "隐藏详情",
-            "重试",
-            "继续",
             "关闭错误卡片",
             "轮次",
         ],
@@ -4137,8 +4342,6 @@ fn render_turn_failure(
             },
             "顯示詳情",
             "隱藏詳情",
-            "重試",
-            "繼續",
             "關閉錯誤卡片",
             "輪次",
         ],
@@ -4150,21 +4353,32 @@ fn render_turn_failure(
             },
             "Show details",
             "Hide details",
-            "Retry",
-            "Continue",
             "Dismiss error card",
             "Turn",
         ],
     };
+    let recovery = ctx.presentations.get(&turn_id).copied().unwrap_or_default();
+    let [
+        interrupted_title,
+        continue_label,
+        retry_label,
+        continue_tip,
+        retry_tip,
+    ] = recovery_copy(locale);
+    let title = if recovery.interrupted.is_some() {
+        interrupted_title
+    } else {
+        title
+    };
     let steps_hint = is_steps_exceeded.then_some(match locale {
         Locale::ZhCn => {
-            "单轮工具调用次数已达当前设定的上限。可点「继续」沿当前进度往下做，或点「步数设置」在「设置 → 行为」中改为「不限制」或调大上限。"
+            "单轮工具调用次数已达当前设定的上限。可点「从此处继续」沿当前进度往下做，或点「步数设置」在「设置 → 行为」中改为「不限制」或调大上限。"
         }
         Locale::ZhTw => {
-            "單輪工具呼叫次數已達目前設定的上限。可點「繼續」沿目前進度往下做，或點「步數設定」在「設定 → 行為」中改為「不限制」或調大上限。"
+            "單輪工具呼叫次數已達目前設定的上限。可點「從此處繼續」沿目前進度往下做，或點「步數設定」在「設定 → 行為」中改為「不限制」或調大上限。"
         }
         _ => {
-            "Per-turn tool loop cap reached. Click Continue to keep going from here, or Step settings to switch to Unlimited or raise the limit in Settings → Behavior."
+            "Per-turn tool loop cap reached. Choose Continue from here to keep your progress, or Step settings to switch to Unlimited or raise the limit in Settings → Behavior."
         }
     });
     let step_settings_label = match locale {
@@ -4188,6 +4402,7 @@ fn render_turn_failure(
     let raw = message.to_owned();
     div()
         .id(("turn-failure", id as usize))
+        .debug_selector(move || format!("failure-heading-{turn_id}"))
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -4225,21 +4440,21 @@ fn render_turn_failure(
                         .items_center()
                         .gap(px(4.))
                         .child(
-                            action("failure-retry", FailureAction::Retry, !is_steps_exceeded)
-                                .icon(Icons::rotate_cw(12., tokens.text_primary))
-                                .label(retry_label)
-                                .accessibility_label(retry_label)
+                            action("failure-continue", FailureAction::Continue, true)
+                                .debug_selector(move || format!("failure-continue-{turn_id}"))
+                                .label(continue_label)
+                                .accessibility_label(continue_label)
+                                .tooltip(continue_tip)
                                 .disabled(!ready),
                         )
                         .child(
-                            action(
-                                "failure-continue",
-                                FailureAction::Continue,
-                                is_steps_exceeded,
-                            )
-                            .label(continue_label)
-                            .accessibility_label(continue_label)
-                            .disabled(!ready),
+                            action("failure-retry", FailureAction::Retry, false)
+                                .debug_selector(move || format!("failure-rerun-{turn_id}"))
+                                .icon(Icons::rotate_cw(12., tokens.text_primary))
+                                .label(retry_label)
+                                .accessibility_label(retry_label)
+                                .tooltip(retry_tip)
+                                .disabled(!ready),
                         )
                         .children(is_steps_exceeded.then(|| {
                             action(
@@ -4262,6 +4477,28 @@ fn render_turn_failure(
                                 .tooltip(dismiss),
                         ),
                 ),
+        )
+        .children(
+            (recovery.interrupted.is_some() || recovery.retry_notices > 0).then(|| {
+                let mut info = String::new();
+                if recovery.retry_notices > 0 {
+                    info = i18n::fmt_retry_history(locale, recovery.retry_notices);
+                    info.push_str(" · ");
+                }
+                if let Some(cause) = recovery.interrupted {
+                    info.push_str(interrupted_reason(locale, cause));
+                    info.push(' ');
+                }
+                info.push_str(continue_tip);
+                div()
+                    .debug_selector(move || {
+                        format!("failure-retry-history-{turn_id}-{}", recovery.retry_notices)
+                    })
+                    .text_size(px(TEXT_SMALL_PX))
+                    .text_color(tokens.text_secondary)
+                    .whitespace_normal()
+                    .child(info)
+            }),
         )
         .children(steps_hint.map(|hint| {
             div()
@@ -4396,6 +4633,10 @@ fn render_live_activity(
             )
         });
     let label = match live.kind {
+        LiveActivityKind::Thinking if ctx.retry.is_some() => {
+            let r = ctx.retry.expect("checked retry");
+            i18n::fmt_retry_step(locale, r.attempt, r.max_attempts)
+        }
         LiveActivityKind::Thinking if live.reasoning_item.is_some() => {
             i18n::t(locale, TextKey::ThinkingActive).to_owned()
         }
@@ -4413,6 +4654,9 @@ fn render_live_activity(
         }
     };
     let badge = match live.kind {
+        LiveActivityKind::Thinking if ctx.retry.is_some() => {
+            Icons::refresh(12., tokens.status_approval).into_any_element()
+        }
         LiveActivityKind::Thinking => generation_wait_dots(tokens.accent).into_any_element(),
         LiveActivityKind::ExecutingTool => {
             Icons::clock(12.0, tokens.status_running).into_any_element()
@@ -5033,6 +5277,10 @@ mod process_window_test {
     use gpui_kit::{Context, Render, TestAppContext, component::ActiveTheme as _};
     use quench_core::{AgentEvent, AgentState};
 
+    #[derive(Default)]
+    struct TestFailureClicks(Vec<(crate::state::ItemId, FailureAction)>);
+    impl gpui_kit::Global for TestFailureClicks {}
+
     struct TimelineHarness {
         scene: Option<(f32, f32, UiThemeMode)>,
         display: quench_core::settings::DialogueDisplay,
@@ -5081,11 +5329,16 @@ mod process_window_test {
                     |_, _, _, _| {},
                     |_, _, _, _, _| {},
                     self.state.turn_presentation.clone(),
-                    None,
+                    self.state.retry_status.clone(),
+                    self.state.turn_started_at,
                     width,
                     self.state.agent_state,
-                    None,
-                    |_, _, _, _| {},
+                    self.state.continuable_failure(),
+                    |id, act, _, cx| {
+                        if cx.has_global::<TestFailureClicks>() {
+                            cx.global_mut::<TestFailureClicks>().0.push((id, act));
+                        }
+                    },
                     None,
                     None,
                     |_, _| {},
@@ -5925,6 +6178,18 @@ mod process_window_test {
     ) {
         cx.update(gpui_kit::init);
         cx.update(|cx| {
+            assert_eq!(
+                reply_stream_motion(true, false).stream_fade().as_millis(),
+                210
+            );
+            assert!(
+                reply_stream_motion(true, false)
+                    .stream_fade_stagger()
+                    .is_zero()
+            );
+            for (live, reduced) in [(false, false), (true, true), (false, true)] {
+                assert!(reply_stream_motion(live, reduced).stream_fade().is_zero());
+            }
             let mut cache = RichCache::default();
             let paths = ArtifactLinkIndex::build(std::path::Path::new("C:/fixture"), &[], &[]);
             let history = Arc::new(TimelineItem::UserMessage {
@@ -6089,6 +6354,178 @@ mod process_window_test {
                 expected,
                 "expand={expand}, manual={manual:?}"
             );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn interrupted_model_step_shows_real_retries_and_offers_distinct_terminal_actions(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| cx.set_global(TestFailureClicks::default()));
+        for end in ["success", "exhausted", "cancelled", "partial"] {
+            let captured = Rc::new(RefCell::new(None));
+            let slot = captured.clone();
+            let (_, vcx) = cx.add_window_view(move |win, cx| {
+                let view = cx.new(|cx| {
+                    let mut state = AppState::new("C:/fixture", "fixture");
+                    state.submit_user_message("Run the task").unwrap();
+                    state.apply_event(AgentEvent::StateChanged {
+                        state: AgentState::Thinking,
+                    });
+                    if end == "partial" {
+                        state.apply_event(AgentEvent::TextDelta {
+                            turn_id: 7,
+                            delta: "Preserved prefix".into(),
+                        });
+                    } else {
+                        state.apply_event(AgentEvent::ToolCallRequested {
+                            turn_id: 7,
+                            call_id: "one".into(),
+                            tool_name: "read_file".into(),
+                            arguments: serde_json::json!({"path":"readme"}),
+                        });
+                        state.apply_event(AgentEvent::ToolCallFinished {
+                            turn_id: 7,
+                            call_id: "one".into(),
+                            tool_name: "read_file".into(),
+                            output: "Existing result".into(),
+                            is_error: false,
+                        });
+                    }
+                    state.set_process_disclosure(ProcessDisclosure::Turn(7), false);
+                    let count = state.items.blocks().len();
+                    TimelineHarness {
+                        scene: Some((720., 600., UiThemeMode::PiDark)),
+                        display: Default::default(),
+                        state,
+                        scroller: cx.new(|cx| MessageScrollerState::new(count, cx)),
+                    }
+                });
+                *slot.borrow_mut() = Some(view.clone());
+                gpui_kit::base::Root::new(view, win, cx)
+            });
+            let view = captured.borrow().clone().unwrap();
+            let started = view.read_with(vcx, |h, _| h.state.turn_started_at.unwrap());
+            let notify = |events: Vec<AgentEvent>, vcx: &mut gpui_kit::VisualTestContext| {
+                view.update(vcx, |h, cx| {
+                    let n = h.state.items.blocks().len();
+                    for event in events {
+                        h.state.apply_event(event);
+                    }
+                    let count = h.state.items.blocks().len();
+                    if n != count {
+                        h.scroller.update(cx, |s, cx| s.reset(count, cx));
+                    }
+                    cx.notify();
+                });
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
+            };
+            const RETRIES: u32 = 10;
+            for attempt in 1..=if end == "exhausted" { RETRIES } else { 1 } {
+                notify(
+                    vec![
+                        AgentEvent::Retrying {
+                            turn_id: 7,
+                            attempt,
+                            max_attempts: RETRIES + 1,
+                            delay_ms: 500 * attempt as u64,
+                            reason: "stream interrupted".into(),
+                        },
+                        AgentEvent::StateChanged {
+                            state: AgentState::Thinking,
+                        },
+                    ],
+                    vcx,
+                );
+                if end == "partial" {
+                    assert!(vcx.debug_bounds("partial-retry-7").is_some());
+                } else {
+                    assert!(vcx.debug_bounds("turn-process-7-Retrying").is_some());
+                }
+                if attempt == 1 && end != "partial" {
+                    assert!(vcx.debug_bounds("model-retry-7-1-of-10").is_some());
+                }
+                if attempt == RETRIES {
+                    assert!(vcx.debug_bounds("model-retry-7-10-of-10").is_some());
+                }
+                view.read_with(vcx, |h, _| {
+                    let r = h.state.retry_status.as_ref().unwrap();
+                    assert_eq!(
+                        i18n::fmt_retry_step(Locale::ZhCn, r.attempt, r.max_attempts),
+                        format!("正在重试模型请求 · {attempt}/10")
+                    );
+                });
+                assert!(vcx.debug_bounds("failure-heading-7").is_none());
+                view.read_with(vcx, |h, _| {
+                    assert_eq!(h.state.turn_started_at, Some(started));
+                    assert!(!h.state.has_error);
+                    assert_eq!(h.state.items.blocks().len(), 2);
+                });
+            }
+            match end {
+                "success" => notify(
+                    vec![
+                        AgentEvent::TextDelta {
+                            turn_id: 7,
+                            delta: "done".into(),
+                        },
+                        AgentEvent::TurnCompleted {
+                            turn_id: 7,
+                            final_text: "done".into(),
+                        },
+                    ],
+                    vcx,
+                ),
+                "cancelled" => notify(vec![AgentEvent::TurnCancelled { turn_id: 7 }], vcx),
+                _ => notify(
+                    vec![
+                        AgentEvent::ModelInterrupted {
+                            turn_id: 7,
+                            partial_text: if end == "partial" {
+                                "Preserved prefix".into()
+                            } else {
+                                String::new()
+                            },
+                            had_reasoning: false,
+                            exhausted: end == "exhausted",
+                        },
+                        AgentEvent::Error {
+                            turn_id: Some(7),
+                            message: "服务端响应中断".into(),
+                        },
+                    ],
+                    vcx,
+                ),
+            };
+            notify(
+                vec![AgentEvent::StateChanged {
+                    state: AgentState::Idle,
+                }],
+                vcx,
+            );
+            assert!(vcx.debug_bounds("model-retry-7-1-of-10").is_none());
+            assert!(vcx.debug_bounds("model-retry-7-10-of-10").is_none());
+            if end == "exhausted" {
+                assert!(vcx.debug_bounds("failure-retry-history-7-10").is_some());
+                let continue_pos = vcx.debug_bounds("failure-continue-7").unwrap().center();
+                let rerun_pos = vcx.debug_bounds("failure-rerun-7").unwrap().center();
+                vcx.simulate_click(continue_pos, Default::default());
+                vcx.simulate_click(rerun_pos, Default::default());
+                vcx.update(|_,cx|{
+                    let calls=&cx.global::<TestFailureClicks>().0;
+                    assert!(matches!(&calls[..],[(a,FailureAction::Continue),(b,FailureAction::Retry)] if a==b));
+                });
+            } else if end == "partial" {
+                assert!(vcx.debug_bounds("failure-retry-history-7-1").is_some());
+                assert!(vcx.debug_bounds("partial-retry-7").is_none());
+                view.read_with(vcx,|h,_| {
+                    assert_eq!(h.state.turn_presentation[&7].interrupted,Some(crate::state::ModelStopCause::UnsafeReplay));
+                    assert_eq!(h.state.items.iter().filter(|x|matches!(x,TimelineItem::AssistantMessage{text,..} if text=="Preserved prefix")).count(),1);
+                });
+            } else {
+                assert!(vcx.debug_bounds("failure-heading-7").is_none());
+            }
         }
     }
 

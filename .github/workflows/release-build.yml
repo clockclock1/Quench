@@ -111,6 +111,7 @@ jobs:
           Copy-Item "README.zh-CN.md" "$stage\"
           Copy-Item "CHANGELOG.md" "$stage\"
           Copy-Item "LICENSE" "$stage\"
+          Copy-Item "THIRD_PARTY_NOTICES.txt" "$stage\"
 
           # 1. Portable .zip archive
           $zipPath = Join-Path $dist "quench-$tag-$target.zip"
@@ -181,7 +182,7 @@ jobs:
           BIN_DIR="target/${RUST_TARGET}/release"
 
           mkdir -p dist/stage
-          cp "${BIN_DIR}/quench" "${BIN_DIR}/quench-ui" README.md README.zh-CN.md CHANGELOG.md LICENSE dist/stage/
+          cp "${BIN_DIR}/quench" "${BIN_DIR}/quench-ui" README.md README.zh-CN.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.txt dist/stage/
           chmod 0755 dist/stage/quench dist/stage/quench-ui
 
           # 1. Portable .tar.gz archive
@@ -201,7 +202,7 @@ jobs:
           install -m 0755 "${BIN_DIR}/quench-ui" "${DEB_ROOT}/usr/bin/quench-ui"
           install -m 0644 packaging/linux/quench.desktop "${DEB_ROOT}/usr/share/applications/quench.desktop"
           install -m 0644 packaging/linux/quench.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/quench.svg"
-          install -m 0644 README.md README.zh-CN.md CHANGELOG.md LICENSE "${DEB_ROOT}/usr/share/doc/quench/"
+          install -m 0644 README.md README.zh-CN.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.txt "${DEB_ROOT}/usr/share/doc/quench/"
 
           INSTALLED_KB="$(du -sk "${DEB_ROOT}/usr" | awk '{print $1}')"
           cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
@@ -251,7 +252,7 @@ jobs:
           install -m 0755 "${PWD}/${BIN_DIR}/quench-ui" %{buildroot}/usr/bin/quench-ui
           install -m 0644 "${PWD}/packaging/linux/quench.desktop" %{buildroot}/usr/share/applications/quench.desktop
           install -m 0644 "${PWD}/packaging/linux/quench.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/quench.svg
-          install -m 0644 "${PWD}/README.md" "${PWD}/README.zh-CN.md" "${PWD}/CHANGELOG.md" "${PWD}/LICENSE" %{buildroot}/usr/share/doc/quench/
+          install -m 0644 "${PWD}/README.md" "${PWD}/README.zh-CN.md" "${PWD}/CHANGELOG.md" "${PWD}/LICENSE" "${PWD}/THIRD_PARTY_NOTICES.txt" %{buildroot}/usr/share/doc/quench/
 
           %files
           /usr/bin/quench
@@ -262,6 +263,7 @@ jobs:
           /usr/share/doc/quench/README.zh-CN.md
           /usr/share/doc/quench/CHANGELOG.md
           /usr/share/doc/quench/LICENSE
+          /usr/share/doc/quench/THIRD_PARTY_NOTICES.txt
           EOF
           rpmbuild --define "_topdir ${RPM_TOP}" --target "${RPM_ARCH}" -bb "${RPM_TOP}/SPECS/quench.spec"
           RPM_OUT="$(find "${RPM_TOP}/RPMS" -name "*.rpm" | head -n 1)"
@@ -282,7 +284,7 @@ jobs:
           done
 
           mkdir -p dist/stage
-          cp "${BIN_DIR}/quench" "${BIN_DIR}/quench-ui" README.md README.zh-CN.md CHANGELOG.md LICENSE dist/stage/
+          cp "${BIN_DIR}/quench" "${BIN_DIR}/quench-ui" README.md README.zh-CN.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.txt dist/stage/
           chmod 0755 dist/stage/quench dist/stage/quench-ui
 
           # 1. Portable .tar.gz archive (unsigned and unnotarized)
@@ -297,7 +299,7 @@ jobs:
           cp "${BIN_DIR}/quench" "${APP_DIR}/Contents/MacOS/quench"
           chmod 0755 "${APP_DIR}/Contents/MacOS/quench-ui" "${APP_DIR}/Contents/MacOS/quench"
           sed "s/__VERSION__/${NUM_VER}/g" packaging/macos/Info.plist.template > "${APP_DIR}/Contents/Info.plist"
-          cp README.md README.zh-CN.md CHANGELOG.md LICENSE "${APP_DIR}/Contents/Resources/"
+          cp README.md README.zh-CN.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.txt "${APP_DIR}/Contents/Resources/"
           ln -s /Applications "${DMG_STAGE}/Applications"
 
           hdiutil create \

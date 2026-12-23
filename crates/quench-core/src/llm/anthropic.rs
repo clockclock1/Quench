@@ -165,7 +165,7 @@ impl AnthropicStreamParser {
         events
     }
 
-    /// Emits any buffered tool calls plus a terminal [`AnthropicEvent::Done`].
+    /// On EOF without message_stop, report the interruption without finalizing open blocks.
     pub fn finish(&mut self) -> Vec<AnthropicEvent> {
         let mut events = Vec::new();
         if !self.pending.is_empty() {
@@ -175,7 +175,14 @@ impl AnthropicStreamParser {
         if self.done {
             return events;
         }
-        self.terminate(&mut events);
+        self.done = true;
+        self.failed = true;
+        if let Some(usage) = self.usage.reported() {
+            events.push(AnthropicEvent::Usage(usage));
+        }
+        events.push(AnthropicEvent::Error(
+            "Anthropic stream ended without message_stop".into(),
+        ));
         events
     }
 
@@ -275,18 +282,8 @@ impl AnthropicStreamParser {
             }
             "message_stop" => self.terminate(events),
             "error" => {
-                let error = chunk.get("error");
-                let message = error
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| {
-                        error
-                            .and_then(|error| error.get("type"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| chunk.to_string());
+                let message =
+                    crate::error::wire_error(&chunk["error"], "Anthropic stream error", true);
                 self.failed = true;
                 self.done = true;
                 events.push(AnthropicEvent::Error(message));
@@ -478,7 +475,9 @@ impl AnthropicProvider {
                     if status.is_success() {
                         return Ok(response);
                     }
-                    if !is_retryable_status(status) || attempt >= self.retry.max_retries {
+                    if !is_retryable_status(status)
+                        || attempt >= super::retry_budget(self.retry.max_retries)
+                    {
                         let text = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(LlmError::Cancelled),
@@ -498,7 +497,14 @@ impl AnthropicProvider {
                     (delay, format!("HTTP {}", status.as_u16()))
                 }
                 Err(error) => {
-                    if !is_retryable_error(&error) || attempt >= self.retry.max_retries {
+                    if is_retryable_error(&error)
+                        && attempt >= super::retry_budget(self.retry.max_retries)
+                    {
+                        return Err(LlmError::Http(
+                            "transport interrupted: provider request could not be sent".into(),
+                        ));
+                    }
+                    if !is_retryable_error(&error) {
                         return Err(LlmError::Http(error.to_string()));
                     }
                     (
@@ -510,7 +516,7 @@ impl AnthropicProvider {
 
             let _ = sink.send(LlmStreamEvent::Retrying {
                 attempt: attempt + 1,
-                max_attempts: self.retry.max_retries.saturating_add(1),
+                max_attempts: super::retry_budget(self.retry.max_retries).saturating_add(1),
                 delay_ms: delay.as_millis() as u64,
                 reason,
             });
@@ -752,6 +758,11 @@ fn forward(
             let _ = sink.send(LlmStreamEvent::ReasoningDelta(reasoning));
         }
         AnthropicEvent::ToolCall(call) => {
+            if !serde_json::from_str::<Value>(&call.arguments).is_ok_and(|v| v.is_object()) {
+                return Err(LlmError::Api(
+                    "Provider returned an invalid tool call; no tool was run".into(),
+                ));
+            }
             let _ = sink.send(LlmStreamEvent::ToolCall(call));
         }
         AnthropicEvent::Usage(usage) => {
@@ -883,7 +894,7 @@ mod tests {
             parser.push_line(r#"data: {"type":"message_delta","usage":{"output_tokens":4}}"#);
         }
         assert_eq!(
-            parser.finish(),
+            parser.push_line(r#"data: {"type":"message_stop"}"#),
             vec![
                 AnthropicEvent::Usage(ProviderUsage {
                     prompt_tokens: Some(16),
@@ -895,7 +906,10 @@ mod tests {
         );
         let mut unknown = AnthropicStreamParser::new();
         unknown.push_line(r#"data: {"type":"message_start","message":{"usage":{}}}"#);
-        assert_eq!(unknown.finish(), vec![AnthropicEvent::Done]);
+        assert_eq!(
+            unknown.push_line(r#"data: {"type":"message_stop"}"#),
+            vec![AnthropicEvent::Done]
+        );
     }
 
     #[test]

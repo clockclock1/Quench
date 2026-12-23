@@ -16,7 +16,7 @@ use gpui_kit::{
     },
     canvas,
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, IconName,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
     },
@@ -558,8 +558,12 @@ pub(crate) fn render(
                                 Button::new(("timeline-jump-to-latest", scope))
                                     .debug_selector(|| "timeline-jump-to-latest".into())
                                     .secondary()
-                                    .icon(IconName::ArrowDown)
-                                    .xsmall()
+                                    .icon(
+                                        gpui_kit::component::Icon::new(IconName::ArrowDown)
+                                            .size(px(20.)),
+                                    )
+                                    .w(px(40.))
+                                    .h(px(40.))
                                     .accessibility_label(label)
                                     .tooltip(label)
                                     .rounded(radius)
@@ -695,6 +699,7 @@ mod anchor_window_tests {
         let button = v
             .debug_bounds("timeline-jump-to-latest")
             .expect("visible jump button");
+        assert_eq!(button.size, gpui_kit::size(px(40.), px(40.)));
         let row = [
             "jump-clickable-row-19",
             "jump-clickable-row-20",

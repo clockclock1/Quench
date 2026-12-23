@@ -1,4 +1,4 @@
-//! `todo` — a model-maintained task list for the current turn.
+//! `todo` — an explicit ordered checklist for the session.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,10 @@ pub enum TodoStatus {
     InProgress,
     /// Finished.
     Completed,
+    /// Cannot proceed until an obstacle is resolved; not complete.
+    Blocked,
+    /// Intentionally dropped; not complete or actionable.
+    Cancelled,
 }
 
 impl TodoStatus {
@@ -29,6 +33,8 @@ impl TodoStatus {
             Self::Pending => "[ ]",
             Self::InProgress => "[~]",
             Self::Completed => "[x]",
+            Self::Blocked => "[!]",
+            Self::Cancelled => "[-]",
         }
     }
 
@@ -38,6 +44,8 @@ impl TodoStatus {
             Self::Pending => "pending",
             Self::InProgress => "in_progress",
             Self::Completed => "completed",
+            Self::Blocked => "blocked",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -46,6 +54,8 @@ impl TodoStatus {
             "pending" | "todo" | "open" => Some(Self::Pending),
             "in_progress" | "in-progress" | "active" | "doing" => Some(Self::InProgress),
             "completed" | "complete" | "done" | "finished" => Some(Self::Completed),
+            "blocked" => Some(Self::Blocked),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
             _ => None,
         }
     }
@@ -71,11 +81,12 @@ impl Tool for TodoTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "todo".to_string(),
-            description: "Record or update the task list for the current request. Always send the \
-                          complete list, not a delta; at most one task may be `in_progress`. Use \
-                          it before starting multi-step work. Update it as tasks finish, and send the final \
-                          accurate checklist before your answer. Keep blocked, deferred, or \
-                          unverified work open; do not mark it complete just to end the turn."
+            description: "Maintain the current session's ordered checklist for substantial multi-step work. \
+                          Each call submits the FULL list; [] intentionally clears it. Continue an existing \
+                          applicable plan rather than restarting it. Update at real milestones, including \
+                          the last completed step before your final response. Use blocked for a real obstacle, \
+                          cancelled only for intentionally dropped work; never infer success from turn end. \
+                          At most one step is in_progress. Leave unrelated prior plans alone."
                 .to_string(),
             parameters_schema: json!({
                 "type": "object",
@@ -92,8 +103,8 @@ impl Tool for TodoTool {
                                 },
                                 "status": {
                                     "type": "string",
-                                    "enum": ["pending", "in_progress", "completed"],
-                                    "description": "Defaults to `pending`"
+                                    "enum": ["pending", "in_progress", "completed", "blocked", "cancelled"],
+                                    "description": "If omitted: retain the existing status for the same task label; otherwise pending. Set pending explicitly to reopen."
                                 }
                             },
                             "required": ["content"],
@@ -121,10 +132,17 @@ impl Tool for TodoTool {
         _preparation: ToolPreparation,
         _ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let items = parse_todo_items(&input)?;
+        let (items, normalized) = normalize(&input)?;
         tracing::debug!(items = items.len(), "todo list replaced");
         Ok(ToolOutput {
-            content: render_todo_list(&items),
+            content: if normalized {
+                format!(
+                    "{}\nNote: long labels are clipped at 500 characters; only the first active step stays in progress.",
+                    render_todo_list(&items)
+                )
+            } else {
+                render_todo_list(&items)
+            },
             is_error: false,
             metadata: Some(json!({ "todos": items })),
         })
@@ -133,9 +151,21 @@ impl Tool for TodoTool {
 
 /// Parses and validates the `items` argument of the `todo` tool.
 ///
-/// Validation is deliberately strict: duplicate or multiple in-progress tasks make the rendered
-/// checklist ambiguous, so they are rejected instead of silently normalised.
+/// Additional active items are demoted in order, and labels are bounded by Unicode scalar count.
 pub fn parse_todo_items(input: &Value) -> Result<Vec<TodoItem>, ToolError> {
+    normalize(input).map(|(items, _)| items)
+}
+fn normalize(input: &Value) -> Result<(Vec<TodoItem>, bool), ToolError> {
+    let mut normalized = false;
+    let mut active = false;
+    if !input
+        .as_object()
+        .is_some_and(|obj| obj.keys().all(|key| key == "items"))
+    {
+        return Err(ToolError::InvalidInput(
+            "todo accepts only an `items` array; session ownership is set by the runtime".into(),
+        ));
+    }
     let Some(raw_items) = input.get("items") else {
         return Err(ToolError::InvalidInput(
             "missing required `items`".to_string(),
@@ -158,7 +188,7 @@ pub fn parse_todo_items(input: &Value) -> Result<Vec<TodoItem>, ToolError> {
                 "`items[{index}]` must be an object with `content`"
             )));
         };
-        let content = match object.get("content") {
+        let mut content = match object.get("content") {
             Some(Value::String(text)) => text.trim().to_string(),
             Some(_) => {
                 return Err(ToolError::InvalidInput(format!(
@@ -176,16 +206,25 @@ pub fn parse_todo_items(input: &Value) -> Result<Vec<TodoItem>, ToolError> {
                 "`items[{index}].content` must not be empty"
             )));
         }
+        if content.contains('\0') {
+            return Err(ToolError::InvalidInput(format!(
+                "`items[{index}].content` must contain no NUL"
+            )));
+        }
+        if let Some((at, _)) = content.char_indices().nth(500) {
+            content.truncate(at);
+            normalized = true;
+        }
         if items.iter().any(|item| item.content == content) {
             return Err(ToolError::InvalidInput(format!(
                 "`items[{index}].content` duplicates `{content}`"
             )));
         }
-        let status = match object.get("status") {
+        let mut status = match object.get("status") {
             None | Some(Value::Null) => TodoStatus::Pending,
             Some(Value::String(raw_status)) => TodoStatus::parse(raw_status).ok_or_else(|| {
                 ToolError::InvalidInput(format!(
-                    "`items[{index}].status` must be one of pending, in_progress, completed"
+                    "`items[{index}].status` must be one of pending, in_progress, completed, blocked, cancelled"
                 ))
             })?,
             Some(_) => {
@@ -194,19 +233,18 @@ pub fn parse_todo_items(input: &Value) -> Result<Vec<TodoItem>, ToolError> {
                 )));
             }
         };
+        if status == TodoStatus::InProgress {
+            if active {
+                status = TodoStatus::Pending;
+                normalized = true;
+            } else {
+                active = true;
+            }
+        }
         items.push(TodoItem { content, status });
     }
 
-    let in_progress = items
-        .iter()
-        .filter(|item| item.status == TodoStatus::InProgress)
-        .count();
-    if in_progress > 1 {
-        return Err(ToolError::InvalidInput(format!(
-            "at most one task may be in_progress, found {in_progress}"
-        )));
-    }
-    Ok(items)
+    Ok((items, normalized))
 }
 
 /// Renders a checklist for the tool result and for the desktop UI.
@@ -292,20 +330,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn todo_rejects_two_tasks_in_progress() {
-        let error = run(json!({
-            "items": [
-                { "content": "a", "status": "in_progress" },
-                { "content": "b", "status": "in_progress" }
-            ]
-        }))
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(error, ToolError::InvalidInput(message) if message.contains("at most one"))
-        );
+    async fn todo_normalizes_extra_active_flags_and_long_unicode_with_visible_warning() {
+        let out=run(json!({"items":[{"content":"界".repeat(501),"status":"in_progress"},{"content":"b","status":"in_progress"}]})).await.unwrap();
+        let rows: Vec<TodoItem> =
+            serde_json::from_value(out.metadata.unwrap()["todos"].clone()).unwrap();
+        assert_eq!(rows[0].content.chars().count(), 500);
+        assert_eq!(rows[0].status, TodoStatus::InProgress);
+        assert_eq!(rows[1].status, TodoStatus::Pending);
+        assert!(out.content.contains("Note:"));
     }
-
     #[tokio::test]
     async fn todo_rejects_duplicates_blank_text_and_unknown_status() {
         let duplicate = run(json!({
@@ -317,6 +350,15 @@ mod tests {
             matches!(duplicate, ToolError::InvalidInput(message) if message.contains("duplicates"))
         );
 
+        // Two different long inputs must not collapse to the same normalized identity.
+        let label = "a".repeat(500);
+        assert!(
+            run(json!({"items":[{"content":format!("{label}x")},{"content":format!("{label}y")}]}))
+                .await
+                .is_err()
+        );
+        assert!(run(json!({"session_id":"other","items":[]})).await.is_err());
+
         let blank = run(json!({ "items": [{ "content": "   " }] }))
             .await
             .unwrap_err();
@@ -325,7 +367,7 @@ mod tests {
         );
 
         let unknown = run(json!({
-            "items": [{ "content": "a", "status": "blocked" }]
+            "items": [{ "content": "a", "status": "surprise" }]
         }))
         .await
         .unwrap_err();
@@ -354,7 +396,13 @@ mod tests {
         assert_eq!(spec.name, "todo");
         assert_eq!(
             spec.parameters_schema["properties"]["items"]["items"]["properties"]["status"]["enum"],
-            json!(["pending", "in_progress", "completed"])
+            json!([
+                "pending",
+                "in_progress",
+                "completed",
+                "blocked",
+                "cancelled"
+            ])
         );
         assert_eq!(spec.parameters_schema["required"], json!(["items"]));
     }

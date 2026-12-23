@@ -38,9 +38,12 @@ pub(crate) fn composer_column(tokens: &crate::theme::ThemeTokens) -> gpui_kit::D
     div().w_full().min_w(px(0.)).max_w(px(tokens.reading_width))
 }
 
+pub(crate) mod agent_runs;
 pub mod approval;
 pub mod composer;
 pub mod context_popover;
+#[cfg(all(test, feature = "ui-test-support"))]
+mod permission_default_window_tests;
 pub mod plans_panel;
 pub mod rewind_modal;
 pub mod search_modal;

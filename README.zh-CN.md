@@ -1,219 +1,92 @@
-<div align="center">
-
 # Quench
 
-**基于原生 Rust 构建的桌面编程 Agent —— 彻底解耦、路径沙箱、人工审批、会话持久化与 Git Worktree 并发隔离。**
+[English](README.md) · [简体中文](README.zh-CN.md) | [下载安装](https://github.com/clockclock1/Quench/releases/latest) · [更新日志](CHANGELOG.md) · [操作手册](docs/AGENT_OPERATIONS.md)
 
-[![Release](https://img.shields.io/github/v/release/clockclock1/Quench?include_prereleases)](https://github.com/clockclock1/Quench/releases)
-[![CI](https://github.com/clockclock1/Quench/actions/workflows/ci.yml/badge.svg)](https://github.com/clockclock1/Quench/actions/workflows/ci.yml)
-[![Rust](https://img.shields.io/badge/Rust-2024%20%7C%201.85%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey.svg)](#快速开始)
+Quench 是一款用 Rust 编写的原生编程智能体，提供桌面工作台（`quench-ui`）和终端客户端（`quench`）。打开代码库、选好模型，就可以让它排查一个报错：它读了哪些文件、准备改哪几行、想跑什么测试、结果如何，都能在同一段对话里核对。想把一次任务的修改与主分支分开，可以先在独立的 Git 工作树中完成，审查后再合并。
 
-[English](README.md) · 简体中文
+**v0.13.0 的变化：** 不打断正在运行的任务就能补充指令；右栏可以查看实际派出的子任务，不再靠清单猜进度；模型响应中断时，只恢复当前模型步骤，不从头再跑前面已经执行的工具。[查看完整变化 →](CHANGELOG.md)
 
-[核心特性](#核心特性) · [架构设计](#架构设计) · [快速开始](#快速开始) · [内置工具](#内置工具) · [端到端评测套件](#端到端评测套件) · [路线图](#路线图)
-
-</div>
-
----
-
-Quench 是用原生 Rust 构建的桌面编程助手，提供 GPUI 工作台（`quench-ui`）、终端界面（`quench`）、独立的 Git 工作树和工具操作审批。**v0.12.0** 可以恢复每轮任务的清单，区分已完成的工作与仍在等待模型的会话，并允许调整或关闭模型无响应超时。新版变化见[更新日志](CHANGELOG.md)；会话模型和独立 Markdown 技能的用法见[操作指南](docs/AGENT_OPERATIONS.md)。
-
----
-
-## 核心特性
-
-- **零 GUI 彻底解耦**：`quench-core` 与 `quench-tools` 严禁引入任何 GUI 依赖，与前端（`quench-cli`、`quench-ui`）完全通过无损有序的异步通道通信，全量状态归约逻辑收口在无 GPUI 依赖的纯 Rust `WorkbenchState` / `AppState` 中可独立单测。
-- **原生 GPUI 多会话桌面工作台（`quench-ui`）**：支持可折叠左侧会话栏（`Running` / `AwaitingApproval` / `Idle` / `Error` 状态指示点、Worktree 分支徽章、内联重命名、删前防误丢确认）、基于 `MessageScroller` 的虚拟化对话流与可划选复制 Markdown、红绿高亮 Diff 审批区、**Open in Editor** 一键跳转（优先 `code -g`，回退系统默认编辑器）、流式智能吸底与「回到底部」按钮，以及中文输入法（IME）组合态 `Enter` 防误发保护。
-- **应用内多 Provider 设置与密钥脱敏（`quench-core::settings` + `quench-ui`）**：纯 Rust 原子写入 `settings.json`（Unix 下强制 `0o600` 权限），所有 `Debug` 与错误信息对密钥做 `mask_api_key` 脱敏；内置 **OpenAI、DeepSeek、OpenRouter、Ollama** 预设模板、原生掩码输入框与显隐切换、自定义外部编辑器命令、热切换立即生效与可取消「Test Connection」探活；桌面端首次无环境变量启动时自动进入引导面板。
-- **多会话并发、Git Worktree 隔离与安全合并回主分支**：`TokioAgentBridge` 在独立 `quench-tokio-runtime` OS 线程上同时托管多个 `AgentRuntime`，切换会话不中断后台任务。Git 仓库可一键创建 `quench/<id>` 隔离分支与旁路 worktree，并在桌面端查看文件差异、选择 **Squash** / **Merge Commit**、输入提交说明后安全合并回基线分支（强制检查主工作区洁净、冲突时立即执行 `git merge --abort` 回滚并返回冲突文件列表，支持复制手动 Git 合并命令兜底）。
-- **LLM 弹性重试与长对话上下文压缩**：`OpenAiCompatibleProvider` 在连接/响应头阶段对 `408`/`429`/`5xx` 与网络瞬断执行指数退避 + 随机抖动重试（优先尊重 `Retry-After`，支持点击 Stop / `Esc` 零延迟中断）并在输入框上方展示重试提示；`compaction` 实时估算上下文占用（顶栏 `ctx XX%`），支持超阈值自动压缩或手动点击 **Compact**，严禁切断 `assistant(tool_calls)` ↔ `tool` 配对并将 `SessionRecord::Compacted` 检查点增量写入 JSONL。
-- **纯 Rust JSONL 会话持久化（`FileSessionStore`）**：采用单会话 `.jsonl` 追加日志 + 原子写入的 `index.json`（零 SQLite C 编译依赖），增量记录消息、工具调用、审批结论、Token 用量与错误；重启后完整恢复历史会话列表、LLM `Conversation` 上下文与 UI 时间线。
-- **两阶段人工审批与全链路取消**：`edit_file` / `write_file` 遵循 `prepare` → `execute` 两阶段契约并做 `base_sha256` TOCTOU 防护；每轮 Turn 持有独立 `CancellationToken`，取消时立即中断 SSE 流、审批挂起并清理整棵子进程树（Windows `taskkill /T /F`，Unix `killpg`）。
-- **Windows 原生适配与思考模型兼容**：`edit_file` 匹配自动兼容 LF/CRLF 并保留原文件换行风格；`run_command` 在 Windows 显式走 UTF-8 PowerShell 并使用 `from_utf8_lossy` 解码；SSE 客户端兼容增量 `tool_calls`、`delta.reasoning_content` 与空响应自动重试。
-- **可选计算机使用与只读文件预览**：`quench-tools` 新增 `computer.rs`（`screenshot` / `click` / `type_text` / `press_key` / `scroll` / `ui_tree`，后端为 [trycua/cua](https://github.com/trycua/cua) 的 `cua-driver`，`computer_use` 默认关闭）与 `WorkspacePreview`（`read_workspace_preview` 走 `resolve_existing` 防逃逸，文本上限 192 KiB、图片 8 MiB）；桌面端右侧抽屉的 **Files** 页点击文件即就地预览（文本 / 图片 / 二进制），尾随图标仍交系统编辑器，迟到的预览响应按路径丢弃。
-- **worker 会话嵌套与 `F1` 快捷键速查表**：`task` fan-out 派生的子会话不再隐藏，而是缩进挂在父会话下并带 `task` 徽标；搜索面板命中同时标注 `archived` / `task`。`shortcuts.rs` 用 `include_str!("app.rs")` 对快捷键表与真实绑定做双向校验，`F1` 打开速查表浮层。
-- **便携模式与发布校验和**：在可执行文件旁放置 `portable.txt` 即可使用便携数据目录。发布包的 SHA-256 校验值列在同一版本的 `SHA256SUMS.txt` 中。
-- **内置无头评测（`quench-eval`）**：运行 10 道隔离的纯 `std` Rust 实战题，导出 JSON 或 Markdown 评分报告。
-
----
-
-## 架构设计
-
-```mermaid
-flowchart LR
-    UI["quench-ui (GPUI 桌面工作台) / quench-cli (终端壳)"]
-    Bridge["TokioAgentBridge (quench-tokio-runtime 独立线程)"]
-    Core["quench-core<br/>AgentRuntime · FileSessionStore · Worktree 门面 · LlmProvider"]
-    Tools["quench-tools<br/>WorkspaceRoot · ToolRegistry · 内置工具 · Git Worktree"]
-    LLM["OpenAI 兼容 SSE 接口<br/>OpenAI · DeepSeek · OpenRouter · 本地模型"]
-    Eval["quench-eval<br/>无头运行器 · 10 道分级题 · 成绩单"]
-
-    UI -- "BridgeCommand" --> Bridge
-    Bridge -- "BridgeEvent" --> UI
-    Bridge -- "UserCommand ⇄ AgentEvent" --> Core
-    Core --> Tools
-    Core <-- "SSE 流式通信" --> LLM
-    Eval --> Core
-    Eval --> Tools
-```
-
-### Workspace 目录结构
-
-| Crate | 定位 | 核心职责 |
-|---|---|---|
-| [`crates/quench-tools`](crates/quench-tools) | 沙箱、工具与 Worktree | `WorkspaceRoot` 路径沙箱、两阶段 `Tool` trait、`read_file`、`edit_file`、`write_file`、`grep_search`、`run_command`、`worktree` |
-| [`crates/quench-core`](crates/quench-core) | Agent 内核与持久化 | 非阻塞 `AgentRuntime`、`FileSessionStore`（JSONL）、`FileSettingsStore`、`compaction`、`worktree` 门面、`OpenAiCompatibleProvider`（SSE + 弹性重试） |
-| [`crates/quench-cli`](crates/quench-cli) | 极简终端测试壳 | 流式输出、ANSI 彩色 Diff 展示、`[y/n]` 交互审批、`/compact`、`Ctrl+C` 即时取消 |
-| [`crates/quench-ui`](crates/quench-ui) | GPUI 原生桌面壳 | 多会话 `TokioAgentBridge`、纯 Rust `WorkbenchState`、`sidebar`、`top_bar`（ctx 指示器与设置入口）、`timeline`、`approval`、`composer`（重试条）、`settings` 与 `worktree_panel` |
-| [`crates/quench-eval`](crates/quench-eval) | 端到端评测运行器 | 独立 `tempdir` 隔离、自动审批、隐藏测试注入、0~100 打分、JSON & Markdown 报告 |
-
-依赖拓扑保持严格单向无环：
-- `quench-cli` / `quench-eval` → `quench-core` → `quench-tools`
-- `quench-ui` → `quench-core` → `quench-tools`（`quench-ui` 严禁直接依赖 `quench-tools`）。完整架构红线请参阅 [AGENTS.md](AGENTS.md)。
-
----
+[快速开始](#快速开始) · [会话工作台](#会话工作台) · [工具与权限](#工具与权限) · [架构与项目来源](#架构与项目来源) · [编译与验证](#编译与验证)
 
 ## 快速开始
 
-### 环境要求
+1. 在 [GitHub Releases](https://github.com/clockclock1/Quench/releases) 选择与系统和 CPU 对应的文件。下载后可对照同一发行页的 `SHA256SUMS.txt` 校验 SHA-256。
 
-- **Rust 1.85+**（Rust 2024 edition，`cargo` resolver v3）
-- **Git**（可选；仅 Git Worktree 隔离功能需要，非 Git 目录自动优雅禁用 Worktree 选项）
-- **Linux 构建桌面端额外系统库**：`pkg-config`、`libxkbcommon-dev`、`libxkbcommon-x11-dev`、`libxcb1-dev`、`libxcb-shape0-dev`、`libxcb-xfixes0-dev`、`libxcb-render0-dev`、`libfontconfig1-dev`、`libwayland-dev`、`libvulkan-dev`、`libasound2-dev`、`libssl-dev`、`libclang-dev`
+   | 系统 | CPU | 安装包 / 便携包 |
+   |---|---|---|
+   | Windows | x86_64、ARM64 | Setup `.exe`、`.msi` 或 `.zip` |
+   | Linux | x86_64、ARM64 | `.deb`、`.rpm` 或 `.tar.gz` |
+   | macOS | Apple Silicon（ARM64） | `.dmg` 或 `.tar.gz` |
 
-### 方式一：下载预编译程序
+   Windows/Linux 和 macOS 分开构建，下载以发行页当前列出的文件为准。[打包清单](packaging/prepare_release_assets.py)不含 Intel Mac。
+2. 启动 **Quench**（便携版解压后运行 `quench-ui`），打开项目文件夹。在**设置 → 模型供应商**填写服务地址和模型；需要密钥的服务使用你自己的密钥，然后测试连接。Quench 不附带模型权重、服务账号或 API 额度。
+3. 第一次用，建议保留**每次询问**，试着输入：“找到处理这个错误的代码，解释原因，给我一个最小修复方案。”如果只希望调查，不希望改文件或执行命令，可切换到**计划**模式。普通文件夹也能使用；只有创建工作树、合并分支等 Git 功能需要 Git。
 
-前往 [GitHub Releases](https://github.com/clockclock1/Quench/releases)，按系统和处理器选择下载项：Windows 和 Linux 支持 x86_64 或 ARM64，macOS 构建面向 Apple Silicon。缺少的目标平台会在发布说明中列出，macOS 安装包可能稍后补上。
+**习惯用终端？** 在当前 shell 中设置 `QUENCH_API_BASE`、`QUENCH_MODEL`，并按服务要求设置 `QUENCH_API_KEY`，然后运行 `quench --workspace .`。默认地址为 OpenAI Chat Completions 的 `https://api.openai.com/v1`；兼容这一接口的托管或本地服务可换成自己的地址和模型 ID。不要把密钥写进项目文件或准备分享的命令示例。运行 `quench --guide` 可以直接读操作手册，不会请求模型。
 
-- 如需同时使用命令行和桌面端，解压 `.zip`（Windows）或 `.tar.gz`（Linux/macOS）。可对照同一版本的 `SHA256SUMS.txt` 校验下载文件。
-- 直接启动 `quench-ui`：若未预先设置 `QUENCH_API_*` 环境变量，桌面端会自动弹出 **Settings** 首次引导面板，选择内置模板（OpenAI、DeepSeek、OpenRouter、Ollama）、填入 API Key 并点击 **Test Connection** 验证后即可使用。
+## 会话工作台
 
-### 方式二：源码克隆与离线验证
+| 想做什么 | 在 Quench 中怎么做 |
+|---|---|
+| 运行途中再交代一句 | **Ctrl+Enter**（macOS 用 **Cmd+Enter**）把输入直接补充到当前轮；队列里的**直接发送**效果相同。正在进行的模型请求和工具不会被取消，到下一次模型请求时才读到补充。未能送达的内容会保留，供你处理。**Shift+Enter** 换行。 |
+| 分清“计划做什么”和“实际做完了什么” | **模型任务清单**记录当前会话明确保存的有序计划，不从最后一段答复推测完成度。一次工具成功或子代理交回报告，不会自动勾掉父任务；取消项不计入分母。右侧栏的**代理**展示实际派出的排队、运行、受阻和已结束任务。选中一项可查看角色、实际使用的模型、记录到的活动和报告。重开时没有结束记录的任务显示为“未确认”，不会假装还在运行。[进度判定依据](docs/DELEGATED_WORK_AND_COMPUTER.md) |
+| 切换项目，再回到刚才的位置 | 会话可以在后台继续运行。侧栏只标记运行中和已完成未读的会话；点开已完成的会话即清除标记，空闲会话不占图标位置。左右侧栏各自记住该会话的开合状态。往上滚可以读历史；回到底部或点向下箭头，重新跟随输出。 |
+| 看懂上下文占用 | 上下文详情只在对话列内展开。供应商上报的本次输入量（若有）与分类**估算**分开：系统文本、对话、工具定义、工具调用/结果、推理内容；图片单独计数。切换或重开会话，仍能看到最近一次已保存的记录。这不是整场会话的累计计费用量。 |
+| 模型答到一半中断 | 默认**无响应超时**为五分钟，不是整轮任务只能跑五分钟。在**设置 → 行为**可以修改秒数或不限时。遇到可恢复的中断，**当前模型步骤最多自动重试 10 次**（含首次共 11 次尝试），不重跑前面已执行的工具。如果已经显示部分内容，只有正文和推理前缀都能对齐才追加后续内容；不一致的新输出会丢弃。恢复停止后，**从此处继续**沿用已有会话和工具结果；**重新运行整轮**则从原指令开始，可能重复操作。凭据无效等永久错误不会反复重试。 |
+| 先审改动，再合回分支 | 在工作树面板查看差异，选择压缩合并或生成合并提交，目标工作区须干净。遇到冲突先审查，而不是静默覆盖目标分支。新建普通会话分支时，任务清单从空开始；重试或编辑历史轮次时，恢复到被替换轮次之前的清单。 |
 
-```bash
+## 工具与权限
+
+**每次询问**在改文件、执行命令前请求批准；**允许编辑**可以直接改文件，但执行命令仍需询问；**全自动**可以批准两者，但不会绕过明确禁用的工具，也不代表允许一切网络访问或桌面控制。**设置 → 行为**只改**新会话**的默认值，已有会话保留原选择。获准执行的 shell 命令使用你的操作系统账号权限；工作区路径检查和 Git 工作树都不是运行不可信代码的容器。
+
+- **本地代码：** `read_file`、`glob`、`grep_search` 用于找文件和读代码；`edit_file`、`write_file` 先准备差异，落盘前再核对文件是否仍为获批的版本。`run_command` 执行命令并流式返回输出。同批工具中，符合条件、互不依赖的读取最多并发四个；审批和写操作保持顺序。
+- **任务委派：** 内置探索、审查、测试等角色，也支持配置自定义角色。Quench 自己调度子代理，不要求供应商提供托管代理服务。进行中的任务及其历史报告归发起会话所有。收到报告意味着有结果可看，不等于父任务已经通过验证。
+- **原生联网：** `web_search` 和 `web_fetch` 是编译进程序的 Rust 工具。免密钥模式用 DuckDuckGo、Wiby 检索网页，另有六个专用来源：Wikipedia、Crossref、GitHub 公开仓库、Hacker News、crates.io 和 Stack Overflow。明确选择自托管 SearXNG、Brave Search 或 Tavily 后，**只访问所选后端**；后两者需自行提供密钥。最多三条不同的免费查询可同时启动，同一查询的备用来源仍按顺序尝试。搜索走配置的网络路线，不转发模型凭据。网页抓取只读公开文本，不执行页面脚本；若经代理无法安全验证目标，便拒绝请求。全自动模式只对与当前要求相关、范围明确的合规网络读取免去额外确认。[来源、代理行为和限制](docs/NATIVE_WEB_SEARCH.md)
+- **扩展与外部工具：** Markdown 技能按需读取。MCP 支持 stdio 和 Streamable HTTP；受支持的 OAuth 授权仅保存在本次运行的内存中。远程工作区通过已配置的主机和系统 `ssh` 客户端操作。桌面控制另需外部驱动、显式启用和操作系统授权。检测驱动不会截图，也不会授权输入。[MCP 登录](docs/MCP_OAUTH.md) · [桌面驱动](docs/DELEGATED_WORK_AND_COMPUTER.md)
+
+## 架构与项目来源
+
+桌面调用链：`quench-ui → TokioAgentBridge → AgentRuntime → 模型接口 / 工具`。CLI 和评测程序直接调用不依赖 GUI 的内核。运行时用带类型的事件传回进展；会话的 JSONL 日志与元数据索引负责恢复对话、工具结果及已记录的进度。
+
+| 工作区 crate | 负责什么 |
+|---|---|
+| [quench-ui](crates/quench-ui) | 原生桌面界面、虚拟化对话列表、审批、设置和多会话桥接。UI 调用 core，不直接依赖工具 crate。 |
+| [quench-core](crates/quench-core) | 智能体循环、委派、会话、压缩、凭据及配置。包含四种[模型协议适配器](crates/quench-core/src/llm)：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Gemini。具体能力取决于服务端和模型 ID。 |
+| [quench-tools](crates/quench-tools) | 工作区路径检查、工具注册、文件与命令工具、Git 工作树、原生联网客户端及可选集成。 |
+| [quench-cli](crates/quench-cli) | 终端交互、流式输出、审批和取消。 |
+| [quench-eval](crates/quench-eval) | 隔离的代码任务、测试执行和 JSON/Markdown 评分报告。 |
+
+**Quench 用到了哪些项目？** 下面区分编译依赖、算法移植、随包数据、外部程序和设计参考。仅参考某个项目的交互，不代表安装或运行了那个项目。
+
+| 关系 | 技术或项目 | 在 Quench 中的用途 |
+|---|---|---|
+| 桌面编译依赖 | [GPUI Kit](https://docs.rs/gpui-kit/0.11.0/gpui_kit/)、GPUI、gpui-component、[Lucide](https://lucide.dev/) | GPUI 绘制工作台，GPUI Kit 提供组件和图标资源。Lucide 图标经[统一的 Rust 封装](crates/quench-ui/src/icons.rs)使用。桌面外壳不是 Electron，也不是 Tauri。 |
+| 内嵌浏览器 | [Wry](https://github.com/tauri-apps/wry) 与 Microsoft WebView2 | [Windows 的浏览器面板](crates/quench-ui/src/browser_host.rs)嵌入原生 WebView 子窗口。它不负责渲染对话或实现网页搜索；这里也不表示 Linux/macOS 有相同的内嵌浏览器能力。 |
+| 运行时与数据处理依赖 | [Tokio](https://tokio.rs/)、reqwest 配合 rustls、Serde/serde_json、`ignore`、`similar`、html5ever | 分别用于异步任务与取消、HTTP 和模型流响应、JSON 配置与日志、遵循忽略规则的搜索、差异生成及 HTML 解析。直接依赖见[工作区清单](Cargo.toml)，锁定版本及传递依赖见[锁文件](Cargo.lock)。 |
+| 算法移植 | [billion-context](https://github.com/ranxianglei/billion-context) 和 [acp-kernel](https://github.com/ranxianglei/acp-kernel) | Quench 使用 billion-context 的 ACP 内核，通过 [Rust 移植](crates/quench-core/src/acp)实现分层上下文压缩、解压及归档检索，不需额外启动内核进程。见[上游许可及署名条款](https://github.com/ranxianglei/billion-context/blob/master/LICENSE)。 |
+| 随包参考数据 | [models.dev](https://github.com/anomalyco/models.dev) | 从 PI-Desktop 分发的快照中选取部分模型上限、能力字段作为离线默认值，不含模型权重、密钥或价格。[来源及取值顺序](docs/MODEL_CATALOG.md) · [MIT 许可证声明](crates/quench-core/src/model_catalog/LICENSE.models.dev.txt) |
+| 可选外部程序 | [Cua Driver](https://github.com/trycua/cua) | Quench 在 Rust 客户端中用 JSON 调用 `cua-driver`。上游驱动本身是独立的 Rust 程序，**不随包分发，也不会自动安装**。检测到可执行文件不等于验证了协议兼容性或系统权限。 |
+| 设计参考，非运行依赖 | [PI-Desktop](https://github.com/vastsa/PI-Desktop)、[dsh-free-search](https://github.com/DDDMUC/dsh-free-search) | 会话清单和子任务详情参考 PI-Desktop 的设计，在 Quench 中用 Rust/GPUI 与 JSONL 实现，没有嵌入 PI-Desktop 代码。dsh-free-search 是原生搜索的功能参考，各来源适配器由 Quench 自行实现。 |
+
+## 编译与验证
+
+无界面的 crate 使用当前稳定版 Rust；**GPUI 桌面使用 nightly**，与 [CI 配置](.github/workflows/ci.yml)一致。工作区采用 Rust 2024。Linux 桌面还需 X11/Wayland、图形、字体、音频和编译依赖，具体包名见同一工作流。
+
+```sh
 git clone https://github.com/clockclock1/Quench.git
 cd Quench
-cargo test --workspace
+cargo test --locked -p quench-tools -p quench-core -p quench-cli -p quench-eval
+rustup toolchain install nightly
+cargo +nightly run --locked -p quench-ui
 ```
 
-### 配置环境变量
+| 验证项 | 命令 |
+|---|---|
+| 格式 | `cargo fmt --all -- --check` |
+| 原生 UI 交互测试 | `cargo +nightly test --locked -p quench-ui --features ui-test-support --lib` |
+| 列出评测任务（不请求模型） | `cargo run --locked -p quench-eval -- --list` |
+| 运行一个评测（需要配置模型服务） | `cargo run --locked -p quench-eval -- --filter 01_bugfix_range_merge --max-steps 20 --out evals/results/smoke` |
 
-Quench 默认兼容 OpenAI、DeepSeek、OpenRouter 及本地 OpenAI-compatible Chat Completions 流式接口：
+[十个评测任务](evals/tasks)涵盖修复缺陷、跨文件重构、新增模块、修复失败测试及 Windows 换行处理。离线测试使用本地测试数据，不能代表每个线上模型、搜索服务或外部驱动都已实测通过。Cargo 离线运行前需备好工具链和依赖缓存。另见[开发约定](AGENTS.md)和[由标签触发的发布流程](.github/workflows/release.yml)。
 
-| 环境变量 | 说明 | 默认值 |
-|---|---|---|
-| `QUENCH_API_BASE` | Chat Completions 接口基地址 | `https://api.openai.com/v1` |
-| `QUENCH_API_KEY` | API 密钥（发起请求前必须设置） | *(未设置)* |
-| `QUENCH_MODEL` | 模型名称 | `gpt-4o-mini` |
-| `RUST_LOG` | `tracing` 日志过滤级别 | `warn` |
-
-### 启动桌面工作台（`quench-ui`）或终端壳（`quench-cli`）
-
-**Windows (PowerShell)：**
-
-```powershell
-$env:QUENCH_API_BASE = "https://api.deepseek.com/v1"
-$env:QUENCH_API_KEY  = "<your-api-key>"
-$env:QUENCH_MODEL    = "deepseek-chat"
-
-# 启动 GPUI 原生桌面工作台
-cargo run -p quench-ui
-
-# 或启动终端测试壳
-cargo run -p quench-cli -- --workspace . --max-steps 20
-```
-
-**macOS / Linux (Bash/Zsh)：**
-
-```bash
-export QUENCH_API_BASE="https://api.deepseek.com/v1"
-export QUENCH_API_KEY="<your-api-key>"
-export QUENCH_MODEL="deepseek-chat"
-
-# 启动 GPUI 原生桌面工作台
-cargo run -p quench-ui
-
-# 或启动终端测试壳
-cargo run -p quench-cli -- --workspace . --max-steps 20
-```
-
-**交互说明：**
-- **桌面端（`quench-ui`）**：`Enter` 发送消息、`Shift+Enter` 换行（中文输入法组词选词按 `Enter` 绝不误发）；任务进行或重试退避期间按 `Esc` 或点击 **Stop** 即时取消；右上角 **⚙ Settings** 管理多 Provider 配置与外部编辑器命令；点击顶栏 `⎇ <branch>` 徽章可预览 Worktree 变更并安全合并回基线分支；点击 **Compact** 可手动压缩长对话上下文；Diff 审批区与工具卡片支持 **Open in Editor**。
-- **终端壳（`quench-cli`）**：输入需求按 `Enter` 开始，输入 `/compact` 手动压缩上下文，审批时输入 `y` 或 `n [原因]`，`Ctrl+C` 取消当前轮次，`/quit` 退出。
-
----
-
-## 内置工具
-
-| 工具 | 审批策略 | 安全边界与实现特性 |
-|---|---|---|
-| `read_file` | 直接执行 | 支持 1-based 行号范围（`start_line` / `end_line`）；默认上限 500 行 / 64 KiB，超限自动截断并附注提示 |
-| `edit_file` | `NeedsDiffApproval` | 精确搜索替换（可选 `replace_all`）；LF 归一化匹配并保留原文件 CRLF/LF 换行风格；落盘前二次校验 SHA-256 |
-| `write_file` | `NeedsDiffApproval` | 支持新建文件（自动创建父目录）或覆写文本文件；审批前展示 Unified Diff 预览 |
-| `grep_search` | 直接执行 | 基于 `ignore::WalkBuilder` 遵守 `.gitignore` 过滤（`follow_links(false)`）；上限 200 条 / 64 KiB 截断保护 |
-| `run_command` | `NeedsExecutionApproval` | Windows 走 UTF-8 PowerShell，Unix 走 `sh -c`；原始字节 `from_utf8_lossy` 解码；50ms/4 KiB 流式合并输出；60s 默认超时并清理整棵进程树 |
-
-> **可选计算机使用工具**（`AgentConfig::computer_use`，默认**关闭**，在 **Settings → Tools** 标签页开启并对新会话生效、子代理继承）：`screenshot` / `click` / `type_text` / `press_key` / `scroll` / `ui_tree` 六个工具名与输入 schema 保持不变，底层改为以子进程方式调用 [trycua/cua](https://github.com/trycua/cua) 的 `cua-driver`（`cua-driver call <tool>` + stdin JSON，`kill_on_drop`、可取消、超时即终止进程树），因此 Windows / macOS / Linux 都可用且本 crate 不再包含任何 Win32 或图像代码；截图写入工作区 `.quench/screenshots/` 并先经 `resolve_for_write` 校验，审批策略为 `NeedsExecutionApproval`。驱动缺失时返回可操作的安装提示，不静默降级。
-
----
-
-## 端到端评测套件
-
-`quench-eval` 内置 **10 道独立纯 `std` Rust 分级实战题**（位于 [`evals/tasks/`](evals/tasks)，每题 10 分，总分 100 分）：
-
-| 类别 | 题目 | 考察能力 |
-|---|---|---|
-| `bugfix` | `01_bugfix_range_merge`、`02_bugfix_semver_parse` | 单文件逻辑缺陷定位与 `edit_file` 精准修复 |
-| `refactor` | `03_refactor_multi_file_sig`、`04_refactor_config_struct` | 跨文件检索调用点与多文件联动签名重构 |
-| `new_module` | `05_newmod_ttl_cache`、`06_newmod_ini_parser` | `write_file` 从零新建模块、导出接口与编写单测 |
-| `self_heal` | `07_selfheal_compile_errors`、`08_selfheal_failing_suite` | 运行 `cargo test` 读懂编译报错/测试失败 stderr 并多轮自愈 |
-| `edge_cases` | `09_win_crlf_preserve`、`10_win_noisy_logs_truncation` | Windows 纯 CRLF 字节保真校验；绕过 `.gitignore` 干扰与 `>64 KiB` 超限截断日志定位规则 |
-
-### 运行评测
-
-```powershell
-# 仅列出全部 10 道题（不请求 API）
-cargo run -p quench-eval -- --list
-
-# 单题冒烟测试
-cargo run -p quench-eval -- --filter 01_bugfix_range_merge --max-steps 20 --out evals/results/smoke
-
-# 全量 10 题打分并导出 JSON + Markdown 成绩单
-cargo run -p quench-eval -- --max-steps 20 --timeout 180 --out evals/results/full-run
-```
-
----
-
-## 开发、CI 与发布流程
-
-提交改动前请确保以下全部门禁检查通过：
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build -p quench-ui
-```
-
-推送 `v*` 标签会触发[发布工作流](.github/workflows/release.yml)。工作流先发布构建完整的 Windows 和 Linux 软件包；独立的 macOS ARM64 构建成功后，会追加相应软件包并更新校验和清单。手动运行工作流只构建产物，不对外发布。
-
-更多架构边界、依赖规范与提交约定请参阅 [AGENTS.md](AGENTS.md)。
-
----
-
-## 路线图
-
-- [x] **Milestone 1（已完成）** — Cargo Workspace 架构搭建、两阶段沙箱工具集、非阻塞 `AgentRuntime`、OpenAI 兼容 SSE 流式客户端（含思考模型 `reasoning_content` 与空响应重试）、`quench-cli` 及 10 题 `quench-eval` 评测套件。
-- [x] **Milestone 2（已完成）** — 基于 **GPUI + `gpui-component`** 在 `crates/quench-ui` 实现原生桌面 GUI（顶部工作栏、虚拟化可复制流式对话视图、可折叠工具卡片、红绿高亮 Diff 审批区、多行输入框与 `Esc`/Stop 即时取消）。
-- [x] **Milestone 3（已完成）** — 纯 Rust JSONL `FileSessionStore` 会话持久化与重启恢复、`git worktree` 任务隔离、多会话并发 `TokioAgentBridge`、可折叠会话侧边栏、外部编辑器联动、智能吸底滚动、IME 防误发保护与标签触发自动发布流水线。
-- [x] **Milestone 4（已完成 — `v0.1.0`）** — 应用内多 Provider 配置 `FileSettingsStore`（脱敏、热切换、预设模板、连接测试）、Worktree 安全合并回主分支（Squash/Merge Commit 与冲突自动 `git merge --abort`）、LLM 弹性重试（`Retry-After` + 可取消退避）、上下文预算与自动/手动压缩检查点，以及 `CHANGELOG.md`。
-
-Milestone 1–4 对应最初的 v0.1.0 版本。后续各版变更请参阅[更新日志](CHANGELOG.md)。
-
----
-
-## 开源协议
-
-本项目基于 [Apache License 2.0](LICENSE) 开源。
+Quench 按 [Apache-2.0](LICENSE) 许可提供。第三方项目及随包数据保留各自的许可证，见[第三方声明](THIRD_PARTY_NOTICES.txt)。

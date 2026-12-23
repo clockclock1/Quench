@@ -712,7 +712,12 @@ pub(super) async fn attempt(
     if e == Engine::Stack {
         guard().prevent_repeat(q)?;
     }
+    // Bound sockets/memory even when multiple read batches/sessions overlap.
+    // Acquiring before reserving a pacing slot avoids releasing a burst of
+    // delayed requests when a busy slot finally becomes available.
+    static IN_FLIGHT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     for i in 0..2 {
+        let slot = IN_FLIGHT.acquire().await.map_err(|_| Problem::Transport)?;
         let wait = guard().delay(e)?;
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
@@ -740,6 +745,7 @@ pub(super) async fn attempt(
         // Filter and deduplicate that page before applying the per-query hit cap.
         let result =
             r.and_then(|body| parse(e, &body, req.locale.as_deref(), WEB_SEARCH_MAX_RESULTS));
+        drop(slot);
         match result {
             Ok((hits, backoff)) => {
                 if let Some(d) = backoff {
@@ -1093,6 +1099,71 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 2);
         task.abort();
     }
+    #[tokio::test]
+    async fn batched_queries_overlap_without_changing_result_order_or_contacting_fallbacks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base =
+            Url::parse(&format!("http://{}/search", listener.local_addr().unwrap())).unwrap();
+        let peak = Arc::new(AtomicUsize::new(0));
+        let seen_peak = peak.clone();
+        let server = tokio::spawn(async move {
+            let active = Arc::new(AtomicUsize::new(0));
+            let mut handlers = tokio::task::JoinSet::new();
+            for _ in 0..6 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let peak = seen_peak.clone();
+                let active = active.clone();
+                handlers.spawn(async move {
+                    let mut buf=[0;8192]; let n=sock.read(&mut buf).await.unwrap();
+                    let header=String::from_utf8_lossy(&buf[..n]);
+                    let (q,delay)= if header.contains("first") {("first",500)} else if header.contains("second") {("second",280)} else {("third",240)};
+                    peak.fetch_max(active.fetch_add(1,Ordering::SeqCst)+1,Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let body=json!({"results":[{"title":q,"url":format!("https://example.org/{q}")}]}).to_string();
+                    let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                    active.fetch_sub(1,Ordering::SeqCst);
+                    sock.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+            while let Some(r) = handlers.join_next().await {
+                r.unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let tool = fixture(
+            WebSearchBackend::Searxng {
+                base_url: base.to_string(),
+            },
+            &[(Engine::Searxng, base)],
+        );
+        let qs = ["first", "second", "third"];
+        let now = std::time::Instant::now();
+        for q in qs {
+            let input = json!({"query":q});
+            let prep = tool.prepare(&input, &ctx).await.unwrap();
+            assert!(!tool.execute(input, prep, &ctx).await.unwrap().is_error);
+        }
+        let serial = now.elapsed();
+        assert_eq!(peak.swap(0, Ordering::SeqCst), 1);
+        let now = std::time::Instant::now();
+        let input = json!({"queries":qs,"max_results":3});
+        let prep = tool.prepare(&input, &ctx).await.unwrap();
+        let out = tool.execute(input, prep, &ctx).await.unwrap();
+        let parallel = now.elapsed();
+        let results: Value = serde_json::from_str(out.content.split_once('\n').unwrap().1).unwrap();
+        for (i, q) in qs.into_iter().enumerate() {
+            assert_eq!(results[i]["query"], q);
+            assert_eq!(results[i]["results"][0]["title"], q);
+        }
+        server.await.unwrap();
+        assert!(peak.load(Ordering::SeqCst) >= 2);
+        eprintln!(
+            "three fixture queries: serial={serial:?}, batched={parallel:?}, peak={}",
+            peak.load(Ordering::SeqCst)
+        );
+    }
+
     #[tokio::test]
     async fn independent_web_fallback_is_attributed_before_verticals() {
         let (u, c1, t1) = server(vec![("403 Forbidden", "no".into())]).await;

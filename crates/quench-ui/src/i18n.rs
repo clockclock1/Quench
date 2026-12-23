@@ -306,6 +306,11 @@ pub enum TextKey {
     EditQueuedDraftNotEmpty,
     RemoveQueuedTip,
     MoveQueuedDownTip,
+    TurnSupplement,
+    SendSupplementTip,
+    SupplementPending,
+    SupplementHeld,
+    SupplementUnavailable,
     SendQueuedNowTip,
     EmptyDraftAttachmentLabel,
     ModeLabel,
@@ -318,10 +323,13 @@ pub enum TextKey {
     PermissionLabel,
     PermAsk,
     PermAskDesc,
+    NewSessionPermissionScope,
     PermAcceptEdits,
     PermAcceptEditsDesc,
     PermAuto,
     PermAutoDesc,
+    PermPlanReadOnly,
+    PermGoalPolicy,
     PermLockedInGoal,
 
     // Slash commands
@@ -974,6 +982,11 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::EditQueuedDraftNotEmpty,
     TextKey::RemoveQueuedTip,
     TextKey::MoveQueuedDownTip,
+    TextKey::TurnSupplement,
+    TextKey::SendSupplementTip,
+    TextKey::SupplementPending,
+    TextKey::SupplementHeld,
+    TextKey::SupplementUnavailable,
     TextKey::SendQueuedNowTip,
     TextKey::EmptyDraftAttachmentLabel,
     TextKey::ModeLabel,
@@ -986,10 +999,13 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::PermissionLabel,
     TextKey::PermAsk,
     TextKey::PermAskDesc,
+    TextKey::NewSessionPermissionScope,
     TextKey::PermAcceptEdits,
     TextKey::PermAcceptEditsDesc,
     TextKey::PermAuto,
     TextKey::PermAutoDesc,
+    TextKey::PermPlanReadOnly,
+    TextKey::PermGoalPolicy,
     TextKey::PermLockedInGoal,
     TextKey::SlashCompactDesc,
     TextKey::SlashNewDesc,
@@ -2554,6 +2570,61 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Descendre dans la file",
             Locale::PtBr => "Descer na fila",
         },
+        TextKey::TurnSupplement => match locale {
+            Locale::En => "Supplement",
+            Locale::ZhCn => "补充",
+            Locale::ZhTw => "補充",
+            Locale::Ja => "補足",
+            Locale::Ko => "추가 지시",
+            Locale::De => "Ergänzung",
+            Locale::Es => "Indicación adicional",
+            Locale::Fr => "Complément",
+            Locale::PtBr => "Complemento",
+        },
+        TextKey::SendSupplementTip => match locale {
+            Locale::En => "Supplement current turn without stopping it",
+            Locale::ZhCn => "补充到当前轮次，不中断运行",
+            Locale::ZhTw => "補充到目前輪次，不中斷執行",
+            Locale::Ja => "実行中のターンを中断せずに補足",
+            Locale::Ko => "실행 중인 턴에 중단 없이 추가",
+            Locale::De => "Laufenden Durchgang ohne Unterbrechung ergänzen",
+            Locale::Es => "Añadir al turno actual sin interrumpirlo",
+            Locale::Fr => "Compléter le tour en cours sans l’interrompre",
+            Locale::PtBr => "Complementar o turno atual sem interromper",
+        },
+        TextKey::SupplementPending => match locale {
+            Locale::En => "Waiting for the next model step",
+            Locale::ZhCn => "等候当前步骤结束后补充",
+            Locale::ZhTw => "等候目前步驟結束後補充",
+            Locale::Ja => "次のステップで反映",
+            Locale::Ko => "다음 단계에서 반영 대기 중",
+            Locale::De => "Wartet auf den nächsten Modellschritt",
+            Locale::Es => "Esperando el siguiente paso del modelo",
+            Locale::Fr => "En attente de la prochaine étape du modèle",
+            Locale::PtBr => "Aguardando a próxima etapa do modelo",
+        },
+        TextKey::SupplementHeld => match locale {
+            Locale::En => "Not sent",
+            Locale::ZhCn => "未发送",
+            Locale::ZhTw => "未傳送",
+            Locale::Ja => "未送信",
+            Locale::Ko => "전송되지 않음",
+            Locale::De => "Nicht gesendet",
+            Locale::Es => "Sin enviar",
+            Locale::Fr => "Non envoyé",
+            Locale::PtBr => "Não enviado",
+        },
+        TextKey::SupplementUnavailable => match locale {
+            Locale::En => "No active turn ready for a supplement; your message was kept.",
+            Locale::ZhCn => "当前轮次暂不能接收补充，消息已保留。",
+            Locale::ZhTw => "目前輪次暫時無法接收補充，訊息已保留。",
+            Locale::Ja => "補足できる実行中のターンがありません。メッセージを保持しました。",
+            Locale::Ko => "추가 가능한 턴이 없습니다. 메시지를 보관했습니다.",
+            Locale::De => "Kein laufender Durchgang bereit; Nachricht beibehalten.",
+            Locale::Es => "Ningún turno acepta la indicación; se conservó el mensaje.",
+            Locale::Fr => "Aucun tour ne peut recevoir le complément ; message conservé.",
+            Locale::PtBr => "Nenhum turno disponível para complementar; mensagem mantida.",
+        },
         TextKey::SendQueuedNowTip => match locale {
             Locale::En => "Send now",
             Locale::ZhCn => "立即发送",
@@ -2668,6 +2739,31 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Autorisations",
             Locale::PtBr => "Permissões",
         },
+        TextKey::NewSessionPermissionScope => match locale {
+            Locale::En => {
+                "Applies only to new desktop chats. Existing chats keep their permissions. Plan mode stays read-only."
+            }
+            Locale::ZhCn => "仅对新建桌面会话生效，已有会话的权限不变。规划模式仍为只读。",
+            Locale::ZhTw => "僅套用到新建的桌面對話，現有對話的權限不變。規劃模式仍為唯讀。",
+            Locale::Ja => {
+                "新しいデスクトップチャットにのみ適用されます。既存のチャットの権限は変わりません。プランモードは読み取り専用のままです。"
+            }
+            Locale::Ko => {
+                "새 데스크톱 대화에만 적용됩니다. 기존 대화의 권한은 바뀌지 않으며 계획 모드는 계속 읽기 전용입니다."
+            }
+            Locale::De => {
+                "Gilt nur für neue Desktop-Chats. Bestehende Chats behalten ihre Berechtigungen. Der Planmodus bleibt schreibgeschützt."
+            }
+            Locale::Es => {
+                "Solo se aplica a los nuevos chats de escritorio. Los chats existentes conservan sus permisos. El modo Plan sigue siendo de solo lectura."
+            }
+            Locale::Fr => {
+                "S’applique uniquement aux nouvelles conversations sur ordinateur. Les conversations existantes conservent leurs autorisations. Le mode Plan reste en lecture seule."
+            }
+            Locale::PtBr => {
+                "Aplica-se apenas a novas conversas no aplicativo para computador. As conversas existentes mantêm as permissões. O modo Plano continua somente leitura."
+            }
+        },
         TextKey::PermAsk => match locale {
             Locale::En => "Ask",
             Locale::ZhCn => "每次询问",
@@ -2680,15 +2776,25 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Perguntar",
         },
         TextKey::PermAskDesc => match locale {
-            Locale::En => "Approve every file change and shell command",
-            Locale::ZhCn => "每次写文件与执行命令均需人工审批",
-            Locale::ZhTw => "每次寫檔與執行命令皆須人工審批",
-            Locale::Ja => "すべての編集・コマンド実行を確認",
-            Locale::Ko => "모든 파일 변경 및 명령 실행 확인",
-            Locale::De => "Jede Dateiänderung und jeden Shell-Befehl bestätigen",
-            Locale::Es => "Aprobar cada cambio de archivo y comando de shell",
-            Locale::Fr => "Approuver chaque modification de fichier et chaque commande shell",
-            Locale::PtBr => "Aprovar cada alteração de arquivo e comando de shell",
+            Locale::En => "Ask before edits, commands and web requests unless already approved.",
+            Locale::ZhCn => "编辑、执行命令和联网请求前先询问，已有授权除外。",
+            Locale::ZhTw => "編輯、執行命令和連網請求前先詢問，已有授權除外。",
+            Locale::Ja => {
+                "事前に許可したものを除き、編集・コマンド・ウェブへのアクセス前に確認します。"
+            }
+            Locale::Ko => "미리 허용한 경우를 제외하고 편집, 명령 실행, 웹 요청 전에 확인합니다.",
+            Locale::De => {
+                "Vor Änderungen, Befehlen und Webanfragen nachfragen, sofern sie nicht bereits genehmigt sind."
+            }
+            Locale::Es => {
+                "Preguntar antes de editar, ejecutar comandos o acceder a la web, salvo que ya se haya autorizado."
+            }
+            Locale::Fr => {
+                "Demander avant toute modification, commande ou requête web, sauf autorisation préalable."
+            }
+            Locale::PtBr => {
+                "Perguntar antes de editar, executar comandos ou acessar a web, salvo autorização prévia."
+            }
         },
         TextKey::PermAcceptEdits => match locale {
             Locale::En => "Accept Edits",
@@ -2702,20 +2808,28 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Aceitar edições",
         },
         TextKey::PermAcceptEditsDesc => match locale {
-            Locale::En => "Auto-apply file edits; still ask before running commands",
-            Locale::ZhCn => "自动应用文件修改，执行 Shell 命令前仍询问",
-            Locale::ZhTw => "自動套用檔案修改，執行 Shell 命令前仍詢問",
-            Locale::Ja => "ファイル編集は自動承認、コマンド実行のみ確認",
-            Locale::Ko => "파일 편집은 자동 승인, 명령 실행만 확인",
-            Locale::De => "Dateiänderungen automatisch anwenden; vor Befehlen weiterhin nachfragen",
+            Locale::En => {
+                "Apply permitted edits automatically. Ask before commands and web requests unless already approved."
+            }
+            Locale::ZhCn => "自动应用允许的编辑；执行命令和联网请求前仍询问，已有授权除外。",
+            Locale::ZhTw => "自動套用允許的編輯；執行命令和連網請求前仍會詢問，已有授權除外。",
+            Locale::Ja => {
+                "許可された編集は自動で適用します。コマンドやウェブへのアクセスは事前許可がない限り確認します。"
+            }
+            Locale::Ko => {
+                "허용된 편집은 자동 적용합니다. 미리 허용하지 않은 명령 실행과 웹 요청은 확인합니다."
+            }
+            Locale::De => {
+                "Erlaubte Änderungen automatisch anwenden. Bei Befehlen und Webanfragen ohne vorherige Genehmigung nachfragen."
+            }
             Locale::Es => {
-                "Aplicar ediciones automáticamente; seguir preguntando antes de ejecutar comandos"
+                "Aplicar las ediciones permitidas. Preguntar antes de ejecutar comandos o acceder a la web si no hay autorización previa."
             }
             Locale::Fr => {
-                "Appliquer les éditions automatiquement ; demander avant d'exécuter des commandes"
+                "Appliquer les modifications permises. Demander avant les commandes et les requêtes web sans autorisation préalable."
             }
             Locale::PtBr => {
-                "Aplicar edições automaticamente; ainda perguntar antes de executar comandos"
+                "Aplicar as edições permitidas. Perguntar antes de executar comandos ou acessar a web se não houver autorização prévia."
             }
         },
         TextKey::PermAuto => match locale {
@@ -2730,32 +2844,98 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Automático",
         },
         TextKey::PermAutoDesc => match locale {
-            Locale::En => "Auto-approve edits and commands inside workspace sandbox",
-            Locale::ZhCn => "在工作区沙箱内自动放行编辑与命令",
-            Locale::ZhTw => "在工作區沙盒內自動放行編輯與命令",
-            Locale::Ja => "サンドボックス内の編集・コマンドを自動承認",
-            Locale::Ko => "워크스페이스 샌드박스 내 편집 및 명령 자동 승인",
-            Locale::De => "Änderungen und Befehle in der Workspace-Sandbox automatisch genehmigen",
+            Locale::En => {
+                "Auto-approve permitted edits, commands, eligible unmetered searches and public docs links you provide. Other web requests may prompt. Deny rules and sandbox limits still apply."
+            }
+            Locale::ZhCn => {
+                "自动批准允许的编辑、命令、符合条件的非计费搜索，以及你提供的公开文档链接。其他联网请求仍可能询问；工具禁用和沙箱限制不变。"
+            }
+            Locale::ZhTw => {
+                "自動核准允許的編輯、命令、符合條件的非計費搜尋，以及你提供的公開文件連結。其他連網請求仍可能要求確認；工具禁用與沙盒限制不變。"
+            }
+            Locale::Ja => {
+                "許可された編集・コマンド、条件を満たす非従量課金の検索、指定した公開ドキュメントの閲覧を自動承認します。その他のウェブアクセスは確認する場合があります。禁止設定とサンドボックス制限は有効です。"
+            }
+            Locale::Ko => {
+                "허용된 편집·명령, 조건을 충족하는 비과금 검색, 직접 제공한 공개 문서 링크 읽기를 자동 승인합니다. 다른 웹 요청에는 확인이 필요할 수 있습니다. 차단 및 샌드박스 제한은 유지됩니다."
+            }
+            Locale::De => {
+                "Erlaubte Änderungen, Befehle, geeignete unberechnete Suchanfragen und von dir angegebene öffentliche Doku-Links automatisch genehmigen. Andere Webanfragen können eine Bestätigung erfordern. Verbote und Sandbox-Grenzen bleiben wirksam."
+            }
             Locale::Es => {
-                "Aprobar automáticamente ediciones y comandos dentro del sandbox del workspace"
+                "Aprobar las ediciones y comandos permitidos, las búsquedas sin coste que cumplan los requisitos y la lectura de enlaces a documentación pública que proporciones. Otras solicitudes web pueden requerir confirmación. Se mantienen los bloqueos y límites del entorno aislado."
             }
             Locale::Fr => {
-                "Approuver automatiquement les éditions et commandes dans le bac à sable du workspace"
+                "Approuver les modifications et commandes permises, les recherches non facturées admissibles et la lecture des liens de documentation publique fournis. D’autres requêtes web peuvent nécessiter une confirmation. Les interdictions et limites du bac à sable restent en vigueur."
             }
             Locale::PtBr => {
-                "Aprovar automaticamente edições e comandos dentro do sandbox do workspace"
+                "Aprovar as edições e os comandos permitidos, as pesquisas não tarifadas que atendam aos critérios e a leitura dos links de documentação pública fornecidos. Outras solicitações web podem exigir confirmação. Os bloqueios e limites da sandbox continuam válidos."
             }
         },
+        TextKey::PermPlanReadOnly => match locale {
+            Locale::En => {
+                "Plan is read-only: edits and commands are blocked. Web requests can still need approval."
+            }
+            Locale::ZhCn => "规划模式只读：不能编辑文件或执行命令。联网请求仍可能需要批准。",
+            Locale::ZhTw => "規劃模式唯讀：不能編輯檔案或執行命令。連網請求仍可能需要核准。",
+            Locale::Ja => {
+                "プランモードは読み取り専用です。編集とコマンドは禁止され、ウェブへのアクセスには確認が必要な場合があります。"
+            }
+            Locale::Ko => {
+                "계획 모드는 읽기 전용입니다. 편집과 명령 실행은 차단되며 웹 요청에는 승인이 필요할 수 있습니다."
+            }
+            Locale::De => {
+                "Der Planmodus ist schreibgeschützt: Änderungen und Befehle sind gesperrt. Webanfragen können weiterhin eine Genehmigung erfordern."
+            }
+            Locale::Es => {
+                "El modo Plan es de solo lectura: no permite ediciones ni comandos. Las solicitudes web pueden requerir confirmación."
+            }
+            Locale::Fr => {
+                "Le mode Plan est en lecture seule : les modifications et les commandes sont bloquées. Les requêtes web peuvent nécessiter une confirmation."
+            }
+            Locale::PtBr => {
+                "O modo Plano é somente leitura: edições e comandos estão bloqueados. Solicitações web ainda podem exigir aprovação."
+            }
+        },
+        TextKey::PermGoalPolicy => match locale {
+            Locale::En => "Goal policy",
+            Locale::ZhCn => "目标权限",
+            Locale::ZhTw => "目標權限",
+            Locale::Ja => "ゴールの権限",
+            Locale::Ko => "목표 모드 권한",
+            Locale::De => "Ziel-Regel",
+            Locale::Es => "Permisos de Objetivo",
+            Locale::Fr => "Règle Objectif",
+            Locale::PtBr => "Regra do Objetivo",
+        },
         TextKey::PermLockedInGoal => match locale {
-            Locale::En => "Permissions are automatically full-auto in Goal mode",
-            Locale::ZhCn => "目标模式下自动启用全自动沙箱权限",
-            Locale::ZhTw => "目標模式下自動啟用全自動沙盒權限",
-            Locale::Ja => "ゴールモードでは自動的にすべて自動になります",
-            Locale::Ko => "목표 모드에서는 자동으로 전체 허용됩니다",
-            Locale::De => "Im Ziel-Modus sind Berechtigungen automatisch vollautomatisch",
-            Locale::Es => "En modo Objetivo los permisos son siempre automáticos",
-            Locale::Fr => "En mode Objectif, les autorisations sont toujours automatiques",
-            Locale::PtBr => "No modo Objetivo as permissões são sempre automáticas",
+            Locale::En => {
+                "Goal automatically approves permitted edits and commands. Web requests still ask unless already authorized."
+            }
+            Locale::ZhCn => {
+                "目标模式会自动批准允许的编辑和命令。联网请求仍须单独批准，已有授权除外。"
+            }
+            Locale::ZhTw => {
+                "目標模式會自動核准允許的編輯和命令。連網請求仍須單獨核准，已有授權除外。"
+            }
+            Locale::Ja => {
+                "ゴールモードは許可された編集とコマンドを自動承認します。ウェブアクセスは事前の許可がない限り個別に確認します。"
+            }
+            Locale::Ko => {
+                "목표 모드는 허용된 편집과 명령을 자동 승인합니다. 웹 요청은 미리 허용하지 않았다면 별도로 확인합니다."
+            }
+            Locale::De => {
+                "Der Ziel-Modus genehmigt erlaubte Änderungen und Befehle automatisch. Webanfragen erfordern weiterhin eine eigene Genehmigung, sofern noch keine vorliegt."
+            }
+            Locale::Es => {
+                "El modo Objetivo aprueba las ediciones y los comandos permitidos. Las solicitudes web se confirman por separado, salvo autorización previa."
+            }
+            Locale::Fr => {
+                "Le mode Objectif approuve les modifications et commandes permises. Les requêtes web nécessitent une confirmation distincte, sauf autorisation préalable."
+            }
+            Locale::PtBr => {
+                "O modo Objetivo aprova as edições e os comandos permitidos. Solicitações web exigem confirmação separada, salvo autorização prévia."
+            }
         },
         TextKey::SlashCompactDesc => match locale {
             Locale::En => "Summarize older turns to free context budget",
@@ -3187,15 +3367,15 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Plano salvo em",
         },
         TextKey::TodoStripTitle => match locale {
-            Locale::En => "Tasks",
-            Locale::ZhCn => "任务进度",
-            Locale::ZhTw => "任務進度",
-            Locale::Ja => "タスク",
-            Locale::Ko => "작업",
-            Locale::De => "Aufgaben",
-            Locale::Es => "Tareas",
-            Locale::Fr => "Tâches",
-            Locale::PtBr => "Tarefas",
+            Locale::En => "Plan checklist",
+            Locale::ZhCn => "计划清单",
+            Locale::ZhTw => "計畫清單",
+            Locale::Ja => "計画チェックリスト",
+            Locale::Ko => "계획 체크리스트",
+            Locale::De => "Plan-Checkliste",
+            Locale::Es => "Lista del plan",
+            Locale::Fr => "Liste du plan",
+            Locale::PtBr => "Lista do plano",
         },
         TextKey::TodoHidden => match locale {
             Locale::En => "more",
@@ -8291,33 +8471,65 @@ pub fn fmt_follow_system(locale: Locale, detected: Locale) -> String {
     )
 }
 
-/// Localized `Retry 1/3 in 2000ms · rate limited` notice for the amber retry bar.
+/// Retry counters on the wire include the original attempt in the ceiling only.
+pub(crate) fn fmt_retry_step(locale: Locale, attempt: u32, max_attempts: u32) -> String {
+    let limit = max_attempts.saturating_sub(1).max(attempt);
+    format!("{} · {attempt}/{limit}", retry_step_label(locale))
+}
+
+pub(crate) fn retry_step_label(locale: Locale) -> &'static str {
+    match locale {
+        Locale::En => "Retrying model request",
+        Locale::ZhCn => "正在重试模型请求",
+        Locale::ZhTw => "正在重試模型請求",
+        Locale::Ja => "モデル要求を再試行中",
+        Locale::Ko => "모델 요청 재시도 중",
+        Locale::De => "Modellanfrage wird wiederholt",
+        Locale::Es => "Reintentando la solicitud al modelo",
+        Locale::Fr => "Nouvel essai de la requête au modèle",
+        Locale::PtBr => "Repetindo a solicitação ao modelo",
+    }
+}
+
+/// Show the scheduled backoff, not a stale countdown or a raw server payload.
 pub fn fmt_retry_notice(
     locale: Locale,
     attempt: u32,
     max_attempts: u32,
     delay_ms: u64,
-    reason: &str,
+    _reason: &str,
 ) -> String {
-    match locale {
-        Locale::En => format!("Retry {attempt}/{max_attempts} in {delay_ms}ms · {reason}"),
-        Locale::ZhCn => format!("第 {attempt}/{max_attempts} 次重试，{delay_ms} 毫秒后 · {reason}"),
-        Locale::ZhTw => format!("第 {attempt}/{max_attempts} 次重試，{delay_ms} 毫秒後 · {reason}"),
-        Locale::Ja => {
-            format!("{attempt}/{max_attempts} 回目の再試行まで {delay_ms} ミリ秒 · {reason}")
-        }
-        Locale::Ko => {
-            format!("{max_attempts}회 중 {attempt}번째 재시도, {delay_ms}ms 후 · {reason}")
-        }
-        Locale::De => format!("Neuer Versuch {attempt}/{max_attempts} in {delay_ms}ms · {reason}"),
-        Locale::Es => format!("Reintento {attempt}/{max_attempts} en {delay_ms}ms · {reason}"),
-        Locale::Fr => {
-            format!("Nouvel essai {attempt}/{max_attempts} dans {delay_ms} ms · {reason}")
-        }
-        Locale::PtBr => {
-            format!("Nova tentativa {attempt}/{max_attempts} em {delay_ms}ms · {reason}")
-        }
-    }
+    let backoff = match locale {
+        Locale::En => "backoff",
+        Locale::ZhCn => "退避间隔",
+        Locale::ZhTw => "退避間隔",
+        Locale::Ja => "待機間隔",
+        Locale::Ko => "대기 간격",
+        Locale::De => "Warteintervall",
+        Locale::Es => "intervalo de espera",
+        Locale::Fr => "délai",
+        Locale::PtBr => "intervalo",
+    };
+    format!(
+        "{} · {backoff} {delay_ms} ms",
+        fmt_retry_step(locale, attempt, max_attempts)
+    )
+}
+
+/// Historical wording must not imply that an interrupted wait actually made a new request.
+pub(crate) fn fmt_retry_history(locale: Locale, count: u32) -> String {
+    let label = match locale {
+        Locale::En => "Retries scheduled",
+        Locale::ZhCn => "本轮已安排重试",
+        Locale::ZhTw => "本輪已安排重試",
+        Locale::Ja => "予定された再試行",
+        Locale::Ko => "예약된 재시도",
+        Locale::De => "Geplante Wiederholungen",
+        Locale::Es => "Reintentos programados",
+        Locale::Fr => "Réessais programmés",
+        Locale::PtBr => "Novas tentativas agendadas",
+    };
+    format!("{label}: {count}")
 }
 
 /// Formats `<source> → <base>: N file(s)` for a completed merge.
@@ -8672,7 +8884,7 @@ pub fn fmt_subagent_topology(locale: Locale, workers: usize) -> String {
 }
 
 /// Formats the turn footer context-window pill (`Context 42%`).
-pub fn fmt_context_usage(locale: Locale, pct: u32) -> String {
+pub fn fmt_context_usage(locale: Locale, pct: impl std::fmt::Display) -> String {
     match locale {
         Locale::En => format!("Context {pct}%"),
         Locale::ZhCn => format!("上下文 {pct}%"),

@@ -108,8 +108,10 @@ struct ManagedWorker {
     // Detached turns cannot silently keep an old provider or a broader policy after
     // the parent switches configuration. Start a fresh worker in that case.
     parent_config: Arc<AgentConfig>,
+    thinking: crate::ThinkingLevel,
     cancel_link: Option<CancelLink>,
     active_turn: Option<WorkerTurnLease>,
+    progress: Option<crate::progress::WorkLease>,
     summary: WorkerSummary,
     cmd_tx: mpsc::UnboundedSender<UserCommand>,
     notify: Arc<Notify>,
@@ -328,8 +330,17 @@ impl SessionOrchestrator {
                 session_id.clone(),
                 ManagedWorker {
                     parent_config,
+                    thinking: config.effective_thinking_level(),
                     cancel_link: None,
                     active_turn: Some(self.activity.acquire()),
+                    progress: crate::progress::WorkLease::configured(
+                        &summary.title,
+                        crate::WorkPhase::Running,
+                        Some(session_id.clone()),
+                        Some(&summary.role),
+                        Some(&summary.model),
+                        Some(config.effective_thinking_level()),
+                    ),
                     summary: summary.clone(),
                     cmd_tx: cmd_tx.clone(),
                     notify: notify.clone(),
@@ -347,7 +358,92 @@ impl SessionOrchestrator {
             let mut reported_active = false;
             while let Some(event) = event_rx.recv().await {
                 match event {
+                    AgentEvent::TurnMetrics { metrics, .. } => {
+                        if let Some(context) = metrics.context
+                            && let Some(worker) = workers_ref.lock().await.get_mut(&monitor_sid)
+                            && let Some(progress) = worker.progress.as_mut()
+                        {
+                            progress.request_if_new(
+                                context.request,
+                                &worker.summary.model,
+                                worker.thinking,
+                            );
+                        }
+                    }
+                    AgentEvent::TextDelta { delta, .. } if !delta.is_empty() => {
+                        if let Some(l) = workers_ref
+                            .lock()
+                            .await
+                            .get_mut(&monitor_sid)
+                            .and_then(|w| w.progress.as_mut())
+                        {
+                            l.trace(crate::WorkTraceKind::Responding, None);
+                        }
+                    }
+                    AgentEvent::ToolCallRequested {
+                        call_id, tool_name, ..
+                    } => {
+                        if let Some(l) = workers_ref
+                            .lock()
+                            .await
+                            .get_mut(&monitor_sid)
+                            .and_then(|w| w.progress.as_mut())
+                        {
+                            l.tool_edge(
+                                crate::WorkTraceKind::ToolStarted,
+                                &call_id,
+                                Some(&tool_name),
+                            );
+                        }
+                    }
+                    AgentEvent::ToolCallFinished {
+                        call_id,
+                        tool_name,
+                        is_error,
+                        ..
+                    } => {
+                        if let Some(l) = workers_ref
+                            .lock()
+                            .await
+                            .get_mut(&monitor_sid)
+                            .and_then(|w| w.progress.as_mut())
+                        {
+                            l.tool_edge(
+                                if is_error {
+                                    crate::WorkTraceKind::ToolError
+                                } else {
+                                    crate::WorkTraceKind::ToolFinished
+                                },
+                                &call_id,
+                                Some(&tool_name),
+                            );
+                        }
+                    }
+                    AgentEvent::Retrying { .. } => {
+                        if let Some(l) = workers_ref
+                            .lock()
+                            .await
+                            .get_mut(&monitor_sid)
+                            .and_then(|w| w.progress.as_mut())
+                        {
+                            l.trace(crate::WorkTraceKind::Retrying, None);
+                        }
+                    }
                     AgentEvent::StateChanged { state } => {
+                        // Approval changes within a busy turn do not change the lease count.
+                        if state != crate::AgentState::Idle
+                            && let Some(lease) = workers_ref
+                                .lock()
+                                .await
+                                .get_mut(&monitor_sid)
+                                .and_then(|w| w.progress.as_mut())
+                        {
+                            lease.update(if state == crate::AgentState::AwaitingApproval {
+                                crate::WorkPhase::Blocked
+                            } else {
+                                crate::WorkPhase::Running
+                            });
+                        }
                         let busy = state != crate::AgentState::Idle;
                         if busy != reported_active {
                             let mut guard = workers_ref.lock().await;
@@ -357,6 +453,13 @@ impl SessionOrchestrator {
                                         .active_turn
                                         .get_or_insert_with(|| monitor_activity.acquire());
                                 } else {
+                                    if let Some(mut lease) = worker.progress.take() {
+                                        lease.update(crate::WorkPhase::Failed);
+                                    }
+                                    if worker.summary.status == WorkerStatus::Running {
+                                        worker.summary.status = WorkerStatus::Failed;
+                                    }
+                                    monitor_notify.notify_waiters();
                                     worker.active_turn = None;
                                     worker.cancel_link = None;
                                 }
@@ -365,6 +468,15 @@ impl SessionOrchestrator {
                         reported_active = busy;
                     }
                     AgentEvent::ApprovalPending { request } => {
+                        if let Some(l) = workers_ref
+                            .lock()
+                            .await
+                            .get_mut(&monitor_sid)
+                            .and_then(|w| w.progress.as_mut())
+                        {
+                            l.tool_edge(crate::WorkTraceKind::Blocked, &request.call_id, None);
+                            l.update(crate::WorkPhase::Blocked);
+                        }
                         let _ = monitor_cmd.send(UserCommand::RespondApproval {
                             call_id: request.call_id,
                             decision: ApprovalDecision::Reject {
@@ -378,6 +490,9 @@ impl SessionOrchestrator {
                         if let Some(worker) = guard.get_mut(&monitor_sid) {
                             worker.active_turn = None;
                             worker.cancel_link = None;
+                            if let Some(mut lease) = worker.progress.take() {
+                                lease.finish(crate::WorkPhase::Returned, Some(&final_text));
+                            }
                             worker.summary.status = WorkerStatus::Idle;
                             worker.summary.turns_completed =
                                 worker.summary.turns_completed.saturating_add(1);
@@ -391,6 +506,9 @@ impl SessionOrchestrator {
                         if let Some(worker) = guard.get_mut(&monitor_sid) {
                             worker.active_turn = None;
                             worker.cancel_link = None;
+                            if let Some(mut lease) = worker.progress.take() {
+                                lease.update(crate::WorkPhase::Cancelled);
+                            }
                             worker.summary.status = WorkerStatus::Cancelled;
                         }
                         monitor_notify.notify_waiters();
@@ -403,8 +521,11 @@ impl SessionOrchestrator {
                             if !reported_active {
                                 worker.active_turn = None;
                                 worker.cancel_link = None;
+                                if let Some(mut lease) = worker.progress.take() {
+                                    lease.update(crate::WorkPhase::Failed);
+                                }
+                                worker.summary.status = WorkerStatus::Failed;
                             }
-                            worker.summary.status = WorkerStatus::Failed;
                             worker.summary.latest_output = format!("Error: {message}");
                         }
                         monitor_notify.notify_waiters();
@@ -416,6 +537,7 @@ impl SessionOrchestrator {
             if let Some(worker) = guard.get_mut(&monitor_sid)
                 && worker.active_turn.take().is_some()
             {
+                worker.progress.take();
                 worker.summary.status = WorkerStatus::Cancelled;
             }
             monitor_notify.notify_waiters();
@@ -480,6 +602,14 @@ impl SessionOrchestrator {
                 "Worker is busy. Collect its current turn before sending a follow-up.".into(),
             ));
         }
+        let lease = crate::progress::WorkLease::configured(
+            &message,
+            crate::WorkPhase::Running,
+            Some(worker_id.clone()),
+            Some(&worker.summary.role),
+            Some(&worker.summary.model),
+            Some(worker.thinking),
+        );
         worker
             .cmd_tx
             .send(UserCommand::SendMessage {
@@ -491,6 +621,7 @@ impl SessionOrchestrator {
             .active_turn
             .get_or_insert_with(|| self.activity.acquire());
         worker.cancel_link = link_cancel(owner, &worker.cmd_tx);
+        worker.progress = lease;
         worker.summary.status = WorkerStatus::Running;
         Ok(worker.summary.clone())
     }
@@ -674,6 +805,9 @@ struct ListWorkersTool {
 
 #[async_trait]
 impl Tool for ListWorkersTool {
+    fn parallel_read(&self) -> bool {
+        true
+    }
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: LIST_WORKERS_TOOL.to_string(),
@@ -1019,8 +1153,16 @@ mod tests {
             };
             let args = json!({"role":role, "prompt":"exercise role permissions"});
             let prep = spawn.prepare(&args, &ctx).await.unwrap();
-            let result = crate::delegation::PARENT_TURN
-                .scope(turn, spawn.execute(args, prep, &ctx))
+            let (events, mut work) = tokio::sync::mpsc::unbounded_channel();
+            let result = crate::progress::TARGET
+                .scope(
+                    crate::progress::ProgressTarget {
+                        turn_id: 9,
+                        events,
+                        persistence: None,
+                    },
+                    crate::delegation::PARENT_TURN.scope(turn, spawn.execute(args, prep, &ctx)),
+                )
                 .await
                 .unwrap();
             let w: WorkerSummary = serde_json::from_value(result.metadata.unwrap()).unwrap();
@@ -1036,6 +1178,17 @@ mod tests {
                 report.latest_output
             );
             assert!(!ws.path().join("attempt.txt").exists());
+            let mut phases = Vec::new();
+            while let Ok(AgentEvent::WorkUpdated { turn_id, job }) = work.try_recv() {
+                assert_eq!(turn_id, 9);
+                assert_eq!(job.worker.as_ref(), Some(&w.session_id));
+                phases.push(job.phase);
+            }
+            // Rejected tool ≠ failed worker: the child can return an honest report.
+            assert_eq!(phases.last(), Some(&crate::WorkPhase::Returned));
+            if expected == "Worker has no approval UI" {
+                assert!(phases.contains(&crate::WorkPhase::Blocked));
+            }
         }
         orch.shutdown_all().await;
     }
@@ -1155,12 +1308,27 @@ mod tests {
             .with_provider_factory(Arc::new(|_| Arc::new(EchoMockProvider))),
         );
 
-        let w1 = orch
-            .spawn_worker("frontend".into(), "Build sidebar".into(), None, None)
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let target = |n| crate::progress::ProgressTarget {
+            turn_id: n,
+            events: tx.clone(),
+            persistence: Some(crate::SessionPersistence::new(
+                parent_id.clone(),
+                store.clone(),
+            )),
+        };
+        let w1 = crate::progress::TARGET
+            .scope(
+                target(7),
+                orch.spawn_worker("frontend".into(), "Build sidebar".into(), None, None),
+            )
             .await
             .unwrap();
-        let w2 = orch
-            .spawn_worker("backend".into(), "Build API".into(), None, None)
+        let w2 = crate::progress::TARGET
+            .scope(
+                target(7),
+                orch.spawn_worker("backend".into(), "Build API".into(), None, None),
+            )
             .await
             .unwrap();
 
@@ -1178,7 +1346,11 @@ mod tests {
         assert_eq!(r2.latest_output, "worker-ack: Build API");
 
         // Continue worker 1 with a follow-up turn.
-        orch.send_message(&w1.session_id, "Now add tests".into())
+        crate::progress::TARGET
+            .scope(
+                target(8),
+                orch.send_message(&w1.session_id, "Now add tests".into()),
+            )
             .await
             .unwrap();
         let r1_turn2 = orch
@@ -1192,6 +1364,41 @@ mod tests {
             "idle reusable workers must not block exit"
         );
 
+        let terminal: Vec<_> = store
+            .load_records(&parent_id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| {
+                if let crate::SessionRecord::WorkUpdated { turn_id, job, .. } = r
+                    && job.phase.settled()
+                {
+                    Some((turn_id, job))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(terminal.len(), 3);
+        assert!(
+            terminal
+                .iter()
+                .all(|(_, j)| j.phase == crate::WorkPhase::Returned)
+        );
+        assert_eq!(terminal.iter().filter(|(t, _)| *t == 7).count(), 2);
+        assert_eq!(terminal[2].0, 8);
+        assert_ne!(terminal[0].1.id, terminal[2].1.id);
+        let d = &terminal[2].1.details;
+        assert_eq!(d.role.as_deref(), Some("frontend"));
+        assert_eq!(d.model.as_deref(), Some(w1.model.as_str()));
+        assert_eq!(d.report.as_deref(), Some("worker-ack: Now add tests"));
+        assert_eq!(d.steps, 1);
+        assert!(
+            d.trace
+                .iter()
+                .any(|e| e.kind == crate::WorkTraceKind::Responding)
+        );
+        assert!(d.ended_at_ms.is_some());
+        assert_eq!(terminal[2].1.worker.as_ref(), Some(&w1.session_id));
         // Verify persisted worker sessions are linked to `parent_id`.
         let all = store.list_sessions().unwrap();
         let children: Vec<_> = all

@@ -5,10 +5,93 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
+/// Approximate input composition of one actual model request, after compaction and tool selection.
+/// Numbers only: we never save the prompt, schema, attachment or hidden reasoning in this snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestContext {
+    pub request: u64,
+    pub system: u64,
+    pub conversation: u64,
+    pub tool_schemas: u64,
+    pub tool_calls: u64,
+    pub tool_results: u64,
+    pub reasoning: u64,
+    pub images: u32,
+    pub reported_prompt: Option<u32>,
+}
+
+impl RequestContext {
+    pub fn estimated_tokens(self) -> u64 {
+        [
+            self.system,
+            self.conversation,
+            self.tool_schemas,
+            self.tool_calls,
+            self.tool_results,
+            self.reasoning,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add)
+    }
+
+    pub(crate) fn measure(request: &crate::llm::LlmRequest) -> Self {
+        use crate::conversation::Role;
+        let mut result = Self::default();
+        for m in &request.messages {
+            let bytes = m.content.len() as u64;
+            match m.role {
+                Role::System => result.system += bytes,
+                Role::User | Role::Assistant => result.conversation += bytes,
+                Role::Tool => result.tool_results += bytes,
+            }
+            for call in &m.tool_calls {
+                result.tool_calls +=
+                    (call.id.len() + call.name.len() + call.arguments.len()) as u64;
+            }
+            if !m.tool_calls.is_empty() {
+                result.reasoning += m.reasoning_content.as_deref().map_or(0, str::len) as u64;
+            }
+            result.images = result.images.saturating_add(m.images.len() as u32);
+        }
+        // Count schema bytes without allocating or retaining a serialized copy.
+        #[derive(Default)]
+        struct ByteCount(u64);
+        impl std::io::Write for ByteCount {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len() as u64;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut size = ByteCount::default();
+        for tool in &request.tools {
+            let _ = serde_json::to_writer(&mut size, tool);
+        }
+        result.tool_schemas = size.0;
+        for bytes in [
+            &mut result.system,
+            &mut result.conversation,
+            &mut result.tool_schemas,
+            &mut result.tool_calls,
+            &mut result.tool_results,
+            &mut result.reasoning,
+        ] {
+            *bytes = bytes.div_ceil(4);
+        }
+        result
+    }
+}
+
 /// Counters for one turn. Missing token measurements are distinct from a measured zero.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TurnMetrics {
+    /// Last provider input for this turn; absent in older transcripts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<RequestContext>,
     revision: u64,
     steps: u64,
     model_us: u64,
@@ -42,7 +125,9 @@ impl TurnMetrics {
     pub(crate) fn step(&mut self) {
         self.steps = self.steps.saturating_add(1);
     }
-    pub(crate) fn begin_request(&mut self) {
+    pub(crate) fn begin_request(&mut self, mut context: RequestContext) {
+        context.request = self.context.map_or(1, |old| old.request.saturating_add(1));
+        self.context = Some(context);
         self.request_pending = true;
     }
     pub(crate) fn tool(&mut self, us: u64) {
@@ -77,6 +162,9 @@ impl TurnMetrics {
         self.has_model_sample = true;
         self.model_us = self.model_us.saturating_add(elapsed_us);
         self.usage(usage);
+        if let Some(context) = &mut self.context {
+            context.reported_prompt = usage.prompt_tokens;
+        }
         if let Some(ttft) = first_us {
             self.first_token_us = self.first_token_us.saturating_add(ttft);
             self.first_token_samples = self.first_token_samples.saturating_add(1);
@@ -237,6 +325,60 @@ impl SessionMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn request_context_categorizes_only_numbers_and_keeps_the_provider_total_distinct() {
+        use crate::conversation::{Message, ToolCall};
+        let call = ToolCall::new("id", "read", "{}");
+        let request = crate::llm::LlmRequest::new(
+            "m",
+            vec![
+                Message::system("1234"),
+                Message::user_with_images("你好", vec!["private-image".into()]),
+                Message::assistant_with_reasoning("ok", Some("thought".into()), vec![call.clone()]),
+                Message::tool(&call, "result"),
+            ],
+            vec![quench_tools::ToolSpec {
+                name: "read".into(),
+                description: "private spec".into(),
+                parameters_schema: serde_json::json!({}),
+            }],
+        );
+        let c = RequestContext::measure(&request);
+        assert_eq!(
+            (
+                c.system,
+                c.conversation,
+                c.tool_calls,
+                c.tool_results,
+                c.reasoning,
+                c.images
+            ),
+            (1, 2, 2, 2, 2, 1)
+        );
+        assert!(c.tool_schemas > 0);
+        let mut m = TurnMetrics::default();
+        m.begin_request(c);
+        m.request(usage(99, 3, None), 12, None, false);
+        assert_eq!(m.context.unwrap().reported_prompt, Some(99));
+        assert_ne!(m.context.unwrap().estimated_tokens(), 99);
+        let disk = serde_json::to_string(&m).unwrap();
+        assert!(!disk.contains("private") && !disk.contains("thought"));
+        assert_eq!(serde_json::from_str::<TurnMetrics>(&disk).unwrap(), m);
+        m.begin_request(c);
+        assert_eq!(
+            (
+                m.context.unwrap().request,
+                m.context.unwrap().reported_prompt
+            ),
+            (2, None)
+        );
+        assert!(
+            serde_json::from_str::<TurnMetrics>(r#"{"revision":1}"#)
+                .unwrap()
+                .context
+                .is_none()
+        );
+    }
     fn usage(p: u32, c: u32, r: Option<u32>) -> ProviderUsage {
         ProviderUsage {
             prompt_tokens: Some(p),

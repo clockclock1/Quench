@@ -149,17 +149,18 @@ impl Harness {
         provider: Arc<ScriptedProvider>,
         build: impl FnOnce(&std::path::Path) -> AgentConfig,
     ) -> Self {
+        Self::start_with_registry(provider, build, ToolRegistry::with_builtin())
+    }
+    fn start_with_registry(
+        provider: Arc<ScriptedProvider>,
+        build: impl FnOnce(&std::path::Path) -> AgentConfig,
+        tools: ToolRegistry,
+    ) -> Self {
         let temp = TempDir::new().expect("temp dir");
         let config = build(temp.path());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let runtime = AgentRuntime::new(
-            config,
-            ToolRegistry::with_builtin(),
-            provider.clone(),
-            cmd_rx,
-            event_tx,
-        );
+        let runtime = AgentRuntime::new(config, tools, provider.clone(), cmd_rx, event_tx);
         let runtime = tokio::spawn(runtime.run());
         Self {
             temp,
@@ -241,6 +242,9 @@ fn unmeasured_text_response(text: &str) -> Vec<LlmStreamEvent> {
 fn tool_call_response(call: ToolCall) -> Vec<LlmStreamEvent> {
     vec![LlmStreamEvent::ToolCall(call), LlmStreamEvent::Done]
 }
+
+#[path = "fixtures/parallel_dispatch.rs"]
+mod parallel_dispatch;
 
 fn write_file_call(arguments: serde_json::Value) -> ToolCall {
     ToolCall::new("call_write", "write_file", arguments.to_string())
@@ -840,7 +844,8 @@ async fn retrying_events_are_forwarded_to_the_agent_event_stream() {
             _ => None,
         })
         .expect("the retry notice must reach the UI");
-    assert_eq!(retry, (1, 3, 500, "HTTP 429".to_string()));
+    // The provider reports its local setup limit; the UI reports the shared per-step allowance.
+    assert_eq!(retry, (1, 11, 500, "HTTP 429".to_string()));
     assert!(
         events
             .iter()

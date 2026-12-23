@@ -1,0 +1,778 @@
+//! Parent-session delegation inspector. A row identifies one run, not a role or a reusable child.
+use crate::{
+    i18n::Locale,
+    icons::Icons,
+    state::AppState,
+    theme::{CARD_RADIUS, ITEM_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens},
+};
+use gpui_kit::component::{
+    Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
+use gpui_kit::{
+    AnyElement, App, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
+use quench_core::{SessionId, WorkPhase, WorkSnapshot, WorkTraceKind};
+use std::{
+    rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+type Select = Rc<dyn Fn(Option<SessionId>, &mut Window, &mut App)>;
+type Manage = Rc<dyn Fn(&mut Window, &mut App)>;
+#[derive(Clone, Default)]
+pub(crate) struct AgentRunActions {
+    pub select: Option<Select>,
+    pub manage: Option<Manage>,
+}
+
+type Words = [&'static str; 23];
+fn words(locale: Locale) -> Words {
+    match locale {
+        Locale::En => [
+            "Session agents",
+            "Active",
+            "History",
+            "Earlier worker sessions",
+            "No agents have run in this conversation yet.",
+            "Manage agent roles",
+            "All runs",
+            "Activity",
+            "Result",
+            "model requests",
+            "tools",
+            "No activity recorded.",
+            "No result recorded.",
+            "Model request",
+            "Responding",
+            "Tool started",
+            "Tool finished",
+            "Tool error",
+            "Retrying",
+            "Waiting for approval",
+            "Earlier events omitted",
+            "Turn",
+            "Unconfirmed",
+        ],
+        Locale::ZhCn => [
+            "本会话的代理",
+            "进行中",
+            "历史记录",
+            "旧版子会话",
+            "此会话尚未运行子代理。",
+            "管理代理角色",
+            "所有运行",
+            "执行轨迹",
+            "结果",
+            "模型请求",
+            "工具调用",
+            "暂无轨迹记录。",
+            "暂无结果记录。",
+            "请求模型",
+            "正在回复",
+            "开始调用工具",
+            "工具已结束",
+            "工具出错",
+            "正在重试",
+            "等待审批",
+            "已省略更早的事件",
+            "轮次",
+            "未确认",
+        ],
+        Locale::ZhTw => [
+            "本對話的代理",
+            "進行中",
+            "歷史紀錄",
+            "舊版子對話",
+            "此對話尚未執行子代理。",
+            "管理代理角色",
+            "所有執行紀錄",
+            "執行軌跡",
+            "結果",
+            "模型請求",
+            "工具呼叫",
+            "尚無軌跡紀錄。",
+            "尚無結果紀錄。",
+            "請求模型",
+            "正在回覆",
+            "開始使用工具",
+            "工具已結束",
+            "工具錯誤",
+            "正在重試",
+            "等待核准",
+            "已省略較早的事件",
+            "回合",
+            "未確認",
+        ],
+        Locale::Ja => [
+            "この会話のエージェント",
+            "進行中",
+            "履歴",
+            "以前の子セッション",
+            "この会話ではまだエージェントが実行されていません。",
+            "ロール設定",
+            "実行一覧",
+            "実行履歴",
+            "結果",
+            "モデル要求",
+            "ツール",
+            "履歴はありません。",
+            "結果はありません。",
+            "モデルに要求",
+            "応答中",
+            "ツール開始",
+            "ツール終了",
+            "ツールエラー",
+            "再試行",
+            "承認待ち",
+            "以前のイベントを省略",
+            "ターン",
+            "未確認",
+        ],
+        Locale::Ko => [
+            "이 대화의 에이전트",
+            "진행 중",
+            "기록",
+            "이전 하위 세션",
+            "아직 이 대화에서 실행한 에이전트가 없습니다.",
+            "역할 관리",
+            "실행 목록",
+            "실행 기록",
+            "결과",
+            "모델 요청",
+            "도구",
+            "기록된 활동이 없습니다.",
+            "기록된 결과가 없습니다.",
+            "모델 요청",
+            "응답 중",
+            "도구 시작",
+            "도구 종료",
+            "도구 오류",
+            "재시도",
+            "승인 대기",
+            "이전 이벤트 생략",
+            "턴",
+            "미확인",
+        ],
+        Locale::De => [
+            "Agenten dieser Sitzung",
+            "Aktiv",
+            "Verlauf",
+            "Frühere Untersitzungen",
+            "In diesem Gespräch wurde noch kein Agent ausgeführt.",
+            "Rollen verwalten",
+            "Alle Läufe",
+            "Aktivität",
+            "Ergebnis",
+            "Modellanfragen",
+            "Aufrufe",
+            "Keine Aktivität aufgezeichnet.",
+            "Kein Ergebnis aufgezeichnet.",
+            "Modellanfrage",
+            "Antwortet",
+            "Werkzeug gestartet",
+            "Werkzeug beendet",
+            "Werkzeugfehler",
+            "Neuer Versuch",
+            "Wartet auf Freigabe",
+            "Ältere Ereignisse ausgelassen",
+            "Runde",
+            "Unbestätigt",
+        ],
+        Locale::Es => [
+            "Agentes de esta sesión",
+            "Activos",
+            "Historial",
+            "Sesiones secundarias anteriores",
+            "Aún no se han ejecutado agentes en esta conversación.",
+            "Gestionar roles",
+            "Todas las ejecuciones",
+            "Actividad",
+            "Resultado",
+            "peticiones al modelo",
+            "herramientas",
+            "No se registró actividad.",
+            "No se registró un resultado.",
+            "Solicitud al modelo",
+            "Respondiendo",
+            "Herramienta iniciada",
+            "Herramienta terminada",
+            "Error de herramienta",
+            "Reintentando",
+            "Esperando aprobación",
+            "Eventos anteriores omitidos",
+            "Turno",
+            "Sin confirmar",
+        ],
+        Locale::Fr => [
+            "Agents de cette session",
+            "En cours",
+            "Historique",
+            "Anciennes sous-sessions",
+            "Aucun agent n’a encore été exécuté dans cette conversation.",
+            "Gérer les rôles",
+            "Toutes les exécutions",
+            "Activité",
+            "Résultat",
+            "requêtes au modèle",
+            "outils",
+            "Aucune activité enregistrée.",
+            "Aucun résultat enregistré.",
+            "Requête au modèle",
+            "Réponse en cours",
+            "Outil lancé",
+            "Outil terminé",
+            "Erreur d’outil",
+            "Nouvel essai",
+            "En attente d’approbation",
+            "Événements antérieurs omis",
+            "Tour",
+            "Non confirmé",
+        ],
+        Locale::PtBr => [
+            "Agentes desta sessão",
+            "Em andamento",
+            "Histórico",
+            "Sessões secundárias anteriores",
+            "Nenhum agente foi executado nesta conversa ainda.",
+            "Gerenciar funções",
+            "Todas as execuções",
+            "Atividade",
+            "Resultado",
+            "solicitações ao modelo",
+            "ferramentas",
+            "Nenhuma atividade registrada.",
+            "Nenhum resultado registrado.",
+            "Solicitação ao modelo",
+            "Respondendo",
+            "Ferramenta iniciada",
+            "Ferramenta concluída",
+            "Erro na ferramenta",
+            "Tentando novamente",
+            "Aguardando aprovação",
+            "Eventos anteriores omitidos",
+            "Turno",
+            "Não confirmado",
+        ],
+    }
+}
+
+fn active(p: WorkPhase) -> bool {
+    matches!(
+        p,
+        WorkPhase::Queued | WorkPhase::Running | WorkPhase::Blocked
+    )
+}
+pub(crate) fn needs_clock(state: &AppState) -> bool {
+    state.work_runs.values().flatten().any(|j| {
+        active(j.phase)
+            && j.details.started_at_ms.or(j.details.queued_at_ms).is_some()
+            && state
+                .selected_work_run
+                .as_ref()
+                .is_none_or(|id| id == &j.id)
+    })
+}
+fn phase(p: WorkPhase, l: Locale, t: &ThemeTokens) -> (&'static str, Hsla) {
+    use WorkPhase::*;
+    let (i, color) = match p {
+        Queued => (2, t.text_secondary),
+        Running => (3, t.accent),
+        Blocked => (4, t.status_approval),
+        Returned => (5, t.status_ok),
+        Limited => (6, t.status_approval),
+        Failed => (7, t.status_error),
+        Cancelled => (8, t.text_muted),
+        Unconfirmed => (9, t.text_muted),
+    };
+    (super::todo_strip::work_words(l)[i], color)
+}
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+fn time(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+    }
+}
+fn duration(j: &WorkSnapshot, now: u64) -> Option<String> {
+    let start = j.details.started_at_ms.or(j.details.queued_at_ms)?;
+    // Never advance an archived or unconfirmed run's clock from wall time.
+    let end = j
+        .details
+        .ended_at_ms
+        .or_else(|| active(j.phase).then_some(now))?;
+    Some(time(end.saturating_sub(start)))
+}
+fn trace_label(k: &WorkTraceKind, w: &Words) -> &'static str {
+    use WorkTraceKind::*;
+    w[match k {
+        ModelRequest => 13,
+        Responding => 14,
+        ToolStarted => 15,
+        ToolFinished => 16,
+        ToolError => 17,
+        Retrying => 18,
+        Blocked => 19,
+    }]
+}
+fn heading(label: String, color: Hsla) -> gpui_kit::Div {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex_none()
+        .text_size(px(TEXT_SMALL_PX))
+        .text_color(color)
+        .child(SharedString::from(label))
+}
+fn clipped(text: String, color: Hsla, size: f32) -> gpui_kit::Div {
+    div()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .text_size(px(size))
+        .text_color(color)
+        .child(SharedString::from(text))
+}
+fn meta(j: &WorkSnapshot) -> String {
+    let d = &j.details;
+    [
+        d.role.as_deref(),
+        d.model.as_deref(),
+        d.thinking.map(|v| v.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+fn row(
+    locale: Locale,
+    w: &Words,
+    turn: u64,
+    j: &WorkSnapshot,
+    now: u64,
+    select: Option<Select>,
+    t: &ThemeTokens,
+) -> AnyElement {
+    let (p, color) = phase(j.phase, locale, t);
+    let id = j.id.clone();
+    let key = id.as_str().to_owned();
+    let sel = key.clone();
+    let model_key = key.clone();
+    let ph = format!("agent-phase-{key}-{:?}", j.phase);
+    let trail = duration(j, now).map_or_else(|| p.to_owned(), |d| format!("{p} · {d}"));
+    let subtitle = meta(j);
+    let brief = if j.phase == WorkPhase::Running {
+        j.details
+            .trace
+            .last()
+            .filter(|e| matches!(e.kind, WorkTraceKind::ToolStarted))
+            .and_then(|e| e.label.as_deref())
+    } else {
+        None
+    };
+    let badge = match j.phase {
+        WorkPhase::Running => Icons::play(11., color),
+        WorkPhase::Queued => Icons::clock(11., color),
+        WorkPhase::Blocked => Icons::shield(11., color),
+        WorkPhase::Returned => Icons::check(11., color),
+        WorkPhase::Failed | WorkPhase::Limited => Icons::alert(11., color),
+        WorkPhase::Cancelled => Icons::stop(11., color),
+        WorkPhase::Unconfirmed => Icons::clock(11., color),
+    };
+    let mut body = div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(badge)
+                .child(clipped(j.title.clone(), t.text_primary, TEXT_SMALL_PX).flex_1())
+                .child(Icons::chevron_right(12., t.text_muted)),
+        )
+        .child(
+            clipped(
+                if subtitle.is_empty() {
+                    format!("{} {turn}", w[21])
+                } else {
+                    subtitle.clone()
+                },
+                t.text_secondary,
+                TEXT_MICRO_PX,
+            )
+            .debug_selector(move || format!("agent-model-{model_key}")),
+        )
+        .child(clipped(trail.clone(), color, TEXT_MICRO_PX).debug_selector(move || ph.clone()));
+    if let Some(tool) = brief {
+        body = body.child(clipped(tool.into(), t.text_muted, TEXT_MICRO_PX));
+    }
+    Button::new(SharedString::from(format!("agent-run:{key}")))
+        .debug_selector(move || format!("agent-run-{sel}"))
+        .ghost()
+        .tab_stop(true)
+        .w_full()
+        .h(px(if brief.is_some() { 84. } else { 67. }))
+        .px(px(9.))
+        .rounded(px(ITEM_RADIUS))
+        .bg(t.surface)
+        .accessibility_label(format!("{} · {} · {}", j.title, subtitle, trail))
+        .tooltip(j.title.clone())
+        .child(body)
+        .on_click(move |_, w, c| {
+            if let Some(f) = &select {
+                f(Some(id.clone()), w, c)
+            }
+        })
+        .into_any_element()
+}
+
+fn detail(
+    locale: Locale,
+    w: &Words,
+    (turn, j): (u64, &WorkSnapshot),
+    parent: Option<&WorkSnapshot>,
+    now: u64,
+    actions: &AgentRunActions,
+    t: &ThemeTokens,
+) -> AnyElement {
+    let key = j.id.as_str().to_owned();
+    let sel = key.clone();
+    let (label, color) = phase(j.phase, locale, t);
+    let d = &j.details;
+    let select = actions.select.clone();
+    let mut body = div()
+        .id(SharedString::from(format!("agent-detail-scroll:{key}")))
+        .min_h(px(0.))
+        .w_full()
+        .flex_1()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(8.));
+    let mut summary = div()
+        .w_full()
+        .flex_none()
+        .p(px(10.))
+        .rounded(px(CARD_RADIUS))
+        .bg(t.surface)
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(heading(j.title.clone(), t.text_primary))
+        .child(heading(
+            format!(
+                "{} {turn} · {label}{}",
+                w[21],
+                duration(j, now).map_or(String::new(), |s| format!(" · {s}"))
+            ),
+            color,
+        ));
+    let metadata = meta(j);
+    if !metadata.is_empty() {
+        summary = summary.child(heading(metadata, t.text_secondary));
+    }
+    if d.started_at_ms.is_some() || !d.trace.is_empty() {
+        summary = summary.child(heading(
+            format!("{} {}  ·  {} {}", d.steps, w[9], d.tool_calls, w[10]),
+            t.text_muted,
+        ));
+    }
+    if let Some(parent) = parent {
+        let jump = actions.select.clone();
+        let id = parent.id.clone();
+        summary = summary.child(
+            Button::new("agent-parent")
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .icon(Icons::branch(12., t.text_muted))
+                .accessibility_label(parent.title.clone())
+                .tooltip(parent.title.clone())
+                .label(parent.title.clone())
+                .on_click(move |_, w, c| {
+                    if let Some(f) = &jump {
+                        f(Some(id.clone()), w, c)
+                    }
+                }),
+        );
+    }
+    body = body.child(summary);
+    // Keep the report above the trace; no whole-child transcript or other follow-up's result.
+    if let Some(result) = d.report.as_deref().filter(|s| !s.is_empty()) {
+        body = body.child(heading(w[8].into(), t.text_primary)).child(
+            div()
+                .debug_selector(|| "agent-result".into())
+                .flex_none()
+                .w_full()
+                .min_w(px(0.))
+                .p(px(9.))
+                .rounded(px(ITEM_RADIUS))
+                .bg(t.surface)
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(t.text_primary)
+                .child(SharedString::from(result.to_owned())),
+        );
+    } else if !active(j.phase) {
+        body = body.child(heading(format!("{} · {}", w[8], w[12]), t.text_muted));
+    }
+    body = body.child(heading(w[7].into(), t.text_primary));
+    if d.dropped > 0 {
+        body = body.child(heading(format!("{}: {}", w[20], d.dropped), t.text_muted));
+    }
+    if d.trace.is_empty() {
+        body = body.child(heading(w[11].into(), t.text_muted));
+    }
+    for (i, event) in d.trace.iter().enumerate() {
+        let selector = format!("agent-trace-{key}-{i}");
+        let (name, tone) = (
+            trace_label(&event.kind, w),
+            match event.kind {
+                WorkTraceKind::ToolError => t.status_error,
+                WorkTraceKind::Blocked => t.status_approval,
+                _ => t.text_secondary,
+            },
+        );
+        let line = event
+            .label
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| name.to_owned(), |s| format!("{name} · {s}"));
+        let line = if let Some(call) = event.call {
+            format!("#{call}  {line}")
+        } else {
+            line
+        };
+        let offset = d
+            .started_at_ms
+            .filter(|&start| event.at_ms >= start)
+            .map(|start| format!("+{}", time(event.at_ms - start)));
+        body = body.child(
+            div()
+                .debug_selector(move || selector.clone())
+                .flex_none()
+                .min_w(px(0.))
+                .w_full()
+                .flex()
+                .gap(px(7.))
+                .py(px(3.))
+                .border_b_1()
+                .border_color(t.border_subtle)
+                .children(offset.map(|s| clipped(s, t.text_muted, TEXT_MICRO_PX).flex_none()))
+                .child(heading(line, tone).flex_1()),
+        );
+    }
+    div()
+        .id(SharedString::from(format!("agent-detail:{key}")))
+        .debug_selector(move || format!("agent-detail-{sel}"))
+        .size_full()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .child(
+            div().flex_none().child(
+                Button::new("agent-back")
+                    .debug_selector(|| "agent-back".into())
+                    .small()
+                    .ghost()
+                    .tab_stop(true)
+                    .icon(Icons::chevron_left(13., t.text_secondary))
+                    .label(w[6])
+                    .on_click(move |_, w, c| {
+                        if let Some(f) = &select {
+                            f(None, w, c)
+                        }
+                    }),
+            ),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+#[cfg(all(test, feature = "ui-test-support"))]
+pub(crate) fn render(
+    locale: Locale,
+    state: Option<&AppState>,
+    actions: AgentRunActions,
+    t: &ThemeTokens,
+) -> AnyElement {
+    render_with_legacy(locale, state, actions, t, None)
+}
+pub(crate) fn render_with_legacy(
+    locale: Locale,
+    state: Option<&AppState>,
+    actions: AgentRunActions,
+    t: &ThemeTokens,
+    legacy: Option<AnyElement>,
+) -> AnyElement {
+    let w = words(locale);
+    let now = now_ms();
+    let all: Vec<_> = state
+        .into_iter()
+        .flat_map(|s| s.work_runs.iter().rev())
+        .flat_map(|(turn, jobs)| jobs.iter().map(move |job| (*turn, job)))
+        .collect();
+    if let Some(id) = state.and_then(|s| s.selected_work_run.as_ref())
+        && let Some(&(turn, j)) = all.iter().find(|(_, j)| &j.id == id)
+    {
+        let parent = j
+            .details
+            .parent_job
+            .as_ref()
+            .and_then(|id| all.iter().find_map(|(_, p)| (&p.id == id).then_some(*p)));
+        return detail(locale, &w, (turn, j), parent, now, &actions, t);
+    }
+    let n = |p| all.iter().filter(|(_, j)| j.phase == p).count();
+    let f = super::todo_strip::work_words(locale);
+    let settled = all.iter().filter(|(_, j)| j.phase.settled()).count();
+    let mut counts = vec![
+        format!("{} {}", n(WorkPhase::Running), f[3]),
+        format!("{} {}", n(WorkPhase::Blocked), f[4]),
+        format!("{} {}", settled, f[1]),
+    ];
+    if n(WorkPhase::Queued) > 0 {
+        counts.push(format!("{} {}", n(WorkPhase::Queued), f[2]));
+    }
+    if n(WorkPhase::Unconfirmed) > 0 {
+        counts.push(format!("{} {}", n(WorkPhase::Unconfirmed), f[9]));
+    }
+    let mut list = div()
+        .id("agent-runs-scroll")
+        .size_full()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .overflow_y_scroll()
+        .gap(px(6.));
+    if all.is_empty() && legacy.is_none() {
+        list = list.child(
+            heading(w[4].into(), t.text_muted)
+                .debug_selector(|| "agent-runs-empty".into())
+                .p(px(10.))
+                .rounded(px(ITEM_RADIUS))
+                .bg(t.surface),
+        );
+    }
+    for (live, title, selector) in [
+        (true, w[1], "agent-group-live"),
+        (false, w[2], "agent-group-history"),
+    ] {
+        let group = all
+            .iter()
+            .filter(|(_, j)| active(j.phase) == live)
+            .collect::<Vec<_>>();
+        if group.is_empty() {
+            continue;
+        }
+        list = list.child(
+            heading(format!("{title} · {}", group.len()), t.text_secondary)
+                .debug_selector(move || selector.into())
+                .pt(px(4.)),
+        );
+        for &&(turn, j) in &group {
+            list = list.child(row(locale, &w, turn, j, now, actions.select.clone(), t));
+        }
+    }
+    if let Some(legacy) = legacy {
+        list = list
+            .child(heading(w[3].into(), t.text_secondary))
+            .child(legacy);
+    }
+    let manage = actions.manage;
+    div()
+        .size_full()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(Icons::bot(16., t.accent))
+                        .child(clipped(w[0].into(), t.text_primary, TEXT_UI_PX)),
+                )
+                .child(heading(counts.join(" · "), t.text_muted)),
+        )
+        .child(list.flex_1())
+        .child(
+            div()
+                .flex_none()
+                .border_t_1()
+                .border_color(t.border_subtle)
+                .pt(px(5.))
+                .child(
+                    Button::new("agent-roles-settings")
+                        .small()
+                        .ghost()
+                        .tab_stop(true)
+                        .icon(Icons::settings(12., t.text_muted))
+                        .label(w[5])
+                        .on_click(move |_, w, c| {
+                            if let Some(f) = &manage {
+                                f(w, c)
+                            }
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn elapsed_time_advances_only_for_live_runs_and_never_uses_wall_time_on_replay() {
+        let mut j = WorkSnapshot {
+            id: SessionId::generate(),
+            worker: None,
+            title: "sample".into(),
+            phase: WorkPhase::Running,
+            details: quench_core::WorkDetails {
+                started_at_ms: Some(5_000),
+                ..Default::default()
+            },
+        };
+        assert_eq!(duration(&j, 12_000).as_deref(), Some("7s"));
+        j.phase = WorkPhase::Unconfirmed;
+        assert!(duration(&j, 100_000).is_none());
+        j.phase = WorkPhase::Returned;
+        j.details.ended_at_ms = Some(10_000);
+        assert_eq!(duration(&j, 500_000).as_deref(), Some("5s"));
+        j.details.started_at_ms = None;
+        j.details.ended_at_ms = None;
+        assert!(duration(&j, 999_999).is_none());
+    }
+}
+#[cfg(all(test, feature = "ui-test-support"))]
+#[path = "agent_runs_window_tests.rs"]
+mod window_tests;

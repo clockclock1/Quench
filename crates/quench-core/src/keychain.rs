@@ -289,6 +289,11 @@ pub fn export_session_markdown(meta: &SessionMeta, records: &[SessionRecord]) ->
                 out.push_str(content.trim());
                 out.push_str("\n\n");
             }
+            SessionRecord::Supplement { content, .. } => {
+                out.push_str("## User (supplement)\n\n");
+                out.push_str(content.trim());
+                out.push_str("\n\n");
+            }
             SessionRecord::AssistantMessage {
                 content,
                 reasoning_content,

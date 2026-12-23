@@ -81,6 +81,19 @@ pub enum AgentEvent {
         /// New state.
         state: AgentState,
     },
+    /// An additional user instruction was inserted into this turn at a safe request boundary.
+    SupplementApplied {
+        turn_id: TurnId,
+        request_id: u64,
+        content: String,
+        images: Vec<String>,
+    },
+    /// No model request consumed this supplement. A client can restore the original draft.
+    SupplementRejected {
+        turn_id: TurnId,
+        request_id: u64,
+        reason: String,
+    },
     /// A chunk of assistant text arrived.
     TextDelta {
         /// Turn the text belongs to.
@@ -174,7 +187,7 @@ pub enum AgentEvent {
         turn_id: TurnId,
         /// One-based retry attempt that is about to be made.
         attempt: u32,
-        /// Total number of retries the provider allows.
+        /// Total attempts including the initial request; maximum retries is this minus one.
         max_attempts: u32,
         /// Backoff delay before the retry, in milliseconds.
         delay_ms: u64,
@@ -209,8 +222,23 @@ pub enum AgentEvent {
     TodosUpdated {
         /// Turn that set the list.
         turn_id: TurnId,
+        /// Monotone per-session checklist write (including explicit clears).
+        revision: u64,
         /// Ordered checklist items.
         items: Vec<crate::TodoItem>,
+    },
+    /// The provider step was interrupted; prior tool pairs are intact. No local tool from
+    /// this failed step ran. Visible partial answer may be continued, never silently replayed.
+    ModelInterrupted {
+        turn_id: TurnId,
+        partial_text: String,
+        had_reasoning: bool,
+        exhausted: bool,
+    },
+    /// An authoritative child-run lifecycle transition, independent of the model checklist.
+    WorkUpdated {
+        turn_id: TurnId,
+        job: crate::WorkSnapshot,
     },
     /// A per-turn file snapshot was recorded or updated after a file mutation.
     TurnSnapshotUpdated {
@@ -236,6 +264,21 @@ pub enum UserCommand {
         /// Message text.
         content: String,
         /// Inline images attached to the message as `data:` URLs.
+        images: Vec<String>,
+    },
+    /// A verified interactive desktop composer submission. Unlike queued jobs,
+    /// worker instructions or remote messages, its own bounded topic can grant
+    /// scope for a routine public lookup when the conversation explicitly uses Auto.
+    SendComposerMessage {
+        content: String,
+        images: Vec<String>,
+    },
+    /// Add user input to this exact active turn without cancelling its stream or tools.
+    /// The caller retains the payload until it receives an applied/rejected receipt.
+    Supplement {
+        turn_id: TurnId,
+        request_id: u64,
+        content: String,
         images: Vec<String>,
     },
     /// Answer a pending [`ApprovalRequest`]; this is the only approval command.

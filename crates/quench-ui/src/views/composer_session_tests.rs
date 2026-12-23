@@ -14,6 +14,7 @@ struct Fixture {
     textarea: Entity<TextareaState>,
     search: Entity<InputState>,
     slider: Entity<SliderState>,
+    supplements: Vec<BridgeCommand>,
 }
 impl Fixture {
     fn restore(root: &Path, id: &SessionId) -> WorkbenchState {
@@ -84,7 +85,18 @@ impl Render for Fixture {
         let toggle = v.clone();
         let model = v.clone();
         let effort = v.clone();
+        let direct = v.clone();
         let acts = ComposerActions {
+            send_queued_now: Some(Rc::new(move |id, _, cx| {
+                direct
+                    .update(cx, |f, cx| {
+                        if let Some(cmd) = f.wb.begin_queued_supplement(id) {
+                            f.supplements.push(cmd);
+                            cx.notify();
+                        }
+                    })
+                    .unwrap();
+            })),
             toggle_model_menu: Some(Rc::new(move |_, cx| {
                 toggle
                     .update(cx, |f, cx| {
@@ -149,7 +161,7 @@ impl Render for Fixture {
             locale: Locale::ZhCn,
             textarea: self.textarea.clone(),
             draft_text: "",
-            busy: false,
+            busy: self.wb.active_state().is_some_and(|s| s.is_busy()),
             session_preview_pending: false,
             selections_locked: self.wb.active_meta().is_none(),
             execution_save_pending: self.wb.execution_save_pending(),
@@ -185,7 +197,7 @@ impl Render for Fixture {
             image_preview_url: None,
             attachments: &[],
             image_count: 0,
-            queued_prompts: &[],
+            queued_prompts: self.wb.active_queued_prompts(),
             mention_query: None,
             mention_candidates: &[],
             mention_selected: 0,
@@ -228,6 +240,7 @@ fn narrow_composer_clicks_persist_without_sending_and_restore_after_reopen(
             textarea: cx.new(|cx| TextareaState::new(w, cx)),
             search: cx.new(|cx| InputState::new(w, cx)),
             slider: cx.new(|_| SliderState::new().min(0.).max(3.).step(1.)),
+            supplements: Vec::new(),
         });
         keep_view.replace(Some(f.clone()));
         gpui_kit::base::Root::new(f, w, cx)
@@ -276,4 +289,173 @@ fn narrow_composer_clicks_persist_without_sending_and_restore_after_reopen(
         assert!(v.debug_bounds("composer-permission-trigger").is_some());
     }
     assert_eq!(disk.load_records(&a.id).unwrap().len(), 0);
+}
+
+#[gpui_kit::test]
+fn focused_ctrl_enter_and_queued_send_button_target_the_running_turn(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+    use quench_core::{AgentEvent, AgentState, UserCommand};
+
+    cx.update(gpui_kit::init);
+    let tmp = tempfile::tempdir().unwrap();
+    let session = SessionMeta::new(SessionId::generate(), "test", tmp.path(), "fixture-model");
+    let disk = FileSessionStore::open(tmp.path()).unwrap();
+    disk.save_meta(&session).unwrap();
+    let mut wb = Fixture::restore(tmp.path(), &session.id);
+    wb.apply_bridge_event(BridgeEvent::SessionOpened {
+        meta: session.clone(),
+        records: vec![],
+    });
+    let state = wb.active_state_mut().unwrap();
+    state.submit_user_message("original").unwrap();
+    state.apply_event(AgentEvent::TurnMetrics {
+        turn_id: 9,
+        metrics: Default::default(),
+    });
+    state.apply_event(AgentEvent::StateChanged {
+        state: AgentState::Thinking,
+    });
+    let id = wb.enqueue_prompt("from queue".into(), vec![]).unwrap();
+    let held = Rc::new(std::cell::RefCell::new(None));
+    let keep = held.clone();
+    let (_, v) = cx.add_window_view(|w, cx| {
+        let f = cx.new(|cx| Fixture {
+            wb,
+            root: tmp.path().into(),
+            textarea: cx.new(|cx| TextareaState::new(w, cx)),
+            search: cx.new(|cx| InputState::new(w, cx)),
+            slider: cx.new(|_| SliderState::new().min(0.).max(3.).step(1.)),
+            supplements: vec![],
+        });
+        keep.replace(Some(f.clone()));
+        gpui_kit::base::Root::new(f, w, cx)
+    });
+    let f = held.borrow_mut().take().unwrap();
+    v.simulate_resize(gpui_kit::size(px(420.), px(580.)));
+    v.run_until_parked();
+    let weak = f.downgrade();
+    let _interceptor = v.update(|_, cx| {
+        cx.intercept_keystrokes(move |event, w, cx| {
+            if !is_supplement_chord(&event.keystroke) {
+                return;
+            }
+            let intercepted = weak
+                .update(cx, |f, cx| {
+                    if !f.textarea.read(cx).focus_handle(cx).is_focused(w) {
+                        return false;
+                    }
+                    let txt = f.textarea.read(cx).value().to_string();
+                    if let Some(cmd) = f.wb.begin_draft_supplement(&txt, &[]) {
+                        f.supplements.push(cmd);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if intercepted {
+                cx.stop_propagation();
+            }
+        })
+    });
+    // Exercise the textarea's native newline insertion, not just command classification.
+    let sends = Rc::new(std::cell::Cell::new(0));
+    let seen = sends.clone();
+    let _press = f.update(v, |f, cx| {
+        cx.subscribe(&f.textarea, move |f, _, event: &InputEvent, _| {
+            if let InputEvent::PressEnter { secondary, shift } = event
+                && enter_sends(
+                    f.wb.settings.enter_to_send.unwrap_or(true),
+                    *secondary,
+                    *shift,
+                )
+            {
+                seen.set(seen.get() + 1);
+            }
+        })
+    });
+    for busy in [false, true] {
+        for submit_on_enter in [true, false] {
+            v.update(|w, cx| {
+                f.update(cx, |f, cx| {
+                    f.wb.active_state_mut().unwrap().agent_state = if busy {
+                        AgentState::Thinking
+                    } else {
+                        AgentState::Idle
+                    };
+                    f.wb.settings.enter_to_send = Some(submit_on_enter);
+                    f.textarea.update(cx, |ta, cx| {
+                        ta.set_submit_on_enter(submit_on_enter, cx);
+                        ta.set_value("first line", w, cx);
+                        ta.focus(w, cx);
+                    });
+                })
+            });
+            v.simulate_keystrokes("end shift-enter");
+            f.update(v, |f, cx| {
+                assert_eq!(f.textarea.read(cx).value().as_str(), "first line\n",
+                    "Shift+Enter must insert one newline (busy={busy}, Enter sends={submit_on_enter})");
+                assert!(f.supplements.is_empty());
+                assert_eq!(f.wb.active_queued_prompts().len(), 1);
+                assert_eq!(sends.get(), 0, "Shift+Enter must not submit or queue the draft");
+            });
+        }
+    }
+    for submit_on_enter in [true, false] {
+        v.update(|w, cx| {
+            f.update(cx, |f, cx| {
+                f.textarea.update(cx, |ta, cx| {
+                    ta.set_submit_on_enter(submit_on_enter, cx);
+                    ta.set_value("direct draft", w, cx);
+                    ta.focus(w, cx);
+                })
+            })
+        });
+        v.simulate_keystrokes("ctrl-enter");
+    }
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    let bounds = v
+        .debug_bounds("queued-send-1")
+        .expect("queue row's send button");
+    v.simulate_click(bounds.center(), Default::default());
+    f.update(v, |f, _| {
+        // Receiving the same click again before the bridge acknowledges must not submit twice.
+        assert!(f.wb.begin_queued_supplement(id).is_none());
+        assert_eq!(f.supplements.len(), 3);
+        assert_eq!(
+            f.wb.active_queued_prompts().len(),
+            1,
+            "draft supplements never enter the ordinary FIFO"
+        );
+        let mut items = Vec::new();
+        for (cmd, expected) in
+            f.supplements
+                .iter()
+                .zip(["direct draft", "direct draft", "from queue"])
+        {
+            match cmd {
+                BridgeCommand::SendAgentCommand {
+                    session_id,
+                    command:
+                        UserCommand::Supplement {
+                            turn_id,
+                            request_id,
+                            content,
+                            ..
+                        },
+                    ..
+                } => {
+                    assert_eq!(session_id, &session.id);
+                    assert_eq!(*turn_id, 9);
+                    assert_eq!(content, expected);
+                    items.push(*request_id);
+                }
+                other => panic!("expected an in-turn supplement, not {other:?}"),
+            }
+        }
+        for r in items {
+            f.wb.settle_supplement(&session.id, 9, r, true);
+        }
+        assert!(f.wb.active_queued_prompts().is_empty());
+    });
 }

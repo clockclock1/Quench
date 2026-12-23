@@ -394,7 +394,11 @@ impl GeminiStream {
         let value: Value = serde_json::from_slice(&data)
             .map_err(|_| LlmError::Stream("invalid Gemini SSE payload".into()))?;
         if value.get("error").is_some() {
-            return Err(LlmError::Api("Gemini reported a stream error".into()));
+            return Err(LlmError::Api(crate::error::wire_error(
+                &value["error"],
+                "Gemini reported a stream error",
+                false,
+            )));
         }
         if let Some(reason) = value
             .pointer("/promptFeedback/blockReason")
@@ -583,7 +587,9 @@ impl LlmProvider for GeminiProvider {
                     if status.is_success() {
                         break response;
                     }
-                    if !is_retryable_status(status) || attempt >= self.retry.max_retries {
+                    if !is_retryable_status(status)
+                        || attempt >= super::retry_budget(self.retry.max_retries)
+                    {
                         return Err(LlmError::Api(format!(
                             "HTTP {} from Gemini",
                             status.as_u16()
@@ -594,7 +600,14 @@ impl LlmProvider for GeminiProvider {
                     (delay, format!("HTTP {}", status.as_u16()))
                 }
                 Err(error) => {
-                    if !is_retryable_error(&error) || attempt >= self.retry.max_retries {
+                    if is_retryable_error(&error)
+                        && attempt >= super::retry_budget(self.retry.max_retries)
+                    {
+                        return Err(LlmError::Http(
+                            "transport interrupted: provider request could not be sent".into(),
+                        ));
+                    }
+                    if !is_retryable_error(&error) {
                         return Err(LlmError::Http("Gemini request failed".into()));
                     }
                     (
@@ -605,7 +618,7 @@ impl LlmProvider for GeminiProvider {
             };
             let _ = sink.send(LlmStreamEvent::Retrying {
                 attempt: attempt + 1,
-                max_attempts: self.retry.max_retries.saturating_add(1),
+                max_attempts: super::retry_budget(self.retry.max_retries).saturating_add(1),
                 delay_ms: delay.as_millis() as u64,
                 reason,
             });

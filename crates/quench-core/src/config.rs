@@ -42,6 +42,8 @@ future work is a failure.\n\
 - Keep calling tools until all requested edits are written to disk and the relevant tests or \
 commands have been run successfully.\n\
 - Read before you write, prefer small precise edits, and prefer `grep_search` over guessing paths.\n\
+- Group independent reads into one tool-call batch when supported. If a later call depends on a \
+result, wait for that result instead of guessing or repeating the action.\n\
 - When the work is genuinely complete, reply with a short summary of what changed and how it was verified.";
 
 /// High-level operating mode for an [`AgentRuntime`].

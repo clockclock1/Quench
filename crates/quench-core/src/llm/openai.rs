@@ -79,6 +79,8 @@ pub struct OpenAiStreamParser {
     tool_calls: BTreeMap<u64, ToolCallBuilder>,
     usage: ProviderUsage,
     output_started: bool,
+    finish_reason: bool,
+    truncated: bool,
     done: bool,
     failed: bool,
 }
@@ -144,11 +146,7 @@ impl OpenAiStreamParser {
         };
 
         if let Some(error) = chunk.get("error") {
-            let message = error
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| error.to_string());
+            let message = crate::error::wire_error(error, "Unknown provider error", true);
             self.failed = true;
             self.done = true;
             events.push(ParsedEvent::Error(message));
@@ -157,6 +155,12 @@ impl OpenAiStreamParser {
 
         if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
             for choice in choices {
+                let finish = choice.get("finish_reason").and_then(Value::as_str);
+                self.finish_reason |= matches!(
+                    finish,
+                    Some("stop" | "tool_calls" | "function_call" | "length" | "content_filter")
+                );
+                self.truncated |= matches!(finish, Some("length" | "content_filter"));
                 let Some(delta) = choice.get("delta") else {
                     continue;
                 };
@@ -203,7 +207,7 @@ impl OpenAiStreamParser {
         events
     }
 
-    /// Emits any tool calls still buffered plus a terminal [`ParsedEvent::Done`].
+    /// Finish at EOF. Release buffered tool calls only with a confirmed protocol finish.
     pub fn finish(&mut self) -> Vec<ParsedEvent> {
         let mut events = Vec::new();
         if !self.pending.is_empty() {
@@ -213,11 +217,36 @@ impl OpenAiStreamParser {
         if self.done {
             return events;
         }
-        self.terminate(&mut events);
+        if self.finish_reason {
+            self.terminate(&mut events);
+        } else {
+            if let Some(usage) = self.usage.reported() {
+                events.push(ParsedEvent::Usage(usage));
+            }
+            self.done = true;
+            self.failed = true;
+            events.push(ParsedEvent::Error(
+                "Chat stream ended without a finish reason or [DONE]".into(),
+            ));
+        }
         events
     }
 
     fn terminate(&mut self, events: &mut Vec<ParsedEvent>) {
+        if !self.tool_calls.is_empty()
+            && (self.truncated
+                || self.tool_calls.values().any(|c| {
+                    c.name.is_empty()
+                        || !serde_json::from_str::<Value>(&c.arguments).is_ok_and(|v| v.is_object())
+                }))
+        {
+            self.failed = true;
+            self.done = true;
+            events.push(ParsedEvent::Error(
+                "Provider returned a truncated or invalid tool call; no tool was run".into(),
+            ));
+            return;
+        }
         events.extend(self.flush_tool_calls());
         if let Some(usage) = self.usage.reported() {
             events.push(ParsedEvent::Usage(usage));
@@ -418,7 +447,7 @@ impl OpenAiCompatibleProvider {
                         return Ok(response);
                     }
                     let retryable = is_retryable_status(status);
-                    if !retryable || attempt >= self.retry.max_retries {
+                    if !retryable || attempt >= super::retry_budget(self.retry.max_retries) {
                         let text = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(LlmError::Cancelled),
@@ -438,7 +467,14 @@ impl OpenAiCompatibleProvider {
                     (delay, format!("HTTP {}", status.as_u16()))
                 }
                 Err(error) => {
-                    if !is_retryable_error(&error) || attempt >= self.retry.max_retries {
+                    if is_retryable_error(&error)
+                        && attempt >= super::retry_budget(self.retry.max_retries)
+                    {
+                        return Err(LlmError::Http(
+                            "transport interrupted: provider request could not be sent".into(),
+                        ));
+                    }
+                    if !is_retryable_error(&error) {
                         return Err(LlmError::Http(error.to_string()));
                     }
                     (
@@ -450,7 +486,7 @@ impl OpenAiCompatibleProvider {
 
             let _ = sink.send(LlmStreamEvent::Retrying {
                 attempt: attempt + 1,
-                max_attempts: self.retry.max_retries.saturating_add(1),
+                max_attempts: super::retry_budget(self.retry.max_retries).saturating_add(1),
                 delay_ms: delay.as_millis() as u64,
                 reason,
             });
@@ -860,7 +896,7 @@ mod tests {
             );
         }
         assert_eq!(
-            parser.finish(),
+            parser.push_line("data: [DONE]"),
             vec![
                 ParsedEvent::Usage(ProviderUsage {
                     prompt_tokens: Some(12),
@@ -891,7 +927,7 @@ mod tests {
             let mut parser = OpenAiStreamParser::new();
             parser.push_line(&format!("data: {}", json!({"usage":raw})));
             assert_eq!(
-                parser.finish()[0],
+                parser.push_line("data: [DONE]")[0],
                 ParsedEvent::Usage(ProviderUsage {
                     prompt_tokens: Some(4),
                     completion_tokens: None,
@@ -901,7 +937,7 @@ mod tests {
         }
         let mut parser = OpenAiStreamParser::new();
         parser.push_line(r#"data: {"usage":{"total_tokens":"n/a","junk":0}}"#);
-        assert_eq!(parser.finish(), vec![ParsedEvent::Done]);
+        assert_eq!(parser.push_line("data: [DONE]"), vec![ParsedEvent::Done]);
     }
 
     #[test]
@@ -1002,23 +1038,25 @@ mod tests {
         );
         events = parser.push_bytes(&bytes[split..]);
         assert!(events.contains(&ParsedEvent::Text(" 世界".to_string())));
-        assert!(parser.finish().contains(&ParsedEvent::Usage(ProviderUsage {
-            prompt_tokens: Some(1),
-            completion_tokens: Some(2),
-            cache_read_tokens: None,
-        })));
+        assert!(
+            parser
+                .push_line("data: [DONE]")
+                .contains(&ParsedEvent::Usage(ProviderUsage {
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(2),
+                    cache_read_tokens: None,
+                }))
+        );
     }
 
     #[test]
-    fn finish_emits_buffered_tool_calls_when_the_stream_has_no_done_sentinel() {
+    fn eof_without_a_terminal_marker_never_promotes_buffered_arguments_to_calls() {
         let mut parser = OpenAiStreamParser::new();
         parser.push_line(
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\":\\\"dir\\\"}\"}}]}}]}\n",
         );
         let events = parser.finish();
-        assert_eq!(events.len(), 2);
-        assert!(matches!(&events[0], ParsedEvent::ToolCall(call) if call.name == "run_command"));
-        assert_eq!(events[1], ParsedEvent::Done);
+        assert!(matches!(events.as_slice(),[ParsedEvent::Error(s)] if s.contains("ended without")));
     }
 
     #[test]

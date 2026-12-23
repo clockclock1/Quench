@@ -66,6 +66,15 @@ pub fn enter_intent(text: &str, secondary: bool, ime_composing: bool) -> Compose
     }
 }
 
+/// Physical modifier chord, intercepted before the textarea can insert a newline.
+pub(crate) fn is_supplement_chord(key: &gpui_kit::Keystroke) -> bool {
+    let m = &key.modifiers;
+    key.key == "enter"
+        && !m.alt
+        && !m.shift
+        && ((m.control && !m.platform) || (cfg!(target_os = "macos") && m.platform && !m.control))
+}
+
 fn enter_sends(enter_to_send: bool, modified_enter: bool, shift: bool) -> bool {
     !shift
         && (if enter_to_send {
@@ -135,16 +144,25 @@ fn composer_submit_hint(locale: Locale, busy: bool, enter_to_send: bool) -> Shar
             TextKey::SendTip
         },
     );
-    if enter_to_send {
-        return tip.into();
-    }
-    let (title, _) = tip.rsplit_once(" (").unwrap_or((tip, ""));
     let key = if cfg!(target_os = "macos") {
         "⌘+Enter"
     } else {
         "Ctrl+Enter"
     };
-    format!("{title} ({key})").into()
+    let (title, _) = tip.rsplit_once(" (").unwrap_or((tip, ""));
+    if busy {
+        let queue = if enter_to_send { tip } else { title };
+        return format!(
+            "{queue} · {} ({key})",
+            t(locale, TextKey::SendSupplementTip)
+        )
+        .into();
+    }
+    if enter_to_send {
+        tip.into()
+    } else {
+        format!("{title} ({key})").into()
+    }
 }
 
 fn permission_icon(mode: PermissionMode, color: Hsla) -> gpui_kit::component::Icon {
@@ -155,7 +173,7 @@ fn permission_icon(mode: PermissionMode, color: Hsla) -> gpui_kit::component::Ic
     }
 }
 
-fn permission_description(mode: PermissionMode) -> TextKey {
+pub(super) fn permission_description(mode: PermissionMode) -> TextKey {
     match mode {
         PermissionMode::Ask => TextKey::PermAskDesc,
         PermissionMode::AcceptEdits => TextKey::PermAcceptEditsDesc,
@@ -178,6 +196,23 @@ pub fn permission_mode_label(locale: Locale, mode: PermissionMode) -> &'static s
         PermissionMode::Ask => t(locale, TextKey::PermAsk),
         PermissionMode::AcceptEdits => t(locale, TextKey::PermAcceptEdits),
         PermissionMode::Auto => t(locale, TextKey::PermAuto),
+    }
+}
+
+/// Goal automates permitted local tools; web reads retain separate scoped approvals.
+fn permission_chip_copy(
+    locale: Locale,
+    mode: AgentMode,
+    saved: PermissionMode,
+) -> (&'static str, SharedString) {
+    let label = permission_mode_label(locale, saved);
+    match mode {
+        AgentMode::Goal => (
+            t(locale, TextKey::PermGoalPolicy),
+            t(locale, TextKey::PermLockedInGoal).into(),
+        ),
+        AgentMode::Plan => (label, t(locale, TextKey::PermPlanReadOnly).into()),
+        AgentMode::Agent => (label, t(locale, permission_description(saved)).into()),
     }
 }
 
@@ -382,7 +417,7 @@ pub struct ComposerActions {
     pub remove_queued: Option<QueueHandler>,
     /// Moves a queued prompt one position further back.
     pub demote_queued: Option<QueueHandler>,
-    /// Sends a queued prompt immediately, pre-empting the current turn.
+    /// Delivers a queued prompt to the current turn's next model step without cancelling it.
     pub send_queued_now: Option<QueueHandler>,
 }
 
@@ -865,6 +900,10 @@ fn render_capsule(
 
         for (idx, item) in queued_prompts.iter().enumerate() {
             let item_id = item.id;
+            let pending = matches!(
+                item.delivery,
+                crate::state::QueuedDelivery::SupplementPending { .. }
+            );
             let mut summary = if item.text.trim().is_empty() {
                 t(locale, TextKey::EmptyDraftAttachmentLabel).to_string()
             } else {
@@ -873,6 +912,14 @@ fn render_capsule(
             let count = item.attachments.len() + item.images.len();
             if count > 0 {
                 summary.push_str(&format!("  [+{count}]"));
+            }
+            if item.delivery != crate::state::QueuedDelivery::Queued {
+                let status = if pending {
+                    TextKey::SupplementPending
+                } else {
+                    TextKey::SupplementHeld
+                };
+                summary = format!("{} · {summary}", t(locale, status));
             }
             let promote_ref = actions.clone();
             let demote_ref = actions.clone();
@@ -940,12 +987,28 @@ fn render_capsule(
                             }))
                             .child(
                                 Button::new(SharedString::from(format!("queued-send-{item_id}")))
+                                    .debug_selector(move || format!("queued-send-{item_id}"))
+                                    .disabled(pending)
                                     .icon(Icons::send(11.0, tokens.accent))
                                     .xsmall()
                                     .ghost()
                                     .tab_stop(true)
-                                    .accessibility_label(t(locale, TextKey::SendQueuedNowTip))
-                                    .tooltip(t(locale, TextKey::SendQueuedNowTip))
+                                    .accessibility_label(t(
+                                        locale,
+                                        if busy {
+                                            TextKey::SendSupplementTip
+                                        } else {
+                                            TextKey::SendQueuedNowTip
+                                        },
+                                    ))
+                                    .tooltip(t(
+                                        locale,
+                                        if busy {
+                                            TextKey::SendSupplementTip
+                                        } else {
+                                            TextKey::SendQueuedNowTip
+                                        },
+                                    ))
                                     .on_click(move |_, window, cx| {
                                         if let Some(cb) = &send_ref.send_queued_now {
                                             cb(item_id, window, cx);
@@ -957,8 +1020,8 @@ fn render_capsule(
                                     .icon(Icons::pencil(11.0, tokens.text_secondary))
                                     .xsmall()
                                     .ghost()
-                                    .tab_stop(!has_payload)
-                                    .disabled(has_payload)
+                                    .tab_stop(!has_payload && !pending)
+                                    .disabled(has_payload || pending)
                                     .accessibility_label(t(locale, TextKey::EditQueuedTip))
                                     .tooltip(t(
                                         locale,
@@ -976,6 +1039,7 @@ fn render_capsule(
                             )
                             .child(
                                 Button::new(SharedString::from(format!("queued-del-{item_id}")))
+                                    .disabled(pending)
                                     .icon(Icons::close(11.0, tokens.text_muted))
                                     .xsmall()
                                     .ghost()
@@ -2285,14 +2349,7 @@ fn render_capsule(
                             })
                             .child({
                                 let actions_ref = actions.clone();
-                                let label = permission_mode_label(locale, effective_perm);
-                                let tooltip = if permission_locked {
-                                    SharedString::from(t(locale, TextKey::PermLockedInGoal))
-                                } else if agent_mode == AgentMode::Plan && effective_perm == PermissionMode::Auto {
-                                    SharedString::from(format!("{} · {}", t(locale, TextKey::PermissionLabel), t(locale, TextKey::ModePlanDesc)))
-                                } else {
-                                    SharedString::from(t(locale, TextKey::PermissionLabel))
-                                };
+                                let (label, tooltip) = permission_chip_copy(locale, agent_mode, permission_mode);
                                 div().relative().flex_none()
                                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .child(Button::new("composer-permission-picker")
@@ -2740,6 +2797,28 @@ mod tests {
             permission_mode_label(Locale::ZhCn, PermissionMode::AcceptEdits),
             "允许编辑"
         );
+    }
+
+    #[test]
+    fn permission_chip_respects_saved_web_policy_and_mode_limits() {
+        for locale in crate::i18n::ALL_LOCALES {
+            for policy in [
+                PermissionMode::Ask,
+                PermissionMode::AcceptEdits,
+                PermissionMode::Auto,
+            ] {
+                let saved_label = permission_mode_label(locale, policy);
+                let (label, help) = permission_chip_copy(locale, AgentMode::Agent, policy);
+                assert_eq!(label, saved_label);
+                assert_eq!(help.as_str(), t(locale, permission_description(policy)));
+                let (goal, help) = permission_chip_copy(locale, AgentMode::Goal, policy);
+                assert_ne!(goal, permission_mode_label(locale, PermissionMode::Auto));
+                assert_eq!(help.as_str(), t(locale, TextKey::PermLockedInGoal));
+                let (plan, help) = permission_chip_copy(locale, AgentMode::Plan, policy);
+                assert_eq!(plan, saved_label);
+                assert_eq!(help.as_str(), t(locale, TextKey::PermPlanReadOnly));
+            }
+        }
     }
 
     #[test]

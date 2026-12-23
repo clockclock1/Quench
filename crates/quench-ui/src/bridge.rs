@@ -2042,6 +2042,8 @@ fn run_background_thread(
 
 /// One live agent session owned by the worker.
 struct RunningSession {
+    /// Worker and scheduled sessions never infer network consent from prompt text.
+    interactive_composer: bool,
     workspace: PathBuf,
     model: String,
     selection: Option<SessionModel>,
@@ -2068,6 +2070,25 @@ impl RunningSession {
         }
         self.relay.abort();
         let _ = self.relay.await;
+    }
+}
+
+/// Driver discovery is not device permission. Only the previous explicit setting
+/// registers tools which can inspect or operate the real desktop.
+fn register_computer_capabilities(
+    tools: &mut quench_core::ToolRegistry,
+    interactive: bool,
+    controls_enabled: bool,
+) {
+    if interactive {
+        tools.register(std::sync::Arc::new(quench_core::ComputerDriverStatus {
+            controls_enabled,
+        }));
+    }
+    if controls_enabled {
+        for tool in quench_core::computer_tools() {
+            tools.register(tool);
+        }
     }
 }
 
@@ -2638,6 +2659,7 @@ impl Worker {
                 protected,
             } => {
                 let lookup = workspace.clone();
+                let modes = self.model_settings.new_desktop_session_modes();
                 let store = self.store.clone();
                 let existing = store_call(store, move |store| {
                     let all = store.list_sessions()?;
@@ -2650,6 +2672,7 @@ impl Worker {
                         .into_iter()
                         .filter(|meta| {
                             meta.primary_workspace == lookup
+                                && meta.execution_modes() == modes
                                 && meta.is_pristine_desktop_placeholder()
                                 && !parents.contains(&meta.id)
                                 && !protected.contains(&meta.id)
@@ -2697,7 +2720,7 @@ impl Worker {
                 command,
                 resume,
             } => {
-                self.send_agent_command_with_resume(session_id, command, resume)
+                self.send_agent_command_with_resume(session_id, command, resume, true)
                     .await;
             }
             BridgeCommand::RenameSession { session_id, title } => {
@@ -2934,7 +2957,13 @@ impl Worker {
                     self.report(None, error.to_string());
                 }
             }
-            BridgeCommand::SaveSettings { settings } => self.save_settings(settings).await,
+            BridgeCommand::SaveSettings { mut settings } => {
+                // A delayed appearance/profile form must not reinstate a previous permission default.
+                // This field changes via its dedicated picker (or an explicit settings restore).
+                settings.new_session_permission_mode =
+                    self.model_settings.new_session_permission_mode;
+                self.save_settings(settings).await;
+            }
             BridgeCommand::SaveAgentDefaults {
                 agent_mode,
                 permission_mode,
@@ -4820,18 +4849,13 @@ impl Worker {
             }
         }
 
-        // Only a genuinely new user session may inherit a more restrictive default.
-        // An imported/forked/adopted/legacy session never acquires authority from global settings.
-        if self.model_settings.agent_mode == AgentMode::Plan && plan.is_none() {
-            match SessionExecution::bind(&meta) {
-                Ok(mut choice) => {
-                    choice.agent_mode = AgentMode::Plan;
-                    meta.execution = Some(choice);
-                }
-                Err(err) => {
-                    self.report(Some(meta.id), err.to_string());
-                    return;
-                }
+        // Only this interactive creation path may snapshot the explicit desktop preference.
+        // A plan handoff, imported/forked/adopted session or background run is not a new chat.
+        if plan.is_none() {
+            let (agent, permission) = self.model_settings.new_desktop_session_modes();
+            if let Err(err) = meta.initialize_desktop_execution(agent, permission) {
+                self.report(Some(meta.id), err.to_string());
+                return;
             }
         }
         self.attach_new_session(meta, plan).await;
@@ -4885,7 +4909,7 @@ impl Worker {
     }
 
     async fn send_agent_command(&mut self, session_id: SessionId, command: UserCommand) {
-        self.send_agent_command_with_resume(session_id, command, None)
+        self.send_agent_command_with_resume(session_id, command, None, false)
             .await;
     }
 
@@ -4894,11 +4918,47 @@ impl Worker {
         session_id: SessionId,
         mut command: UserCommand,
         resume: Option<DesktopResumeConfig>,
+        from_composer: bool,
     ) {
+        // Keep all message variants on the normal provider/workspace validation path.
+        // Only this bridge decides whether to reattach interactive provenance at delivery.
+        if let UserCommand::SendComposerMessage { content, images } = command {
+            command = UserCommand::SendMessage { content, images };
+        }
+        let supplement = match &command {
+            UserCommand::Supplement {
+                turn_id,
+                request_id,
+                ..
+            } => Some((*turn_id, *request_id)),
+            _ => None,
+        };
+        let reject = |worker: &Self, reason: String| {
+            if let Some((turn_id, request_id)) = supplement {
+                worker.emit(BridgeEvent::Agent {
+                    session_id: session_id.clone(),
+                    event: AgentEvent::SupplementRejected {
+                        turn_id,
+                        request_id,
+                        reason,
+                    },
+                });
+            } else {
+                worker.report(Some(session_id.clone()), reason);
+            }
+        };
+        // Steering is tied to a live turn. Never spawn a replacement or replay an
+        // old addendum on a subsequently selected provider.
+        if supplement.is_some() && !self.sessions.contains_key(&session_id) {
+            reject(self, "This session has no active runtime.".into());
+            return;
+        }
         // Never send a private transcript to a fallback provider without an explicit choice.
         let network_request = matches!(
             &command,
-            UserCommand::SendMessage { .. } | UserCommand::CompactConversation
+            UserCommand::SendMessage { .. }
+                | UserCommand::Supplement { .. }
+                | UserCommand::CompactConversation
         );
         if network_request && self.sessions.contains_key(&session_id) {
             let id = session_id.clone();
@@ -4907,7 +4967,7 @@ impl Worker {
                 .and_then(|m| m.ok_or_else(|| CoreError::Session("Conversation not found".into())))
                 .and_then(|m| self.validate_live_scope(&m));
             if let Err(e) = result {
-                self.report(Some(session_id), e.to_string());
+                reject(self, e.to_string());
                 return;
             }
         }
@@ -4918,7 +4978,7 @@ impl Worker {
                 .and_then(|s| s.selection.as_ref())
                 .is_some_and(|s| !s.available(&self.model_settings))
         {
-            self.report(Some(session_id),"This conversation's saved provider or model is unavailable. Select a model before continuing.");
+            reject(self, "This conversation's saved provider or model is unavailable. Select a model before continuing.".into());
             return;
         }
         // A running automation keeps the explicit settings captured at dispatch.
@@ -5018,6 +5078,14 @@ impl Worker {
                         config.effective_context_window_tokens(),
                     ));
                 }
+                // Only genuine local composer input gets the bounded Auto lookup path,
+                // never a worker/scheduler or a submission from the remote Web UI.
+                if from_composer
+                    && session.interactive_composer
+                    && let UserCommand::SendMessage { content, images } = command
+                {
+                    command = UserCommand::SendComposerMessage { content, images };
+                }
                 let sent = session.cmd_tx.send(command).is_ok();
                 if sent && let Some((model, ..)) = &updated_model {
                     session.model.clone_from(model);
@@ -5034,7 +5102,7 @@ impl Worker {
             });
         }
         if !delivered {
-            self.report(Some(session_id), "the agent runtime is no longer running");
+            reject(self, "The agent runtime is no longer running.".into());
         }
     }
 
@@ -5292,13 +5360,11 @@ impl Worker {
         // tools inside it are shared `Arc`s, so one server process serves all sessions.
         let mut tools = config.builtin_registry_with_skills();
         self.mcp.extend_registry(&mut tools);
-        // Desktop computer use is opt-in per workspace: these tools leave the sandbox and
-        // drive the real screen, so they are only registered when explicitly enabled.
-        if config.computer_use {
-            for tool in quench_core::computer_tools() {
-                tools.register(tool);
-            }
-        }
+        register_computer_capabilities(
+            &mut tools,
+            meta.parent_session_id.is_none() && scheduled.is_none(),
+            config.computer_use,
+        );
         // A sub-agent gets the same tool set minus `task` itself; nesting past
         // `AgentConfig::max_subagent_depth` re-arms `task` for the child instead.
         let subagent_tools = tools.clone();
@@ -5364,10 +5430,12 @@ impl Worker {
             Some(persistence),
         )?;
         let (cmd_tx, event_rx, runtime_task) = handle.into_parts();
+        let interactive_composer = meta.parent_session_id.is_none() && scheduled.is_none();
         let relay = self.spawn_relay(meta.id.clone(), event_rx, scheduled);
         self.sessions.insert(
             meta.id.clone(),
             RunningSession {
+                interactive_composer,
                 selection: meta.model_selection.clone(),
                 execution: meta.scoped_execution().cloned(),
                 custom_mode,
@@ -5713,7 +5781,7 @@ impl Worker {
                 settings.agent_mode = agent_mode;
             }
             if let Some(permission_mode) = permission_mode {
-                settings.permission_mode = permission_mode;
+                settings.new_session_permission_mode = permission_mode;
             }
             if let Some(archive_days) = archive_days {
                 settings.session_auto_archive_days = archive_days;
@@ -5726,10 +5794,10 @@ impl Worker {
             Ok(settings) => {
                 if agent_mode.is_some() {
                     self.base.agent_mode = settings.agent_mode;
+                    self.model_settings.agent_mode = settings.agent_mode;
                 }
-                if permission_mode.is_some() {
-                    self.base.permission_mode = settings.permission_mode;
-                }
+                self.model_settings.new_session_permission_mode =
+                    settings.new_session_permission_mode;
                 self.emit(BridgeEvent::AgentDefaultsSaved { settings });
             }
             Err(error) => self.emit(BridgeEvent::SettingsSaveFailed {
@@ -6762,6 +6830,20 @@ async fn open_mcp_oauth_browser(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    mod controlled_retry;
+    mod public_search;
+
+    #[test]
+    fn default_desktop_driver_discovery_does_not_register_any_screen_or_input_tools() {
+        for (interactive, enabled) in [(true, false), (false, false), (true, true)] {
+            let mut tools = quench_core::ToolRegistry::default();
+            super::register_computer_capabilities(&mut tools, interactive, enabled);
+            assert_eq!(tools.get("computer_driver_status").is_some(), interactive);
+            for tool in quench_core::computer_tools() {
+                assert_eq!(tools.get(&tool.spec().name).is_some(), enabled);
+            }
+        }
+    }
     #[tokio::test]
     async fn reported_progress_relay_never_waits_for_metadata_or_invents_deltas() {
         use quench_core::{AgentEvent, AgentState};
@@ -7306,6 +7388,128 @@ mod tests {
     }
 
     #[test]
+    fn desktop_permission_default_is_an_explicit_future_only_choice_after_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        fs::create_dir(&ws).unwrap();
+        let db = Arc::new(FileSessionStore::open(dir.path().join("history")).unwrap());
+        let pref_dir = dir.path().join("settings");
+        fs::create_dir(&pref_dir).unwrap();
+        // A legacy runtime preference was never consent to auto-approve future desktop chats.
+        let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("new_session_permission_mode");
+        legacy["permission_mode"] = serde_json::json!(PermissionMode::Auto);
+        fs::write(
+            pref_dir.join("settings.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let start = || {
+            let (b, mut e) = TokioAgentBridge::start_with_stores(
+                test_config(&ws),
+                db.clone(),
+                Arc::new(FileSettingsStore::open(&pref_dir)),
+            )
+            .unwrap();
+            b.send(BridgeCommand::LoadSettings).unwrap();
+            let BridgeEvent::SettingsLoaded { settings, .. } = wait_for(&mut e, |ev| {
+                matches!(ev, BridgeEvent::SettingsLoaded { .. })
+            }) else {
+                unreachable!()
+            };
+            (b, e, settings)
+        };
+        let new_chat = |b: &TokioAgentBridge, e: &mut UnboundedReceiver<BridgeEvent>| {
+            b.send(BridgeCommand::CreateOrReuseDesktopSession {
+                workspace: ws.clone(),
+                current: None,
+                protected: vec![],
+            })
+            .unwrap();
+            let meta = expect_created(e);
+            wait_for(
+                e,
+                |ev| matches!(ev,BridgeEvent::SessionOpened{meta:m,..} if m.id==meta.id),
+            );
+            meta
+        };
+        let save = |b: &TokioAgentBridge, e: &mut UnboundedReceiver<BridgeEvent>, mode| {
+            b.send(BridgeCommand::SaveAgentDefaults {
+                agent_mode: None,
+                permission_mode: Some(mode),
+                archive_days: None,
+            })
+            .unwrap();
+            let BridgeEvent::AgentDefaultsSaved { settings } =
+                wait_for(e, |ev| matches!(ev, BridgeEvent::AgentDefaultsSaved { .. }))
+            else {
+                unreachable!()
+            };
+            assert_eq!(settings.new_session_permission_mode, mode);
+            assert_eq!(
+                settings.permission_mode,
+                PermissionMode::Auto,
+                "legacy preference untouched"
+            );
+        };
+        let (b, mut e, loaded) = start();
+        assert_eq!(loaded.new_session_permission_mode, PermissionMode::Ask);
+        let old = new_chat(&b, &mut e);
+        assert_eq!(old.execution_modes().1, PermissionMode::Ask);
+        save(&b, &mut e, PermissionMode::Auto);
+        // Changing defaults must neither reuse nor rewrite old empty placeholders with different permissions.
+        let fresh = new_chat(&b, &mut e);
+        assert_ne!(old.id, fresh.id);
+        assert_eq!(fresh.execution_modes().1, PermissionMode::Auto);
+        b.send(BridgeCommand::UpdateSessionModes {
+            session_id: fresh.id.clone(),
+            workspace: ws.clone(),
+            expected_revision: fresh.execution_revision,
+            agent_mode: AgentMode::Plan,
+            permission_mode: PermissionMode::Ask,
+        })
+        .unwrap();
+        wait_for(
+            &mut e,
+            |ev| matches!(ev,BridgeEvent::SessionExecutionSaved{meta} if meta.id==fresh.id && meta.execution_modes()==(AgentMode::Plan,PermissionMode::Ask)),
+        );
+        save(&b, &mut e, PermissionMode::AcceptEdits);
+        b.shutdown();
+        let (b, mut e, loaded) = start();
+        assert_eq!(
+            loaded.new_session_permission_mode,
+            PermissionMode::AcceptEdits
+        );
+        for (id, expected) in [
+            (&old.id, (AgentMode::Agent, PermissionMode::Ask)),
+            (&fresh.id, (AgentMode::Plan, PermissionMode::Ask)),
+        ] {
+            b.send(BridgeCommand::OpenSession {
+                session_id: id.clone(),
+            })
+            .unwrap();
+            let BridgeEvent::SessionOpened { meta, .. } = wait_for(
+                &mut e,
+                |ev| matches!(ev,BridgeEvent::SessionOpened{meta,..} if &meta.id==id),
+            ) else {
+                unreachable!()
+            };
+            assert_eq!(meta.execution_modes(), expected);
+        }
+        let third = new_chat(&b, &mut e);
+        assert_eq!(
+            third.execution_modes(),
+            (AgentMode::Agent, PermissionMode::AcceptEdits)
+        );
+        let fork = db.fork_session(&third.id, "fork").unwrap();
+        assert_eq!(fork.execution_modes().1, PermissionMode::Ask);
+        b.shutdown();
+    }
+
+    #[test]
     fn rapid_desktop_new_chat_reuses_empty_session_and_keeps_protected_drafts() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
@@ -7711,6 +7915,40 @@ mod tests {
             assert_eq!(images, ["data:image/gif;base64,R0lGODlh"]);
             assert!(rejected);
         }
+    }
+
+    #[test]
+    fn supplement_to_dormant_session_gets_a_receipt_and_does_not_start_a_new_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let store = Arc::new(FileSessionStore::open(root.path().join("sessions")).unwrap());
+        let id = SessionId::new("dormant").unwrap();
+        store
+            .save_meta(&SessionMeta::new(id.clone(), "dormant", &workspace, "mock"))
+            .unwrap();
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(&workspace), store.clone()).unwrap();
+        bridge
+            .send(BridgeCommand::SendAgentCommand {
+                session_id: id.clone(),
+                resume: None,
+                command: UserCommand::Supplement {
+                    turn_id: 1,
+                    request_id: 9,
+                    content: "stale instruction".into(),
+                    images: Vec::new(),
+                },
+            })
+            .unwrap();
+        wait_for(&mut events, |e| {
+            matches!(e,
+                BridgeEvent::Agent { session_id, event: AgentEvent::SupplementRejected {
+                    turn_id: 1, request_id: 9, ..
+                } } if session_id == &id
+            )
+        });
+        assert!(store.load_records(&id).unwrap().is_empty());
     }
 
     #[test]
@@ -8837,6 +9075,7 @@ mod tests {
                 session_drawer_layouts: BTreeMap::from([(
                     "sess-a".to_string(),
                     quench_core::SessionDrawerLayout {
+                        sidebar_collapsed: true,
                         open: true,
                         width_ratio: 0.52,
                     },
@@ -8857,6 +9096,7 @@ mod tests {
         assert_eq!(
             saved.session_drawer_layouts.get("sess-a"),
             Some(&quench_core::SessionDrawerLayout {
+                sidebar_collapsed: true,
                 open: true,
                 width_ratio: 0.52,
             })

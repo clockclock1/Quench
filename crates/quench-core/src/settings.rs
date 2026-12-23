@@ -426,6 +426,14 @@ pub struct CustomSubagent {
     pub fallback_model: Option<String>,
 }
 
+fn read_new_session_permission_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PermissionMode, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    // Unknown/future values must neither grant authority nor hide unrelated settings.
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// Independent interface/reply type ramp compatible with PI-Desktop.
 pub const TYPE_SCALE_MIN: f32 = 0.80;
 pub const TYPE_SCALE_MAX: f32 = 1.50;
@@ -456,6 +464,9 @@ where
 /// Persisted per-session right workspace drawer state (open flag + proportional width).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SessionDrawerLayout {
+    /// Whether the left session rail is collapsed; old layouts keep it expanded.
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
     /// Whether the right workspace drawer is open for this session.
     pub open: bool,
     /// Proportional width of the right drawer relative to window width (`0.15..=0.85`).
@@ -541,9 +552,13 @@ pub struct AppSettings {
     /// Model response idle timeout in seconds: missing uses five minutes, zero is unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_idle_timeout_secs: Option<u32>,
-    /// Default tool permission policy (`ask`, `accept-edits`, `auto`).
+    /// Legacy/global tool permission policy. Never implies consent for a new desktop chat.
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    /// Explicit default for newly created interactive desktop conversations only.
+    /// Do not infer this from legacy permission_mode; old installations always start at Ask.
+    #[serde(default, deserialize_with = "read_new_session_permission_mode")]
+    pub new_session_permission_mode: PermissionMode,
     /// Inactive top-level sessions are archived on launch after this many days; `None` is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_auto_archive_days: Option<u16>,
@@ -720,6 +735,10 @@ impl fmt::Debug for AppSettings {
             .field("font_scale", &self.font_scale)
             .field("agent_mode", &self.agent_mode)
             .field("permission_mode", &self.permission_mode)
+            .field(
+                "new_session_permission_mode",
+                &self.new_session_permission_mode,
+            )
             .field("thinking_level", &self.thinking_level)
             .field("show_thinking", &self.show_thinking)
             .field("disabled_skills", &self.disabled_skills)
@@ -825,6 +844,16 @@ impl SidebarModule {
 }
 
 impl AppSettings {
+    /// Initial desktop execution controls, not a runtime fallback on reopen or fork.
+    pub fn new_desktop_session_modes(&self) -> (AgentMode, PermissionMode) {
+        let mode = if self.agent_mode == AgentMode::Plan {
+            AgentMode::Plan
+        } else {
+            AgentMode::Agent // Goal must still be chosen for the individual conversation.
+        };
+        (mode, self.new_session_permission_mode)
+    }
+
     /// True for a registered built-in role unless the user explicitly disabled it.
     pub fn builtin_subagent_enabled(&self, id: &str) -> bool {
         crate::delegation::BUILTIN_ROLES.iter().any(|r| r.id == id)
@@ -1963,6 +1992,52 @@ mod tests {
         settings.context_usage_remaining = Some(false);
         settings.apply_fresh_desktop_display_defaults();
         assert_eq!(settings.context_usage_remaining, Some(false));
+    }
+
+    #[test]
+    fn new_desktop_session_defaults_are_explicit_and_fail_closed() {
+        use serde_json::json;
+        for old in [json!("auto"), json!("accept-edits"), json!("ask")] {
+            let cfg: AppSettings =
+                serde_json::from_value(json!({"permission_mode":old, "agent_mode":"goal"}))
+                    .unwrap();
+            assert_eq!(
+                cfg.new_desktop_session_modes(),
+                (AgentMode::Agent, PermissionMode::Ask)
+            );
+        }
+        for bad in [
+            json!(null),
+            json!(true),
+            json!("future-policy"),
+            json!({"permission":"auto"}),
+        ] {
+            let cfg: AppSettings = serde_json::from_value(
+                json!({"new_session_permission_mode":bad,"agent_mode":"plan"}),
+            )
+            .unwrap();
+            assert_eq!(
+                cfg.new_desktop_session_modes(),
+                (AgentMode::Plan, PermissionMode::Ask)
+            );
+        }
+        for permission in [
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+        ] {
+            let cfg = AppSettings {
+                new_session_permission_mode: permission,
+                ..Default::default()
+            };
+            let roundtrip: AppSettings =
+                serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+            assert_eq!(
+                roundtrip.new_desktop_session_modes(),
+                (AgentMode::Agent, permission)
+            );
+            assert_eq!(roundtrip.permission_mode, PermissionMode::Ask);
+        }
     }
 
     #[test]

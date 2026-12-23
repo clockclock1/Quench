@@ -18,7 +18,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use quench_core::{
-    AgentMode, AppSettings, ProviderProfile, ThinkingLevel, TurnPermissionCeiling, WebSearchBackend,
+    AgentMode, AppSettings, PermissionMode, ProviderProfile, ThinkingLevel, TurnPermissionCeiling,
+    WebSearchBackend,
 };
 
 use crate::i18n::{Locale, TextKey, t};
@@ -560,6 +561,7 @@ fn behavior_menu<T: Copy + Eq + 'static>(
         .small()
         .ghost()
         .tab_stop(true)
+        .debug_selector(move || id.to_string())
         .accessibility_label(SharedString::from(format!("{caption}: {value}")))
         .h(px(32.))
         .px(px(11.))
@@ -571,7 +573,16 @@ fn behavior_menu<T: Copy + Eq + 'static>(
                 .items_center()
                 .min_w(px(0.))
                 .gap(px(7.))
-                .child(div().overflow_hidden().text_ellipsis().child(value))
+                .child(
+                    div()
+                        .debug_selector({
+                            let value = value.clone();
+                            move || format!("{id}-value-{value}")
+                        })
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(value),
+                )
                 .child(Icons::chevron_down(11., tokens.text_muted)),
         )
         .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
@@ -721,6 +732,73 @@ pub(crate) fn model_timeout_labels(
     }
 }
 
+/// The settings row and the composer intentionally share the same names and policy explanations.
+fn default_permission_row(
+    locale: Locale,
+    current: PermissionMode,
+    action: Option<BehaviorAction<PermissionMode>>,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Div {
+    use super::composer::{permission_description, permission_mode_label};
+    let scope = t(locale, TextKey::NewSessionPermissionScope);
+    let caption = t(locale, TextKey::PermissionLabel);
+    let policies = [
+        PermissionMode::Ask,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Auto,
+    ];
+    let choices = policies
+        .map(|p| (p, SharedString::from(permission_mode_label(locale, p))))
+        .to_vec();
+    let mut help = scope.to_owned();
+    for policy in [PermissionMode::AcceptEdits, PermissionMode::Auto] {
+        help.push_str(&format!(
+            "\n{}: {}",
+            permission_mode_label(locale, policy),
+            t(locale, permission_description(policy))
+        ));
+    }
+    let row = super::settings::settings_row(
+        caption,
+        Some(SharedString::from(help)),
+        behavior_menu(
+            "studio-ai-default-permission",
+            caption,
+            current,
+            choices,
+            action,
+            tokens,
+        ),
+        tokens,
+    );
+    let mut section = div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(row);
+    if current != PermissionMode::Ask {
+        section = section.child(
+            div()
+                .debug_selector(move || format!("new-session-permission-caution-{current:?}"))
+                .flex()
+                .items_start()
+                .gap(px(6.))
+                .px(px(12.))
+                .child(Icons::alert(13., tokens.status_approval))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary)
+                        .child(t(locale, permission_description(current))),
+                ),
+        );
+    }
+    section
+}
+
 /// Renders the Behavior destination without changing agent execution semantics.
 pub fn render_ai_tab(
     locale: Locale,
@@ -733,7 +811,6 @@ pub fn render_ai_tab(
 
     let (session_defaults, sessions, quench_defaults) = behavior_section_labels(locale);
     let mode_label = t(locale, TextKey::DefaultAgentModeLabel);
-    let permission_label = t(locale, TextKey::PermissionLabel);
     let max_steps_label = match locale {
         Locale::ZhCn => "单轮最大工具步数",
         Locale::ZhTw => "單輪最大工具步數",
@@ -880,7 +957,11 @@ pub fn render_ai_tab(
                 mode_label,
                 None,
                 behavior_mode_control(
-                    if settings.agent_mode==AgentMode::Plan{AgentMode::Plan}else{AgentMode::Agent},
+                    if settings.agent_mode == AgentMode::Plan {
+                        AgentMode::Plan
+                    } else {
+                        AgentMode::Agent
+                    },
                     modes,
                     actions.set_default_agent_mode.clone(),
                     tokens,
@@ -891,14 +972,10 @@ pub fn render_ai_tab(
             tokens,
         ))
         .child(actions.focus.mark(
-            settings_row(
-                permission_label,
-                Some(SharedString::from(match locale {
-                    Locale::ZhCn=>"桌面新对话始终先询问。要自动批准或使用目标模式，请在该对话输入栏里选择。",
-                    Locale::ZhTw=>"桌面新對話一律先詢問。若要自動核准或使用目標模式，請在該對話輸入列選擇。",
-                    _=>"New desktop chats start with Ask. Choose automatic approval or Goal in the individual conversation.",
-                })),
-                Label::new(t(locale,TextKey::PermAsk)).text_color(tokens.text_secondary).text_size(px(TEXT_SMALL_PX)),
+            default_permission_row(
+                locale,
+                settings.new_session_permission_mode,
+                actions.set_default_permission_mode.clone(),
                 tokens,
             ),
             &[TextKey::PermissionLabel],
@@ -920,7 +997,8 @@ pub fn render_ai_tab(
             ),
             &[TextKey::MaxStepsLabel],
             tokens,
-        )).child(timeout_row);
+        ))
+        .child(timeout_row);
 
     let sessions_card = div()
         .flex()

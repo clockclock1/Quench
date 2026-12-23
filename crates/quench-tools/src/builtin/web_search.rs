@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fmt,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -114,7 +114,8 @@ fn ledger_for(backend: &WebSearchBackend) -> Arc<Mutex<Ledger>> {
 #[derive(Clone)]
 pub struct WebSearchTool {
     backend: WebSearchBackend,
-    client: Option<reqwest::Client>,
+    // Never share this pool across a re-bound provider/proxy configuration.
+    client: Arc<OnceLock<reqwest::Client>>,
     ledger: Arc<Mutex<Ledger>>,
     #[cfg(test)]
     fixtures: std::collections::BTreeMap<Engine, reqwest::Url>,
@@ -141,7 +142,7 @@ impl WebSearchTool {
         let ledger = ledger_for(&backend);
         Self {
             backend,
-            client: None,
+            client: Arc::default(),
             ledger,
             #[cfg(test)]
             fixtures: Default::default(),
@@ -153,8 +154,8 @@ impl WebSearchTool {
         backend: WebSearchBackend,
         builder: reqwest::ClientBuilder,
     ) -> Result<Self, ToolError> {
-        let mut tool = Self::with_backend(backend);
-        tool.client = Some(Self::client(builder)?);
+        let tool = Self::with_backend(backend);
+        let _ = tool.client.set(Self::client(builder)?);
         Ok(tool)
     }
     /// Configured mode.
@@ -184,11 +185,42 @@ impl WebSearchTool {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let client = match &self.client {
-            Some(c) => c.clone(),
-            None => Self::client(reqwest::Client::builder())?,
-        };
+        if self.client.get().is_none() {
+            // Build lazily so preparation/approval never opens a connection. A concurrent
+            // first call can race to build a client, but only one pool gets used.
+            let _ = self.client.set(Self::client(reqwest::Client::builder())?);
+        }
+        let client = self.client.get().expect("search transport initialized");
         let deadline = tokio::time::Instant::now() + WEB_SEARCH_TIMEOUT;
+        // Every supplied query needs its first route, but fallback destinations are
+        // conditional. Never fan out the same private query speculatively. Paid calls
+        // remain serial so cancellation/rate limits cannot introduce more charges.
+        let first = |index: usize| {
+            let q = &request.queries[index];
+            let source = routing(&self.backend, &request.source, q, request.domain.is_some())[0];
+            // Do not over-request hits from count-aware sources just because later
+            // groups no longer wait for the previous group's hit count.
+            let groups = request.queries.len();
+            let cap = request.limit / groups + usize::from(index < request.limit % groups);
+            tokio::time::timeout_at(deadline, attempt(client, source, self, q, request, cap))
+        };
+        let mut first_results = std::collections::VecDeque::new();
+        if matches!(
+            self.backend,
+            WebSearchBackend::DuckDuckGo | WebSearchBackend::Searxng { .. }
+        ) {
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                () = async {
+                    match request.queries.len() {
+                        2 => { let (a,b) = tokio::join!(first(0),first(1)); first_results.extend([a,b]); }
+                        3 => { let (a,b,c) = tokio::join!(first(0),first(1),first(2)); first_results.extend([a,b,c]); }
+                        _ => {}
+                    }
+                } => {}
+            }
+        }
         let mut seen = std::collections::BTreeSet::new();
         let mut groups = Vec::new();
         let mut total = 0;
@@ -202,12 +234,16 @@ impl WebSearchTool {
             let mut hits = Vec::new();
             let mut attempts = Vec::new();
             let mut source = None;
+            let mut prefetched = first_results.pop_front();
             for engine in routing(&self.backend, &request.source, q, request.domain.is_some()) {
-                let future = attempt(&client, engine, self, q, request, cap);
-                let result = tokio::select! {
-                    biased;
-                    _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-                    r = tokio::time::timeout_at(deadline, future) => r,
+                let result = if let Some(already_requested) = prefetched.take() {
+                    already_requested
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                        r = tokio::time::timeout_at(deadline, attempt(client, engine, self, q, request, cap)) => r,
+                    }
                 };
                 match result {
                     Err(_) => {
